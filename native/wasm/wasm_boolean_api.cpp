@@ -33,19 +33,7 @@ inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
 }
 
-bool readableRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-    if (alignment > 1u && (start % alignment) != 0u) return false;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
+
 
 struct BooleanSessionSlot {
     EvaluateSession session;
@@ -76,7 +64,7 @@ bool decodeParts(const WasmBooleanPartDesc* descs, uint32_t count, std::vector<R
         const u32* idx = d.idxPtr ? reinterpret_cast<const u32*>(static_cast<uintptr_t>(d.idxPtr)) : nullptr;
         const u32* mat = d.matPtr ? reinterpret_cast<const u32*>(static_cast<uintptr_t>(d.matPtr)) : nullptr;
         const f64* mx = d.matrixPtr ? reinterpret_cast<const f64*>(static_cast<uintptr_t>(d.matrixPtr)) : nullptr;
-        if (!readableRange(pos, static_cast<size_t>(d.vertexCount) * 3u, sizeof(f32), alignof(f32)) ||
+        if (!readableStrideRange(pos, static_cast<uint64_t>(d.vertexCount), 3u, sizeof(f32), alignof(f32)) ||
             !readableRange(idx, d.indexCount, sizeof(u32), alignof(u32))) {
             setLastError("Boolean part geometry buffers are out of bounds");
             return false;
@@ -410,15 +398,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
     }
 
     auto readContours = [&](u32 nLoops, std::vector<std::vector<std::array<f64, 2>>>& loops) -> bool {
+        if (nLoops > (payloadLen - pos) / 4u) return false;
         loops.resize(nLoops);
         for (u32 i = 0; i < nLoops; ++i) {
             u32 len = 0;
             if (!readPod(payload, payloadLen, pos, len)) return false;
-            if (len > 200001u) return false;
+            if (len > 200001u || len > (payloadLen - pos) / (2u * sizeof(f64))) return false;
             loops[i].resize(len);
             if (len > 0u) {
                 const size_t bytes = static_cast<size_t>(len) * 2u * sizeof(f64);
-                if (pos + bytes > payloadLen) return false;
                 std::memcpy(loops[i].data(), payload + pos, bytes);
                 pos += bytes;
             }
@@ -436,7 +424,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
     const PlanarCurveSource* srcPtr = nullptr;
     if (hasCurve) {
         u32 nCurves = 0;
-        if (!readPod(payload, payloadLen, pos, nCurves)) {
+        if (!readPod(payload, payloadLen, pos, nCurves) ||
+            nCurves > (payloadLen - pos) / (8u * sizeof(f64) + 20u)) {
             setLastError("Truncated planar curve source");
             return 0u;
         }
@@ -458,18 +447,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
         }
         for (int opIdx = 0; opIdx < 2; ++opIdx) {
             u32 nLoops = 0;
-            if (!readPod(payload, payloadLen, pos, nLoops)) { setLastError("Truncated curve edges"); return 0u; }
+            if (!readPod(payload, payloadLen, pos, nLoops) || nLoops > (payloadLen - pos) / 4u) { setLastError("Truncated curve edges"); return 0u; }
             src.edges[opIdx].resize(nLoops);
             for (u32 li = 0; li < nLoops; ++li) {
                 u32 nSpans = 0;
-                if (!readPod(payload, payloadLen, pos, nSpans)) { setLastError("Truncated curve spans"); return 0u; }
+                if (!readPod(payload, payloadLen, pos, nSpans) ||
+                    nSpans > (payloadLen - pos) / (sizeof(u32) + 2u * sizeof(f64))) { setLastError("Truncated curve spans"); return 0u; }
                 src.edges[opIdx][li].resize(nSpans);
                 for (u32 si = 0; si < nSpans; ++si) {
                     auto& sp = src.edges[opIdx][li][si];
                     if (!readPod(payload, payloadLen, pos, sp.curve) ||
                         !readPod(payload, payloadLen, pos, sp.t0) ||
-                        !readPod(payload, payloadLen, pos, sp.t1)) {
-                        setLastError("Truncated curve span");
+                        !readPod(payload, payloadLen, pos, sp.t1) ||
+                        sp.curve >= src.curves.size()) {
+                        setLastError("Truncated or invalid curve span");
                         return 0u;
                     }
                 }
@@ -612,9 +603,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_triangulate_pslg(
     const uint32_t* outer, uint32_t outerLen,
     const uint32_t* segs, uint32_t segCount) {
     setLastError("");
-    if (!readableRange(xy, static_cast<size_t>(pointCount) * 2u, sizeof(f64), alignof(f64)) ||
+    if (!readableStrideRange(xy, static_cast<uint64_t>(pointCount), 2u, sizeof(f64), alignof(f64)) ||
         !readableRange(outer, outerLen, sizeof(u32), alignof(u32)) ||
-        !readableRange(segs, static_cast<size_t>(segCount) * 2u, sizeof(u32), alignof(u32))) {
+        !readableStrideRange(segs, static_cast<uint64_t>(segCount), 2u, sizeof(u32), alignof(u32))) {
         setLastError("Invalid buffers for triangulate_pslg");
         return 0u;
     }
@@ -640,9 +631,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_ray_vote_batch(
     const uint32_t* idx, uint32_t indexCount,
     const double* rays6, uint32_t rayCount) {
     setLastError("");
-    if (!readableRange(pos, static_cast<size_t>(vertexCount) * 3u, sizeof(f64), alignof(f64)) ||
+    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f64), alignof(f64)) ||
         !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableRange(rays6, static_cast<size_t>(rayCount) * 6u, sizeof(f64), alignof(f64))) {
+        !readableStrideRange(rays6, static_cast<uint64_t>(rayCount), 6u, sizeof(f64), alignof(f64))) {
         setLastError("Invalid buffers for ray_vote_batch");
         return 0u;
     }
@@ -686,9 +677,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_ray_leaves_check(
     const uint32_t* idx, uint32_t indexCount,
     const double* rays6, uint32_t rayCount) {
     setLastError("");
-    if (!readableRange(pos, static_cast<size_t>(vertexCount) * 3u, sizeof(f64), alignof(f64)) ||
+    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f64), alignof(f64)) ||
         !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableRange(rays6, static_cast<size_t>(rayCount) * 6u, sizeof(f64), alignof(f64))) {
+        !readableStrideRange(rays6, static_cast<uint64_t>(rayCount), 6u, sizeof(f64), alignof(f64))) {
         setLastError("Invalid buffers for ray_leaves_check");
         return 0u;
     }
@@ -722,9 +713,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_topo_check(
     uint32_t off,
     const uint32_t* queries3, uint32_t queryCount) {
     setLastError("");
-    if (!readableRange(pos, static_cast<size_t>(vertexCount) * 3u, sizeof(f32), alignof(f32)) ||
+    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f32), alignof(f32)) ||
         !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableRange(queries3, static_cast<size_t>(queryCount) * 3u, sizeof(u32), alignof(u32))) {
+        !readableStrideRange(queries3, static_cast<uint64_t>(queryCount), 3u, sizeof(u32), alignof(u32))) {
         setLastError("Invalid buffers for topo_check");
         return 0u;
     }

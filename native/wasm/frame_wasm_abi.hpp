@@ -1,8 +1,14 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/heap.h>
+#endif
 
 namespace frame::wasm_abi {
 
@@ -276,5 +282,32 @@ static_assert(sizeof(WasmBooleanResultHeader) == 64);
 // Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp, wasm_web_accel_api.cpp and wasm_boolean_api.cpp
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
+
+inline bool readableRange(const void* ptr, uint64_t count, size_t width, size_t alignment = 1u) {
+    if (!ptr) return count == 0u;
+    if (alignment > 1u && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0u) return false;
+    if (count == 0u) return true;
+    if (width == 0u) return false;
+    const uint64_t maxSize = std::numeric_limits<size_t>::max();
+    if (count > maxSize / width) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    const size_t bytes = static_cast<size_t>(count) * width;
+#ifdef __EMSCRIPTEN__
+    const size_t heapSize = emscripten_get_heap_size();
+    return start <= heapSize && bytes <= heapSize - start;
+#else
+    return bytes <= UINTPTR_MAX - start;
+#endif
+}
+
+inline bool readableStrideRange(const void* ptr, uint64_t count, uint64_t stride,
+                                size_t width, size_t alignment = 1u) {
+    if (stride == 0u) {
+        return !ptr ? true : (alignment <= 1u || (reinterpret_cast<uintptr_t>(ptr) % alignment) == 0u);
+    }
+    const uint64_t maxSize = std::numeric_limits<size_t>::max();
+    if (count > maxSize / stride) return false;
+    return readableRange(ptr, count * stride, width, alignment);
+}
 
 } // namespace frame::wasm_abi

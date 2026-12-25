@@ -59,19 +59,7 @@ inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
 }
 
-bool readableRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-    if (alignment > 1u && (start % alignment) != 0u) return false;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
+
 
 // =============================================================================
 // Handle Tables
@@ -525,7 +513,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
     if (!readableRange(posPtr, posFloatCount, sizeof(float), alignof(float)) ||
         !readableRange(packedNormalsPtr, packedNormalsCount, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(renderIndicesPtr, renderIndicesCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        !readableRange(partMetaPtr, static_cast<size_t>(partCount) * 4u, sizeof(uint32_t), alignof(uint32_t))) {
+        !readableStrideRange(partMetaPtr, static_cast<uint64_t>(partCount), 4u, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid BVH BLAS input buffer range");
         return 0u;
     }
@@ -1143,6 +1131,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint3
         return 0u;
     }
 
+    const size_t minRowBytes = (width >= 8u && width <= 0x7FFFu)
+                                   ? (4u + 8u * ((static_cast<size_t>(width) + 126u) / 127u))
+                                   : (static_cast<size_t>(width) * 4u);
+    if (at >= byteLen || (byteLen - at) / minRowBytes < static_cast<size_t>(height)) {
+        setLastError("Truncated RGBE pixel payload");
+        return 0u;
+    }
+
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     std::vector<uint8_t> out(8u + pixelCount * 16u, 0u);
     std::memcpy(out.data() + 0u, &width, 4u);
@@ -1151,30 +1147,35 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint3
     std::vector<uint8_t> scan(static_cast<size_t>(width) * 4u, 0u);
 
     for (uint32_t y = 0; y < height; ++y) {
-        if (at + 4u > byteLen) break;
+        if (at + 4u > byteLen) { setLastError("Truncated RGBE scanline"); return 0u; }
         const uint8_t b0 = bytesPtr[at], b1 = bytesPtr[at + 1u], b2 = bytesPtr[at + 2u], b3 = bytesPtr[at + 3u];
         if (b0 == 2u && b1 == 2u && ((static_cast<uint32_t>(b2) << 8) | b3) == width) {
             at += 4u;
             for (uint32_t ch = 0; ch < 4u; ++ch) {
                 uint32_t x = 0u;
-                while (x < width && at < byteLen) {
+                while (x < width) {
+                    if (at >= byteLen) { setLastError("Truncated RGBE RLE scanline"); return 0u; }
                     const uint8_t code = bytesPtr[at++];
                     if (code > 128u) {
-                        if (at >= byteLen) break;
+                        if (at >= byteLen) { setLastError("Truncated RGBE RLE run"); return 0u; }
                         const uint32_t run = static_cast<uint32_t>(code) - 128u;
                         const uint8_t val = bytesPtr[at++];
                         for (uint32_t k = 0; k < run && x < width; ++k) scan[(x++) * 4u + ch] = val;
                     } else {
                         const uint32_t run = static_cast<uint32_t>(code);
-                        for (uint32_t k = 0; k < run && x < width && at < byteLen; ++k) scan[(x++) * 4u + ch] = bytesPtr[at++];
+                        if (run == 0u || run > width - x || run > byteLen - at) {
+                            setLastError("Malformed RGBE RLE literal run");
+                            return 0u;
+                        }
+                        for (uint32_t k = 0; k < run; ++k) scan[(x++) * 4u + ch] = bytesPtr[at++];
                     }
                 }
             }
         } else {
-            const size_t avail = std::min<size_t>(static_cast<size_t>(width) * 4u, byteLen - at);
-            std::memcpy(scan.data(), bytesPtr + at, avail);
-            if (avail < scan.size()) std::memset(scan.data() + avail, 0, scan.size() - avail);
-            at += static_cast<size_t>(width) * 4u;
+            const size_t rowBytes = static_cast<size_t>(width) * 4u;
+            if (rowBytes > byteLen - at) { setLastError("Truncated raw RGBE scanline"); return 0u; }
+            std::memcpy(scan.data(), bytesPtr + at, rowBytes);
+            at += rowBytes;
         }
         const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
         for (uint32_t x = 0; x < width; ++x) {
@@ -1204,7 +1205,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_env_pack_f16_cdf(
         return 0u;
     }
     const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (!readableRange(rgbaPtr, pixels * 4u, sizeof(float), alignof(float))) {
+    if (!readableStrideRange(rgbaPtr, pixels, 4u, sizeof(float), alignof(float))) {
         setLastError("Environment map buffer out of bounds");
         return 0u;
     }
@@ -1224,12 +1225,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_env_pack_f16_cdf(
         const size_t rowPx = static_cast<size_t>(y) * static_cast<size_t>(width);
         for (uint32_t x = 0; x < width; ++x) {
             const size_t at = (rowPx + x) * 4u;
-            const float r = rgbaPtr[at], g = rgbaPtr[at + 1u], b = rgbaPtr[at + 2u];
-            half[at + 0u] = float32ToFloat16Finite(r);
-            half[at + 1u] = float32ToFloat16Finite(g);
-            half[at + 2u] = float32ToFloat16Finite(b);
+            const float fr = std::isfinite(rgbaPtr[at]) ? std::clamp(rgbaPtr[at], 0.0f, 65504.0f) : 0.0f;
+            const float fg = std::isfinite(rgbaPtr[at + 1u]) ? std::clamp(rgbaPtr[at + 1u], 0.0f, 65504.0f) : 0.0f;
+            const float fb = std::isfinite(rgbaPtr[at + 2u]) ? std::clamp(rgbaPtr[at + 2u], 0.0f, 65504.0f) : 0.0f;
+            half[at + 0u] = float32ToFloat16Finite(fr);
+            half[at + 1u] = float32ToFloat16Finite(fg);
+            half[at + 2u] = float32ToFloat16Finite(fb);
             half[at + 3u] = 0x3c00u;
-            const double w = std::max(1e-4, 0.2126 * r + 0.7152 * g + 0.0722 * b) * sinT;
+            const double w = std::max(1e-4, 0.2126 * fr + 0.7152 * fg + 0.0722 * fb) * sinT;
             rowSum += w;
             conditional[rowPx + x] = static_cast<float>(rowSum);
         }
@@ -1265,8 +1268,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_physics_step(const WasmPhysicsStepD
     const uint32_t bendCount = desc->bendCount;
     const uint32_t adjDataCount = desc->adjDataCount;
     const uint32_t colCount = desc->colliderCount;
-    if (vCount == 0u || !std::isfinite(desc->dt) || desc->dt <= 0.0) {
-        setLastError("Invalid physics vertex count or dt");
+    if (vCount == 0u || !std::isfinite(desc->dt) || desc->dt <= 0.0 ||
+        !std::isfinite(desc->gravity[0]) || !std::isfinite(desc->gravity[1]) || !std::isfinite(desc->gravity[2]) ||
+        !std::isfinite(desc->damping) || desc->damping < 0.0 ||
+        !std::isfinite(desc->stiffness) || !std::isfinite(desc->bendStiffness) ||
+        !std::isfinite(desc->followStiffness) ||
+        (desc->hasGroundY != 0u && !std::isfinite(desc->groundY))) {
+        setLastError("Invalid physics vertex count or parameters");
         return 0u;
     }
 
@@ -1289,23 +1297,23 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_physics_step(const WasmPhysicsStepD
     auto* outHandles   = reinterpret_cast<float*>(static_cast<uintptr_t>(desc->outHandlesPtr));
     auto* outStats     = reinterpret_cast<double*>(static_cast<uintptr_t>(desc->outStatsPtr));
 
-    if (!readableRange(pos, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double)) ||
-        !readableRange(prevPos, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double)) ||
-        !readableRange(vel, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double)) ||
-        !readableRange(restP, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double)) ||
-        !readableRange(targP, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double)) ||
+    if (!readableStrideRange(pos, static_cast<uint64_t>(vCount), 3u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(prevPos, static_cast<uint64_t>(vCount), 3u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(vel, static_cast<uint64_t>(vCount), 3u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(restP, static_cast<uint64_t>(vCount), 3u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(targP, static_cast<uint64_t>(vCount), 3u, sizeof(double), alignof(double)) ||
         !readableRange(invM, vCount, sizeof(double), alignof(double)) ||
-        !readableRange(edges, static_cast<size_t>(eCount) * 2u, sizeof(int32_t), alignof(int32_t)) ||
+        !readableStrideRange(edges, static_cast<uint64_t>(eCount), 2u, sizeof(int32_t), alignof(int32_t)) ||
         !readableRange(restL, eCount, sizeof(double), alignof(double)) ||
-        !readableRange(restH, static_cast<size_t>(eCount) * 6u, sizeof(double), alignof(double)) ||
-        !readableRange(bends, static_cast<size_t>(bendCount) * 2u, sizeof(int32_t), alignof(int32_t)) ||
+        !readableStrideRange(restH, static_cast<uint64_t>(eCount), 6u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(bends, static_cast<uint64_t>(bendCount), 2u, sizeof(int32_t), alignof(int32_t)) ||
         !readableRange(bendL, bendCount, sizeof(double), alignof(double)) ||
         !readableRange(adjOff, static_cast<size_t>(vCount) + 1u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(adjDat, adjDataCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        !readableRange(stars, static_cast<size_t>(vCount) * 2u, sizeof(int32_t), alignof(int32_t)) ||
-        !readableRange(cols, static_cast<size_t>(colCount) * 8u, sizeof(double), alignof(double)) ||
-        !readableRange(outPos, static_cast<size_t>(vCount) * 3u, sizeof(float), alignof(float)) ||
-        !readableRange(outHandles, static_cast<size_t>(eCount) * 6u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(stars, static_cast<uint64_t>(vCount), 2u, sizeof(int32_t), alignof(int32_t)) ||
+        !readableStrideRange(cols, static_cast<uint64_t>(colCount), 8u, sizeof(double), alignof(double)) ||
+        !readableStrideRange(outPos, static_cast<uint64_t>(vCount), 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(outHandles, static_cast<uint64_t>(eCount), 6u, sizeof(float), alignof(float)) ||
         !readableRange(outStats, 2u, sizeof(double), alignof(double))) {
         setLastError("Physics buffer pointer out of range");
         return 0u;
@@ -1416,7 +1424,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_soft_selection_weights(
     const uint32_t* seedsPtr, uint32_t seedCount,
     double radius, const double* mat16Ptr) {
     setLastError("");
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(seedsPtr, seedCount, sizeof(uint32_t), alignof(uint32_t)) ||
         (mat16Ptr && !readableRange(mat16Ptr, 16u, sizeof(double), alignof(double)))) {
@@ -1446,9 +1454,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_delete(
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
     const size_t removeWordCount = (mode == 1u) ? static_cast<size_t>(removeCount) * 2u : static_cast<size_t>(removeCount);
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
         !readableRange(removeIdsPtr, removeWordCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid mesh delete input buffers");
         return 0u;
@@ -1492,7 +1500,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_availability(
     const float* posPtr, uint32_t vertCount,
     const uint32_t* idxPtr, uint32_t idxCount) {
     setLastError("");
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid polygon availability buffers");
         return 0u;
@@ -1511,7 +1519,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_loop_or_boundary(
     const uint32_t* idxPtr, uint32_t idxCount,
     uint32_t isLoop, uint32_t targetKind, uint32_t targetA, uint32_t targetB) {
     setLastError("");
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid polygon topology buffers");
         return 0u;
@@ -1543,9 +1551,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_add_point(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float)))) {
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float)))) {
         setLastError("Invalid polygon addPoint buffers");
         return 0u;
     }
@@ -1571,10 +1579,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_close_hole(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
-        (selEdgePairCount > 0u && !readableRange(selEdgesPtr, static_cast<size_t>(selEdgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
+        (selEdgePairCount > 0u && !readableStrideRange(selEdgesPtr, static_cast<uint64_t>(selEdgePairCount), 2u, sizeof(uint32_t), alignof(uint32_t))) ||
         (selVertCount > 0u && !readableRange(selVertsPtr, selVertCount, sizeof(uint32_t), alignof(uint32_t))) ||
         (selFaceCount > 0u && !readableRange(selFacesPtr, selFaceCount, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid polygon closeHole buffers");
@@ -1601,10 +1609,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_bridge(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
-        (edgePairCount > 0u && !readableRange(edgesPtr, static_cast<size_t>(edgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t)))) {
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
+        (edgePairCount > 0u && !readableStrideRange(edgesPtr, static_cast<uint64_t>(edgePairCount), 2u, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid polygon bridge buffers");
         return 0u;
     }
@@ -1635,14 +1643,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_line_cut(
     const bool hasProj = (flags & 1u) != 0u;
     const bool hasVis  = (flags & 2u) != 0u;
     const size_t projOrScreenDoubles = hasProj ? 22u : static_cast<size_t>(screenFloatCount);
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
         (projOrScreenDoubles > 0u && !readableRange(projOrScreenPtr, projOrScreenDoubles, sizeof(double), alignof(double))) ||
-        (linePointCount > 0u && !readableRange(linePtr, static_cast<size_t>(linePointCount) * 2u, sizeof(double), alignof(double))) ||
-        (visRunCount > 0u && !readableRange(visRunsPtr, static_cast<size_t>(visRunCount) * 9u, sizeof(double), alignof(double))) ||
+        (linePointCount > 0u && !readableStrideRange(linePtr, static_cast<uint64_t>(linePointCount), 2u, sizeof(double), alignof(double))) ||
+        (visRunCount > 0u && !readableStrideRange(visRunsPtr, static_cast<uint64_t>(visRunCount), 9u, sizeof(double), alignof(double))) ||
         (cutFaceCount > 0u && !readableRange(cutFacesPtr, cutFaceCount, sizeof(uint32_t), alignof(uint32_t))) ||
-        (cutEdgePairCount > 0u && !readableRange(cutEdgesPtr, static_cast<size_t>(cutEdgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t)))) {
+        (cutEdgePairCount > 0u && !readableStrideRange(cutEdgesPtr, static_cast<uint64_t>(cutEdgePairCount), 2u, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid polygon lineCut buffers");
         return 0u;
     }
@@ -1695,9 +1703,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_extrude_faces(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
         (faceCount > 0u && !readableRange(facesPtr, faceCount, sizeof(uint32_t), alignof(uint32_t))) ||
         (hasCustomOffset && !readableRange(customOffset3Ptr, 3u, sizeof(double), alignof(double)))) {
         setLastError("Invalid polygon extrudeFaces buffers");
@@ -1732,10 +1740,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_extrude_edges(
     }
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
-        (edgePairCount > 0u && !readableRange(edgesPtr, static_cast<size_t>(edgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
+        (edgePairCount > 0u && !readableStrideRange(edgesPtr, static_cast<uint64_t>(edgePairCount), 2u, sizeof(uint32_t), alignof(uint32_t))) ||
         (offset3Ptr && !readableRange(offset3Ptr, 3u, sizeof(double), alignof(double)))) {
         setLastError("Invalid polygon extrudeEdges buffers");
         return 0u;
@@ -1765,9 +1773,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_duplicate_faces(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float))) ||
         (faceCount > 0u && !readableRange(facesPtr, faceCount, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid polygon duplicateFaces buffers");
         return 0u;
@@ -1791,9 +1799,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_auto_weld(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
-        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float)))) {
+        (hasUv && !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float)))) {
         setLastError("Invalid polygon autoWeld buffers");
         return 0u;
     }
@@ -1823,7 +1831,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_connect(
     // [0] posPtr, [1] vertCount, [2] idxPtr, [3] idxCount,
     // [4] uvPtr, [5] uvFloatCount, [6] matIdsPtr, [7] matIdCount, [8] baseMaterialId,
     // [9] edgeFlagsPtr, [10] edgeFlagCount, [11] cellIdsPtr, [12] cellIdCount, [13] relMatrixPtr
-    if (partCount == 0u || !readableRange(partDescsU32, static_cast<size_t>(partCount) * 14u, sizeof(uint32_t), alignof(uint32_t))) {
+    if (partCount == 0u || !readableStrideRange(partDescsU32, static_cast<uint64_t>(partCount), 14u, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid polygon connect descriptors");
         return 0u;
     }
@@ -1845,7 +1853,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_connect(
         const auto* ciPtr  = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d[11]));
         const uint32_t cic = d[12];
         const auto* mxPtr  = reinterpret_cast<const double*>(static_cast<uintptr_t>(d[13]));
-        if ((vc > 0u && !readableRange(posPtr, static_cast<size_t>(vc) * 3u, sizeof(float), alignof(float))) ||
+        if ((vc > 0u && !readableStrideRange(posPtr, static_cast<uint64_t>(vc), 3u, sizeof(float), alignof(float))) ||
             (ic > 0u && !readableRange(idxPtr, ic, sizeof(uint32_t), alignof(uint32_t))) ||
             (uvPtr && uvc > 0u && !readableRange(uvPtr, uvc, sizeof(float), alignof(float))) ||
             (matPtr && mc > 0u && !readableRange(matPtr, mc, sizeof(uint32_t), alignof(uint32_t))) ||
@@ -1910,7 +1918,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_crease_normals(
     double creaseAngleDeg) {
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
-    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Invalid crease normals input buffers");
         return 0u;
@@ -2027,7 +2035,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     setLastError("");
     if (!count || !stride || uint64_t(first) + uint64_t(count - 1) * stride >= total ||
         !readableRange(settings, 20, sizeof(double), alignof(double)) || !settings ||
-        !readableRange(frames, count, 16 * sizeof(double), alignof(double)) || !frames) {
+        !readableStrideRange(frames, static_cast<uint64_t>(count), 16u, sizeof(double), alignof(double)) || !frames) {
         setLastError("Invalid Cloner placement range");
         return 0;
     }
@@ -2118,8 +2126,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_areas(
     setLastError("");
     const uint32_t triCount = idxCount / 3u;
     if (vertCount == 0u || triCount == 0u || !cols9Ptr ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
-        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(cols9Ptr, 9u, sizeof(double), alignof(double))) {
         setLastError("Object Cloner needs a nondegenerate surface");
         return 0u;
@@ -2155,10 +2163,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points_range(
         vertCount > std::numeric_limits<size_t>::max() / 3u ||
         triCount > std::numeric_limits<size_t>::max() / 3u ||
         count > std::numeric_limits<size_t>::max() / 6u ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
-        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(cumulativePtr, triCount, sizeof(double), alignof(double)) ||
-        (count > 0u && (!outSamples6 || !readableRange(outSamples6, static_cast<size_t>(count) * 6u, sizeof(double), alignof(double)))) ||
+        (count > 0u && (!outSamples6 || !readableStrideRange(outSamples6, static_cast<uint64_t>(count), 6u, sizeof(double), alignof(double)))) ||
         (outNextSeed && !readableRange(outNextSeed, 1u, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid surface sampling inputs");
         return 0u;
@@ -2180,8 +2188,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points(
     double totalArea, uint32_t count, uint32_t seed) {
     setLastError("");
     if (!std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || triCount > idxCount / 3u ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
-        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(cumulativePtr, triCount, sizeof(double), alignof(double))) {
         setLastError("Invalid surface sampling inputs");
         return 0u;
@@ -2209,9 +2217,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_wire_pack(
     const uint32_t* indicesPtr, uint32_t triCount,
     const uint32_t* cageEdgePairsPtr, const uint32_t* cageEdgeRefsPtr, uint32_t cagePairCount) {
     setLastError("");
-    if ((triCount > 0u && !readableRange(indicesPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t))) ||
-        (cagePairCount > 0u && (!readableRange(cageEdgePairsPtr, static_cast<size_t>(cagePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t)) ||
-                                !readableRange(cageEdgeRefsPtr, static_cast<size_t>(cagePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t))))) {
+    if ((triCount > 0u && !readableStrideRange(indicesPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t))) ||
+        (cagePairCount > 0u && (!readableStrideRange(cageEdgePairsPtr, static_cast<uint64_t>(cagePairCount), 2u, sizeof(uint32_t), alignof(uint32_t)) ||
+                                !readableStrideRange(cageEdgeRefsPtr, static_cast<uint64_t>(cagePairCount), 2u, sizeof(uint32_t), alignof(uint32_t))))) {
         setLastError("Invalid FastPatch wire pack buffers");
         return 0u;
     }
@@ -2259,6 +2267,9 @@ struct FppReader {
         pos += n;
         return true;
     }
+    bool canReadCount(uint32_t count, size_t minBytes) const {
+        return minBytes > 0u && count <= (len - pos) / minBytes;
+    }
     bool readU32(uint32_t& out) { return readBytes(&out, sizeof(uint32_t)); }
     bool readF64(double& out) { return readBytes(&out, sizeof(double)); }
 };
@@ -2293,8 +2304,11 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
         return false;
     }
     constexpr size_t kMaxVerts = 8u * 1024u * 1024u;
-    if (vertCount > kMaxVerts || edgeCount > kMaxVerts || seqCount > kMaxVerts || fillCount > kMaxVerts || ringEdgeCount > kMaxVerts) {
-        err = "FastPatch input counts exceed limits";
+    if (vertCount > kMaxVerts || edgeCount > kMaxVerts || seqCount > kMaxVerts || fillCount > kMaxVerts || ringEdgeCount > kMaxVerts ||
+        !r.canReadCount(vertCount, 24u) || !r.canReadCount(edgeCount, 72u) ||
+        !r.canReadCount(seqCount, 8u) || !r.canReadCount(fillCount, 12u) ||
+        (opts.hasRingEdges && !r.canReadCount(ringEdgeCount, 4u))) {
+        err = "FastPatch input counts exceed limits or buffer";
         return false;
     }
 
@@ -2353,7 +2367,8 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
     cage.fills.resize(fillCount);
     for (uint32_t i = 0; i < fillCount; ++i) {
         uint32_t gridKind = 0u, planar = 0u, loopCount = 0u;
-        if (!r.readU32(gridKind) || !r.readU32(planar) || !r.readU32(loopCount) || loopCount > 1000000u) {
+        if (!r.readU32(gridKind) || !r.readU32(planar) || !r.readU32(loopCount) ||
+            loopCount > 1000000u || !r.canReadCount(loopCount, 4u)) {
             err = "Truncated FastPatch fill header";
             return false;
         }
@@ -2572,7 +2587,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges(
     }
     if (edgeCount > 0u &&
         (!readableRange(edgeSubdivsPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)) ||
-         !readableRange(edgeEndpointsPtr, static_cast<size_t>(edgeCount) * 2u, sizeof(uint32_t), alignof(uint32_t)) ||
+         !readableStrideRange(edgeEndpointsPtr, static_cast<uint64_t>(edgeCount), 2u, sizeof(uint32_t), alignof(uint32_t)) ||
          !readableRange(edgeVertOffsetPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid FastPatch hard-edge buffers");
         return 0u;
@@ -2623,8 +2638,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_mesh(
     uint32_t method, uint32_t axis, double padding, double scale) {
     setLastError("");
     if (vertCount == 0u || triCount == 0u || !std::isfinite(padding) || !std::isfinite(scale) || !(scale > 0.0) ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
-        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         (subsetFacesPtr && !readableRange(subsetFacesPtr, subsetCount, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid UV unwrap inputs");
         return 0u;
@@ -2887,7 +2902,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_mesh(
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_uv_stats(const float* uvPtr, uint32_t triCount) {
     setLastError("");
-    if (triCount > 0u && (!uvPtr || !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float)))) {
+    if (triCount > 0u && (!uvPtr || !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float)))) {
         setLastError("Invalid UV stats buffer");
         return 0u;
     }
@@ -3638,7 +3653,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
                 parseStrictDouble(tok[1].data(), tok[1].size(), x) &&
                 parseStrictDouble(tok[2].data(), tok[2].size(), y) &&
                 parseStrictDouble(tok[3].data(), tok[3].size(), z)) {
-                positions.push_back({static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), 1u});
+                const float fx = static_cast<float>(x), fy = static_cast<float>(y), fz = static_cast<float>(z);
+                if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz)) {
+                    positions.push_back({fx, fy, fz, 1u});
+                } else {
+                    positions.push_back({0.0f, 0.0f, 0.0f, 0u});
+                }
             } else {
                 positions.push_back({0.0f, 0.0f, 0.0f, 0u});
             }
@@ -3647,7 +3667,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
             if (tok.size() >= 3u &&
                 parseStrictDouble(tok[1].data(), tok[1].size(), u) &&
                 parseStrictDouble(tok[2].data(), tok[2].size(), v)) {
-                texcoords.push_back({static_cast<float>(u), static_cast<float>(1.0 - v), 1u});
+                const float fu = static_cast<float>(u), fv = static_cast<float>(1.0 - v);
+                if (std::isfinite(fu) && std::isfinite(fv)) {
+                    texcoords.push_back({fu, fv, 1u});
+                } else {
+                    texcoords.push_back({0.0f, 0.0f, 0u});
+                }
             } else {
                 texcoords.push_back({0.0f, 0.0f, 0u});
             }
@@ -3957,6 +3982,7 @@ struct WireBufReader {
     size_t len = 0;
     size_t pos = 0;
     bool need(size_t n) const { return n <= len - pos; }
+    bool canReadCount(uint32_t count, size_t minBytes) const { return minBytes > 0u && count <= (len - pos) / minBytes; }
     bool u8v(uint8_t& v) { if (!need(1u)) return false; v = ptr[pos++]; return true; }
     bool u32v(uint32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
     bool i32v(int32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
@@ -3991,6 +4017,7 @@ bool parseCgr1(const uint8_t* ptr, uint32_t len, frame::SplineCageData& cage, fr
     }
     cage = frame::SplineCageData{};
     cage.approxAngle = static_cast<double>(approx);
+    if (!r.canReadCount(vCount, 28u) || !r.canReadCount(sCount, 65u) || !r.canReadCount(qCount, 9u)) return false;
     cage.vertices.reserve(vCount);
     for (uint32_t i = 0; i < vCount; ++i) {
         frame::SplineVertex v{};
@@ -4015,7 +4042,7 @@ bool parseCgr1(const uint8_t* ptr, uint32_t len, frame::SplineCageData& cage, fr
         frame::SplineSequence q{};
         uint8_t closed = 0;
         uint32_t segLen = 0;
-        if (!r.u8v(closed) || !r.u32v(q.first) || !r.u32v(segLen)) return false;
+        if (!r.u8v(closed) || !r.u32v(q.first) || !r.u32v(segLen) || !r.canReadCount(segLen, 4u)) return false;
         q.closed = (closed != 0u);
         q.segments.resize(segLen);
         for (uint32_t j = 0; j < segLen; ++j) {
@@ -4395,7 +4422,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
     uint32_t ver = 4u, vCount = 0u, sCount = 0u, qCount = 0u, fhCount = 0u;
     if (!r.u32v(ver) || !r.u32v(c.nextId) || !r.f64v(c.approxAngle) || !std::isfinite(c.approxAngle)) return false;
     c.version = static_cast<uint16_t>(ver);
-    if (!r.u32v(vCount) || vCount > 2000000u) return false;
+    if (!r.u32v(vCount) || vCount > 2000000u || !r.canReadCount(vCount, 28u)) return false;
     c.vertices.reserve(vCount);
     for (uint32_t i = 0; i < vCount; ++i) {
         frame::SplineVertex v{};
@@ -4403,7 +4430,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
         if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
         c.vertices.push_back(std::move(v));
     }
-    if (!r.u32v(sCount) || sCount > 4000000u) return false;
+    if (!r.u32v(sCount) || sCount > 4000000u || !r.canReadCount(sCount, 61u)) return false;
     c.segments.reserve(sCount);
     for (uint32_t i = 0; i < sCount; ++i) {
         frame::SplineSegment s{};
@@ -4425,13 +4452,14 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
             !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
         c.segments.push_back(std::move(s));
     }
-    if (!r.u32v(qCount) || qCount > 2000000u) return false;
+    if (!r.u32v(qCount) || qCount > 2000000u || !r.canReadCount(qCount, 13u)) return false;
     c.sequences.reserve(qCount);
     for (uint32_t i = 0; i < qCount; ++i) {
         frame::SplineSequence q{};
         uint8_t closed = 0u;
         uint32_t first = 0xffffffffu, segLen = 0u;
-        if (!r.str(q.id) || !r.u8v(closed) || !r.u32v(first) || !r.u32v(segLen) || segLen > 4000000u) return false;
+        if (!r.str(q.id) || !r.u8v(closed) || !r.u32v(first) || !r.u32v(segLen) ||
+            segLen > 4000000u || !r.canReadCount(segLen, 4u)) return false;
         if (first != 0xffffffffu && first >= vCount) return false;
         q.closed = (closed != 0u);
         q.first = (first == 0xffffffffu) ? frame::kInvalidU32 : first;
@@ -4441,7 +4469,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
         }
         c.sequences.push_back(std::move(q));
     }
-    if (!r.u32v(fhCount) || fhCount > 2000000u) return false;
+    if (!r.u32v(fhCount) || fhCount > 2000000u || !r.canReadCount(fhCount, 52u)) return false;
     c.freeHandles.reserve(fhCount);
     for (uint32_t i = 0; i < fhCount; ++i) {
         frame::SplineFreeHandle fh{};
@@ -5160,20 +5188,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(const float* src,
                                                        uint32_t doubles) {
     setLastError("");
     if (vertices == 0u) return 1u;
-    const size_t coordCount = static_cast<size_t>(vertices) * 3u;
     if (!src || !dst || !matrix16 ||
-        !readableRange(src, coordCount, sizeof(float), alignof(float)) ||
+        !readableStrideRange(src, static_cast<uint64_t>(vertices), 3u, sizeof(float), alignof(float)) ||
         !readableRange(matrix16, 16u, sizeof(double), alignof(double))) {
         setLastError("Invalid affine transform input pointers");
         return 0u;
     }
     if (doubles) {
-        if (!readableRange(dst, coordCount, sizeof(double), alignof(double))) {
+        if (!readableStrideRange(dst, static_cast<uint64_t>(vertices), 3u, sizeof(double), alignof(double))) {
             setLastError("Invalid affine transform Float64 destination");
             return 0u;
         }
     } else {
-        if (!readableRange(dst, coordCount, sizeof(float), alignof(float))) {
+        if (!readableStrideRange(dst, static_cast<uint64_t>(vertices), 3u, sizeof(float), alignof(float))) {
             setLastError("Invalid affine transform Float32 destination");
             return 0u;
         }
@@ -5271,17 +5298,17 @@ bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
     if (mode == 0u) return true;
     if (mode == 1u) {
         uint32_t cellCount = 0u;
-        if (!r.u32v(cellCount) || cellCount > 2000000u) return false;
+        if (!r.u32v(cellCount) || cellCount > 2000000u || !r.canReadCount(cellCount, 4u)) return false;
         c.sourceCells.reserve(cellCount);
         const uint32_t sCount = static_cast<uint32_t>(c.segments.size());
         for (uint32_t ci = 0; ci < cellCount; ++ci) {
             frame::SplineCell cell{};
             uint32_t loopCount = 0u;
-            if (!r.u32v(loopCount) || loopCount > 100000u) return false;
+            if (!r.u32v(loopCount) || loopCount > 100000u || !r.canReadCount(loopCount, 4u)) return false;
             cell.loops.resize(loopCount);
             for (uint32_t li = 0; li < loopCount; ++li) {
                 uint32_t refCount = 0u;
-                if (!r.u32v(refCount) || refCount > 1000000u) return false;
+                if (!r.u32v(refCount) || refCount > 1000000u || !r.canReadCount(refCount, 5u)) return false;
                 cell.loops[li].resize(refCount);
                 for (uint32_t ri = 0; ri < refCount; ++ri) {
                     uint32_t eIdx = 0u;
@@ -5381,7 +5408,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_generate(
     setLastError("");
     if (!rgbaPtr || width == 0u || height == 0u ||
         width > 8192u || height > 8192u ||
-        !readableRange(rgbaPtr, static_cast<size_t>(width) * height * 4u, 1u, 1u)) {
+        !readableStrideRange(rgbaPtr, static_cast<uint64_t>(width) * height, 4u, sizeof(uint8_t), 1u)) {
         setLastError("Invalid normal map input image");
         return 0u;
     }
@@ -5437,7 +5464,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint
         }
         opts.projection.ortho = (ortho != 0u);
         uint32_t lineCount = 0u;
-        if (!r.u32v(lineCount) || lineCount > 100000u) {
+        if (!r.u32v(lineCount) || lineCount > 100000u || !r.canReadCount(lineCount, 16u)) {
             setLastError("Invalid SLC1 line point count");
             return 0u;
         }
@@ -5452,43 +5479,44 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint
     if (flags & 2u) {
         opts.hasSegmentsFilter = true;
         uint32_t cnt = 0u;
-        if (!r.u32v(cnt) || cnt > 1000000u) { setLastError("Invalid SLC1 segments"); return 0u; }
+        if (!r.u32v(cnt) || cnt > 1000000u || !r.canReadCount(cnt, 4u)) { setLastError("Invalid SLC1 segments"); return 0u; }
         opts.segments.resize(cnt);
         for (uint32_t i = 0; i < cnt; ++i) if (!r.str(opts.segments[i])) { setLastError("Malformed SLC1 segment"); return 0u; }
     }
     if (flags & 4u) {
         opts.hasCellsFilter = true;
         uint32_t cnt = 0u;
-        if (!r.u32v(cnt) || cnt > 1000000u) { setLastError("Invalid SLC1 cells"); return 0u; }
+        if (!r.u32v(cnt) || cnt > 1000000u || !r.canReadCount(cnt, 4u)) { setLastError("Invalid SLC1 cells"); return 0u; }
         opts.cells.resize(cnt);
         for (uint32_t i = 0; i < cnt; ++i) if (!r.u32v(opts.cells[i])) { setLastError("Malformed SLC1 cell"); return 0u; }
     }
     if (opts.hasPlan) {
         uint32_t ptCount = 0u, hitCount = 0u, brCount = 0u, holeCount = 0u;
-        if (!r.u32v(ptCount) || ptCount > 1000000u) { setLastError("Invalid SLC1 plan points"); return 0u; }
+        if (!r.u32v(ptCount) || ptCount > 1000000u || !r.canReadCount(ptCount, 24u)) { setLastError("Invalid SLC1 plan points"); return 0u; }
         opts.plan.points.resize(ptCount);
         for (uint32_t i = 0; i < ptCount; ++i) {
             if (!r.f64v(opts.plan.points[i].x) || !r.f64v(opts.plan.points[i].y) || !r.f64v(opts.plan.points[i].z)) {
                 setLastError("Malformed SLC1 plan point"); return 0u;
             }
         }
-        if (!r.u32v(hitCount) || hitCount > 1000000u) { setLastError("Invalid SLC1 plan hits"); return 0u; }
+        if (!r.u32v(hitCount) || hitCount > 1000000u || !r.canReadCount(hitCount, 20u)) { setLastError("Invalid SLC1 plan hits"); return 0u; }
         opts.plan.hits.resize(hitCount);
         for (uint32_t i = 0; i < hitCount; ++i) {
             auto& h = opts.plan.hits[i];
-            if (!r.str(h.segmentId) || !r.f64v(h.t) || !r.str(h.vertexId) || !r.u32v(h.index)) {
+            if (!r.str(h.segmentId) || !r.f64v(h.t) || !r.str(h.vertexId) || !r.u32v(h.index) || h.index >= ptCount) {
                 setLastError("Malformed SLC1 plan hit"); return 0u;
             }
         }
-        if (!r.u32v(brCount) || brCount > 1000000u) { setLastError("Invalid SLC1 plan bridges"); return 0u; }
+        if (!r.u32v(brCount) || brCount > 1000000u || !r.canReadCount(brCount, 12u)) { setLastError("Invalid SLC1 plan bridges"); return 0u; }
         opts.plan.bridges.resize(brCount);
         for (uint32_t i = 0; i < brCount; ++i) {
             auto& b = opts.plan.bridges[i];
-            if (!r.u32v(b.a) || !r.u32v(b.b) || !r.u32v(b.probe)) {
+            if (!r.u32v(b.a) || !r.u32v(b.b) || !r.u32v(b.probe) ||
+                b.a >= ptCount || b.b >= ptCount || b.probe >= ptCount) {
                 setLastError("Malformed SLC1 plan bridge"); return 0u;
             }
         }
-        if (!r.u32v(holeCount) || holeCount > 1000000u) { setLastError("Invalid SLC1 plan holes"); return 0u; }
+        if (!r.u32v(holeCount) || holeCount > 1000000u || !r.canReadCount(holeCount, 4u)) { setLastError("Invalid SLC1 plan holes"); return 0u; }
         opts.plan.holeEdges.resize(holeCount);
         for (uint32_t i = 0; i < holeCount; ++i) {
             if (!r.str(opts.plan.holeEdges[i])) { setLastError("Malformed SLC1 plan hole"); return 0u; }
@@ -5496,7 +5524,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint
     }
     if (opts.hasVisible) {
         uint32_t cnt = 0u;
-        if (!r.u32v(cnt) || cnt > 2000000u) { setLastError("Invalid SLC1 visible array"); return 0u; }
+        if (!r.u32v(cnt) || cnt > 2000000u || !r.canReadCount(cnt, 1u)) { setLastError("Invalid SLC1 visible array"); return 0u; }
         opts.visible.resize(cnt);
         for (uint32_t i = 0; i < cnt; ++i) if (!r.u8v(opts.visible[i])) { setLastError("Malformed SLC1 visible flag"); return 0u; }
     }
@@ -5813,7 +5841,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_distribute(
     uint32_t count, uint32_t seed) {
     setLastError("");
     if (!posPtr || !idxPtr || vertCount == 0u || idxCount < 3u ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("Object Cloner needs nondegenerate surface triangles");
         return 0u;
@@ -5840,7 +5868,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
     setLastError("");
     const size_t coordWidth = isF64 ? sizeof(double) : sizeof(float);
     const size_t coordAlign = isF64 ? alignof(double) : alignof(float);
-    if ((vertCount > 0u && (!posPtr || !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, coordWidth, coordAlign))) ||
+    if ((vertCount > 0u && (!posPtr || !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, coordWidth, coordAlign))) ||
         (idxCount > 0u && (!idxPtr || !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))))) {
         setLastError("Invalid surface recognition mesh buffers");
         return 0u;
@@ -6542,8 +6570,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_orient_surface(const void* posPtr,
     const size_t coordW = isF64 ? sizeof(double) : sizeof(float);
     const size_t coordA = isF64 ? alignof(double) : alignof(float);
     if (!posPtr || !idxPtr || !outReport6 ||
-        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, coordW, coordA) ||
-        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, coordW, coordA) ||
+        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(outReport6, 6u, sizeof(double), alignof(double))) {
         setLastError("Invalid orientSurface buffers");
         return 0u;
@@ -7469,12 +7497,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t
     if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
 
     uint32_t cCount = 0u;
-    if (!r.u32v(cCount) || cCount > 100000u) { setLastError("Malformed STK1 contour count"); return 0u; }
+    if (!r.u32v(cCount) || cCount > 100000u || !r.canReadCount(cCount, 160u)) { setLastError("Malformed STK1 contour count"); return 0u; }
     inp.contours.resize(cCount);
     for (uint32_t i = 0; i < cCount; ++i) {
         auto& ci = inp.contours[i];
         uint32_t cidCount = 0u;
-        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) || !r.u32v(cidCount)) {
+        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) ||
+            !r.u32v(cidCount) || !r.canReadCount(cidCount, 4u)) {
             setLastError("Malformed STK1 contour header");
             return 0u;
         }

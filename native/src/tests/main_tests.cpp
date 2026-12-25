@@ -41,6 +41,7 @@
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_line_cut.hpp"
+#include "scene/morph_physics.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/spline_primitives.hpp"
@@ -23338,6 +23339,45 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                               "C-202 convertMeshEntityToSplinePatchInPlace clears orphaned CurvatureTag");
                         CHECK(kSc.undo() && kSc.curvatureTags(kE) != nullptr && kSc.curvatureTags(kE)->size() == 1u,
                               "C-202 applyConvertedSnapInPlace restores CurvatureTag on Undo");
+                    }
+
+                    // U3n Batch 2 native regressions: C-171, C-168, C-163, SLC1 OOB bridge indices.
+                    {
+                        unite_kernel::V tri[3]{{0,0,0},{1,0,0},{0,1,0}};
+                        u32 lv[1]{0}, st[16]{}; f64 cs = 1.0;
+                        CHECK(unite_kernel::prepare(tri, 1u, lv, st, 0u, &cs) == -2 && cs == 0.0,
+                              "C-171 unite_kernel::prepare rejects resolution=0");
+                        unite_kernel::resize_surface(nullptr, 4u, 6u);
+                        unite_kernel::Surface* us = unite_kernel::begin_surface();
+                        unite_kernel::resize_surface(us, 0x40000000u, 0u);
+                        unite_kernel::end_surface(us);
+
+                        f64 p3[3]{0,1,0}, pr[3]{0,1,0}, v3[3]{0,0,0}, rp[3]{0,1,0}, tp[3]{0,1,0}, im[1]{1.0};
+                        f32 op[3]{}; f64 ke = 0, md = 0;
+                        XpbdStepInputs xi{};
+                        xi.vCount = 1u; xi.dt = 1.0 / 60.0; xi.substeps = 1u;
+                        xi.damping = std::numeric_limits<f64>::quiet_NaN();
+                        xi.pos = p3; xi.prevPos = pr; xi.vel = v3; xi.restPos = rp; xi.targetPos = tp; xi.invMass = im;
+                        xi.outPosF32 = op; xi.outKineticEnergy = &ke; xi.outMaxDisplacement = &md;
+                        stepSplineXpbdAndHandles(xi);
+                        CHECK(std::isfinite(p3[1]) && p3[1] == 1.0 && std::isfinite(v3[1]),
+                              "C-168 stepSplineXpbdAndHandles rejects NaN damping without poisoning state");
+
+                        plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
+                        pp.heightMm = std::numeric_limits<f64>::quiet_NaN();
+                        CanonicalMesh pm{};
+                        CHECK(!plants::generateProceduralPlant(pp, pm),
+                              "C-163 generateProceduralPlant rejects NaN heightMm");
+
+                        SplineCageData slcCage{};
+                        slcCage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}}};
+                        slcCage.segments = {{"s1",0,1,{},{},"q1"}};
+                        spline_line_cut::Options slcOpts{}; slcOpts.hasPlan = true;
+                        slcOpts.plan.points = {{0,0,0}};
+                        slcOpts.plan.bridges = {{0u, 99u, 0u}};
+                        spline_line_cut::Result slcRes{}; std::string slcErr;
+                        CHECK(!spline_line_cut::execute(slcCage, slcOpts, slcRes, &slcErr),
+                              "SLC1 spline_line_cut::execute rejects OOB plan bridge indices");
                     }
                 }
             }

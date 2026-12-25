@@ -680,6 +680,20 @@ bool execute(const SplineCageData& input,
         return ptIdx < options.visible.size() && options.visible[ptIdx] != 0u;
     };
 
+    const size_t planPtCount = plan.points.size();
+    for (const auto& hit : plan.hits) {
+        if (hit.index >= planPtCount) {
+            if (outError) *outError = "Line cut plan hit index out of bounds";
+            return false;
+        }
+    }
+    for (const auto& bridge : plan.bridges) {
+        if (bridge.a >= planPtCount || bridge.b >= planPtCount || bridge.probe >= planPtCount) {
+            if (outError) *outError = "Line cut plan bridge index out of bounds";
+            return false;
+        }
+    }
+
     for (const auto& heId : plan.holeEdges) {
         auto it = segIdToIdx.find(heId);
         if (it != segIdToIdx.end()) {
