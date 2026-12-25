@@ -11,8 +11,8 @@ bool inspectGroups(std::span<InspectionRow> rows) {
     const auto n = static_cast<uint32_t>(rows.size());
     for (auto& row : rows) {
         if ((row.parent != none && row.parent >= n) ||
-            row.kind > InspectionKind::Instance || row.geometry > 1) return false;
-        if (row.geometry || row.kind == InspectionKind::Group) {
+            row.kind > InspectionKind::Target || row.geometry > 1) return false;
+        if (row.geometry || inspectionBranch(row.kind)) {
             for (unsigned k = 0; k < 3; ++k) {
                 if (!std::isfinite(row.min[k])) return false;
                 if (row.geometry && (!std::isfinite(row.max[k]) || row.min[k] > row.max[k])) return false;
@@ -28,7 +28,8 @@ bool inspectGroups(std::span<InspectionRow> rows) {
         if (row.parent == none) continue;
         auto& parent = rows[row.parent];
         ++parent.pending;
-        if (parent.kind == InspectionKind::Group && row.kind != InspectionKind::Other) {
+        // A Target can own direct inputs but never supplies one itself.
+        if (inspectionBranch(parent.kind) && row.kind != InspectionKind::Other && row.kind != InspectionKind::Target) {
             row.nextSource = parent.firstSource;
             parent.firstSource = i;
         }
@@ -59,7 +60,7 @@ bool inspectGroups(std::span<InspectionRow> rows) {
     }
     if (visited != n) return false; // cycle
     for (auto& row : rows) {
-        if (row.kind != InspectionKind::Group || row.geometry) continue;
+        if (!inspectionBranch(row.kind) || row.geometry) continue;
         const double radius = std::max(1e-6, row.max[0] * 12.0);
         for (unsigned k = 0; k < 3; ++k) {
             row.max[k] = row.min[k] + radius;

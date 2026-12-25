@@ -425,6 +425,12 @@ the current pair. Check `targetCreation` for 20 states including a
 failed atomic batch. The HASH tests compare the entire file before
 and after cross-save with empty and bound object references.
 
+Use `node tests/document-timings.mjs --target-inspect` for a 96-row
+chain of alternating groups and Targets. Move the root to 42.25 mm after
+construction. Verify every world transform and direct source list in the
+current builds. Record the number of projected Targets in all builds.
+Earlier desktop releases produced a smaller reply with null Target bounds.
+
 Use `node tests/document-timings.mjs --link` to replace one Target
 reference and measure Update, Undo and Redo on the same 35 owners.
 Check the actual binding, parent and history after each measured call.
@@ -725,13 +731,23 @@ Inspect, ten successful Inspect steps and zero projections without a ticket.
 The read-only command may run during a gesture but cannot preempt a live
 batch. Check that the desktop command log retains status without copying
 the scene response or the projected groups. In the reply fixture count
-13 projections under direct edits, one under Batch and 16 under Inspect.
+14 projections under direct edits (including Target creation), one under
+Batch and 16 under Inspect. For the separate Target fixture require 11
+projections under direct edits, one under Batch and 11 under Inspect.
+Check helper radii with public projection in perspective and orthographic
+views. A nested Target contributes real geometry through its descendants.
+It never enters a direct input list. Test a promoted Target, a Batch
+reference into the input list and a world translation of 2^54 mm.
+The direct contract also creates all eight parametric solid types under
+a Target with a translated parent. Require local zero and X 42.25 mm in
+world space across Undo and Redo. Reparenting an existing cube there
+preserves world zero and gives local X −42.25 mm.
 Both promoted groups share one projection per command. Reject any call
 without an owning ticket in either window.
 
 Count successful `writeGroupRow` transitions in the private builds.
 The temporary wrapper fixture requires 18 inserts and 14 removals.
-The atomic parent fixture requires six and four, group replies six
+The atomic parent fixture requires six and four, group replies seven
 and two, and the alternating replay 26 and ten. Require zero transitions
 outside the owning command. These counts measure projected links.
 The hosts still manage object allocation and snapshot payloads.

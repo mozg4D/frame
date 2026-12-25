@@ -11,7 +11,7 @@ import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,hierarchyReplay,transientPosition,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,targetReplies,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -292,7 +292,7 @@ try{
       const delta=replayStart.map((n,i)=>n-replyStart[i]);
       const observed={edits:delta[32],batch:delta[33],inspections:delta[13],steps:delta[14],unowned:delta[15]};
       console.log(kind,'group reply trace',observed);
-      assert.deepEqual(observed,{edits:13,batch:1,inspections:16,steps:16,unowned:0});
+      assert.deepEqual(observed,{edits:14,batch:1,inspections:16,steps:16,unowned:0});
       (report.groupReplyTrace??={})[kind]=observed;
       groupRows('replies',delta,7,2);
     }
@@ -471,6 +471,15 @@ try{
       assert.equal(unowned,0);
       assert.ok(create>=3&&update>=7&&batch>=10);
       (report.linkChecks??={})[kind]={create,update,batch,history,unowned};
+    }
+    const targetReplyStart=trace?await counters():null;
+    (report.targetReplies??={})[kind]=await targetReplies((trace?'Trace ':'Hub ')+kind,call);
+    if(trace){
+      const delta=(await counters()).map((n,i)=>n-targetReplyStart[i]);
+      const observed={edits:delta[32],batch:delta[33],inspections:delta[13],steps:delta[14],unowned:delta[15]};
+      console.log(kind,'Target reply trace',observed);
+      assert.deepEqual(observed,{edits:11,batch:1,inspections:11,steps:11,unowned:0});
+      (report.targetReplyTrace??={})[kind]=observed;
     }
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});

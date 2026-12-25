@@ -52,6 +52,7 @@ namespace {
 InspectionKind inspectionKind(EntityKind kind) {
     switch (kind) {
         case EntityKind::Group: return InspectionKind::Group;
+        case EntityKind::Target: return InspectionKind::Target;
         case EntityKind::Instance: return InspectionKind::Instance;
         case EntityKind::Spline: case EntityKind::ParamSpline: case EntityKind::ParamSolid:
         case EntityKind::SplinePatch: case EntityKind::Extrude: case EntityKind::Sweep:
@@ -81,6 +82,8 @@ void addLocalBox(InspectionRow& row, const Aabb3f& box, const Mat4d& world) {
     }
 }
 
+bool describesBranch(EntityKind kind) { return inspectionBranch(inspectionKind(kind)); }
+
 struct SceneInspection {
     std::vector<u32> order, index;
     std::unordered_map<u32, u32> branch;
@@ -94,11 +97,11 @@ struct SceneInspection {
 
     bool read(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
               const ViewportCamera& camera, u32 height, std::span<const EntityId> replies = {},
-              bool freshGroup = false) {
+              bool freshOwner = false) {
         const auto& kinds = scene.kinds();
         if (replies.empty()) {
             order = scene.authoredSlots();
-            if (std::find(kinds.begin(), kinds.end(), EntityKind::Group) == kinds.end()) return true;
+            if (std::none_of(kinds.begin(), kinds.end(), describesBranch)) return true;
             index.resize(order.size());
             for (u32 i = 0; i < order.size(); ++i) index[order[i]] = i;
         } else {
@@ -109,10 +112,10 @@ struct SceneInspection {
             };
             for (auto id : replies) {
                 const u32 slot = scene.toDense(id);
-                if (kinds[slot] == EntityKind::Group) append(slot);
+                if (describesBranch(kinds[slot])) append(slot);
             }
             if (order.empty()) return true;
-            if (!freshGroup) {
+            if (!freshOwner) {
                 for (size_t i = 0; i < order.size(); ++i)
                     for (auto child : scene.childrenOf(scene.entityIds()[order[i]])) append(scene.toDense(child));
             }
@@ -128,7 +131,7 @@ struct SceneInspection {
             if (parent != kInvalidU32) row.parent = rank(parent);
             row.kind = inspectionKind(kinds[slot]);
             const auto& world = scene.worldTransforms()[slot];
-            if (row.kind == InspectionKind::Group) {
+            if (inspectionBranch(row.kind)) {
                 const auto p = world.translationVec();
                 const auto mm = scene.worldFrames()[slot].millimetres().translationVec();
                 row.min = {mm.x, mm.y, mm.z};
@@ -142,7 +145,7 @@ struct SceneInspection {
                 }
             }
         }
-        if (!freshGroup && scene.hasActiveGenerators()) {
+        if (!freshOwner && scene.hasActiveGenerators()) {
             for (const auto& occ : scene.lastEvaluatedOccurrences()) {
                 if (!scene.isAlive(occ.ownerId)) continue;
                 const u32 i = rank(scene.toDense(occ.ownerId));
@@ -161,7 +164,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     if (!eid.isValid() || !scene.isAlive(eid)) return "null";
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
-    const auto* group = inspection && k == EntityKind::Group ? &inspection->rows[inspection->rank(sl)] : nullptr;
+    const auto* branch = inspection && describesBranch(k) ? &inspection->rows[inspection->rank(sl)] : nullptr;
     const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
     const u32 mi = scene.meshIndices()[sl];
@@ -210,8 +213,8 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     oss << ",\"sources\":[";
     {
         bool firstSrc = true;
-        if (group) {
-            for (u32 j = group->firstSource; j != kInvalidU32; j = inspection->rows[j].nextSource) {
+        if (branch) {
+            for (u32 j = branch->firstSource; j != kInvalidU32; j = inspection->rows[j].nextSource) {
                 if (!firstSrc) oss << ",";
                 firstSrc = false;
                 oss << jsonEscapeStr(scene.guids()[inspection->order[j]].toHex());
@@ -473,10 +476,10 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     oss << ",\"pivot\":";  emitFrame(oss, pivotM, 3);
     oss << ",\"worldMatrix\":"; emitFrame(oss, worldMm, 4);
 
-    // Group helpers retain the exact world origin, even far from zero.
-    if (group) {
-        const auto& lo = group->min;
-        const auto& hi = group->max;
+    // Empty helpers retain the exact world origin, even far from zero.
+    if (branch) {
+        const auto& lo = branch->min;
+        const auto& hi = branch->max;
         auto point = [&](const std::array<double, 3>& p) {
             oss << '[' << cleanZero(p[0]) << ',' << cleanZero(p[1]) << ',' << cleanZero(p[2]) << ']';
         };
@@ -485,7 +488,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         oss << ",\"max\":";
         point(hi);
         oss << ",\"center\":";
-        if (!group->geometry) point({wp.x, wp.y, wp.z});
+        if (!branch->geometry) point({wp.x, wp.y, wp.z});
         else point({lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5});
         oss << '}';
     } else {
@@ -627,7 +630,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     }
     if (!buildErr.empty()) {
         oss << ",\"buildError\":" << jsonEscapeStr(buildErr);
-    } else if (group) {
+    } else if (branch) {
         oss << ",\"buildError\":null";
     }
 
@@ -697,7 +700,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
             if (!scene.isAlive(result.affectedEntity) ||
-                scene.kinds()[scene.toDense(result.affectedEntity)] != EntityKind::Group) return;
+                !describesBranch(scene.kinds()[scene.toDense(result.affectedEntity)])) return;
         }
         const auto ids = promoted ? scene.selectionOrder() : std::span<const EntityId>(&result.affectedEntity, 1);
         ViewportCamera cam = state->activeViewCam;
@@ -715,7 +718,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             result.message += describeEntity(scene, meshes, ids[i], false, lookupMeshStorageHint(state.get(), hash), &inspection);
         }
         if (promoted) result.message += "]}";
-        result.projection = promoted ? ResultType::PromotedObjects : ResultType::GroupObject;
+        result.projection = promoted ? ResultType::PromotedObjects : ResultType::BranchObject;
     };
     state->collabObservedDocGen = scene.documentGeneration();
     if (meshes) scene.setSurfaceClonerMeshes(*meshes);
@@ -1386,9 +1389,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
 
             CommandResult res{};
-            if (t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" || t == "capsule" ||
-                t == "nut" || t == "washer" || t == "bolt") {
-                res = createSolid(scene, t);
+            const bool solid = t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" ||
+                               t == "capsule" || t == "nut" || t == "washer" || t == "bolt";
+            if (solid) {
+                res = createSolid(scene, t, parentArg ? *parentArg : EntityId::invalid());
             } else if (t == "square" || t == "circle" || t == "polyhedron" || t == "ngon" ||
                        t == "text" || t == "helix" || t == "gear" || t == "pulley") {
                 std::string text = "Text";
@@ -1542,15 +1546,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
 
             if (res.ok && res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) {
-                // A new hierarchy row already has its name and parent. Reparenting
-                // it here would preserve the root world pose and shift the local origin.
+                // The hierarchy and solid constructors already placed their
+                // objects. Only existing objects retain world pose on a move.
                 if (!hierarchyOwner) {
                     if (const auto* nm = CommandBus::getArg<std::string>(args, "name"))
                         scene.setName(res.affectedEntity, *nm);
-                    if (parentArg && parentArg->isValid() && scene.isAlive(*parentArg))
+                    if (!solid && parentArg && parentArg->isValid())
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
-                }
-                if (!hierarchyOwner) {
                     if (!pView.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
@@ -1564,7 +1566,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     scene.evaluateHierarchy(jobs);
                 }
                 const EntityId eid = res.affectedEntity;
-                if (!groupType) res.message = formatCanonicalEntityJson(scene, meshes, eid, false, nullptr);
+                if (!hierarchyOwner) res.message = formatCanonicalEntityJson(scene, meshes, eid, false, nullptr);
             }
             return res;
         });

@@ -65,9 +65,11 @@ CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::sp
 
 } // namespace
 
-CommandResult createSolid(SceneStore& scene, const std::string& t) {
+CommandResult createSolid(SceneStore& scene, const std::string& t, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Invalid solid parent"};
     EntityCreateDesc d{};
     d.kind = EntityKind::ParamSolid;
+    d.parent = parent;
     auto& ps = d.paramSolidDesc;
     ps.unitScale = 0.001;
     ps.approxAngleDeg = 10.0;
