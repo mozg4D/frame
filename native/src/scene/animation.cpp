@@ -1046,31 +1046,45 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
             }
         } else {
             const u32 slot = scene.toDense(eid);
-            const u32 mIdx = scene.meshIndices()[slot];
+            u32 mIdx = scene.meshIndices()[slot];
             if (mIdx >= meshes.size()) continue;
-            CanonicalMesh& cm = meshes[mIdx];
-            if (cm.indices.size() % 3 != 0 ||
-                std::any_of(cm.indices.begin(), cm.indices.end(), [&](u32 i) { return i >= cm.positions.size(); })) continue;
-
-            if (bindingIt == pointBindings_.end()) {
-                // The public key API addresses the vertex order at first
-                // application. Never guess lost provenance by proximity welding.
-                if (cm.positions.size() != evalPos.size()) continue;
-                PointDeformBinding binding;
-                binding.meshIndex = mIdx;
-                binding.keyCount = evalPos.size();
-                binding.aliasToKey.resize(evalPos.size());
-                std::iota(binding.aliasToKey.begin(), binding.aliasToKey.end(), 0u);
-                binding.publishedIndices = cm.indices;
-                binding.visited = true;
-                bindingIt = pointBindings_.emplace(pt.targetGuid, std::move(binding)).first;
+            {
+                const CanonicalMesh& probe = meshes[mIdx];
+                if (probe.indices.size() % 3 != 0 ||
+                    std::any_of(probe.indices.begin(), probe.indices.end(), [&](u32 i) { return i >= probe.positions.size(); })) continue;
+                if (bindingIt == pointBindings_.end()) {
+                    // The public key API addresses the vertex order at first
+                    // application. Never guess lost provenance by proximity welding.
+                    if (probe.positions.size() != evalPos.size()) continue;
+                    PointDeformBinding binding;
+                    binding.meshIndex = mIdx;
+                    binding.keyCount = evalPos.size();
+                    binding.aliasToKey.resize(evalPos.size());
+                    std::iota(binding.aliasToKey.begin(), binding.aliasToKey.end(), 0u);
+                    binding.publishedIndices = probe.indices;
+                    binding.visited = true;
+                    bindingIt = pointBindings_.emplace(pt.targetGuid, std::move(binding)).first;
+                }
             }
             auto& binding = bindingIt->second;
             // A topology edit must supply its own point remapping; equal vertex
             // counts alone cannot certify identity. Keep the prior binding on a
             // failed check so the next call cannot silently rebind altered data.
             if (binding.meshIndex != mIdx || binding.keyCount != evalPos.size() ||
-                binding.aliasToKey.size() != cm.positions.size() || binding.publishedIndices != cm.indices) continue;
+                binding.aliasToKey.size() != meshes[mIdx].positions.size() || binding.publishedIndices != meshes[mIdx].indices) continue;
+
+            // COW-allocate a private slot if shared by another entity or leased by Undo/Redo history.
+            u32 slotUsers = 0u;
+            for (u32 si = 0u; si < scene.count(); ++si) {
+                if (scene.meshIndices()[si] == mIdx) ++slotUsers;
+            }
+            if (slotUsers > 1u || scene.isMeshSlotReferencedInHistory(mIdx, scene.guids()[slot])) {
+                const u32 newIdx = static_cast<u32>(meshes.size());
+                meshes.push_back(meshes[mIdx]);
+                mIdx = newIdx;
+                binding.meshIndex = newIdx;
+            }
+            CanonicalMesh& cm = meshes[mIdx];
 
             const bool hasUv = cm.uvs.size() == cm.positions.size();
             const bool hasFlags = cm.vertexEdgeFlags.size() == cm.positions.size();
@@ -1166,6 +1180,7 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
             if (hasWeights) cm.vertexSoftWeights = std::move(posed.vertexSoftWeights);
             cm.bounds = posed.bounds;
             cm.sphere = posed.sphere;
+            scene.setMeshIndex(eid, mIdx, cm.sphere);
             if (outRebuiltMeshes) outRebuiltMeshes->push_back(mIdx);
             anyChanged = true;
         }

@@ -319,11 +319,19 @@ void MorphTag::captureSplineRest(const SplineCageData& cage) {
 
 void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<const i32> oldToNewVertexMap) {
     isSplineDomain = false;
-    if (oldToNewVertexMap.empty() && newRest.positions.size() == restPositions.size()) {
-        restPositions = newRest.positions;
-        restIndices   = newRest.indices;
-        ++evalRevision;
-        return;
+    if (oldToNewVertexMap.empty() && newRest.positions.size() == restPositions.size() &&
+        newRest.indices == restIndices) {
+        bool sameOrder = true;
+        for (size_t vi = 0; vi < restPositions.size(); ++vi) {
+            const Vec3f d = newRest.positions[vi] - restPositions[vi];
+            if (dot(d, d) >= 1e-10f) { sameOrder = false; break; }
+        }
+        if (sameOrder) {
+            restPositions = newRest.positions;
+            restIndices   = newRest.indices;
+            ++evalRevision;
+            return;
+        }
     }
 
     bool anyRegionKeys = false;
@@ -771,9 +779,24 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
     if (!enabled || isSplineDomain || restPositions.empty()) return false;
     if (mode == MorphMode::Modelling) return false;
     if (mode == MorphMode::Edit && editSession.suspendAutoEval) return false;
-    if (mesh.positions.size() != restPositions.size()) return false;
 
-    mesh.positions = restPositions;
+    std::vector<Vec2f> cornerUvs;
+    if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size() && !mesh.indices.empty()) {
+        cornerUvs.resize(mesh.indices.size());
+        for (size_t i = 0; i < mesh.indices.size(); ++i) {
+            const u32 idx = mesh.indices[i];
+            if (idx < mesh.uvs.size()) cornerUvs[i] = mesh.uvs[idx];
+        }
+    }
+
+    if (!restIndices.empty() && !mesh.indices.empty()) {
+        if (mesh.indices.size() != restIndices.size()) return false;
+        mesh.positions = restPositions;
+        mesh.indices   = restIndices;
+    } else {
+        if (mesh.positions.size() != restPositions.size()) return false;
+        mesh.positions = restPositions;
+    }
 
     const bool isolateEdit = (mode == MorphMode::Edit && activePoseIndex < poses.size());
     bool allDirect = true;
@@ -822,13 +845,6 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
         }
     }
 
-    std::vector<Vec2f> cornerUvs;
-    if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size()) {
-        cornerUvs.resize(mesh.indices.size());
-        for (size_t i = 0; i < mesh.indices.size(); ++i) {
-            cornerUvs[i] = mesh.uvs[mesh.indices[i]];
-        }
-    }
     mesh.computeCreaseNormals(cornerUvs);
     mesh.recomputeBounds();
     return true;
