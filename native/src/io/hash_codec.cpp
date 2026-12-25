@@ -3517,9 +3517,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     self.removeTextureAssetByGuid(*it);
                 }
                 if (animChanged) {
+                    const f64 liveFrame = self.animation().timeline().currentFrame;
                     self.animation().tracksMut()      = mergeAnimBefore;
                     self.animation().pointTracksMut() = mergePointBefore;
                     self.animation().timeline()       = mergeTimelineBefore;
+                    self.animation().timeline().currentFrame = liveFrame;
                 }
                 if (docChanged) {
                     self.documentation().setText(mergeDocBefore, false);
@@ -3533,9 +3535,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                 }
                 if (animChanged) {
+                    const f64 liveFrame = self.animation().timeline().currentFrame;
                     self.animation().tracksMut()      = mergeAnimAfter;
                     self.animation().pointTracksMut() = mergePointAfter;
                     self.animation().timeline()       = mergeTimelineAfter;
+                    self.animation().timeline().currentFrame = liveFrame;
                 }
                 if (docChanged) {
                     self.documentation().setText(mergeDocAfter, false);
@@ -4141,12 +4145,13 @@ bool exportSceneToHash(const SceneStore& scene,
         std::vector<Guid128> assetIds;
         assetIds.reserve(texAssets.size());
         for (u32 ai = 0; ai < static_cast<u32>(texAssets.size()); ++ai) {
-            if (runtimeOnlyAssets.contains(ai) && !authoredAssets.contains(ai)) continue;
+            if (!authoredAssets.contains(ai)) continue;
             const auto& a = texAssets[ai];
+            if (a.encodedBytes.empty() && a.path.empty()) continue;
             assetIds.push_back(a.uid);
             if (!a.encodedBytes.empty()) {
                 emit(address(a.uid, K::image), RecordType::Bytes, a.encodedBytes);
-            } else if (!a.path.empty()) {
+            } else {
                 addText(address(a.uid, K::path), a.path);
             }
         }

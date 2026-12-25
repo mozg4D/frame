@@ -1947,6 +1947,16 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         hist.ops.push_back(std::move(freezeDelta));
     }
 
+    // Exit any active MorphEditSession on deleted entities BEFORE snapshotting so
+    // saved timeline restores immediately and Undo never restores a stuck active session (C14-05b).
+    if (!morphTags_.empty()) {
+        for (EntityId id : toDelete) {
+            if (auto mit = morphTags_.find(id.raw); mit != morphTags_.end() && mit->second.editSession.active) {
+                exitMorphEditSession(id);
+            }
+        }
+    }
+
     HistoryBatchDeleteOp compactBatch{};
     if (compactCount > 0u) compactBatch.records.reserve(static_cast<size_t>(compactCount));
     for (EntityId id : toDelete) {

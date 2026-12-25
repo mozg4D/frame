@@ -1211,7 +1211,9 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                                     Vec3f planeNormal,
                                     bool discardNegativeHalf,
                                     bool capCut,
-                                    CanonicalMesh& outMesh) {
+                                    CanonicalMesh& outMesh,
+                                    std::vector<i32>* outSourceFaces) {
+    if (outSourceFaces) outSourceFaces->clear();
     if (input.indices.size() < 3) return PlaneSliceResult::Failed;
     const Vec3f n = normalize(planeNormal);
     const f32 eps = std::max(input.sphere.r * 1e-5f, 1e-6f);
@@ -1237,7 +1239,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
     struct CutSeg { Vec3f a, b; };
     std::vector<CutSeg> cutSegments;
 
-    auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 mSlot) {
+    auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 mSlot, i32 srcFace) {
         const Vec3f cr = cross(b - a, c - a);
         if (dot(cr, cr) < 1e-14f) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
@@ -1253,6 +1255,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
             cornerUvs.push_back(uvc);
         }
         if (!outMesh.materialPalette.empty()) outMesh.triMaterialIds.push_back(mSlot);
+        if (outSourceFaces) outSourceFaces->push_back(srcFace);
     };
 
     struct VData { Vec3f p; Vec2f uv; };
@@ -1336,14 +1339,14 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
         if (hasSeg && discardNegativeHalf && capCut) cutSegments.push_back({sA, sB});
 
         for (size_t k = 1; k + 1 < polyPos.size(); ++k) {
-            emitTri(polyPos[0].p, polyPos[k].p, polyPos[k + 1].p, polyPos[0].uv, polyPos[k].uv, polyPos[k + 1].uv, mSlot);
+            emitTri(polyPos[0].p, polyPos[k].p, polyPos[k + 1].p, polyPos[0].uv, polyPos[k].uv, polyPos[k + 1].uv, mSlot, static_cast<i32>(t));
         }
         if (!discardNegativeHalf) {
             Vec3f dummyA{}, dummyB{};
             bool dummyHas = false;
             clipSide(v, d, -1.0f, polyNeg, dummyA, dummyB, dummyHas);
             for (size_t k = 1; k + 1 < polyNeg.size(); ++k) {
-                emitTri(polyNeg[0].p, polyNeg[k].p, polyNeg[k + 1].p, polyNeg[0].uv, polyNeg[k].uv, polyNeg[k + 1].uv, mSlot);
+                emitTri(polyNeg[0].p, polyNeg[k].p, polyNeg[k + 1].p, polyNeg[0].uv, polyNeg[k].uv, polyNeg[k + 1].uv, mSlot, static_cast<i32>(t));
             }
         }
     }
@@ -1412,7 +1415,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
             for (size_t t = 0; t + 2 < capT.size(); t += 3) {
                 const u32 ia = capT[t + 0], ib = capT[t + 2], ic = capT[t + 1];
                 emitTri(mapCapPt(ia), mapCapPt(ib), mapCapPt(ic),
-                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), 0u);
+                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), 0u, -1);
             }
         }
     }

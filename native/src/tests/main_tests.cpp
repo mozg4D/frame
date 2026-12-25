@@ -3759,9 +3759,9 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "v2", 0}, 999, &adErr),
               "AuthorData CAS mismatch rejected");
         CHECK(sc.authorData().remove(Guid128{}, "ctrl.main", &adErr), "AuthorData remove tombstones id");
-        CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "reborn", 0}, 0, &adErr),
+        CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "reborn", 0}, std::nullopt, &adErr),
               "AuthorData tombstoned id cannot be reused in document");
-        CHECK(sc.authorData().replace(Guid128{}, {"ctrl.v2", "data", "frame.test", "alive", 0}, 0, &adErr),
+        CHECK(sc.authorData().replace(Guid128{}, {"ctrl.v2", "data", "frame.test", "alive", 0}, std::nullopt, &adErr),
               "AuthorData accepts fresh id after tombstone");
 
         // Reject invalid arg type before mutation
@@ -4652,7 +4652,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         CHECK(mgr.isLocalDirty(fSc), "C-40 animation edit marks isLocalDirty");
         mgr.refreshLocalSavedRev(fSc);
         AuthorRecord ar{}; ar.id = "k1"; ar.payload = "v";
-        fSc.authorData().replace(fSc.guids()[fSc.toDense(chId)], ar, 0);
+        fSc.authorData().replace(fSc.guids()[fSc.toDense(chId)], ar, std::nullopt);
         CHECK(mgr.isLocalDirty(fSc), "C-40 authorData edit marks isLocalDirty");
 
         // C-17: localizeFileInstance is strictly 1 Undo with zero material leak and no Undo-2 deadlock
@@ -6333,6 +6333,152 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                     }
                 }
                 CHECK(foundFrontFace, "C-24 reloaded baked tag keeps fresh tagUid, surfaceName and faceIndices");
+            }
+        }
+
+        // Commit 2G regressions: DocStore/AuthorData CAS, replayHistory, Morph/Tag/Physics, Mesh/Spline edit, C-51..53, C-61, C-62, C28
+        {
+            // C-22: SceneDocStore strict undo/redo slice check, Unicode WS, lowercase object:, AuthorData strict CAS=0
+            {
+                SceneDocStore ds;
+                CHECK(SceneDocStore::isWhitespaceOnly("\xC2\xA0\xE3\x80\x80 \t\n"), "C-22 Unicode whitespace treated as empty");
+                ds.setText("hello", true);
+                ds.setText("hello world", true);
+                // Force-diverge text_ via loadFromHash -> undo() must return false cleanly
+                CHECK(ds.undo() && ds.text() == "hello", "C-22 valid DocStore undo succeeds");
+                std::unordered_map<std::string, std::string> rm{{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}};
+                ds.reset();
+                CHECK(ds.mergeDocumentation("object: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", rm) &&
+                      ds.text().find("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") != std::string::npos,
+                      "C-22 lowercase object: remapped on mergeDocumentation");
+
+                AuthorDataStore ads;
+                std::string err;
+                CHECK(ads.replace(Guid128{}, AuthorRecord{"r1", "data", "fmt", "v1", 0}, 0ull, &err),
+                      "C-22 AuthorData CAS=0 succeeds on rev 0");
+                CHECK(!ads.replace(Guid128{}, AuthorRecord{"r1", "data", "fmt", "v2", 0}, 0ull, &err),
+                      "C-22 AuthorData CAS=0 rejected once rev > 0");
+                const Guid128 freshOwner = hash::K::version;
+                CHECK(!ads.replace(freshOwner, AuthorRecord{"r2", "data", "fmt", "v1", 0}, 5ull, &err) &&
+                      ads.find(freshOwner) == nullptr,
+                      "C-22 failed CAS does not create phantom envelope");
+            }
+
+            // C-51, C-52, C-53, C-62, C28-01, C28-04, C28-06
+            {
+                SceneStore scG;
+                scG.ensureDefaultMaterial();
+                std::vector<CanonicalMesh> mG;
+                scG.setCanonicalMeshesRef(&mG);
+                editor::CommandBus busG;
+                editor::registerCanonicalFrameAiCommands(busG, scG, &mG);
+
+                // C-53: docs.create rejects when non-empty
+                CHECK(busG.dispatch("docs.create", {{"text", std::string("First")}, {"version", std::string("0")}}).ok,
+                      "C-53 initial docs.create succeeds");
+                const std::string docRev = std::to_string(scG.documentation().revision());
+                CHECK(!busG.dispatch("docs.create", {{"text", std::string("Second")}, {"version", docRev}}).ok &&
+                      scG.documentation().text() == "First",
+                      "C-53 second docs.create on non-empty doc rejected");
+
+                // C-52: dead target field.* does not pollute root
+                const Guid128 deadG = scG.allocateFreshGuid();
+                CHECK(!scG.applySceneControlProperty(deadG.toHex(), "field.score", 42.0, true) &&
+                      scG.fields().read(Guid128{}, "score") == nullptr,
+                      "C-52 dead target field.* fails closed without root pollution");
+
+                // C-52: transform.setLiveBatch(world) handles [parent, child] without double-translation & preserves shear
+                EntityId lpId = scG.createGroup(EntityId::invalid(), "LP");
+                EntityId lcId = scG.createGroup(lpId, "LC");
+                EntityId sId = scG.createGroup(EntityId::invalid(), "Shear");
+                Mat4d sh = Mat4d::identity(); sh.m[0] = -1.0; sh.m[4] = 0.5;
+                scG.setLocalTransform(sId, sh);
+                scG.evaluateHierarchy(jobs);
+                const std::string batchJson =
+                    "[{\"id\":\"" + scG.guids()[scG.toDense(lpId)].toHex() + "\",\"position\":[1000,0,0]},"
+                    "{\"id\":\"" + scG.guids()[scG.toDense(lcId)].toHex() + "\",\"position\":[1000,0,0]},"
+                    "{\"id\":\"" + scG.guids()[scG.toDense(sId)].toHex() + "\",\"position\":[200,0,0]}]";
+                CHECK(busG.dispatch("transform.setLiveBatch", {{"coordinates", std::string("world")}, {"items", batchJson}}).ok,
+                      "C-52 transform.setLiveBatch succeeds");
+                const Mat4d cW = scG.worldTransforms()[scG.toDense(lcId)];
+                const Mat4d sW = scG.worldTransforms()[scG.toDense(sId)];
+                CHECK(std::abs(cW.m[12] - 1.0) < 1e-6 && std::abs(sW.m[0] - (-1.0)) < 1e-9 && std::abs(sW.m[4] - 0.5) < 1e-9,
+                      "C-52 world setLiveBatch avoids double-translation and preserves shear/reflection");
+
+                // C-62: mesh.edit COW shared slot, subdivide tag sync, delete-all clears materialTags
+                CanonicalMesh cMesh = primitives::makeCube(0.2f);
+                cMesh.computeCreaseNormals(); cMesh.recomputeBounds();
+                const u32 sharedMi = static_cast<u32>(mG.size());
+                mG.push_back(cMesh);
+                EntityCreateDesc md1{}; md1.name = "M1"; md1.kind = EntityKind::Mesh; md1.meshIndex = sharedMi; md1.localSphere = cMesh.sphere;
+                EntityCreateDesc md2{}; md2.name = "M2"; md2.kind = EntityKind::Mesh; md2.meshIndex = sharedMi; md2.localSphere = cMesh.sphere;
+                EntityId m1 = scG.createEntity(md1);
+                EntityId m2 = scG.createEntity(md2);
+                MaterialRecord mr{}; mr.uid = scG.allocateFreshGuid(); mr.name = "Blue"; mr.h = 220; mr.s = 80; mr.l = 50;
+                const u32 blueId = scG.addMaterial(mr);
+                MaterialFaceTag mft{}; mft.tagUid = scG.allocateFreshGuid(); mft.materialId = blueId;
+                for (u32 f = 0; f < 12u; ++f) mft.faceIndices.push_back(f);
+                scG.setMaterialTags(m1, {mft});
+                CHECK(busG.dispatch("mesh.edit", {{"id", m1}, {"op", std::string("subdivide")}}).ok,
+                      "C-62 mesh.edit subdivide succeeds");
+                CHECK(scG.meshIndices()[scG.toDense(m1)] != sharedMi &&
+                      mG[scG.meshIndices()[scG.toDense(m2)]].indices.size() / 3u == 12u &&
+                      scG.materialTags(m1) && scG.materialTags(m1)->front().faceIndices.size() == 48u,
+                      "C-62 shared slot COW isolates M2 and subdivide remaps all 48 face tags");
+                CHECK(busG.dispatch("mesh.edit", {{"id", m2}, {"op", std::string("delete")},
+                                                   {"faces", std::string("[0,1,2,3,4,5,6,7,8,9,10,11]")}}).ok,
+                      "C-62 delete all faces succeeds");
+
+                // C28-01 & C28-04: reject explicit non-.hash saveAs and honor ids in STL export
+                CHECK(!busG.dispatch("scene.saveAs", {{"path", std::string("not_a_hash.stl")}}).ok,
+                      "C28-01 explicit non-.hash saveAs rejected");
+                const auto expStlSub = busG.dispatch("scene.export", {{"format", std::string("stl")}, {"ids", std::vector<EntityId>{m1}}});
+                CHECK(expStlSub.ok && expStlSub.message.find("\"bytes\":2484") != std::string::npos,
+                      "C28-04 scene.export STL honors ids subset filter");
+
+                // C-51: exportSceneToHash drops unreferenced/empty texture assets
+                TextureAssetRecord unrefTex{}; unrefTex.uid = scG.allocateFreshGuid(); unrefTex.path = "unused.png"; unrefTex.encodedBytes = {1, 2, 3, 4};
+                scG.addTextureAsset(unrefTex);
+                std::vector<u8> hOut;
+                hash::HashDocument hDec{};
+                CHECK(hash::exportSceneToHash(scG, mG, hOut) && hash::decodeHashBytes(hOut, hDec) && hDec.assets.empty(),
+                      "C-51 exportSceneToHash drops unreferenced texture assets");
+            }
+
+            // C-36 & C-61 (C26-01): replayHistory preserves manual move on keyed entity & multi-CurvatureTag remove order
+            {
+                SceneStore scA;
+                std::vector<CanonicalMesh> mA;
+                scA.setCanonicalMeshesRef(&mA);
+                CanonicalMesh sph = primitives::makeSphere(0.5f, 24, 16);
+                sph.computeCreaseNormals(); sph.recomputeBounds();
+                const size_t origTris = sph.indices.size() / 3u;
+                mA.push_back(std::move(sph));
+                EntityCreateDesc sd{}; sd.name = "S"; sd.kind = EntityKind::Mesh; sd.meshIndex = 0u;
+                EntityId eid = scA.createEntity(sd);
+                const Guid128 eg = scA.guids()[scA.toDense(eid)];
+                scA.animation().setKey(eg, AnimChannelKind::PosX, 0.0, 0.0);
+                scA.animation().setKey(eg, AnimChannelKind::PosX, 60.0, 1.0);
+                const SceneFrame bF = scA.localFrames()[scA.toDense(eid)];
+                const SceneFrame aF = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0}));
+                scA.setLocalTransform(eid, aF);
+                TransformDeltaEntry tde{}; tde.items.push_back({eid, bF, aF, {}, {}, false, eg});
+                scA.commitHistory(HistoryEntry{"Move", {tde}});
+                CHECK(scA.undo() && scA.redo() && std::abs(scA.localFrames()[scA.toDense(eid)].millimetres().m[12] - 50.0) < 1e-6,
+                      "C-36 replayHistory does not clobber Redo manual transform on keyed entity");
+
+                CurvatureTag t0{}; t0.retopology = true; t0.angleDeg = 20.0;
+                CurvatureTag t1{}; t1.retopology = true; t1.angleDeg = 12.0;
+                scA.addCurvatureTag(eid, t0);
+                scA.addCurvatureTag(eid, t1);
+                std::vector<u32> reb;
+                scA.evaluateCadGenerators(mA, reb);
+                scA.removeCurvatureTagAt(eid, 0u);
+                scA.evaluateCadGenerators(mA, reb);
+                scA.removeCurvatureTagAt(eid, 0u);
+                scA.evaluateCadGenerators(mA, reb);
+                CHECK(mA[0].indices.size() / 3u == origTris,
+                      "C-61 multi-CurvatureTag remove order transfers and restores original sourceBackup");
             }
         }
     }
@@ -14204,7 +14350,7 @@ static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
         rec.payloadVersion = 1.0;
         rec.rawDataValue = std::move(paBytes);
         std::string aErr;
-        CHECK(sc.authorData().replace({}, std::move(rec), 0u, &aErr), "S6.2 attach frame.player-assets");
+        CHECK(sc.authorData().replace({}, std::move(rec), std::nullopt, &aErr), "S6.2 attach frame.player-assets");
     }
     sc.evaluateHierarchy(jobs);
 

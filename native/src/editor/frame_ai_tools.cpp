@@ -2751,20 +2751,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return ok ? CommandResult{true, "Merged " + p} : CommandResult{false, err.empty() ? "Merge failed" : err};
         });
 
-    auto exportHashBytesForIds = [&scene, meshes, state](const std::vector<EntityId>* filterIds,
-                                                         std::vector<u8>& outBytes,
-                                                         std::string& outErr) -> bool {
-        const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-        if (!filterIds || filterIds->empty()) {
-            if (!hash::exportSceneToHash(scene, ms, outBytes, 1000.0, true, state->perspective())) {
-                outErr = "HASH export failed";
-                return false;
-            }
-            return true;
-        }
+    auto buildSubsetSceneForIds = [&scene](const std::vector<EntityId>& filterIds,
+                                           SceneStore& subset,
+                                           std::string& outErr) -> bool {
         std::unordered_set<u32> keepRaw;
         std::vector<EntityId> queue;
-        for (EntityId id : *filterIds) {
+        for (EntityId id : filterIds) {
             if (!id.isValid() || !scene.isAlive(id)) {
                 outErr = "Entity not alive in ids filter";
                 return false;
@@ -2795,7 +2787,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
         }
-        SceneStore subset;
         for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
         for (const auto& m : scene.materials()) subset.addMaterial(m);
         subset.setSavedDisplayUnit(scene.savedDisplayUnit());
@@ -2833,6 +2824,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         for (const auto& pt : scene.animation().pointTracks()) {
             if (keepGuids.contains(pt.targetGuid)) subset.animation().pointTracksMut().push_back(pt);
         }
+        JobSystem jobs(1);
+        subset.evaluateHierarchy(jobs);
+        return true;
+    };
+
+    auto exportHashBytesForIds = [&scene, meshes, state, buildSubsetSceneForIds](
+                                     const std::vector<EntityId>* filterIds,
+                                     std::vector<u8>& outBytes,
+                                     std::string& outErr) -> bool {
+        const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
+        if (!filterIds || filterIds->empty()) {
+            if (!hash::exportSceneToHash(scene, ms, outBytes, 1000.0, true, state->perspective())) {
+                outErr = "HASH export failed";
+                return false;
+            }
+            return true;
+        }
+        SceneStore subset;
+        if (!buildSubsetSceneForIds(*filterIds, subset, outErr)) return false;
         if (!hash::exportSceneToHash(subset, ms, outBytes, 1000.0, true, state->perspective())) {
             outErr = "HASH subset export failed";
             return false;
@@ -2887,6 +2897,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                           bool bindPath = true) -> CommandResult {
         if (p.empty()) return {false, "No save path specified"};
         const std::filesystem::path outPath = pathFromUtf8(p);
+        const std::string ext = toLowerCopy(pathToUtf8(outPath.extension()));
+        if (ext != ".hash") {
+            return {false, "Save path must end in .hash"};
+        }
         if (createOnly) {
             std::error_code ec;
             if (std::filesystem::exists(outPath, ec)) {
@@ -2983,7 +2997,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, buildSubsetSceneForIds, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -3018,20 +3032,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             bool ok = false;
             std::string hashErr;
             const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (fmt == "hash")             ok = exportHashBytesForIds((idsArg && !idsArg->empty()) ? idsArg : nullptr, bytes, hashErr);
-            else if (fmt == "stl")         ok = io::exportSceneToStlBytes(scene, ms, bytes, 1000.0);
+            const bool hasFilterIds = (idsArg && !idsArg->empty());
+            SceneStore subsetScene;
+            const SceneStore* exportScene = &scene;
+            if (hasFilterIds && fmt != "hash") {
+                if (!buildSubsetSceneForIds(*idsArg, subsetScene, hashErr)) return {false, hashErr};
+                exportScene = &subsetScene;
+            }
+            if (fmt == "hash")             ok = exportHashBytesForIds(hasFilterIds ? idsArg : nullptr, bytes, hashErr);
+            else if (fmt == "stl")         ok = io::exportSceneToStlBytes(*exportScene, ms, bytes, 1000.0);
             else if (fmt == "obj") {
                 std::string objTxt;
-                ok = io::exportSceneToObjText(scene, ms, objTxt, nullptr, "", 1000.0);
+                ok = io::exportSceneToObjText(*exportScene, ms, objTxt, nullptr, "", 1000.0);
                 bytes.assign(objTxt.begin(), objTxt.end());
-            } else if (fmt == "glb")       ok = io::exportSceneToGlbBytes(scene, ms, bytes);
-            else if (fmt == "gltf")        ok = io::exportSceneToGltfJsonBytes(scene, ms, bytes);
-            else if (fmt == "ply")         ok = io::exportSceneToPlyBytes(scene, ms, bytes, true, 1000.0);
-            else if (fmt == "vtk")         ok = io::exportSceneToVtkBytes(scene, ms, bytes, 1000.0);
-            else if (fmt == "3mf")         ok = io::exportSceneTo3mfBytes(scene, ms, bytes, 1000.0);
-            else if (fmt == "step" || fmt == "stp") ok = io::exportSceneToStepBytes(scene, ms, bytes, 1000.0);
-            else if (fmt == "svg")         ok = io::exportSceneToSvgBytes(scene, ms, bytes, 1000.0);
-            else if (fmt == "dxf")         ok = io::exportSceneToDxfBytes(scene, ms, bytes, 1000.0);
+            } else if (fmt == "glb")       ok = io::exportSceneToGlbBytes(*exportScene, ms, bytes);
+            else if (fmt == "gltf")        ok = io::exportSceneToGltfJsonBytes(*exportScene, ms, bytes);
+            else if (fmt == "ply")         ok = io::exportSceneToPlyBytes(*exportScene, ms, bytes, true, 1000.0);
+            else if (fmt == "vtk")         ok = io::exportSceneToVtkBytes(*exportScene, ms, bytes, 1000.0);
+            else if (fmt == "3mf")         ok = io::exportSceneTo3mfBytes(*exportScene, ms, bytes, 1000.0);
+            else if (fmt == "step" || fmt == "stp") ok = io::exportSceneToStepBytes(*exportScene, ms, bytes, 1000.0);
+            else if (fmt == "svg")         ok = io::exportSceneToSvgBytes(*exportScene, ms, bytes, 1000.0);
+            else if (fmt == "dxf")         ok = io::exportSceneToDxfBytes(*exportScene, ms, bytes, 1000.0);
             else if (fmt == "html") {
                 std::string exportTitle = "Frame Scene";
                 if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
@@ -3042,7 +3063,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                                           ? std::filesystem::path{}
                                                           : pathFromUtf8(state->currentFilePath).parent_path();
                 std::string htmlErr;
-                ok = io::exportSceneToHtmlPlayerBytes(scene, ms, bytes, exportTitle, camPtr, baseDir, &htmlErr);
+                ok = io::exportSceneToHtmlPlayerBytes(*exportScene, ms, bytes, exportTitle, camPtr, baseDir, &htmlErr);
                 if (!ok && !htmlErr.empty()) return {false, htmlErr};
             } else if (fmt == "exe") {
                 std::string exportTitle = "Frame Scene";
@@ -3057,7 +3078,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     exeOpts.sceneBaseDir = pathFromUtf8(state->currentFilePath).parent_path();
                 }
                 std::string exeErr;
-                ok = io::exportSceneToExePlayerBytes(scene, ms, bytes, exeOpts, &exeErr);
+                ok = io::exportSceneToExePlayerBytes(*exportScene, ms, bytes, exeOpts, &exeErr);
                 if (!ok && !exeErr.empty()) return {false, exeErr};
             }
             else return {false, "Unsupported export format: " + fmt};

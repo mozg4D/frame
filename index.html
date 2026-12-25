@@ -22355,12 +22355,13 @@ const FrameProjectFile = (() => {
   }
   async function open(handle,file) {
     file??=await handle.getFile();
-    let snapshot,loadedMark;
+    let snapshot,loadedMark,touchedScene=false;
     try {
       snapshot=await read(handle,file);
       await window.frameFiles?.prepareProject(handle);
+      touchedScene=true;
       loadedMark=await load(handle,snapshot);
-    } catch(error) {reset();sceneFileHandle=null;throw error;}
+    } catch(error) {if (touchedScene) {reset();sceneFileHandle=null;}throw error;}
     bind(handle,snapshot.index,snapshot.signature,loadedMark);
     publish('opened',handle.name,null,snapshot.index.version);
   }
@@ -66333,7 +66334,6 @@ state.pending = false; }
         legacyHash = shared === null ? hashParams.get('hash') : null;
       if (shared !== null || legacyHash !== null) {
         const data = await frameDecodeShare(shared !== null ? shared : legacyHash, shared === null);
-        sceneFileHandle = null;
         await loadHash(data, 'shared.hash');
         return;
       }
@@ -77041,7 +77041,6 @@ return splinePipelinePromise;
               legacyHash = shared === null ? hp.get('hash') : null;
             if (shared !== null || legacyHash !== null) {
               const data = await frameDecodeShare(shared !== null ? shared : legacyHash, shared === null);
-              sceneFileHandle = null;
               await loadHash(data, 'shared.hash');
               await settle();
               return { objects: describeMany(nodes) };
@@ -77059,7 +77058,6 @@ return splinePipelinePromise;
             );
             file = new File([sceneBase64Bytes(a.base64)], a.name);
           }
-          sceneFileHandle = null;
           await api.loadFile(file, { baseURL });
           if (!status.hidden) fail('IO_ERROR', status.textContent || 'Import failed');
           await settle();

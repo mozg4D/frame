@@ -1163,9 +1163,6 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
         }
         setLocalTransform(cid, desiredLocal);
     }
-    if (animation_.hasTracks()) {
-        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
-    }
     if (order && restored) order->placementRevision = structureRevision_;
     return restored;
 }
