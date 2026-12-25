@@ -44822,8 +44822,8 @@ window.frameEngine=(()=>{
       const all=!selected.size,hashes=selected.size?[...selected].map(id=>node(id)?.nativeHash).filter(Boolean):poseObjects().map(o=>o.hash);if(!hashes.length)return;
       const treeParents=new Map(poseObjects().map(o=>[o.hash,o.parent])),chosen=new Set(hashes);
       const isWorldCloner = h => frameNodeByHash(h)?.type === 'cloner';
-      const roots=hashes.filter(h=>{let p=treeParents.get(h);while(p){if(chosen.has(p)&&!isWorldCloner(p))return false;p=treeParents.get(p);}return true;}),before=snapshotFrames();
-      freezePivots(roots);
+      const roots=hashes.filter(h=>{let p=treeParents.get(h);while(p){if(chosen.has(p)&&!isWorldCloner(p))return false;p=treeParents.get(p);}return true;});
+      const updates = [];
       for (const h of roots) {
         // Uniform scale commutes with parent linear map: compute directly in local space without
         // inverting parent or cancelling 2^54 translation against pivot (B-19).
@@ -44849,8 +44849,12 @@ window.frameEngine=(()=>{
             next[14] += (local[2] * px + local[6] * py + local[10] * pz) * s;
           }
         }
-        putFrame(h, 'matrix', next);
+        for (let i = 0; i < 16; i++) if (!Number.isFinite(next[i])) return;
+        updates.push([h, next]);
       }
+      const before = snapshotFrames();
+      freezePivots(roots);
+      for (const [h, next] of updates) putFrame(h, 'matrix', next);
       syncPoseWorld();syncReplicas();selectionBox=all?null:objectBoundsUnion(hashes);if(!commitFrames(before))notifyTransformUI();draw();
     }
     function autoPivot(){

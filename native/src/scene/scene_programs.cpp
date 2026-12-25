@@ -307,6 +307,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         const auto before = self.localFrames()[sl];
         const unsigned axis = p == "pos.x" ? 0u : p == "pos.y" ? 1u : 2u;
         const auto after = before.withComponents(Mat4d::translation({v, v, v}), 1u << axis, false);
+        if (!after.finite()) return false;
         self.setLocalTransform(target, after);
         if (log) log->noteTransform(tGuid, before, after);
         return true;
@@ -325,6 +326,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         else if (p == "scl.y") s.y = std::max(v, 1e-4);
         else s.z = std::max(v, 1e-4);
         const auto after = before.withComponents(Mat4d::trs({}, r, s), 0, true);
+        if (!after.finite()) return false;
         self.setLocalTransform(target, after);
         if (log) log->noteTransform(tGuid, before, after);
         return true;
