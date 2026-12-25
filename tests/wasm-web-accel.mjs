@@ -3491,6 +3491,8 @@ async function main() {
                 assert.ok(Math.abs(offset[13] - (42.25 - 100 * inv)) < 1e-12);
                 const huge = api.orientTargetWorldFrame(new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [1e200, 1e200, 0], false);
                 assert.ok(Math.abs(huge[0] - Math.SQRT1_2) < 1e-12 && Math.abs(huge[1] - Math.SQRT1_2) < 1e-12);
+                const hugeX = api.orientTargetWorldFrame(new Float64Array([1e200,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 100, 0], false);
+                assert.ok(Math.abs(hugeX[0]) < 1e188 && Math.abs(hugeX[1] - 1e200) < 1e188 && hugeX[2] === 0);
                 const tiny = api.orientTargetWorldFrame(new Float64Array([1e-160,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);
                 assert.ok(Math.abs(tiny[2] - 1e-160) < 1e-172 && Math.abs(tiny[5] - 1) < 1e-12);
                 const zeroX = api.orientTargetWorldFrame(new Float64Array([0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);

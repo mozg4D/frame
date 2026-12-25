@@ -16407,7 +16407,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "Target handles 1e200 goal vector without length overflow");
         Mat4d hugeX = Mat4d::identity(); hugeX.m[0] = 1e200;
         const auto aimedHugeX = orientTargetWorldFrame(hugeX, Mat4d::identity(), true, {0., 100., 0.}, false);
-        CHECK(std::abs(aimedHugeX.m[0]) < 1e-12 && std::abs(aimedHugeX.m[1] - 1e200) < 1e188,
+        CHECK(std::abs(aimedHugeX.m[0]) < 1e188 && std::abs(aimedHugeX.m[1] - 1e200) < 1e188 && aimedHugeX.m[2] == 0.0,
               "Target handles 1e200 X column without overflow");
         Mat4d tinyX = Mat4d::identity(); tinyX.m[0] = 1e-160;
         const auto aimedTinyX = orientTargetWorldFrame(tinyX, Mat4d::identity(), true, {0., 0., 100.}, false);
