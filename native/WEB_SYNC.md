@@ -2,6 +2,77 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3d Target evaluation order
+
+[Measured pair](https://github.com/mozg4D/frame/tree/f56ad5e79884658172be3d4b4d17d77ab93f9b1a) · [Evidence](evidence/U3d.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous 33 states per host](evidence/U3c.json#nextCase)
+
+The previous EXE solved the active Targets by storage slot. A later rotation could replace the result of a child's own Target. In the failing case the parent turns toward +Y. Its child starts 100 mm along +X, so its origin reaches (0, 100, 0). The child's goal is at (100, 100, 0). Its X axis must point along +X. The [original public test](evidence/U3d.json#baseline) observed an X component of 6.12 × 10⁻¹⁷ instead of 1. Reversing creation order changed the result.
+
+### From authoring to evaluated poses
+
+Both builds use [one graph solver](src/editor/parent_edit.cpp) to validate a proposed edit and schedule the active poses. Validation includes disabled links. Evaluation includes only active links and stops inheritance at a Cloner. A row consumes 16 bytes. Its two temporary words hold a list of Targets and an incoming count. The last enabled Target in authored order heads the list. The order of reference assignment has no effect.
+
+Each row points to the parent or locator it needs. On removing a row with no more users, the solver reuses its count as a link to the previous completed row. Reading back the list puts the dependencies first. This costs linear time and constant extra space over the input array. Each host gathers only the affected paths. Windows sorts the active Targets by authoring rank before the call.
+
+The [desktop evaluator](src/scene/scene_evaluation.cpp) starts each aimed pose from its authored local frame. It applies the shared rotation in millimetres and propagates through the remaining children once. The browser calls `frame_wasm_target_order_v1` and fills the existing pose cache in that order. Neither host writes evaluated rotations to the scene's local frames. At a distance of 10⁻⁸ mm both now turn. Previously the EXE passed 10⁻¹¹ metres to the same threshold.
+
+### Verification
+
+The [browser and desktop tests](../tests/document-hierarchy.mjs) check six orderings through binding, disabling, Undo, Redo and reenabling. The remaining three cases cover a short distance, an ordinary distance and a parentless owner at 2⁵⁴ mm. Every public world axis and the projected unit offset agreed. The independent capture also compared all authored and evaluated matrices in each scene. The private Hub run counted 200 calls to `targetOrder` in the PWA and 39 in the EXE during these states. Each host decides when to refresh its poses. The count difference warrants profiling.
+
+A first private run missed a numeric input before the Target tests. The inspected X remained 0.25 mm after typing 12. A separate deletion probe was running at the time. The cause remains open. Repeating the same private run alone and testing the release through the Hub passed 20 numeric and keyboard history states on each editor without a timeout change.
+
+The native CPU sections passed 3,463 assertions. The checks include a 100,003-row chain, a cyclic variant and a sparse update under two constrained generations among 100 unrelated objects. The WASM matrix passed 224 checks including invalid spans and the deep chain. [U3c CI](https://github.com/mozg4D/frame/actions/runs/51699190110) exposed a missing `describesBranch` dependency in the extracted `scene.create` fixture. The failure reproduced locally. Loading the real helper made all 55 naming checks pass.
+
+The pair ran with DX12 and WebGPU on an RTX 2080 Ti at DPR 1. The packaged editor, isolated Players, cross-save and HASH fixtures passed. The Win32 driver sends messages on a private desktop. Physical input, interactive WebView2 and broad manual acceptance remain open.
+
+### Time to order the bindings
+
+An [isolated CPU measurement](evidence/U3d.json#scheduleCost) used a chain with one Target for the root and another for the last child. It restored the 16-byte rows from a template before each call. The native harness compiled the same C++ source with MSVC /O2. Node loaded the release WASM. Each median uses 21 measured batches after four warmups. The measurement includes copying the rows and invoking the solver. It excludes looking up objects, calculating rotations and dispatching commands.
+
+| Rows | C++ median per call | WASM median per call |
+| ---: | ---: | ---: |
+| 4 | 25.7 ns | 49.5 ns |
+| 96 | 0.501 µs | 0.710 µs |
+| 100,003 | 0.639 ms | 0.871 ms |
+
+### End-to-end commands
+
+The [timing fixture](../tests/document-timings.mjs) starts with 31 unrelated groups, a parent, a child and two Targets. Enabling the parent's Target changes the child's position and the direction it must face. Each call includes dispatch and reply serialization. We measured two opposite orders and pooled 40 warmed samples per order in milliseconds. The original and U3c desktop builds passed one of the three orientation checks in each repeat. Both current builds passed all three. The binding and 96-row inspection controls use the same scenes as U3c.
+
+| Host | Call | f0c7990 median | U3c median | U3d median | U3c p95 | U3d p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Enable parent Target | 16.856 | 15.806 | 16.452 | 20.063 | 20.403 |
+| Browser | Undo enable | 10.093 | 10.986 | 10.700 | 18.872 | 12.816 |
+| Browser | Redo enable | 10.489 | 11.122 | 11.256 | 17.760 | 19.654 |
+| EXE | Enable parent Target | 0.0874 | 0.1163 | 0.1038 | 0.2435 | 0.1313 |
+| EXE | Undo enable | 0.2386 | 0.2344 | 0.2156 | 0.3815 | 0.3200 |
+| EXE | Redo enable | 0.2282 | 0.2233 | 0.2157 | 0.3626 | 0.3587 |
+| Browser | Bind | 14.561 | 16.915 | 15.989 | 20.747 | 20.700 |
+| Browser | Undo binding | 10.499 | 11.163 | 11.103 | 18.110 | 19.936 |
+| Browser | Redo binding | 10.255 | 11.044 | 11.195 | 18.997 | 19.068 |
+| EXE | Bind | 0.1080 | 0.1049 | 0.1002 | 0.1785 | 0.1392 |
+| EXE | Undo binding | 0.2525 | 0.2214 | 0.2076 | 0.3356 | 0.3052 |
+| EXE | Redo binding | 0.2483 | 0.2223 | 0.2067 | 0.3322 | 0.2698 |
+| Browser | Inspect | 49.837 | 44.629 | 44.075 | 53.424 | 49.905 |
+| EXE | Inspect | 4.0743 | 2.5991 | 2.9072 | 3.2617 | 3.4677 |
+
+In the browser the median for enabling the parent Target moved from 15.81 to 16.45 ms. Redo p95 moved from 17.76 to 19.65 ms and its worst sample rose from 19.48 to 20.43 ms. The desktop median for the update went from 0.116 to 0.104 ms. The command and replay history charges stayed at 6,338 bytes in the browser and 9,966 on Windows. The browser's binding Redo median rose from 11.04 to 11.19 ms. The Windows inspection median and p95 also triggered review. The inspection scene has no bound Targets. We have no timing evidence attributing the difference to the ordering pass. All six signals remain in the [command timing data](evidence/U3d.json#aimTimings).
+
+| Artifact | Change from U3c in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +1,025 | +320 |
+| Service worker | 0 | 0 |
+| WASM | +236 | +167 |
+| EXE | +1,009 | +562 |
+| Standalone editor | +652 | +251 |
+
+The WASM module exposes 235 Frame functions. The new export uses the same scratch layout as validation. Windows executable code occupied the same aligned section size. Read-only data grew by 512 bytes and the overlay by 497.
+
+### Deleting a Target
+
+[The next 42 states on each editor](evidence/U3d.json#nextCase) expose five disagreements. The Windows delete path freezes the owner's current rotation even when a different Target wins. The local frame changes immediately and again at Redo. Disabling the remaining Target later exposes the change in world orientation. Both editors lose local precision on a remote parent. Given 2⁵⁴ mm of parent translation and an authored X of 42.25 mm, removing the active Target writes 44 mm in the browser and 42.96875 mm on Windows. Undo recovers the original value and Redo repeats the error. Track the winning binding and preserve the pivot in parent space in U3e.
+
 ## U3c Target descriptions and bounds
 
 [Measured pair](https://github.com/mozg4D/frame/tree/f0e7c29a2030254da7777b280dc652fade2908fa) · [Evidence](evidence/U3c.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous nine states per host](evidence/U3b.json#nextCase)
