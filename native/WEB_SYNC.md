@@ -2,6 +2,59 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3f Camera horizon without an active Target
+
+[Measured pair](https://github.com/mozg4D/frame/tree/631ecd9678b767c665ac365755fc176e59936696) · [Inventory audit](https://github.com/mozg4D/frame/tree/b40d6fdfef550d622ab4b6ae37927b6988441b39) · [Evidence](evidence/U3f.json) · [Camera horizon contract](../tests/document-hierarchy.mjs) · [Previous 25 states per host](evidence/U3e.json#nextCase)
+
+A free camera kept its authored roll in the Windows evaluated world frame while the browser leveled the evaluated basis and retained roll only in the authored local frame. Nine of the 25 prior camera states diverged between hosts, moving a child point 10 mm along local +Y by up to 8.6993 mm in world coordinates.
+
+### Leveling free and bound cameras together
+
+[`SceneStore::evaluatedFrame`](src/scene/scene_evaluation.cpp) now calls [`frame::orientTargetWorldFrame`](src/core/pure_math.cpp) for cameras with or without an active Target across dense level-0/descendant evaluation, sparse dirty propagation, constrained-parent propagation, and pending Target deletion in [`SceneStore::freezeDeletedTargets`](src/scene/scene_hierarchy.cpp). Direct Cloner inputs continue to skip inherited transforms, authored local roll stays untouched, and the browser continues to route `objectWorld` through `frame_wasm_target_orient`.
+
+### Verification and inventory audit
+
+The measured build (`631ecd9678b767c665ac365755fc176e59936696`, version `2026 25 dec 05:12`, core `8a87d6c78aebd9751f31820ba2155fce53e2000f73f4a9adafb053e7e3952c6a`) passed all six native CPU suites (3,533 assertions), syntax (16 checks), WASM contract matrix (225 checks), HASH CPU/browser and bidirectional cross-save, standalone editor/Player paths, and the isolated release and traced Hub runs (25 camera horizon, 42 Target deletion, 33 dependency, 12 Target reply, and 20 Target creation states per host). Maximum absolute difference across all 25 camera and child marker pairs was `0` for local frames, `3.33 × 10⁻¹⁶` for world frames, and `7.11 × 10⁻¹⁵` for projected world points. On the sheared camera, the child marker's authored local frame on Windows shifted by `5.33 × 10⁻¹⁵` to match the PWA bit-for-bit (`0.0`) because `transform.set(..., coordinates:"object")` now resolves against the leveled camera world frame. Private Hub traces recorded `horizonCalls` on both real paths (`pwa: {bound: 55, free: 66}`, `native: {bound: 10, free: 46}`).
+
+Under MSVC Release LTO, `frame::orientTargetWorldFrame` folded into its sole desktop caller `frame::SceneStore::evaluatedFrame`. The separate audit commit (`b40d6fdfef550d622ab4b6ae37927b6988441b39`) updated [`tools/inventory/links.py`](../tools/inventory/links.py) and [`tools/inventory/report.py`](../tools/inventory/report.py) without modifying any runtime or shipping artifact: it verifies `frame::SceneStore::evaluatedFrame` in the desktop map, both `pure_math.cpp.obj` and `scene_evaluation.cpp.obj` in the link, identical `.text` bytes (`sameCode: true`), `coreSourceId` inside the PE bodies, the shipping `Frame.exe` `FRMP0001` web-exporter overlay against `index.html` and `wasm/frame-core.wasm`, binary WASM export-index binding against `.wasm.symbols`, and `stage`/`links` parity in `report.py --check`. Eleven inventory unit tests pass (`tools/inventory/test_inventory.py`), with 49 shared routes and 0 unresolved inventory problems. Hardware checks ran on RTX 2080 Ti at DPR 1 with DX12 and WebGPU; physical Windows input, interactive WebView2, DPR 2, full suites and broad manual acceptance remain skipped.
+
+### Evaluation and replay time
+
+The figures are pooled elapsed milliseconds per call, including the host bridge. `horizon` and `target-inspect` pool 80 warmed samples per host across both build orders; `aim` pools 160 samples across two rounds (`reviews: [4, 2]`).
+
+| Host | Call | f0c7990 median | U3e-cat median | U3f median | U3e-cat p95 | U3f p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Release camera Target | 15.460 | 16.338 | 16.514 | 21.139 | 19.917 |
+| Browser | Undo release | 10.262 | 11.047 | 10.989 | 15.483 | 14.922 |
+| Browser | Redo release | 10.457 | 11.532 | 11.691 | 18.953 | 19.650 |
+| EXE | Release camera Target | 0.0804 | 0.1029 | 0.1068 | 0.2043 | 0.1689 |
+| EXE | Undo release | 0.2239 | 0.2265 | 0.2189 | 0.3996 | 0.3305 |
+| EXE | Redo release | 0.2203 | 0.2219 | 0.2159 | 0.4516 | 0.3481 |
+| Browser | Enable parent Target (`aim`) | 15.790 | 16.764 | 16.386 | 20.592 | 20.697 |
+| Browser | Undo enable (`aim`) | 11.911 | 11.498 | 12.896 | 21.508 | 21.169 |
+| Browser | Redo enable (`aim`) | 12.952 | 12.441 | 14.584 | 20.900 | 21.465 |
+| EXE | Enable parent Target (`aim`) | 0.1045 | 0.1113 | 0.1445 | 0.2453 | 0.2803 |
+| EXE | Undo enable (`aim`) | 0.3634 | 0.2204 | 0.3516 | 0.6258 | 0.7197 |
+| EXE | Redo enable (`aim`) | 0.3552 | 0.2261 | 0.3363 | 0.6345 | 0.6812 |
+| Browser | Inspect 96 rows | 49.231 | 45.196 | 46.347 | 57.179 | 53.944 |
+| EXE | Inspect 96 rows | 4.2443 | 2.4996 | 2.7824 | 3.1474 | 3.0471 |
+
+`horizon` raised one review signal (`web.redo.p95`: `18.953 -> 19.650 ms`, while worst improved `21.842 -> 20.968 ms` and desktop p95 improved across all three calls). `target-inspect` raised one review signal (`desktop.inspect.nested.median`: `2.511 -> 2.782 ms`, while p95 improved `3.147 -> 3.047 ms` and worst improved `3.893 -> 3.217 ms`). The camera-free `aim` control raised four signals in round 1 (with `gpuEngineMs = 260.93` on the second current desktop launch) and two tail signals in round 2 (`desktop.aim.p95` and `desktop.undo.worst`, while all three desktop median signals cleared amid elevated background load across all three builds). History charges remained unchanged (`9,966` bytes desktop; `6,599` web `horizon`; `6,338` web `aim`). All raw samples and review warnings are retained in [`U3f.json`](evidence/U3f.json).
+
+| Artifact | Change from U3e-catalogue in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | 0 | +4 |
+| Service worker | 0 | 0 |
+| WASM | 0 | +2 |
+| EXE | −1,023 | −436 |
+| Standalone editor | +12 | +5 |
+
+WASM exports remain at 236 (`0` delta). Desktop `.text` decreased by 1,024 bytes and the overlay grew by 1 byte.
+
+### Fixed pivots under rotation (next: U3g)
+
+In [70 captured origins](evidence/U3f.json#nextCase), 30 evaluated origins differ from the authored translation on both hosts. At `X = 2⁵⁴`, `Y = 42.25`, `Z = 35.125`, aiming a group at a goal 100 mm above shifts the evaluated world origin by `[−2, −0.25, 0]` mm on both PWA and EXE even with a zero pivot, because `orientTargetWorldFrame` builds `T(pivotPos) * R * T(-pivotPos) * world`. Independent review (Role B) also confirmed sub-ULP pivot-offset loss in `goal - ownerPivotW.translationVec()` and overflow/underflow/degenerate zero-X spin in `orientTargetWorldFrame`. Resolve these in U3g.
+
 ## U3e Deleting a Target
 
 [Measured pair](https://github.com/mozg4D/frame/tree/20ce27ea544ca46ae823c81edc21a76b02d36f19) · [Evidence](evidence/U3e.json) · [Deletion contract](../tests/document-hierarchy.mjs) · [Previous 42 states per host](evidence/U3d.json#nextCase)
