@@ -2571,6 +2571,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                             std::vector<u8>& outBytes,
                             f64 sceneToMmScale) {
     outBytes.clear();
+    if (!std::isfinite(sceneToMmScale) || sceneToMmScale <= 0.0) return false;
     std::vector<EvaluatedOccurrence> occs;
     if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
 
@@ -2578,6 +2579,16 @@ bool exportSceneToStepBytes(const SceneStore& scene,
     data << std::setprecision(15);
     u32 nextId = 1;
     auto allocId = [&]() -> u32 { return nextId++; };
+    bool hadNonFinite = false;
+    auto fin3 = [](Vec3d v) -> bool { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    auto safeUnit = [&](Vec3d v) -> Vec3d {
+        if (!fin3(v)) { hadNonFinite = true; return {0.0, 0.0, 1.0}; }
+        const f64 m = std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+        if (!(m > 1e-300)) return {0.0, 0.0, 1.0};
+        const Vec3d s = v * (1.0 / m);
+        const f64 l = std::hypot(s.x, s.y, s.z);
+        return (std::isfinite(l) && l > 1e-12) ? (s * (1.0 / l)) : Vec3d{0.0, 0.0, 1.0};
+    };
 
     // Unit context: SI MILLI METRE + RADIAN + STERADIAN
     const u32 idLenUnit  = allocId();
@@ -2597,14 +2608,16 @@ bool exportSceneToStepBytes(const SceneStore& scene,
     auto toStep = [](Vec3d p) -> Vec3d { return {p.x, -p.z, p.y}; };
     auto emitPoint = [&](Vec3d p) -> u32 {
         const Vec3d sp = toStep(p);
+        if (!fin3(sp)) { hadNonFinite = true; return 0u; }
         const u32 id = allocId();
         data << "#" << id << "=CARTESIAN_POINT('',(" << sp.x << "," << sp.y << "," << sp.z << "));\n";
         return id;
     };
     auto emitDir = [&](Vec3d d) -> u32 {
         const Vec3d sd = toStep(d);
-        const f64 l = length(sd);
-        const Vec3d u = (l > 1e-12) ? (sd * (1.0 / l)) : Vec3d{0.0, 0.0, 1.0};
+        if (!fin3(sd)) { hadNonFinite = true; return 0u; }
+        const Vec3d u = safeUnit(sd);
+        if (!fin3(u)) { hadNonFinite = true; return 0u; }
         const u32 id = allocId();
         data << "#" << id << "=DIRECTION('',(" << u.x << "," << u.y << "," << u.z << "));\n";
         return id;
@@ -2637,7 +2650,8 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                 sameSense = (it->second.startIdx == a);
             } else {
                 const Vec3d diff = pts[b] - pts[a];
-                const f64 segLen = std::max(length(diff), 1e-9);
+                const f64 segLen = std::max(std::hypot(diff.x, diff.y, diff.z), 1e-9);
+                if (!fin3(diff) || !std::isfinite(segLen)) { hadNonFinite = true; return 0u; }
                 const u32 idDir  = emitDir(diff);
                 const u32 idVec  = allocId();
                 const u32 idLine = allocId();
@@ -2662,7 +2676,8 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         return idLoop;
     };
     auto emitCircleEdgeLoop = [&](Vec3d center, Vec3d axisZ, Vec3d axisX, f64 radius, bool sense) -> u32 {
-        const Vec3d p0 = center + normalize(axisX) * radius;
+        const Vec3d p0 = center + safeUnit(axisX) * radius;
+        if (!std::isfinite(radius) || !fin3(p0)) { hadNonFinite = true; return 0u; }
         const u32 idPt = emitPoint(p0);
         const u32 idVp = allocId();
         data << "#" << idVp << "=VERTEX_POINT('',#" << idPt << ");\n";
@@ -2705,11 +2720,13 @@ bool exportSceneToStepBytes(const SceneStore& scene,
             if (const auto* pd = scene.paramSolidDesc(owner)) {
                 const f64 scaleMm = sx * sceneToMmScale;
                 const Vec3d wOrig = occ.world.transformPoint({0.0, 0.0, 0.0}) * sceneToMmScale;
-                const Vec3d wX = normalize(xCol), wY = normalize(yCol), wZ = normalize(zCol);
+                if (!std::isfinite(scaleMm) || !fin3(wOrig)) return false;
+                const Vec3d wX = safeUnit(xCol), wY = safeUnit(yCol), wZ = safeUnit(zCol);
                 std::vector<u32> analyticFaces;
 
                 if (pd->shape == SplineShapeType::Sphere) {
                     const f64 rMm = pd->diameter * 0.5 * scaleMm;
+                    if (!std::isfinite(rMm)) return false;
                     const Vec3d cen = wOrig + wY * rMm;
                     const u32 idAx = emitAxis2(cen, wY, wX);
                     const u32 idSph = allocId();
@@ -2720,6 +2737,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                 } else if (pd->shape == SplineShapeType::Cylinder || pd->shape == SplineShapeType::Tube) {
                     const f64 rOut = ((pd->shape == SplineShapeType::Tube) ? pd->outerDiameter : pd->diameter) * 0.5 * scaleMm;
                     const f64 hMm  = pd->height * scaleMm;
+                    if (!std::isfinite(rOut) || !std::isfinite(hMm)) return false;
                     const Vec3d botC = wOrig;
                     const Vec3d topC = wOrig + wY * hMm;
                     const u32 idAx = emitAxis2(botC, wY, wX);
@@ -2737,6 +2755,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                     bool hasInner = false;
                     if (pd->shape == SplineShapeType::Tube && pd->innerDiameter > 1e-5) {
                         const f64 rIn = pd->innerDiameter * 0.5 * scaleMm;
+                        if (!std::isfinite(rIn)) return false;
                         const u32 idCylIn = allocId();
                         data << "#" << idCylIn << "=CYLINDRICAL_SURFACE('',#" << idAx << "," << rIn << ");\n";
                         inBot = emitCircleEdgeLoop(botC, wY, wX, rIn, true);
@@ -2777,6 +2796,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                 } else if (pd->shape == SplineShapeType::Capsule) {
                     const f64 rMm = pd->diameter * 0.5 * scaleMm;
                     const f64 cylH = std::max(0.0, pd->totalHeight - pd->diameter) * scaleMm;
+                    if (!std::isfinite(rMm) || !std::isfinite(cylH)) return false;
                     const Vec3d botC = wOrig + wY * rMm;
                     const Vec3d topC = botC + wY * cylH;
                     const u32 idAxB = emitAxis2(botC, wY, wX);
@@ -2800,6 +2820,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                     analyticFaces.push_back(fSTop);
                 } else if (pd->shape == SplineShapeType::Cube) {
                     const f64 dx = pd->sizeX * scaleMm, dy = pd->sizeY * scaleMm, dz = pd->sizeZ * scaleMm;
+                    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return false;
                     std::vector<Vec3d> c = {
                         wOrig, wOrig + wX * dx, wOrig + wX * dx + wY * dy, wOrig + wY * dy,
                         wOrig + wZ * dz, wOrig + wX * dx + wZ * dz, wOrig + wX * dx + wY * dy + wZ * dz, wOrig + wY * dy + wZ * dz
@@ -2929,6 +2950,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                             const bool straight = (length(s.ha) < 1e-12 && length(s.hb) < 1e-12);
                             const Vec3d ha = straight ? (pa + (pb - pa) * (1.0 / 3.0)) : (occ.world.transformPoint(localA + s.ha) * sceneToMmScale);
                             const Vec3d hb = straight ? (pa + (pb - pa) * (2.0 / 3.0)) : (occ.world.transformPoint(localB + s.hb) * sceneToMmScale);
+                            if (!fin3(pa) || !fin3(pb) || !fin3(ha) || !fin3(hb)) { hadNonFinite = true; return false; }
                             const bool rev = (ref.reversed != flipDir);
                             if (!rev) { outC[0] = pa; outC[1] = ha; outC[2] = hb; outC[3] = pb; }
                             else      { outC[0] = pb; outC[1] = hb; outC[2] = ha; outC[3] = pa; }
@@ -3003,6 +3025,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         for (size_t v = 0; v < cm.positions.size(); ++v) {
             const Vec3f& p = cm.positions[v];
             wPts[v]  = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            if (!fin3(wPts[v])) return false;
             ptIds[v] = emitPoint(wPts[v]);
             vpIds[v] = allocId();
             data << "#" << vpIds[v] << "=VERTEX_POINT('',#" << ptIds[v] << ");\n";
@@ -3019,13 +3042,14 @@ bool exportSceneToStepBytes(const SceneStore& scene,
             if (i0 >= wPts.size() || i1 >= wPts.size() || i2 >= wPts.size()) continue;
             const Vec3d e1 = wPts[i1] - wPts[i0];
             const Vec3d e2 = wPts[i2] - wPts[i0];
+            if (!fin3(e1) || !fin3(e2)) return false;
             Vec3d n = cross(e1, e2);
-            const f64 nl = length(n);
-            if (nl < 1e-12) continue;
+            const f64 nl = std::hypot(n.x, n.y, n.z);
+            if (!std::isfinite(nl) || nl < 1e-12) continue;
             n = n * (1.0 / nl);
             Vec3d refD = e1;
-            const f64 rl = length(refD);
-            refD = (rl > 1e-12) ? (refD * (1.0 / rl)) : Vec3d{1.0, 0.0, 0.0};
+            const f64 rl = std::hypot(refD.x, refD.y, refD.z);
+            refD = (std::isfinite(rl) && rl > 1e-12) ? (refD * (1.0 / rl)) : Vec3d{1.0, 0.0, 0.0};
 
             const u32 idDirN  = emitDir(n);
             const u32 idDirR  = emitDir(refD);
@@ -3056,7 +3080,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         brepIds.push_back(idBrep);
     }
 
-    if (brepIds.empty() || totalFaces == 0) return false;
+    if (hadNonFinite || brepIds.empty() || totalFaces == 0) return false;
 
     const u32 idShape = allocId();
     data << "#" << idShape << "=ADVANCED_BREP_SHAPE_REPRESENTATION('FrameScene',(";

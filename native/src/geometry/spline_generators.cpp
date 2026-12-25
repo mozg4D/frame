@@ -2160,6 +2160,12 @@ bool buildLatheCage(const SplineCageData& input,
         if (outError) *outError = "Lathe needs a non-empty spline profile";
         return false;
     }
+    for (const auto& e : profile.segments) {
+        if (e.a >= profile.vertices.size() || e.b >= profile.vertices.size()) {
+            if (outError) *outError = "Lathe input segment references out-of-range vertex";
+            return false;
+        }
+    }
     std::vector<Vec3d> origCtrl;
     origCtrl.reserve(profile.segments.size() * 4u);
     f64 maxAbs = scale;
@@ -2856,8 +2862,9 @@ bool buildSweepCage(const SplineCageData& left,
         }
     }
 
-    const f64 angle = std::min(left.approxAngle != 0.0 ? left.approxAngle : 10.0,
-                               right.approxAngle != 0.0 ? right.approxAngle : 10.0);
+    const f64 la = (std::isfinite(left.approxAngle) && left.approxAngle > 0.0) ? left.approxAngle : 10.0;
+    const f64 ra = (std::isfinite(right.approxAngle) && right.approxAngle > 0.0) ? right.approxAngle : 10.0;
+    const f64 angle = std::min(la, ra);
     outData = makeEmptyCage(angle);
     std::unordered_map<u64, u32> pairs;
     auto pairKey = [](u32 s, u32 t) -> u64 { return (static_cast<u64>(s) << 32) | t; };
@@ -3431,9 +3438,21 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
                                    bool reused,
                                    DirectExtrusionSurface& outSurface) {
     outSurface = {};
+    if (!std::isfinite(offset) || !std::isfinite(plan.normal.x) ||
+        !std::isfinite(plan.normal.y) || !std::isfinite(plan.normal.z) ||
+        (plan.positions.size() % 3u) != 0u) {
+        return false;
+    }
     const size_t count = plan.positions.size() / 3u;
     if (count == 0u) return false;
+    for (u32 idx : plan.indices) {
+        if (idx >= count) return false;
+    }
+    for (u32 idx : plan.walls) {
+        if (idx >= count) return false;
+    }
     const Vec3d delta = plan.normal * offset;
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) return false;
     const bool reverse = offset < 0.0;
     outSurface.vertices.resize(count * 6u);
     Vec3f bmin{std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity()};
@@ -3445,6 +3464,10 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
             const f64 y = x + d[k];
             const f32 fx = static_cast<f32>(x);
             const f32 fy = static_cast<f32>(y);
+            if (!std::isfinite(fx) || !std::isfinite(fy)) {
+                outSurface = {};
+                return false;
+            }
             outSurface.vertices[at + k] = fx;
             outSurface.vertices[plan.positions.size() + at + k] = fy;
             if (k == 0) { bmin.x = std::min({bmin.x, fx, fy}); bmax.x = std::max({bmax.x, fx, fy}); }
@@ -3957,8 +3980,16 @@ bool generateSplineCage(const GeneratorParams& params,
             }
         }
         for (const auto& s : c.segments) {
+            if (s.a >= c.vertices.size() || s.b >= c.vertices.size()) {
+                if (outError) *outError = "Generator input segment references out-of-range vertex";
+                return false;
+            }
             if (!fin3(s.ha) || !fin3(s.hb)) {
                 if (outError) *outError = "Generator input contains non-finite handles";
+                return false;
+            }
+            if (s.approxAngle.has_value() && !std::isfinite(*s.approxAngle)) {
+                if (outError) *outError = "Generator input contains non-finite segment approxAngle";
                 return false;
             }
         }

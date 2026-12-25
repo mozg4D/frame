@@ -284,7 +284,8 @@ u64 pointTrackSnapshotBytes(const std::vector<PointDeformTrack>& tracks) {
 u64 pointBindingSnapshotBytes(const AnimationSystem::PointBindingMap& bindings) {
     u64 bytes = sizeof(bindings) + bindings.size() * (sizeof(Guid128) + sizeof(AnimationSystem::PointDeformBinding) + 32u);
     for (const auto& [_, b] : bindings) {
-        bytes += b.aliasToKey.capacity() * sizeof(u32) + b.publishedIndices.capacity() * sizeof(u32);
+        bytes += (b.aliasToKey.capacity() + b.publishedIndices.capacity() +
+                  b.restAliasToKey.capacity() + b.restIndices.capacity()) * sizeof(u32);
     }
     return bytes;
 }
@@ -1062,16 +1063,38 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
                     binding.aliasToKey.resize(evalPos.size());
                     std::iota(binding.aliasToKey.begin(), binding.aliasToKey.end(), 0u);
                     binding.publishedIndices = probe.indices;
+                    binding.geometryProvenanceId = probe.provenanceId;
+                    binding.restAliasToKey = binding.aliasToKey;
+                    binding.restIndices = binding.publishedIndices;
                     binding.visited = true;
                     bindingIt = pointBindings_.emplace(pt.targetGuid, std::move(binding)).first;
                 }
             }
             auto& binding = bindingIt->second;
             // A topology edit must supply its own point remapping; equal vertex
-            // counts alone cannot certify identity. Keep the prior binding on a
-            // failed check so the next call cannot silently rebind altered data.
-            if (binding.meshIndex != mIdx || binding.keyCount != evalPos.size() ||
-                binding.aliasToKey.size() != meshes[mIdx].positions.size() || binding.publishedIndices != meshes[mIdx].indices) continue;
+            // counts alone cannot certify identity. Allow lineage-verified rebinding
+            // when Undo restores an earlier COW ancestor slot sharing the same provenanceId.
+            if (binding.keyCount != evalPos.size()) continue;
+            if (binding.meshIndex != mIdx) {
+                const CanonicalMesh& probe = meshes[mIdx];
+                const bool sameLineage = (binding.geometryProvenanceId != 0u &&
+                                          probe.provenanceId == binding.geometryProvenanceId);
+                if (!sameLineage) continue;
+                if (binding.aliasToKey.size() == probe.positions.size() &&
+                    binding.publishedIndices == probe.indices) {
+                    binding.meshIndex = mIdx;
+                } else if (binding.restAliasToKey.size() == probe.positions.size() &&
+                           binding.restIndices == probe.indices) {
+                    binding.meshIndex = mIdx;
+                    binding.aliasToKey = binding.restAliasToKey;
+                    binding.publishedIndices = binding.restIndices;
+                } else {
+                    continue;
+                }
+            } else if (binding.aliasToKey.size() != meshes[mIdx].positions.size() ||
+                       binding.publishedIndices != meshes[mIdx].indices) {
+                continue;
+            }
 
             // COW-allocate a private slot if shared by another entity or leased by Undo/Redo history.
             u32 slotUsers = 0u;

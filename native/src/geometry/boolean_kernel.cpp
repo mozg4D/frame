@@ -341,7 +341,8 @@ static bool prepareMeshFlatImpl(const ScalarT* positions, u32 vertexCount,
     const u32 pmask = pcap - 1u;
     std::vector<u32> pslot(pcap, 0u);
     u32 pcount = 0u;
-    f64 scale = 1.0;
+    f64 minX = kInf, minY = kInf, minZ = kInf;
+    f64 maxX = -kInf, maxY = -kInf, maxZ = -kInf;
 
     for (u32 i = 0; i < inputVertices; ++i) {
         f64 x = static_cast<f64>(positions[static_cast<size_t>(i) * 3u + 0u]);
@@ -366,14 +367,20 @@ static bool prepareMeshFlatImpl(const ScalarT* positions, u32 vertexCount,
             const size_t q = static_cast<size_t>(id) * 3u;
             posStore[q] = x; posStore[q + 1] = y; posStore[q + 2] = z;
             pslot[s] = id + 1u;
-            if (std::abs(x) > scale) scale = std::abs(x);
-            if (std::abs(y) > scale) scale = std::abs(y);
-            if (std::abs(z) > scale) scale = std::abs(z);
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (z < minZ) minZ = z;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            if (z > maxZ) maxZ = z;
         }
         remap[i] = id;
     }
     stats.weldedVertices = pcount;
 
+    const f64 extent = (pcount > 0u) ? std::max({maxX - minX, maxY - minY, maxZ - minZ}) : 0.0;
+    if (!std::isfinite(extent)) return false;
+    const f64 scale = (extent > 0.0) ? extent : 1.0;
     const f64 areaEps = scale * scale * 1e-14;
     const f64 areaEps2 = areaEps * areaEps;
     std::vector<u32> faceStore(static_cast<size_t>(inputTriangles) * 3u, 0u);
@@ -1902,13 +1909,13 @@ bool deserializePreparedMesh(std::span<const u8> bytes, PreparedMesh& out) {
     std::memcpy(hdr, bytes.data(), sizeof(hdr));
     if (hdr[0] != 0x4D504246u) return false;
     const u32 vCount = hdr[1], fCount = hdr[2], eCount = hdr[3];
-    const size_t need = headerBytes
-        + static_cast<size_t>(vCount) * 3u * sizeof(f64)
-        + static_cast<size_t>(fCount) * 3u * sizeof(u32)
-        + static_cast<size_t>(fCount) * 3u * sizeof(u32)
-        + static_cast<size_t>(fCount) * sizeof(u32)
-        + static_cast<size_t>(fCount) * sizeof(u32);
-    if (bytes.size() != need) return false;
+    const size_t rem = bytes.size() - headerBytes;
+    const size_t posPerV = 3u * sizeof(f64);
+    const size_t bytesPerF = 8u * sizeof(u32);
+    if (static_cast<size_t>(vCount) > rem / posPerV) return false;
+    const size_t posBytes = static_cast<size_t>(vCount) * posPerV;
+    if (static_cast<size_t>(fCount) > (rem - posBytes) / bytesPerF) return false;
+    if (rem - posBytes != static_cast<size_t>(fCount) * bytesPerF) return false;
     out = PreparedMesh{};
     size_t off = sizeof(hdr);
     auto readRaw = [&](void* dst, size_t len) {
@@ -1926,6 +1933,15 @@ bool deserializePreparedMesh(std::span<const u8> bytes, PreparedMesh& out) {
     readRaw(out.triE.data(), out.triE.size() * sizeof(u32));
     readRaw(out.faceMaterial.data(), out.faceMaterial.size() * sizeof(u32));
     readRaw(out.sourceFaces.data(), out.sourceFaces.size() * sizeof(u32));
+    for (f64 v : out.pos) {
+        if (!std::isfinite(v)) { out = PreparedMesh{}; return false; }
+    }
+    for (u32 vi : out.triV) {
+        if (vi >= vCount) { out = PreparedMesh{}; return false; }
+    }
+    for (u32 ei : out.triE) {
+        if (ei >= eCount) { out = PreparedMesh{}; return false; }
+    }
     out.triFace.resize(fCount);
     for (u32 f = 0; f < fCount; ++f) out.triFace[f] = f;
     out.faceCount = fCount;
@@ -1941,6 +1957,7 @@ FaceTopo buildFaceTopo(const PreparedMesh& M, u32 off) {
     T.off = off;
     for (size_t i = 0; i < M.triE.size(); ++i) {
         const u32 edge = M.triE[i];
+        if (edge >= M.edgeCount) continue;
         const i64 corner = static_cast<i64>(first[edge]) - 1;
         if (corner < 0) {
             first[edge] = static_cast<u32>(i + 1u);
@@ -2061,6 +2078,16 @@ PslgResult triangulatePSLGCore(std::span<const f64> xyInterleaved,
     PslgResult res{};
     const size_t nPts = xyInterleaved.size() / 2u;
     if (nPts < 3u || outer.size() < 3u) return res;
+    for (f64 v : xyInterleaved) {
+        if (!std::isfinite(v)) return res;
+    }
+    for (u32 v : outer) {
+        if (v >= nPts) return res;
+    }
+    if ((segPairs.size() % 2u) != 0u) return res;
+    for (u32 v : segPairs) {
+        if (v >= nPts) return res;
+    }
     std::vector<Pt2> p(nPts);
     for (size_t i = 0; i < nPts; ++i) p[i] = {xyInterleaved[i * 2u], xyInterleaved[i * 2u + 1u]};
     auto ts = seedFromOuterAndPoints(p, outer);

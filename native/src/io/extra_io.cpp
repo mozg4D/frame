@@ -1187,6 +1187,8 @@ static bool isExportableVisibleSpline(const SceneStore& scene, u32 slot) {
 bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
+    if (!std::isfinite(sceneToMmScale) || sceneToMmScale <= 0.0) return false;
+    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     std::ostringstream paths;
     paths << std::setprecision(std::numeric_limits<f64>::max_digits10);
     f64 minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
@@ -1210,6 +1212,7 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
             const Vec3d pb = w.transformPoint(sd->cage.vertices[seg.b].pos) * sceneToMmScale;
             const Vec3d c1 = w.transformPoint(sd->cage.vertices[seg.a].pos + seg.ha) * sceneToMmScale;
             const Vec3d c2 = w.transformPoint(sd->cage.vertices[seg.b].pos + seg.hb) * sceneToMmScale;
+            if (!fin3(pa) || !fin3(pb) || !fin3(c1) || !fin3(c2)) return false;
             expand2(pa.x, -pa.z); expand2(pb.x, -pb.z);
             expand2(c1.x, -c1.z); expand2(c2.x, -c2.z);
             paths << "M" << pa.x << "," << (-pa.z) << " C" << c1.x << "," << (-c1.z) << " "
@@ -1236,6 +1239,7 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
             const Vec3d wa = occ.world.transformPoint({a.x, a.y, a.z}) * sceneToMmScale;
             const Vec3d wb = occ.world.transformPoint({b.x, b.y, b.z}) * sceneToMmScale;
             const Vec3d wc = occ.world.transformPoint({c.x, c.y, c.z}) * sceneToMmScale;
+            if (!fin3(wa) || !fin3(wb) || !fin3(wc)) return false;
             expand2(wa.x, -wa.z); expand2(wb.x, -wb.z); expand2(wc.x, -wc.z);
             paths << "M" << wa.x << "," << (-wa.z) << " L" << wb.x << "," << (-wb.z)
                   << " L" << wc.x << "," << (-wc.z) << " Z ";
@@ -1245,10 +1249,12 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
     }
 
     if (exportedCount == 0) return false;
+    if (!std::isfinite(minX) || !std::isfinite(maxX) || !std::isfinite(minY) || !std::isfinite(maxY)) return false;
     const f64 pad = std::max(5.0, std::max(maxX - minX, maxY - minY) * 0.05);
     const f64 vx = 0.0, vy = 0.0;
     const f64 vw = std::max(1.0, maxX + pad);
     const f64 vh = std::max(1.0, maxY + pad);
+    if (!std::isfinite(pad) || !std::isfinite(vw) || !std::isfinite(vh)) return false;
     std::ostringstream svg;
     svg << std::setprecision(std::numeric_limits<f64>::max_digits10);
     svg << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -1539,6 +1545,8 @@ bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMes
 bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
+    if (!std::isfinite(sceneToMmScale) || sceneToMmScale <= 0.0) return false;
+    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     std::ostringstream ss;
     ss << std::setprecision(std::numeric_limits<f64>::max_digits10);
     auto toDxf=[](Vec3d p){return Vec3d{p.x,-p.z,p.y};};
@@ -1557,6 +1565,7 @@ bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMes
             if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
             const Vec3d pa = toDxf(w.transformPoint(sd->cage.vertices[seg.a].pos) * sceneToMmScale);
             const Vec3d pb = toDxf(w.transformPoint(sd->cage.vertices[seg.b].pos) * sceneToMmScale);
+            if (!fin3(pa) || !fin3(pb)) return false;
             const bool curved = (length(seg.ha)>0.0 || length(seg.hb)>0.0);
             if (!curved) {
                 ss << "0\nLINE\n8\n0\n"
@@ -1565,6 +1574,7 @@ bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMes
             } else {
                 const Vec3d c1 = toDxf(w.transformPoint(sd->cage.vertices[seg.a].pos + seg.ha) * sceneToMmScale);
                 const Vec3d c2 = toDxf(w.transformPoint(sd->cage.vertices[seg.b].pos + seg.hb) * sceneToMmScale);
+                if (!fin3(c1) || !fin3(c2)) return false;
                 ss << "0\nSPLINE\n8\n0\n70\n8\n71\n3\n72\n8\n73\n4\n74\n0\n"
                    << "40\n0\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n40\n1\n"
                    << "10\n" << pa.x << "\n20\n" << pa.y << "\n30\n" << pa.z << "\n"

@@ -1119,7 +1119,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (kinds_[i] == EntityKind::Boolean) {
             const BooleanParams* bp = booleanParams(id);
             if (!bp) continue;
-            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i].metres());
             struct BranchData {
                 std::vector<mesh_edit::ConnectSource> srcs;
                 u32 baseMat = kInvalidU32;

@@ -199,6 +199,9 @@ public:
         size_t keyCount = 0;
         std::vector<u32> aliasToKey;
         std::vector<u32> publishedIndices;
+        u64 geometryProvenanceId = 0;
+        std::vector<u32> restAliasToKey;
+        std::vector<u32> restIndices;
         bool visited = false;
     };
 
@@ -211,14 +214,18 @@ public:
                                 u32 meshIndex,
                                 size_t keyCount,
                                 std::vector<u32> aliasToKey,
-                                std::vector<u32> publishedIndices) {
+                                std::vector<u32> publishedIndices,
+                                u64 provenanceId = 0) {
         PointDeformBinding binding{};
-        binding.meshIndex        = meshIndex;
-        binding.keyCount         = keyCount;
-        binding.aliasToKey       = std::move(aliasToKey);
-        binding.publishedIndices = std::move(publishedIndices);
-        binding.visited          = true;
-        pointBindings_[target]   = std::move(binding);
+        binding.meshIndex            = meshIndex;
+        binding.keyCount             = keyCount;
+        binding.aliasToKey           = std::move(aliasToKey);
+        binding.publishedIndices     = std::move(publishedIndices);
+        binding.geometryProvenanceId = provenanceId;
+        binding.restAliasToKey       = binding.aliasToKey;
+        binding.restIndices          = binding.publishedIndices;
+        binding.visited              = true;
+        pointBindings_[target]       = std::move(binding);
     }
 
     using PointBindingMap = std::unordered_map<Guid128, PointDeformBinding, Guid128Hash>;
