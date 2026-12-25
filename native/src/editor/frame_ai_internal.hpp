@@ -196,6 +196,9 @@ struct CollabSession {
     i64         expiresAtMs = 0;
     u32         pending     = 0u;
     std::unordered_map<std::string, CollabRequestRecord> requests;
+    std::deque<std::string> requestOrder;
+    std::deque<std::string> cachedResultOrder;
+    u64         cachedResultBytes = 0u;
 };
 
 struct CollabClaim {

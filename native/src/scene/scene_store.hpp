@@ -706,7 +706,7 @@ public:
     EntityId createEntity(const EntityCreateDesc& desc, Insert insert = Insert::Append);
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
     void     refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs = {});
-    void     destroyEntity(EntityId id);
+    void     destroyEntity(EntityId id, bool freezeTargetOwner = true);
     void     destroyEntitiesBatch(std::span<const EntityId> ids);
     bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
 

@@ -266,7 +266,13 @@ std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityI
     const auto* bytes = scene.opaqueObjectParams(id);
     hash::FrameValue object{};
     if (!bytes || !hash::decodeFrameValue(*bytes, object)) return std::nullopt;
-    const auto* plugin = object.findKey("plugin");
+    // Unwrap kOpaqueAuthoring wrapper written by HASH import when importLayout is present (C-63 / C29-05).
+    const hash::FrameValue* root = &object;
+    if (const auto* wrapped = object.findKey("__frameHashOpaqueAuthoring");
+        wrapped && wrapped->kind == hash::FrameValue::Kind::Object) {
+        root = wrapped;
+    }
+    const auto* plugin = root->findKey("plugin");
     if (!plugin || plugin->kind != hash::FrameValue::Kind::Object) return std::nullopt;
     const auto* pid = plugin->findKey("id");
     const auto* type = plugin->findKey("type");
