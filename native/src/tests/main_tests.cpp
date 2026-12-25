@@ -2855,6 +2855,24 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   fw1.find("\"ok\":true") != std::string::npos &&
                   fwStale0.find("\"ok\":false") != std::string::npos,
                   "C44-05/C44-06 spline.lineCut/replace validation and legacy fields.write expectedRevision:0 CAS");
+
+            // Simultaneous Target reparent + reference replacement (moving under old goal D while retargeting to E)
+            EntityCreateDesc td10{}; td10.name = "GoalD10"; td10.kind = EntityKind::Group;
+            EntityCreateDesc te10{}; te10.name = "GoalE10"; te10.kind = EntityKind::Group;
+            const EntityId gd10 = s9.createEntity(td10);
+            const EntityId ge10 = s9.createEntity(te10);
+            const EntityId gt10 = s9.createHierarchyOwner(EntityKind::Target, e9b, "Tgt10", s9.guids()[s9.toDense(gd10)]);
+            const std::string swapTgt = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(gt10)].toHex() + "\",\"parent\":\"" +
+                s9.guids()[s9.toDense(gd10)].toHex() + "\",\"params\":{\"object\":\"" +
+                s9.guids()[s9.toDense(ge10)].toHex() + "\"}}}", bus9, s9);
+            CHECK(gt10.isValid() && swapTgt.find("\"ok\":true") != std::string::npos &&
+                  s9.parentOf(gt10) == gd10 &&
+                  s9.targetParams(gt10)->targetGuid == s9.guids()[s9.toDense(ge10)] &&
+                  s9.undo() && s9.parentOf(gt10) == e9b &&
+                  s9.targetParams(gt10)->targetGuid == s9.guids()[s9.toDense(gd10)],
+                  "Simultaneous Target reparent under old goal D while retargeting to E succeeds and Undoes cleanly");
         }
     }
 }

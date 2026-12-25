@@ -1265,7 +1265,9 @@ bool SceneStore::applyParentChange(EntityId id, EntityId newParent, bool preserv
     if (newParent.isValid()) {
         if (!isAlive(newParent)) return false;
         if (!preserveWorldFrame && (id == newParent || isAncestorOf(id, newParent))) return false;
-        if (wouldReparentCreateTargetCycle(id, newParent) || wouldReparentCreateInstanceCycle(id, newParent)) return false;
+        // Callers (reparentEntity vs updateTargetPlacement) validate Target cycles against the final graph;
+        // applyParentChange still enforces Instance cycles for both paths.
+        if (wouldReparentCreateInstanceCycle(id, newParent)) return false;
     }
 
     const u32 oldParentSlot = parentSlots_[slot];
