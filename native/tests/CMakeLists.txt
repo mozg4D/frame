@@ -64,6 +64,10 @@ add_executable(frame_core_tests "${FRAME_TEST_SRC}/tests/main_tests.cpp"
     "${FRAME_TEST_SRC}/tests/core_coverage_combinations.cpp"
     "${FRAME_TEST_SRC}/tests/surface_coverage.cpp")
 target_link_libraries(frame_core_tests PRIVATE frame_test_core)
+if(MSVC)
+    # main_tests.cpp exceeds the standard COFF section limit in the Windows CPU build.
+    target_compile_options(frame_core_tests PRIVATE /bigobj)
+endif()
 target_compile_definitions(frame_core_tests PRIVATE FRAME_TEST_CPU_ONLY=1
     "FRAME_TEST_REPO_ROOT=\"${FRAME_TEST_REPO_ROOT}\"")
 add_executable(frame_core_bridge frame_core_bridge.cpp)

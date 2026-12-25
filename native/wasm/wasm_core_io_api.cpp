@@ -355,6 +355,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* write
 }
 
 // Rows are caller-owned scratch. Reject the whole graph before any edit.
+FRAME_WASM_EXPORT uint32_t frame_wasm_freeze_targets_v1(editor::TargetFreeze* rows, uint32_t count) {
+    static_assert(sizeof(editor::TargetFreeze) == 39 * sizeof(double));
+    if (!rows || !count || count > UINT32_MAX / sizeof(*rows) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::TargetFreeze) ||
+        !validInputBytes(rows, count * sizeof(*rows))) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!editor::freezeTargetLocal(rows[i])) return 0;
+    return 1;
+}
+
 static bool validTargetRows(editor::TargetRow* rows, uint32_t count) {
     static_assert(sizeof(editor::TargetRow) == 16);
     return rows && count && count <= UINT32_MAX / sizeof(*rows) &&

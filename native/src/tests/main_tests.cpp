@@ -17867,6 +17867,52 @@ static void testPortableUngroup(JobSystem& jobs) {
     }
     {
         SceneStore doc;
+        const auto far = 18014398509481984.;
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        d.local = SceneFrame::fromMm(Mat4d::translation({far, 0., 0.}));
+        const auto parent = doc.createEntity(d);
+        d.parent = parent;
+        d.local = SceneFrame::fromMm(Mat4d::translation({42.25, 0., 0.}));
+        const auto owner = doc.createEntity(d);
+        const auto before = d.local;
+        d.kind = EntityKind::Target;
+        d.parent = EntityId::invalid();
+        d.local = SceneFrame::fromMm(Mat4d::translation({far + 44., 100., 0.}));
+        const auto goal = doc.createEntity(d);
+        doc.setTargetParams(goal, TargetParams{doc.guids()[doc.toDense(owner)]});
+        doc.clearHistory();
+        const auto local = [&] { return doc.localFrames()[doc.toDense(owner)]; };
+        const auto frozen = [&] {
+            const auto p = local().packedMm();
+            return p[9] == 42.25 && std::abs(p[0]) < 1e-12 && std::abs(p[1] - 1.) < 1e-12;
+        };
+        CHECK(doc.hasDirtyTransforms() && doc.deleteEntitiesWithUndo({&goal, 1}, true) && frozen(),
+              "Deleting a pending goal before evaluation freezes the live rotation and keeps the original X");
+        CHECK(doc.undoDepth() == 1 && doc.undo() && local() == before && doc.count() == 3,
+              "Undo restores the pending Target and the exact authored frame");
+        CHECK(doc.redo() && frozen() && doc.count() == 2, "Redo reapplies the exact frozen frame");
+    }
+    {
+        const auto parent = Mat4d::translation({18014398509481984., 0., 0.});
+        auto basis = parent;
+        basis.m[0] = -2.;
+        basis.m[4] = .5;
+        const auto local = Mat4d::translation({42.25, 1., 2.});
+        auto turn = Mat4d::identity();
+        turn.m[0] = turn.m[5] = 0.;
+        turn.m[1] = 1.;
+        turn.m[4] = -1.;
+        const auto world = Mat4d::mulAffine(basis, turn);
+        editor::TargetFreeze row{local.packedAffine(), basis.packedAffine(), world.packedAffine(), {2., 3., 4.}};
+        CHECK(editor::freezeTargetLocal(row) && row.local[9] == 47.25 && row.local[10] == 2. && row.local[11] == 2.,
+              "Freeze around an offset pivot under a mirrored sheared parent");
+        const auto saved = row.local;
+        row.parent[0] = 0.;
+        CHECK(!editor::freezeTargetLocal(row) && row.local == saved, "Reject a singular parent before publication");
+    }
+    {
+        SceneStore doc;
         EntityCreateDesc parent{};
         parent.kind = EntityKind::Group;
         auto frame = Mat4d::translation({42.25, 0.001, -8.});

@@ -86,6 +86,14 @@ void SceneStore::rebuildDepthOrder() {
     depthOrderDirty_ = false;
 }
 
+SceneFrame SceneStore::targetWorldFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal) const {
+    auto world = parent ? SceneFrame::compose(*parent, localTransforms_[slot]) : localTransforms_[slot];
+    if (!goal) return world;
+    return SceneFrame::fromMm(orientTargetWorldFrame(world.millimetres(), localPivots_[slot].millimetres(),
+                                                    true, goal->millimetres().translationVec(),
+                                                    kinds_[slot] == EntityKind::Camera));
+}
+
 u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
     const u32 n = count();
     if (n == 0) return 0;
@@ -201,15 +209,10 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             const bool constrained = row.first != editor::TargetRow::none;
             if (!constrained && (parent == kInvalidU32 || dirtyTransform_[parent] != 2)) continue;
             const u32 s = slot(i);
-            auto world = parent == kInvalidU32 ? localTransforms_[s]
-                : SceneFrame::compose(worldTransforms_[parent], localTransforms_[s]);
-            if (constrained) {
-                const auto goal = worldTransforms_[slot(row.first)].millimetres().translationVec();
-                world = SceneFrame::fromMm(orientTargetWorldFrame(world.millimetres(), localPivots_[s].millimetres(),
-                                                                    true, goal, kinds_[s] == EntityKind::Camera));
-                ++updatedCount;
-            }
-            publish(s, world);
+            const auto* inherited = parent == kInvalidU32 ? nullptr : &worldTransforms_[parent];
+            const auto* goal = constrained ? &worldTransforms_[slot(row.first)] : nullptr;
+            publish(s, targetWorldFrame(s, inherited, goal));
+            if (constrained) ++updatedCount;
         }
         // Propagate once through remaining descendants. Every slot on a
         // dependency path has its final pose already, including children

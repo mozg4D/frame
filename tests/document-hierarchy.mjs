@@ -399,6 +399,82 @@ export async function solidPlacement(host,call){
   return checks;
 }
 
+// The visible frame can agree even when the local origin was rounded or
+// an inactive binding overwrote the authored rotation. Inspect both.
+export async function targetDeletion(host,call){
+  let checks=0;
+  const x=[1,0,0],y=[0,1,0],z=[0,0,1];
+  const depths={before:[0,0],delete:[1,0],undo:[0,1],redo:[1,0],release:[2,0]};
+  async function snapshot(label,stage,subject){
+    const info=await call('scene.inspect'),row=info.objects.find(o=>o.hash===subject);
+    const why=host+' '+label+' '+stage;
+    const removed=stage==='delete'||stage==='redo'||stage==='release';
+    const frozen=removed&&label!=='loser'&&label!=='disabled';
+    const local=frozen?y:x;
+    const world=label==='disabled'||(label==='loser'&&stage==='release')?x:
+      label==='winner'&&removed&&stage!=='release'?z:y;
+    const close=(a,b)=>assert.ok(b.every((v,i)=>Math.abs(a[i]-v)<1e-8),why+' '+a+' expected '+b);
+    close(row.matrix.slice(0,3),local);
+    close(row.worldMatrix.slice(0,3),world);
+    assert.equal(row.matrix[9],label==='subunit'?42.25:0,why+' authored X');
+    const {undoDepth,redoDepth}=await call('edit.history',{action:'status'});
+    assert.deepEqual([undoDepth,redoDepth],depths[stage],why+' history');
+    const survives=name=>info.objects.some(o=>o.name===name);
+    assert.equal(survives('Turn'),!removed||label==='loser',why+' Turn');
+    assert.equal(survives('Other'),label==='dependent'||label==='winner'||
+      (!removed&&(label==='loser'||label==='both')),why+' Other');
+    checks++;
+  }
+  const make=async(name,parent,type='group')=>(await call('scene.create',{type,name,...parent&&{parent}})).hash;
+  const move=async(id,x,y,z)=>{
+    for(const [axis,value] of [x,y,z].entries())if(value)
+      await call('transform.set',{ids:[id],channel:'position',value,axis,coordinates:'world'});
+  };
+  const update=(id,patch)=>call('scene.update',{id,...patch});
+  const bind=(id,object)=>update(id,{params:{object}});
+  const history=action=>call('edit.history',{action});
+  for(const label of ['alone','disabled','loser','winner','both','container','far','offset','dependent','subunit']){
+    await call('scene.new');
+    const p=await make('Parent');
+    if(label==='far'||label==='offset')await move(p,label==='far'?2**54:42.25,0,0);
+    const owner=await make('Aim',p);
+    if(label==='subunit'){
+      await move(owner,42.25,0,0);
+      await move(p,2**54,0,0);
+    }
+    const container=label==='container'?await make('Locator group'):null;
+    const t=await make('Turn',container,'target');
+    if(label==='far'||label==='offset')await move(t,label==='far'?2**54:42.25,0,0);
+    if(label==='subunit')await move(t,2**54+44,0,0);
+    await move(t,0,100,0);
+    await bind(t,owner);
+    if(label==='disabled')await update(t,{enabled:false});
+    let other;
+    if(['loser','winner','both','dependent'].includes(label)){
+      other=await make('Other',null,'target');
+      await move(other,0,0,100);
+      await bind(other,label==='dependent'?p:owner);
+    }
+    const ids=label==='loser'?[other]:label==='both'?[t,other]:[container||t];
+    const check=stage=>snapshot(label,stage,owner);
+    await history('clear');
+    await check('before');
+    await call('scene.delete',{ids});
+    await check('delete');
+    await history('undo');
+    await check('undo');
+    await history('redo');
+    await check('redo');
+    if(label==='loser'||label==='winner'){
+      await update(label==='loser'?t:other,{enabled:false});
+      await check('release');
+    }
+  }
+  assert.equal(checks,42);
+  console.log('PASS',host,checks,'Target deletions, local pivot, competing goals and exact origins');
+  return checks;
+}
+
 // Compare the evaluated frame with a second public view of the same
 // object. The projected point is reported in world mm before clipping.
 export async function targetDependencies(host,call){

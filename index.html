@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-s90kIy/P/ITeC1PETDQYvt6MscH9EnEeQaUo82ea1po=">
-<meta name="frame-version" content="2026 25 dec 04:10">
+<meta name="frame-wasm" content="sha256-breCT17/L6DXZ8WRKdrVmEA/ExrlGtTb9yqet90H/tY=">
+<meta name="frame-version" content="2026 25 dec 04:32">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38528,6 +38528,29 @@ const FrameWasmCore=(()=>{
         return {slots,primary:count?primary-1:null};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    // Publish only after all local frames in this deletion are valid.
+    freezeTargets(rows){
+      requireReady();
+      const count=rows.length,stride=39,bytes=count*stride*8;
+      if(!count)return;
+      if(bytes>0xffffffff)throw Error('Invalid Target freeze size');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Float64Array(mem.buffer,ptr,count*stride);
+        for(let i=0;i<count;i++){
+          const {local,parent,world,pivot}=rows[i],j=i*stride;
+          if(local.length!==12||parent.length!==12||world.length!==12||pivot.length!==3)
+            throw Error('Invalid Target frame');
+          data.set(local,j);
+          data.set(parent,j+12);
+          data.set(world,j+24);
+          data.set(pivot,j+36);
+        }
+        if(!ex.frame_wasm_freeze_targets_v1(ptr,count))throw Error('Invalid Target frame');
+        for(let i=0;i<count;i++)rows[i].object.matrix=data.slice(i*stride,i*stride+12);
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     // Validate proposed edits or materialize the active dependency order.
     targetLinks(rows,order=false){
       requireReady();
@@ -64203,10 +64226,16 @@ state.pending = false; }
       const moved=present.filter(o=>prior.has(o.hash)&&prior.get(o.hash).parent!==o.parent);
       const before=moved.length&&!frameUITransaction?snapshotFrames():null;
       const worlds=before?.worlds||new Map(moved.map(o=>[o.hash,objectWorld(o.hash)]));
-      for(const [hash,target]of poseConstraints)if(!byHash.has(target.nativeHash)&&prior.has(hash)){
-        const object=byHash.get(hash);if(!object)continue;
-        const world=objectWorld(hash),parent=prior.has(object.parent)?objectWorld(object.parent):FM.I();
-        object.matrix=FM.pack(object.parent?FM.mul(FM.inv(parent),world):world);
+      if(poseConstraints.size){
+        const freezes=[];
+        for(const [hash,target]of poseConstraints)if(!byHash.has(target.nativeHash)&&prior.has(hash)){
+          const object=byHash.get(hash);if(!object)continue;
+          const parent=transformParent(hash,object.parent);
+          freezes.push({object,local:FM.pack(objectLocal(hash)),world:FM.pack(objectWorld(hash)),
+            parent:FM.pack(parent&&prior.has(parent)?objectWorld(parent):FM.I()),
+            pivot:objectPivot(hash).slice(12,15)});
+        }
+        if(freezes.length)FrameWasmCore.freezeTargets(freezes);
       }
       installNativeRecords(present,scene.records?.get(FrameHash.K.camera)?.value||null);
       for(const o of present){const m=scene.meshes[o.index];if(o.polygonCreaseAngle!==undefined&&m?.hashId===o.hash&&!m.replicaMatrix)setPolygonCreaseAngle(m,o.polygonCreaseAngle);}

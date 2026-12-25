@@ -395,6 +395,32 @@ export async function wasmContractMatrix() {
     }finally{api.exports.frame_wasm_free(p);}
   });
 
+  await check('Freezing the active Target keeps the parent-space pivot and the authored origin',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const shifted=[1,0,0,0,1,0,0,0,1,42.25,1,2];
+    const parent=[-2,0,0,.5,1,0,0,0,1,2**54,0,0];
+    const world=[.5,1,0,2,0,0,0,0,1,2**54+44,0,0];
+    const row=pivot=>({object:{},local:shifted,parent,world,pivot});
+    const a=row([0,0,0]),b=row([2,3,4]);
+    core.freezeTargets([a,b]);
+    assert.deepEqual([...a.object.matrix.slice(9)],[42.25,1,2]);
+    assert.deepEqual([...b.object.matrix.slice(9)],[47.25,2,2]);
+    for(const r of [a,b])assert.ok([0,1,0,-1,0,0,0,0,1].every((x,i)=>r.object.matrix[i]===x));
+    const c=row([0,0,0]);
+    assert.throws(()=>core.freezeTargets([c,{...b,parent:Array(12).fill(0)}]),/Invalid Target frame/);
+    assert.equal(c.object.matrix,undefined);
+    assert.throws(()=>core.freezeTargets([row([NaN,0,0])]),/Invalid Target frame/);
+    const freeze=api.exports.frame_wasm_freeze_targets_v1,p=api.exports.frame_wasm_alloc(320);
+    try{
+      const end=api.memory.buffer.byteLength;
+      for(const args of [[0,1],[p,0],[p+1,1],[end-304,1],[p,0xffffffff]])assert.equal(freeze(...args),0);
+      const data=new Float64Array(api.memory.buffer,p,40);
+      data.set([...shifted,...parent,...world,2,3,4,123]);
+      assert.equal(freeze(p,1),1);
+      assert.deepEqual([...data.subarray(9,12)],[47.25,2,2]);
+      assert.equal(data[39],123);
+    }finally{api.exports.frame_wasm_free(p);}
+  });
   await check('Target evaluation puts dependencies first and selects the last active binding',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const none=0xffffffff,row=(parent=none,object=none)=>({parent,object});

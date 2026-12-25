@@ -350,6 +350,13 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'function frameConstraintHierarchyValid(', 'globalThis.frameWasm.targetLinks(rows)', 'ex.frame_wasm_target_links_v1('),
             'Check the proposed parent and Target binding as a single dependency graph before publishing.',
             'U3', 'shared')
+    add('scene.delete', 'Target removal',
+        locate(sources, 'editor/parent_edit.cpp', 'bool freezeTargetLocal(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::freezeDeletedTargets(', 'editor::freezeTargetLocal(freeze)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_freeze_targets_v1(', 'editor::freezeTargetLocal(rows[i])') +
+        locate(sources, WEB, 'FrameWasmCore.freezeTargets(freezes)', 'ex.frame_wasm_freeze_targets_v1('),
+        'Freeze the winning Target orientation while keeping the authored local pivot fixed. Hosts remove objects and record history.',
+        'U3', 'shared')
     add('scene.update', 'Target dependency order',
         locate(sources, 'editor/parent_edit.cpp', 'static bool solveTargetGraph(', 'u32 targetOrder(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::readTargetGraph(') +

@@ -24,6 +24,14 @@ bool validTargetLinks(std::span<TargetRow> rows);
 // An empty or invalid graph returns none. Discard scratch on failure.
 u32 targetOrder(std::span<TargetRow> rows);
 
+// Use the evaluated linear map, preserving the authored location of the
+// pivot. World origins may be too far away to resolve small local offsets.
+struct TargetFreeze {
+    PackedFrame local, parent, world;
+    std::array<double, 3> pivot;
+};
+bool freezeTargetLocal(TargetFreeze& row);
+
 // A slot is only valid for a single call. Keep both authored endpoints
 // together across deletion, compaction, Undo and Redo.
 struct ParentState {
