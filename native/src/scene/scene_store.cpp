@@ -38,6 +38,10 @@ u64 snapshotHeapBytes(const EntitySnapshot& snap) {
     for (const auto& ct : snap.curvatureTags) {
         bytes += vectorHeapBytes(ct.maskedFaces) + canonicalMeshHeapBytes(ct.sourceBackup);
     }
+    bytes += vectorHeapBytes(snap.fields);
+    for (const auto& fe : snap.fields) {
+        bytes += stringHeapBytes(fe.name) + stringHeapBytes(fe.kind) + stringHeapBytes(fe.strVal);
+    }
     if (snap.quadPatchTag.sourceBackup) {
         bytes += sizeof(CanonicalMesh) + canonicalMeshHeapBytes(*snap.quadPatchTag.sourceBackup);
     }
@@ -277,6 +281,27 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             }
         }
     }
+    if (unitePasteTarget.isValid()) {
+        // Never allow Unite auto-parenting to create a Target or Instance cycle (C-06 / C2-06).
+        for (const auto& e : entries_) {
+            if (e.hasTarget && e.targetParams.targetGuid.isValid() && !guidRemap.contains(e.targetParams.targetGuid)) {
+                const EntityId tgtObj = scene.findByGuid(e.targetParams.targetGuid);
+                if (tgtObj.isValid() &&
+                    (tgtObj == unitePasteTarget || scene.isAncestorOf(tgtObj, unitePasteTarget) ||
+                     !scene.validTargetGraph(EntityId::invalid(), unitePasteTarget, e.targetParams.targetGuid))) {
+                    unitePasteTarget = EntityId::invalid();
+                    break;
+                }
+            }
+            if (e.hasInstance && e.instanceParams.sourceGuid.isValid() && !guidRemap.contains(e.instanceParams.sourceGuid)) {
+                const EntityId srcObj = scene.findByGuid(e.instanceParams.sourceGuid);
+                if (srcObj.isValid() && !scene.isInstanceLinkValid(EntityId::invalid(), srcObj, unitePasteTarget)) {
+                    unitePasteTarget = EntityId::invalid();
+                    break;
+                }
+            }
+        }
+    }
     const Guid128 unitePasteParentGuid = unitePasteTarget.isValid()
                                              ? scene.guids()[scene.toDense(unitePasteTarget)]
                                              : Guid128{};
@@ -430,6 +455,11 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 copy.clonerParams.targetGuid = it->second;
             }
         }
+        if (copy.hasPhysicsTag) {
+            for (auto& cg : copy.physicsTag.colliderEntityGuids) {
+                if (auto it = guidRemap.find(cg); it != guidRemap.end()) cg = it->second;
+            }
+        }
         if (copy.hasAuthorData) {
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
@@ -475,6 +505,17 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             }
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
+        // Enforce Camera mutual-exclusivity on Paste (C-50): at most 1 enabled Camera in scene!
+        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
+            bool hasEnabledCam = false;
+            for (u32 ci = 0; ci < scene.count(); ++ci) {
+                if (scene.kinds()[ci] == EntityKind::Camera && (scene.flags()[ci] & kEntityEnabled) != 0u) {
+                    hasEnabledCam = true;
+                    break;
+                }
+            }
+            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
+        }
         const EntityId nid = scene.restoreEntitySnapshot(copy);
         if (nid.isValid()) {
             created.push_back(nid);
@@ -487,15 +528,35 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
 
     // Clone transitive root authorData closure with fresh root IDs and remapped object references
     if (!frozenRootAuthorRecords_.empty()) {
-        std::vector<std::string> addedRootIds;
+        std::vector<AuthorRecord> addedRootRecords;
         for (const auto& rec : frozenRootAuthorRecords_) {
             AuthorRecord cloned = rec;
             cloned.id = rec.id + "_" + scene.allocateFreshGuid().toHex().substr(0, 8);
             for (auto& rj : cloned.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
             std::string err;
-            if (scene.authorData().replace(Guid128{}, std::move(cloned), 0, &err)) {
-                addedRootIds.push_back(rec.id);
+            if (scene.authorData().replace(Guid128{}, cloned, 0, &err)) {
+                addedRootRecords.push_back(std::move(cloned));
             }
+        }
+        if (recordUndo && !addedRootRecords.empty()) {
+            HistoryCustomOp adOp{};
+            adOp.approxBytes = 256u + addedRootRecords.size() * 128u;
+            adOp.sceneUndoFn = [addedRootRecords](SceneStore& self) {
+                for (const auto& ar : addedRootRecords) {
+                    self.authorData().remove(Guid128{}, ar.id);
+                }
+            };
+            adOp.sceneRedoFn = [addedRootRecords](SceneStore& self) {
+                for (const auto& ar : addedRootRecords) {
+                    AuthorEnvelope env{};
+                    if (const auto* cur = self.authorData().find(Guid128{})) env = *cur;
+                    env.retired.erase(ar.id);
+                    env.records[ar.id] = ar;
+                    ++env.revision;
+                    self.authorData().restoreEnvelope(Guid128{}, std::move(env));
+                }
+            };
+            hist.ops.push_back(std::move(adOp));
         }
     }
 
@@ -2727,7 +2788,10 @@ void SceneStore::destroyEntity(EntityId id) {
         }
     }
 
-    guidMap_.erase(guids_[slot]);
+    const Guid128 doomedGuid = guids_[slot];
+    guidMap_.erase(doomedGuid);
+    authorData_.eraseOwner(doomedGuid);
+    fields_.eraseOwner(doomedGuid);
     if (!instanceParams_.empty())        instanceParams_.erase(id.raw);
     if (!symmetryParams_.empty())        symmetryParams_.erase(id.raw);
     if (!clonerParams_.empty())          clonerParams_.erase(id.raw);
@@ -2741,6 +2805,7 @@ void SceneStore::destroyEntity(EntityId id) {
     if (!curvatureTags_.empty())         curvatureTags_.erase(id.raw);
     if (!quadPatchTags_.empty())         quadPatchTags_.erase(id.raw);
     if (!materialTags_.empty())          materialTags_.erase(id.raw);
+    if (!namedSurfaces_.empty())         namedSurfaces_.erase(id.raw);
     if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
     if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
     if (!resolvedSplineSummaries_.empty()) resolvedSplineSummaries_.erase(id.raw);
@@ -2783,12 +2848,16 @@ void SceneStore::destroyEntity(EntityId id) {
     }
 
     const u32 last = static_cast<u32>(entityIds_.size()) - 1u;
-    // Detach any children referencing slot (reparent to root preserving their world transform!)
+    // Detach any children referencing slot (reparent to root preserving live world transform!)
+    std::vector<std::pair<u32, SceneFrame>> detachedChildren;
     for (u32 i = 0; i <= last; ++i) {
         if (parentSlots_[i] == slot) {
-            parentSlots_[i]     = kInvalidU32;
-            localTransforms_[i] = worldTransforms_[i];
+            detachedChildren.emplace_back(i, liveWorldFrame(i));
         }
+    }
+    for (const auto& [ci, wf] : detachedChildren) {
+        parentSlots_[ci]     = kInvalidU32;
+        localTransforms_[ci] = wf;
     }
 
     if (slot != last) {
@@ -2915,6 +2984,8 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     // O(N) full-wipe fast path (e.g. Ctrl+A -> Delete on 500,000 objects: <5 ms instead of minutes!)
     if (doomedCount == n) {
         for (u32 i = 0u; i < n; ++i) {
+            authorData_.eraseOwner(guids_[i]);
+            fields_.eraseOwner(guids_[i]);
             handles_.free(entityIds_[i]);
         }
         const bool removedCamera = !cameraParams_.empty();
@@ -3014,11 +3085,17 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     }
 
     // General O(N) subset compaction (zero O(N^2) child scans or per-entity std::erase!)
+    // Compute live world frames for all detached surviving children BEFORE clearing parent links
+    // so simultaneously frozen Targets or dirty ancestor poses are preserved accurately (C-07).
+    std::vector<std::pair<u32, SceneFrame>> detachedSurviving;
     for (u32 i = 0u; i < n; ++i) {
         if (!doomed[i] && parentSlots_[i] < n && doomed[parentSlots_[i]]) {
-            parentSlots_[i]     = kInvalidU32;
-            localTransforms_[i] = worldTransforms_[i];
+            detachedSurviving.emplace_back(i, liveWorldFrame(i));
         }
+    }
+    for (const auto& [ci, wf] : detachedSurviving) {
+        parentSlots_[ci]     = kInvalidU32;
+        localTransforms_[ci] = wf;
     }
 
     bool removedCamera = false;
@@ -3038,6 +3115,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     const bool hasCurv   = !curvatureTags_.empty();
     const bool hasQP     = !quadPatchTags_.empty();
     const bool hasMatTag = !materialTags_.empty();
+    const bool hasNamedS = !namedSurfaces_.empty();
     const bool hasErr    = !entityErrors_.empty();
     const bool hasGenErr = !lastGeneratorErrors_.empty();
     const bool hasOpaque = !opaqueObjectParams_.empty();
@@ -3057,7 +3135,10 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     for (u32 i = 0u; i < n; ++i) {
         if (!doomed[i]) continue;
         const EntityId id = entityIds_[i];
-        guidMap_.erase(guids_[i]);
+        const Guid128 dg = guids_[i];
+        guidMap_.erase(dg);
+        authorData_.eraseOwner(dg);
+        fields_.eraseOwner(dg);
         if (hasInst)   instanceParams_.erase(id.raw);
         if (hasSym)    symmetryParams_.erase(id.raw);
         if (hasCloner) clonerParams_.erase(id.raw);
@@ -3071,6 +3152,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         if (hasCurv)   curvatureTags_.erase(id.raw);
         if (hasQP)     quadPatchTags_.erase(id.raw);
         if (hasMatTag) materialTags_.erase(id.raw);
+        if (hasNamedS) namedSurfaces_.erase(id.raw);
         if (hasErr)    entityErrors_.erase(id.raw);
         if (hasGenErr) lastGeneratorErrors_.erase(id.raw);
         if (hasOpaque) opaqueObjectParams_.erase(id.raw);

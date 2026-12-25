@@ -286,7 +286,7 @@ CommandResult createBoolean(SceneStore& scene,
     d.name = std::string("Boolean_") + cad::booleanOpLabel(cad::BooleanOp::Subtract);
     d.kind = EntityKind::Boolean;
     d.booleanParams.op = cad::BooleanOp::Subtract;
-    d.local = scene.worldTransforms()[scene.toDense(solids[0])];
+    d.local = scene.computeLiveWorldTransform(scene.toDense(solids[0]));
     d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
     return wrapChildren(scene, d, inputs.empty() ? std::span(solids).first(2) : std::span(roots), "Boolean");
 }
@@ -309,7 +309,7 @@ CommandResult createInstance(SceneStore& scene, EntityId src) {
         const u32 sSlot = scene.toDense(src);
         // Frame contract: new Instance inherits exact source name (including empty) and source pivot world pose!
         d.name = scene.names()[sSlot];
-        const Mat4d srcPivotW = Mat4d::mulAffine(scene.worldTransforms()[sSlot], scene.localPivots()[sSlot]);
+        const Mat4d srcPivotW = Mat4d::mulAffine(scene.computeLiveWorldTransform(sSlot), scene.localPivots()[sSlot]);
         d.local = srcPivotW;
         d.instanceParams.sourceGuid = scene.guids()[sSlot];
     } else {
