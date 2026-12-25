@@ -1407,7 +1407,7 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
         search(search);
 
         if (limited && !hasBestSet) {
-            std::fill(alive.begin(), alive.end(), 1u);
+            std::fill(alive.begin(), alive.end(), u8{1});
             unused = 0; dropped = 0; keptCost = 0.0;
             for (size_t ci = 0; ci < r; ++ci) keptCost += candCost[ci];
             for (size_t le = 0; le < elen; ++le) deg[le] = static_cast<u16>(baseDeg[le] + edgeActive[le].size());
