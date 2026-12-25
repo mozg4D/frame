@@ -221,11 +221,22 @@ public:
         pointBindings_[target]   = std::move(binding);
     }
 
+    using PointBindingMap = std::unordered_map<Guid128, PointDeformBinding, Guid128Hash>;
+    const PointBindingMap& pointBindings() const { return pointBindings_; }
+    PointBindingMap&       pointBindingsMut() { return pointBindings_; }
+
+    // Per-entity track + frame fingerprint so unrelated-entity key edits do not
+    // expire another entity's active manual pose override (C-73).
+    u64 entityTrackFingerprint(Guid128 target, f64 frame) const;
+    u64 entityTrackFingerprint(Guid128 target) const {
+        return entityTrackFingerprint(target, timeline_.currentFrame);
+    }
+
 private:
     TimelineState                 timeline_{};
     std::vector<AnimationTrack>   tracks_;
     std::vector<PointDeformTrack> pointTracks_;
-    std::unordered_map<Guid128, PointDeformBinding, Guid128Hash> pointBindings_;
+    PointBindingMap               pointBindings_;
     u64                           revision_ = 1;
     f64                           playbackAccumSec_ = 0.0;
     f64                           lastPlaybackSpeed_ = 1.0;

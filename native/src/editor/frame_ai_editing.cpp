@@ -1848,13 +1848,21 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             cm.recomputeBounds();
             const u32 outLogVerts = mesh_edit::LogicalMeshTopology::build(cm).logicalVertexCount();
             std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
-            if (hasSourceFaces) {
-                if (const auto* curTags = scene.materialTags(id); curTags && !curTags->empty()) {
-                    beforeMatTags = *curTags;
+            if (const auto* curTags = scene.materialTags(id); curTags && !curTags->empty()) {
+                beforeMatTags = *curTags;
+                if (hasSourceFaces) {
                     scene.remapEntityMaterialFaceTagsBySourceFaces(id, sourceFaces);
+                } else {
+                    std::vector<i32> clearMap(newTriCount, -1);
+                    scene.remapEntityMaterialFaceTagsBySourceFaces(id, clearMap);
                 }
             }
             const u32 mi = ensureMeshSlot(id, std::move(cm));
+            if (!hasSourceFaces && beforeMatTags.has_value() && meshes && mi < meshes->size()) {
+                (*meshes)[mi].triMaterialIds.clear();
+                (*meshes)[mi].materialPalette.clear();
+                scene.applyMaterialTagsToMesh(id, (*meshes)[mi]);
+            }
             commitMeshUndo(id, mi, std::move(before), "Replace Mesh", std::nullopt, std::nullopt,
                            std::move(beforeMatTags), hadMesh, hadMesh ? oldMi : kInvalidU32);
             const std::string hx = scene.guids()[scene.toDense(id)].toHex();

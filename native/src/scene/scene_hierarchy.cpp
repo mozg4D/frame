@@ -1701,10 +1701,14 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
                 for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexRemap);
+                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
             }
         }
         for (auto& tg : copy.materialTags) {
             tg.tagUid = allocateFreshGuid();
+        }
+        if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
+            copy.morphTag.uid = allocateFreshGuid().toHex();
         }
         // Clone canonical mesh geometry on Duplicate (Ctrl+D / Ctrl+Drag / scene.duplicate) so copies are independent!
         if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
@@ -3071,6 +3075,9 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     HistoryEntry hist{};
                     hist.label = "Make Editable";
                     EntityId clonedRoot = EntityId::invalid();
+                    std::unordered_map<std::string, std::string> hexRemap;
+                    hexRemap.reserve(remap.size());
+                    for (const auto& [oldG, newG] : remap) hexRemap.emplace(oldG.toHex(), newG.toHex());
 
                     for (size_t si = 0; si < snaps.size(); ++si) {
                         EntitySnapshot copy = snaps[si];
@@ -3102,7 +3109,17 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                                 if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
                             }
                         }
+                        if (copy.hasAuthorData) {
+                            for (auto& [rid, rec] : copy.authorEnvelope.records) {
+                                (void)rid;
+                                for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexRemap);
+                                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
+                            }
+                        }
                         for (auto& tg : copy.materialTags) tg.tagUid = allocateFreshGuid();
+                        if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
+                            copy.morphTag.uid = allocateFreshGuid().toHex();
+                        }
                         if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
                             const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
                             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
@@ -3112,6 +3129,17 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                             if (ownMat < materials_.size()) copy.colorRgba8 = materials_[ownMat].previewRgba8();
                         }
                         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
+                        // Enforce Camera mutual-exclusivity on internal-Instance bake (C-68 / C38-01).
+                        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
+                            bool hasEnabledCam = false;
+                            for (u32 ci = 0; ci < count(); ++ci) {
+                                if (kinds_[ci] == EntityKind::Camera && (flags_[ci] & kEntityEnabled) != 0u) {
+                                    hasEnabledCam = true;
+                                    break;
+                                }
+                            }
+                            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
+                        }
                         const EntityId nid = restoreEntitySnapshot(copy);
                         if (nid.isValid()) {
                             if (si == 0) clonedRoot = nid;

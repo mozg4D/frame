@@ -2206,8 +2206,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             const BoundingSphere4f sph = combined.sphere;
                             meshes->push_back(std::move(combined));
                             const EntityId par = scene.parentOf(single);
-                            const Mat4d localM = par.isValid()
-                                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(par)]), scene.worldTransforms()[ssl])
+                            const EntityId tfPar = scene.transformParentOf(single);
+                            const Mat4d localM = tfPar.isValid()
+                                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(tfPar)]), scene.worldTransforms()[ssl])
                                 : scene.worldTransforms()[ssl];
                             EntityCreateDesc d{};
                             d.name        = (*meshes)[newMi].name;
@@ -2311,6 +2312,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 SplineNodeData merged{};
                 std::vector<EntityId> consumedSplines;
                 std::unordered_set<u32> seenS;
+                std::unordered_set<std::string> usedVertIds;
+                std::unordered_set<std::string> usedSegIds;
+                std::unordered_set<std::string> usedSeqIds;
+                u32 nextUniqueId = 1u;
+                auto allocUniqueId = [&](std::unordered_set<std::string>& used, const char* prefix, std::string id) -> std::string {
+                    if (!id.empty() && used.insert(id).second) return id;
+                    std::string cand;
+                    do {
+                        cand = std::string(prefix) + std::to_string(nextUniqueId++);
+                    } while (!used.insert(cand).second);
+                    return cand;
+                };
                 for (EntityId id : list) {
                     if (!seenS.insert(id.raw).second) continue;
                     const SplineNodeData* sd = scene.splineData(id);
@@ -2325,27 +2338,38 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const u32 vOff = static_cast<u32>(merged.cage.vertices.size());
                     const u32 sOff = static_cast<u32>(merged.cage.segments.size());
                     for (auto v : tmpCage.vertices) {
+                        v.id = allocUniqueId(usedVertIds, "v", std::move(v.id));
                         v.pos = rel.transformPoint(v.pos);
                         merged.cage.vertices.push_back(std::move(v));
                     }
                     for (auto seg : tmpCage.segments) {
+                        seg.id = allocUniqueId(usedSegIds, "e", std::move(seg.id));
                         seg.a += vOff;
                         seg.b += vOff;
                         seg.ha = rel.transformVector(seg.ha);
                         seg.hb = rel.transformVector(seg.hb);
                         merged.cage.segments.push_back(std::move(seg));
                     }
+                    for (auto fh : tmpCage.freeHandles) {
+                        fh.vertex += vOff;
+                        fh.in = rel.transformVector(fh.in);
+                        fh.out = rel.transformVector(fh.out);
+                        merged.cage.freeHandles.push_back(std::move(fh));
+                    }
                     for (auto seq : tmpCage.sequences) {
+                        seq.id = allocUniqueId(usedSeqIds, "q", std::move(seq.id));
                         if (seq.first != kInvalidU32) seq.first += vOff;
                         for (u32& si : seq.segments) si += sOff;
                         merged.cage.sequences.push_back(std::move(seq));
                     }
+                    merged.cage.nextId = std::max(merged.cage.nextId, std::max(tmpCage.nextId, nextUniqueId));
                     consumedSplines.push_back(id);
                 }
                 if (consumedSplines.size() >= 2 && !merged.cage.vertices.empty()) {
                     const EntityId par = scene.parentOf(list[0]);
-                    const Mat4d localM = par.isValid()
-                        ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(par)]), scene.worldTransforms()[baseSl])
+                    const EntityId tfPar = scene.transformParentOf(list[0]);
+                    const Mat4d localM = tfPar.isValid()
+                        ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(tfPar)]), scene.worldTransforms()[baseSl])
                         : scene.worldTransforms()[baseSl];
                     EntityCreateDesc d{};
                     d.name        = scene.names()[baseSl];
@@ -2434,8 +2458,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const BoundingSphere4f sph = combined.sphere;
             meshes->push_back(std::move(combined));
             const EntityId basePar = scene.parentOf(list[0]);
-            const Mat4d baseLocal = basePar.isValid()
-                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(basePar)]), scene.worldTransforms()[baseSl])
+            const EntityId baseTfPar = scene.transformParentOf(list[0]);
+            const Mat4d baseLocal = baseTfPar.isValid()
+                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(baseTfPar)]), scene.worldTransforms()[baseSl])
                 : scene.worldTransforms()[baseSl];
             EntityCreateDesc d{};
             d.name = (*meshes)[newMi].name;
@@ -2866,6 +2891,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         }
         for (const auto& pt : scene.animation().pointTracks()) {
             if (keepGuids.contains(pt.targetGuid)) subset.animation().pointTracksMut().push_back(pt);
+        }
+        for (const auto& [bg, binding] : scene.animation().pointBindings()) {
+            if (keepGuids.contains(bg)) subset.animation().pointBindingsMut()[bg] = binding;
         }
         JobSystem jobs(1);
         subset.evaluateHierarchy(jobs);

@@ -663,10 +663,14 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             if (!ok) return {false, "UV unwrap failed"};
             if (args.contains("scale")) {
-                const f32 sc = static_cast<f32>(std::max(1e-4, readDouble(args, "scale", 1.0)));
+                const f64 scD = readDouble(args, "scale", 1.0);
+                const f32 sc = static_cast<f32>(scD);
+                if (!std::isfinite(scD) || !(scD > 0.0) || !std::isfinite(sc)) {
+                    return {false, "UV scale must be finite and positive in Float32 range"};
+                }
                 uv_tools::UvTransformParams tp{};
-                tp.scale = {sc, sc};
-                uv_tools::transformUv(working, tp);
+                tp.scale = {std::max(1e-4f, sc), std::max(1e-4f, sc)};
+                if (!uv_tools::transformUv(working, tp)) return {false, "UV scale transform failed"};
             }
             u32 targetMi = origMi;
             if (isMeshSlotShared(scene, id, origMi)) {

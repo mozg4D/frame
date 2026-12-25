@@ -1177,6 +1177,18 @@ public:
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
     void                                   setEvaluatingAnimation(bool active) { evaluatingAnimation_ = active; }
     void                                   clearManualAnimOverrides() { manualAnimOverrideRev_.clear(); }
+    std::unordered_set<Guid128, Guid128Hash> activeManualAnimOverrideGuids() {
+        std::unordered_set<Guid128, Guid128Hash> out;
+        for (auto it = manualAnimOverrideRev_.begin(); it != manualAnimOverrideRev_.end();) {
+            if (it->second == animation_.entityTrackFingerprint(it->first)) {
+                out.insert(it->first);
+                ++it;
+            } else {
+                it = manualAnimOverrideRev_.erase(it);
+            }
+        }
+        return out;
+    }
     void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
     const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
 

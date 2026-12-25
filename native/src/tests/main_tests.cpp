@@ -2606,6 +2606,133 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     CHECK(genScene.redo() && genScene.kinds()[genScene.toDense(clnId)] == EntityKind::Group &&
               genScene.childrenOf(clnId).size() == 6u,
           "Redo restored baked Group and 6 meshes after Make Editable");
+
+    // Slice 8 regressions (C-68 bake Camera mutex, C-73..C-82)
+    {
+        SceneStore s8;
+        std::vector<CanonicalMesh> m8;
+        s8.setCanonicalMeshesRef(&m8);
+        s8.ensureDefaultMaterial();
+        editor::CommandBus bus8;
+        editor::registerCoreSceneCommands(bus8, s8, nullptr, &m8);
+
+        // C-73: Per-entity manual override survives unrelated-entity key & Redo + unrelated Undo
+        EntityCreateDesc da{}; da.name = "AnimA"; da.kind = EntityKind::Group;
+        EntityCreateDesc db{}; db.name = "AnimB"; db.kind = EntityKind::Group;
+        EntityCreateDesc do8{}; do8.name = "Other8"; do8.kind = EntityKind::Group;
+        const EntityId ea = s8.createEntity(da);
+        const EntityId eb = s8.createEntity(db);
+        const EntityId eo = s8.createEntity(do8);
+        const Guid128 ga = s8.guids()[s8.toDense(ea)];
+        const Guid128 gb = s8.guids()[s8.toDense(eb)];
+        s8.animation().setKey(ga, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
+        s8.animation().setKey(ga, AnimChannelKind::PosX, 60.0, 1.0, InterpMode::Linear);
+        s8.animation().evaluateIntoScene(s8, 0.0);
+        const SceneFrame beforeA = s8.localFrames()[s8.toDense(ea)];
+        const SceneFrame afterA = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0}));
+        s8.setLocalTransform(ea, afterA);
+        TransformDeltaEntry tde{};
+        tde.items.push_back({ea, beforeA, afterA, {}, {}, false, ga});
+        s8.commitTransformDelta(std::move(tde));
+        s8.animation().setSingleChannelKeyWithUndo(s8, gb, AnimChannelKind::PosY, 0.0, 2.0);
+        s8.setNameWithUndo(eo, "Renamed8");
+        CHECK(s8.undo() && std::abs(s8.localFrames()[s8.toDense(ea)].millimetres().m[12] - 50.0) < 1e-6,
+              "C-73 manual animation override survives unrelated entity key + unrelated Undo");
+        // Undo B key, Undo A move, Redo A move, then unrelated edit + Undo
+        CHECK(s8.undo() && s8.undo() && s8.redo(), "C-73 Undo+Redo of manual move succeeded");
+        s8.setNameWithUndo(eo, "Renamed8b");
+        CHECK(s8.undo() && std::abs(s8.localFrames()[s8.toDense(ea)].millimetres().m[12] - 50.0) < 1e-6,
+              "C-73 Redo re-stamps manual animation override across subsequent unrelated Undo");
+
+        // C-74: Cloner child ignores Cloner transform in evaluateEntityWorldAt & sampleEntityMotionPath
+        EntityCreateDesc cl8d{}; cl8d.name = "Cl8"; cl8d.kind = EntityKind::Cloner;
+        cl8d.local = SceneFrame::fromMm(Mat4d::trs({1000.0, 0.0, 0.0}, {0.0, kPiD * 0.5, 0.0}, {1, 1, 1}));
+        const EntityId cl8 = s8.createEntity(cl8d);
+        EntityCreateDesc ch8d{}; ch8d.name = "ClChild8"; ch8d.kind = EntityKind::Group; ch8d.parent = cl8;
+        ch8d.local = SceneFrame::fromMm(Mat4d::translation({10.0, 20.0, 30.0}));
+        const EntityId ch8 = s8.createEntity(ch8d);
+        const Guid128 gch8 = s8.guids()[s8.toDense(ch8)];
+        s8.animation().setKey(gch8, AnimChannelKind::PosX, 0.0, 0.01, InterpMode::Linear);
+        s8.animation().setKey(gch8, AnimChannelKind::PosX, 60.0, 0.05, InterpMode::Linear);
+        const Vec3d w30 = s8.animation().evaluateEntityWorldAt(s8, ch8, 30.0).translationVec() * 1000.0;
+        std::vector<Vec3d> mpPts8, mpKeys8;
+        const bool mpOk8 = s8.animation().sampleEntityMotionPath(s8, ch8, 8u, mpPts8, mpKeys8);
+        CHECK(std::abs(w30.x - 30.0) < 1e-6 && std::abs(w30.y - 20.0) < 1e-6 && std::abs(w30.z - 30.0) < 1e-6 &&
+              mpOk8 && !mpKeys8.empty() && std::abs(mpKeys8[0].x * 1000.0 - 10.0) < 1e-6,
+              "C-74 evaluateEntityWorldAt & sampleEntityMotionPath honor Cloner parent policy");
+
+        // C-76 & C-80: uv.unwrap scale overflow rejected preserving Redo; mesh.replace clamps OOB material tags
+        m8.push_back(primitives::makeCube(0.2f));
+        EntityCreateDesc md8{}; md8.name = "UvBox8"; md8.kind = EntityKind::Mesh; md8.meshIndex = 0u; md8.localSphere = m8[0].sphere;
+        const EntityId mb8 = s8.createEntity(md8);
+        MaterialRecord mr8{}; mr8.uid = s8.allocateFreshGuid(); mr8.name = "M8";
+        const u32 mid8 = s8.addMaterial(mr8);
+        MaterialFaceTag mft8{}; mft8.tagUid = s8.allocateFreshGuid(); mft8.materialId = mid8; mft8.faceIndices = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        s8.setMaterialTags(mb8, {mft8});
+        s8.setNameWithUndo(eo, "RedoSeed8");
+        CHECK(s8.undo() && s8.redoDepth() == 1u, "Redo seed ready");
+        CHECK(!bus8.dispatch("uv.unwrap", {{"id", mb8}, {"method", std::string("box")}, {"scale", 1e40}}).ok &&
+              s8.redoDepth() == 1u,
+              "C-76 uv.unwrap rejects f32-overflow scale without wiping Redo");
+        const std::string repResp = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"mesh.replace\",\"args\":{\"id\":\"" + s8.guids()[s8.toDense(mb8)].toHex() +
+            "\",\"vertices\":[0,0,0, 100,0,0, 0,100,0],\"indices\":[0,1,2]}}", bus8, s8);
+        u32 oob8 = 0u;
+        if (const auto* tgs = s8.materialTags(mb8)) {
+            for (const auto& t : *tgs) for (u32 fi : t.faceIndices) if (fi >= 1u) ++oob8;
+        }
+        CHECK(repResp.find("\"ok\":true") != std::string::npos && oob8 == 0u && s8.undo() &&
+              s8.materialTags(mb8) && s8.materialTags(mb8)->front().faceIndices.size() == 12u,
+              "C-80 mesh.replace without sourceFaces clears OOB face tags and restores on Undo");
+
+        // C-79, C-81 & C-68 (bake Camera mutex + MorphTag uid + AuthorData refsJson across merge & bake)
+        SceneStore ms8; std::vector<CanonicalMesh> mm8; ms8.setCanonicalMeshesRef(&mm8);
+        mm8.push_back(primitives::makeCube(0.2f));
+        EntityCreateDesc c8d{}; c8d.name = "Col8"; c8d.kind = EntityKind::Mesh; c8d.meshIndex = 0u; c8d.localSphere = mm8[0].sphere;
+        const EntityId col8 = ms8.createEntity(c8d);
+        MorphTag mt8{}; mt8.uid = ms8.allocateFreshGuid().toHex(); mt8.capturePolygonRest(mm8[0]);
+        ms8.ensureMorphTag(col8) = mt8;
+        AuthorRecord ar8{}; ar8.id = "link8"; ar8.payload = "{}";
+        ar8.refsJson.push_back("\"" + ms8.guids()[ms8.toDense(col8)].toHex() + "\"");
+        ms8.authorData().replace(ms8.guids()[ms8.toDense(col8)], ar8, std::nullopt);
+        ms8.evaluateHierarchy(jobs);
+        std::vector<u8> h8;
+        hash::exportSceneToHash(ms8, mm8, h8);
+        hash::HashDocument doc8{};
+        hash::HashImportResult hir8{};
+        CHECK(hash::decodeHashBytes(h8, doc8) && hash::mergeHashToScene(doc8, ms8, mm8, jobs, hir8, 0.001, true) &&
+              ms8.count() == 2u,
+              "C-79/C-81 self-merge succeeded");
+        const EntityId col8b = (ms8.entityIds()[0] == col8) ? ms8.entityIds()[1] : ms8.entityIds()[0];
+        const std::string col8bHex = ms8.guids()[ms8.toDense(col8b)].toHex();
+        const AuthorEnvelope* env8b = ms8.authorData().find(ms8.guids()[ms8.toDense(col8b)]);
+        CHECK(ms8.morphTag(col8b) && ms8.morphTag(col8b)->uid != mt8.uid &&
+              env8b && env8b->records.contains("link8") && !env8b->records.at("link8").refsJson.empty() &&
+              env8b->records.at("link8").refsJson[0].find(col8bHex) != std::string::npos,
+              "C-79/C-81 self-merge allocates unique MorphTag::uid and remaps AuthorData refsJson");
+
+        // C-82: scene.connect unique spline IDs + Cloner child world pose
+        EntityCreateDesc sp1d{}; sp1d.name = "Sp1"; sp1d.kind = EntityKind::Spline; sp1d.parent = cl8;
+        sp1d.local = SceneFrame::fromMm(Mat4d::translation({20.0, 0.0, 0.0}));
+        sp1d.splineData.cage.vertices = {{"v0", {0, 0, 0}}, {"v1", {0.1, 0, 0}}};
+        sp1d.splineData.cage.segments = {{"e0", 0u, 1u, {0, 0, 0}, {0, 0, 0}}};
+        EntityCreateDesc sp2d = sp1d; sp2d.name = "Sp2";
+        sp2d.local = SceneFrame::fromMm(Mat4d::translation({40.0, 0.0, 0.0}));
+        const EntityId sp1 = s8.createEntity(sp1d);
+        const EntityId sp2 = s8.createEntity(sp2d);
+        s8.evaluateHierarchy(jobs);
+        const auto connRes = bus8.dispatch("scene.connect", {{"ids", std::vector<EntityId>{sp1, sp2}}});
+        s8.evaluateHierarchy(jobs);
+        const EntityId connId = connRes.affectedEntity;
+        std::unordered_set<std::string> uV8, uE8;
+        if (connId.isValid() && s8.splineData(connId)) {
+            for (const auto& v : s8.splineData(connId)->cage.vertices) uV8.insert(v.id);
+            for (const auto& s : s8.splineData(connId)->cage.segments) uE8.insert(s.id);
+        }
+        CHECK(connRes.ok && connId.isValid() && uV8.size() == 4u && uE8.size() == 2u &&
+              std::abs(s8.worldFrames()[s8.toDense(connId)].millimetres().m[12] - 20.0) < 1e-6,
+              "C-82 scene.connect allocates unique spline vertex/segment IDs and preserves Cloner child world pose");
+    }
 }
 
 static void testCorePolygonModelingAndPrimitives() {

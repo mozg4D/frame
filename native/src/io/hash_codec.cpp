@@ -1336,7 +1336,9 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                 if (const FrameValue* refs = rval.findKey("refs"); refs && refs->kind == FrameValue::Kind::Array) {
                     encodeFrameValue(*refs, ar.rawRefsValue);
                     for (const auto& rf : refs->arrayVal) {
-                        if (rf.kind == FrameValue::Kind::Object) {
+                        if (rf.kind == FrameValue::Kind::String) {
+                            ar.refsJson.push_back("\"" + rf.strVal + "\"");
+                        } else if (rf.kind == FrameValue::Kind::Object) {
                             std::string s = "{";
                             for (size_t ri = 0; ri < rf.objectVal.size(); ++ri) {
                                 if (ri > 0) s += ",";
@@ -1395,6 +1397,70 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
             FrameValue decodedRefs{};
             if (decodeFrameValue(ar.rawRefsValue, decodedRefs) && decodedRefs.kind == FrameValue::Kind::Array) {
                 refsArr = std::move(decodedRefs);
+            }
+        } else if (!ar.refsJson.empty()) {
+            for (const std::string& rj : ar.refsJson) {
+                std::string_view sv(rj);
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+                if (sv.size() >= 2u && sv.front() == '"' && sv.back() == '"') {
+                    refsArr.arrayVal.push_back(makeStr(std::string(sv.substr(1, sv.size() - 2u))));
+                } else if (sv.size() >= 2u && sv.front() == '{' && sv.back() == '}') {
+                    FrameValue obj{}; obj.kind = FrameValue::Kind::Object;
+                    size_t p = 1u;
+                    const size_t end = sv.size() - 1u;
+                    auto skipWs = [&]() { while (p < end && std::isspace(static_cast<unsigned char>(sv[p]))) ++p; };
+                    auto parseStr = [&](std::string& out) -> bool {
+                        skipWs();
+                        if (p >= end || sv[p] != '"') return false;
+                        ++p;
+                        out.clear();
+                        while (p < end && sv[p] != '"') {
+                            if (sv[p] == '\\' && p + 1u < end) { ++p; out.push_back(sv[p++]); }
+                            else out.push_back(sv[p++]);
+                        }
+                        if (p >= end || sv[p] != '"') return false;
+                        ++p;
+                        return true;
+                    };
+                    bool okObj = true;
+                    while (p < end) {
+                        skipWs();
+                        if (p >= end) break;
+                        std::string k;
+                        if (!parseStr(k)) { okObj = false; break; }
+                        skipWs();
+                        if (p >= end || sv[p] != ':') { okObj = false; break; }
+                        ++p;
+                        skipWs();
+                        if (p < end && sv[p] == '"') {
+                            std::string v;
+                            if (!parseStr(v)) { okObj = false; break; }
+                            obj.objectVal.emplace_back(std::move(k), makeStr(std::move(v)));
+                        } else if (sv.substr(p).starts_with("true")) {
+                            FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = true;
+                            obj.objectVal.emplace_back(std::move(k), std::move(bv));
+                            p += 4u;
+                        } else if (sv.substr(p).starts_with("false")) {
+                            FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = false;
+                            obj.objectVal.emplace_back(std::move(k), std::move(bv));
+                            p += 5u;
+                        } else {
+                            const std::string numBuf(sv.substr(p, end - p));
+                            char* ne = nullptr;
+                            const f64 nv = std::strtod(numBuf.c_str(), &ne);
+                            if (!ne || ne == numBuf.c_str()) { okObj = false; break; }
+                            obj.objectVal.emplace_back(std::move(k), makeDbl(nv));
+                            p += static_cast<size_t>(ne - numBuf.c_str());
+                        }
+                        skipWs();
+                        if (p < end && sv[p] == ',') ++p;
+                    }
+                    if (okObj && !obj.objectVal.empty()) refsArr.arrayVal.push_back(std::move(obj));
+                    else refsArr.arrayVal.push_back(makeStr(std::string(sv)));
+                } else {
+                    refsArr.arrayVal.push_back(makeStr(std::string(sv)));
+                }
             }
         }
         rv.objectVal.emplace_back("refs", std::move(refsArr));
@@ -1787,13 +1853,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
     HistoryEntry mergeHist{};
     mergeHist.label = "Merge HASH";
 
-    // Enforce Camera mutual-exclusivity (at most 1 active Camera across import/merge, C-68).
+    // Enforce Camera mutual-exclusivity (at most 1 active Camera across import/merge, C-68)
+    // and track existing MaterialFaceTag/MorphTag UIDs on merge to prevent collisions (C-79).
     bool hasEnabledCamera = false;
+    std::unordered_set<Guid128, Guid128Hash> usedMatTagUids;
+    std::unordered_set<std::string> usedMorphTagUids;
     if (merge) {
         for (u32 s = 0; s < scene.count(); ++s) {
+            const EntityId existingId = scene.entityIds()[s];
             if (scene.kinds()[s] == EntityKind::Camera && (scene.flags()[s] & kEntityEnabled) != 0u) {
                 hasEnabledCamera = true;
-                break;
+            }
+            if (const auto* mts = scene.materialTags(existingId)) {
+                for (const auto& t : *mts) if (t.tagUid.isValid()) usedMatTagUids.insert(t.tagUid);
+            }
+            if (const auto* mtag = scene.morphTag(existingId); mtag && !mtag->uid.empty()) {
+                usedMorphTagUids.insert(mtag->uid);
             }
         }
     }
@@ -2401,6 +2476,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (mat == matIdByGuid.end()) continue;
                 MaterialFaceTag tag{};
                 tag.tagUid = authored.tagUid;
+                if (merge && (!tag.tagUid.isValid() || usedMatTagUids.contains(tag.tagUid))) {
+                    tag.tagUid = scene.allocateFreshGuid();
+                }
+                if (merge && tag.tagUid.isValid()) usedMatTagUids.insert(tag.tagUid);
                 tag.materialId = mat->second;
                 tag.authoredFaceMaskBytes = static_cast<u32>(authored.faceMaskBits.size());
                 for (size_t byte = 0; byte < authored.faceMaskBits.size(); ++byte) {
@@ -2412,6 +2491,12 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             scene.setMaterialTags(eid, std::move(tags));
         } else if (!loadedStockTags.empty()) {
+            if (merge) {
+                for (auto& st : loadedStockTags) {
+                    if (!st.tagUid.isValid() || usedMatTagUids.contains(st.tagUid)) st.tagUid = scene.allocateFreshGuid();
+                    usedMatTagUids.insert(st.tagUid);
+                }
+            }
             scene.setMaterialTags(eid, std::move(loadedStockTags));
         }
 
@@ -2427,6 +2512,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         if (const FrameValue* uv = tv.findKey("uid"); uv && uv->kind == FrameValue::Kind::String) {
                             mt.uid = uv->strVal;
                         }
+                        if (merge && !mt.uid.empty() && usedMorphTagUids.contains(mt.uid)) {
+                            mt.uid = scene.allocateFreshGuid().toHex();
+                        }
+                        if (merge && !mt.uid.empty()) usedMorphTagUids.insert(mt.uid);
                         if (const FrameValue* av = tv.findKey("active"); av && av->kind == FrameValue::Kind::String) {
                             mt.activePoseId = av->strVal;
                         }
@@ -3292,9 +3381,15 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     // On HASH Merge with colliding GUIDs, remap internal cross-entity references
-    // (Target, Instance, Cloner, SplinePhysics colliders) to the freshly created
-    // merged GUIDs BEFORE recording HistoryEntityCreateOp snapshots or evaluating! (C5-08)
+    // (Target, Instance, Cloner, SplinePhysics colliders, AuthorData refsJson) to the freshly
+    // created merged GUIDs BEFORE recording HistoryEntityCreateOp snapshots or evaluating! (C5-08, C-81)
     if (merge && !mergeCreatedEntities.empty()) {
+        std::vector<std::pair<std::string, std::string>> hexRemap;
+        for (const auto& [oldG, mappedEid] : entityByGuid) {
+            if (!scene.isAlive(mappedEid)) continue;
+            const Guid128 newG = scene.guids()[scene.toDense(mappedEid)];
+            if (newG != oldG) hexRemap.emplace_back(oldG.toHex(), newG.toHex());
+        }
         auto remapMergedGuid = [&](Guid128& g) -> bool {
             if (!g.isValid()) return false;
             auto it = entityByGuid.find(g);
@@ -3320,6 +3415,32 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (auto* pt = scene.physicsTag(eid)) {
                 for (Guid128& cg : pt->colliderEntityGuids) remapMergedGuid(cg);
+            }
+            if (!hexRemap.empty()) {
+                const Guid128 eg = scene.guids()[scene.toDense(eid)];
+                if (const AuthorEnvelope* env = scene.authorData().find(eg); env && !env->records.empty()) {
+                    AuthorEnvelope updated = *env;
+                    bool adChanged = false;
+                    for (auto& [rid, rec] : updated.records) {
+                        (void)rid;
+                        bool recChanged = false;
+                        for (std::string& rf : rec.refsJson) {
+                            for (const auto& [oldHex, newHex] : hexRemap) {
+                                size_t pos = 0;
+                                while ((pos = rf.find(oldHex, pos)) != std::string::npos) {
+                                    rf.replace(pos, oldHex.size(), newHex);
+                                    pos += newHex.size();
+                                    recChanged = true;
+                                }
+                            }
+                        }
+                        if (recChanged) {
+                            rec.rawRefsValue.clear();
+                            adChanged = true;
+                        }
+                    }
+                    if (adChanged) scene.authorData().restoreEnvelope(eg, std::move(updated));
+                }
             }
             if (recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         }

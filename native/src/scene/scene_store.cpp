@@ -201,6 +201,10 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         for (const auto& tg : snap.materialTags) {
             freezeMaterialById(tg.materialId);
         }
+        if (snap.hasPlantMatBinding) {
+            freezeMaterialById(snap.plantMatBinding.barkMatId);
+            freezeMaterialById(snap.plantMatBinding.foliageMatId);
+        }
         entries_.push_back(std::move(snap));
         for (EntityId child : scene.childrenOf(id)) {
             self(self, child, false);
@@ -334,6 +338,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
     }
     std::unordered_map<std::string, std::string> environmentPathRemap;
     std::unordered_map<Guid128, u32, Guid128Hash> textureRemap;
+    std::vector<TextureAssetRecord> addedTextures;
     for (const auto& asset : frozenTextures_) {
         const auto environment = environmentSources.find(asset.path);
         const bool cameraImage = environment != environmentSources.end() && environment->second == asset.uid;
@@ -367,8 +372,35 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             }));
         }
         index = scene.addTextureAsset(std::move(restored));
+        if (recordUndo && index < scene.textureAssets().size()) {
+            addedTextures.push_back(scene.textureAssets()[index]);
+        }
         textureRemap.emplace(asset.uid, index);
         if (cameraImage) environmentPathRemap.emplace(asset.path, scene.textureAssets()[index].path);
+    }
+    if (recordUndo && !addedTextures.empty()) {
+        HistoryCustomOp texOp{};
+        u64 texBytes = 256u;
+        for (const auto& ta : addedTextures) {
+            texBytes += sizeof(TextureAssetRecord) + ta.encodedBytes.capacity() + ta.path.capacity();
+        }
+        texOp.approxBytes = texBytes;
+        texOp.sceneUndoFn = [addedTextures](SceneStore& self) {
+            for (const auto& ta : addedTextures) {
+                const u32 idx = self.findTextureAssetByGuid(ta.uid);
+                if (idx < self.textureAssets().size() && !self.isTextureReferencedLive(idx)) {
+                    self.removeTextureAssetByGuid(ta.uid);
+                }
+            }
+        };
+        texOp.sceneRedoFn = [addedTextures](SceneStore& self) {
+            for (const auto& ta : addedTextures) {
+                if (self.findTextureAssetByGuid(ta.uid) == kInvalidU32) {
+                    self.addTextureAsset(ta);
+                }
+            }
+        };
+        hist.ops.push_back(std::move(texOp));
     }
 
     // Share existing live materials (AGENTS.md:155: Copies share material assets, NEVER duplicate immutable Default!);
@@ -464,6 +496,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
                 for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
+                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
             }
         }
         // Remap frozen material IDs and regenerate fresh unique MaterialFaceTag::tagUid values!
@@ -479,6 +512,21 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             tg.tagUid = scene.allocateFreshGuid();
             if (auto mit = matIdRemap.find(tg.materialId); mit != matIdRemap.end()) {
                 tg.materialId = mit->second;
+            }
+        }
+        if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
+            copy.morphTag.uid = scene.allocateFreshGuid().toHex();
+        }
+        if (copy.hasPlantMatBinding) {
+            if (auto mit = matIdRemap.find(copy.plantMatBinding.barkMatId); mit != matIdRemap.end()) {
+                copy.plantMatBinding.barkMatId = mit->second;
+            } else {
+                copy.plantMatBinding.barkMatId = kInvalidU32;
+            }
+            if (auto mit = matIdRemap.find(copy.plantMatBinding.foliageMatId); mit != matIdRemap.end()) {
+                copy.plantMatBinding.foliageMatId = mit->second;
+            } else {
+                copy.plantMatBinding.foliageMatId = kInvalidU32;
             }
         }
         if (copy.hasCamera) {
@@ -528,33 +576,30 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
 
     // Clone transitive root authorData closure with fresh root IDs and remapped object references
     if (!frozenRootAuthorRecords_.empty()) {
-        std::vector<AuthorRecord> addedRootRecords;
+        const AuthorEnvelope* curRoot = scene.authorData().find(Guid128{});
+        const bool hadBeforeRoot = (curRoot != nullptr);
+        const AuthorEnvelope beforeRootEnv = hadBeforeRoot ? *curRoot : AuthorEnvelope{};
+        bool anyRootAdded = false;
         for (const auto& rec : frozenRootAuthorRecords_) {
             AuthorRecord cloned = rec;
             cloned.id = rec.id + "_" + scene.allocateFreshGuid().toHex().substr(0, 8);
             for (auto& rj : cloned.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
+            if (!cloned.refsJson.empty()) cloned.rawRefsValue.clear();
             std::string err;
             if (scene.authorData().replace(Guid128{}, cloned, std::nullopt, &err)) {
-                addedRootRecords.push_back(std::move(cloned));
+                anyRootAdded = true;
             }
         }
-        if (recordUndo && !addedRootRecords.empty()) {
+        if (recordUndo && anyRootAdded) {
+            const AuthorEnvelope afterRootEnv = *scene.authorData().find(Guid128{});
             HistoryCustomOp adOp{};
-            adOp.approxBytes = 256u + addedRootRecords.size() * 128u;
-            adOp.sceneUndoFn = [addedRootRecords](SceneStore& self) {
-                for (const auto& ar : addedRootRecords) {
-                    self.authorData().remove(Guid128{}, ar.id);
-                }
+            adOp.approxBytes = 256u + afterRootEnv.records.size() * 256u;
+            adOp.sceneUndoFn = [hadBeforeRoot, beforeRootEnv](SceneStore& self) {
+                if (hadBeforeRoot) self.authorData().restoreEnvelope(Guid128{}, beforeRootEnv);
+                else self.authorData().eraseOwner(Guid128{});
             };
-            adOp.sceneRedoFn = [addedRootRecords](SceneStore& self) {
-                for (const auto& ar : addedRootRecords) {
-                    AuthorEnvelope env{};
-                    if (const auto* cur = self.authorData().find(Guid128{})) env = *cur;
-                    env.retired.erase(ar.id);
-                    env.records[ar.id] = ar;
-                    ++env.revision;
-                    self.authorData().restoreEnvelope(Guid128{}, std::move(env));
-                }
+            adOp.sceneRedoFn = [afterRootEnv](SceneStore& self) {
+                self.authorData().restoreEnvelope(Guid128{}, afterRootEnv);
             };
             hist.ops.push_back(std::move(adOp));
         }
@@ -3325,7 +3370,11 @@ void SceneStore::setLocalTransform(EntityId id, const SceneFrame& local) {
     if (slot == kInvalidU32) return;
     localTransforms_[slot] = local;
     if (!evaluatingAnimation_ && !historyReplay_) {
-        manualAnimOverrideRev_[guids_[slot]] = animation_.revision();
+        if (animation_.hasTracks()) {
+            manualAnimOverrideRev_[guids_[slot]] = animation_.entityTrackFingerprint(guids_[slot]);
+        } else {
+            manualAnimOverrideRev_.erase(guids_[slot]);
+        }
     }
     if (!dirtyTransform_[slot]) {
         dirtyTransform_[slot] = 1;
