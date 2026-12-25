@@ -1051,26 +1051,28 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     auto& pt = scene.ensurePhysicsTag(id);
                     pt.enabled = en;
                     if (hasParams) {
-                        if (const SimpleJson* dv = pObj.find("damping"); dv && dv->k == SimpleJson::K::Num) {
+                        if (const SimpleJson* dv = pObj.find("damping"); dv && dv->k == SimpleJson::K::Num && std::isfinite(dv->n)) {
                             pt.damping = std::clamp(dv->n, 0.0, 1.0);
                         }
-                        if (const SimpleJson* sv = pObj.find("stiffness"); sv && sv->k == SimpleJson::K::Num) {
+                        if (const SimpleJson* sv = pObj.find("stiffness"); sv && sv->k == SimpleJson::K::Num && std::isfinite(sv->n)) {
                             pt.stretchStiff = std::clamp(sv->n, 0.0, 1.0);
                         }
-                        if (const SimpleJson* bv = pObj.find("bendStiffness"); bv && bv->k == SimpleJson::K::Num) {
+                        if (const SimpleJson* bv = pObj.find("bendStiffness"); bv && bv->k == SimpleJson::K::Num && std::isfinite(bv->n)) {
                             pt.bendStiff = std::clamp(bv->n, 0.0, 1.0);
                         }
-                        if (const SimpleJson* fv = pObj.find("followStiffness"); fv && fv->k == SimpleJson::K::Num) {
+                        if (const SimpleJson* fv = pObj.find("followStiffness"); fv && fv->k == SimpleJson::K::Num && std::isfinite(fv->n)) {
                             pt.followStiff = std::clamp(fv->n, 0.0, 1.0);
                         }
-                        if (const SimpleJson* mv = pObj.find("defaultMass"); mv && mv->k == SimpleJson::K::Num) {
+                        if (const SimpleJson* mv = pObj.find("defaultMass"); mv && mv->k == SimpleJson::K::Num && std::isfinite(mv->n)) {
                             pt.vertexMass = mv->n;
                             if (const auto* data = scene.splineData(scene.resolveSplineSource(id))) pt.syncNamedMasses(data->cage);
                         }
-                        if (const SimpleJson* iv = pObj.find("substeps"); iv && iv->k == SimpleJson::K::Num) {
-                            pt.iterations = static_cast<u32>(std::clamp(std::lround(iv->n), 1l, 32l));
+                        if (const SimpleJson* iv = pObj.find("substeps"); iv && iv->k == SimpleJson::K::Num && std::isfinite(iv->n)) {
+                            pt.iterations = static_cast<u32>(std::clamp(std::round(iv->n), 1.0, 32.0));
                         }
-                        if (const SimpleJson* gv = pObj.find("gravity"); gv && gv->k == SimpleJson::K::Arr && gv->a.size() == 3u) {
+                        if (const SimpleJson* gv = pObj.find("gravity"); gv && gv->k == SimpleJson::K::Arr && gv->a.size() == 3u &&
+                            gv->a[0].k == SimpleJson::K::Num && gv->a[1].k == SimpleJson::K::Num && gv->a[2].k == SimpleJson::K::Num &&
+                            std::isfinite(gv->a[0].n) && std::isfinite(gv->a[1].n) && std::isfinite(gv->a[2].n)) {
                             pt.gravity = Vec3d{gv->a[0].n, gv->a[1].n, gv->a[2].n} * 0.001;
                         }
                     }

@@ -29,16 +29,17 @@ bool intersectRayTriangle(Vec3d ro, Vec3d rd, Vec3d v0, Vec3d v1, Vec3d v2, f64&
     const Vec3d e2 = v2 - v0;
     const Vec3d p  = cross(rd, e2);
     const f64 det  = dot(e1, p);
-    if (std::abs(det) < 1e-12) return false;
+    const f64 areaBound = std::sqrt(dot(e1, e1) * dot(e2, e2) * dot(rd, rd));
+    if (!(areaBound > 0.0) || !(std::abs(det) > areaBound * 1e-12)) return false;
     const f64 invDet = 1.0 / det;
     const Vec3d s = ro - v0;
     const f64 u = dot(s, p) * invDet;
-    if (u < 0.0 || u > 1.0) return false;
+    if (!std::isfinite(u) || u < 0.0 || u > 1.0) return false;
     const Vec3d q = cross(s, e1);
     const f64 v = dot(rd, q) * invDet;
-    if (v < 0.0 || u + v > 1.0) return false;
+    if (!std::isfinite(v) || v < 0.0 || u + v > 1.0) return false;
     const f64 t = dot(e2, q) * invDet;
-    if (t <= 1e-7) return false;
+    if (!std::isfinite(t) || !(t > 1e-12)) return false;
     outT = t;
     return true;
 }
@@ -168,21 +169,31 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
         const CanonicalMesh& cm = meshes[mIdx];
         if (cm.positions.empty() || cm.indices.size() < 3) continue;
         const Mat4d invW = Mat4d::inverseAffine(cands[k].world);
+        bool invFinite = true;
+        for (f64 v : invW.m) {
+            if (!std::isfinite(v)) { invFinite = false; break; }
+        }
+        if (!invFinite) continue;
         const Vec3d roL  = invW.transformPoint(rayOriginWorld);
         const Vec3d rdL  = invW.transformVector(rayDirWorld);
         const f64 rdLen  = length(rdL);
-        if (rdLen < 1e-12) continue;
+        if (!std::isfinite(rdLen) || rdLen <= 1e-30) continue;
         const Vec3d rdUnit = rdL * (1.0 / rdLen);
 
         if (!intersectRayAabbLocal(roL, rdUnit, cm.bounds)) continue;
 
         f64 bestLocalT = 1e30;
         bool anyTri = false;
+        const size_t nv = cm.positions.size();
         const size_t triCount = cm.indices.size() / 3;
         for (size_t t = 0; t < triCount; ++t) {
-            const Vec3f& p0 = cm.positions[cm.indices[t * 3 + 0]];
-            const Vec3f& p1 = cm.positions[cm.indices[t * 3 + 1]];
-            const Vec3f& p2 = cm.positions[cm.indices[t * 3 + 2]];
+            const u32 i0 = cm.indices[t * 3 + 0];
+            const u32 i1 = cm.indices[t * 3 + 1];
+            const u32 i2 = cm.indices[t * 3 + 2];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+            const Vec3f& p0 = cm.positions[i0];
+            const Vec3f& p1 = cm.positions[i1];
+            const Vec3f& p2 = cm.positions[i2];
             f64 hitT = 0.0;
             if (intersectRayTriangle(roL, rdUnit, {p0.x, p0.y, p0.z}, {p1.x, p1.y, p1.z}, {p2.x, p2.y, p2.z}, hitT)) {
                 if (hitT < bestLocalT) {

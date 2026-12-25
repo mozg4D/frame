@@ -15,6 +15,31 @@ namespace frame::uv_tools {
 
 namespace {
 
+bool validUvInputMesh(const CanonicalMesh& mesh, bool checkUvs = false) {
+    const size_t nv = mesh.positions.size();
+    const size_t tc = mesh.indices.size() / 3u;
+    if (nv == 0u || tc == 0u) return false;
+    if (checkUvs && mesh.uvs.size() != nv) return false;
+    for (size_t c = 0; c < tc * 3u; ++c) {
+        const u32 vi = mesh.indices[c];
+        if (vi >= nv) return false;
+        const Vec3f& p = mesh.positions[vi];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        if (checkUvs) {
+            const Vec2f& uv = mesh.uvs[vi];
+            if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
+        }
+    }
+    return true;
+}
+
+bool allCornerUvsFinite(const std::vector<Vec2f>& uvs) {
+    for (const Vec2f& uv : uvs) {
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
+    }
+    return true;
+}
+
 void finalizeCornerUvs(CanonicalMesh& mesh, const std::vector<Vec2f>& cornerUvs) {
     mesh.hasAuthoredUv = true;
     mesh.computeCreaseNormals(cornerUvs);
@@ -121,9 +146,8 @@ bool packIslandLayout(std::vector<Island2D>& islands,
 } // namespace
 
 bool projectUvBox(CanonicalMesh& mesh, f32 cubeSize) {
-    if (!std::isfinite(cubeSize)) return false;
+    if (!std::isfinite(cubeSize) || !validUvInputMesh(mesh)) return false;
     const size_t tc = mesh.indices.size() / 3;
-    if (tc == 0) return false;
     const f32 invSize = 1.0f / std::max(cubeSize, 1e-5f);
 
     std::vector<Vec2f> cornerUvs(tc * 3);
@@ -147,66 +171,96 @@ bool projectUvBox(CanonicalMesh& mesh, f32 cubeSize) {
         cornerUvs[t * 3 + 1] = projPt(b);
         cornerUvs[t * 3 + 2] = projPt(c);
     }
+    if (!allCornerUvsFinite(cornerUvs)) return false;
     finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
 
 bool projectUvPlanar(CanonicalMesh& mesh, u8 axisOrBestFit) {
+    if (!validUvInputMesh(mesh)) return false;
     const size_t tc = mesh.indices.size() / 3;
-    if (tc == 0) return false;
 
-    Vec3f n{0.0f, 0.0f, 1.0f};
-    if (axisOrBestFit == 0) n = {1.0f, 0.0f, 0.0f};
-    else if (axisOrBestFit == 1) n = {0.0f, 1.0f, 0.0f};
-    else if (axisOrBestFit == 2) n = {0.0f, 0.0f, 1.0f};
+    Vec3d n{0.0, 0.0, 1.0};
+    if (axisOrBestFit == 0) n = {1.0, 0.0, 0.0};
+    else if (axisOrBestFit == 1) n = {0.0, 1.0, 0.0};
+    else if (axisOrBestFit == 2) n = {0.0, 0.0, 1.0};
     else {
-        Vec3f nSum{0.0f, 0.0f, 0.0f};
+        Vec3d nSum{0.0, 0.0, 0.0};
         for (size_t t = 0; t < tc; ++t) {
-            const Vec3f& a = mesh.positions[mesh.indices[t * 3 + 0]];
-            const Vec3f& b = mesh.positions[mesh.indices[t * 3 + 1]];
-            const Vec3f& c = mesh.positions[mesh.indices[t * 3 + 2]];
+            const Vec3f& af = mesh.positions[mesh.indices[t * 3 + 0]];
+            const Vec3f& bf = mesh.positions[mesh.indices[t * 3 + 1]];
+            const Vec3f& cf = mesh.positions[mesh.indices[t * 3 + 2]];
+            const Vec3d a{af.x, af.y, af.z};
+            const Vec3d b{bf.x, bf.y, bf.z};
+            const Vec3d c{cf.x, cf.y, cf.z};
             nSum = nSum + cross(b - a, c - a);
         }
-        n = (dot(nSum, nSum) > 1e-12f) ? normalize(nSum) : Vec3f{0.0f, 1.0f, 0.0f};
+        const f64 nLen2 = dot(nSum, nSum);
+        n = (std::isfinite(nLen2) && nLen2 > 1e-12) ? (nSum * (1.0 / std::sqrt(nLen2))) : Vec3d{0.0, 1.0, 0.0};
     }
 
-    Vec3f uAx{}, vAx{};
-    buildOrthoBasisFromNormal(n, uAx, vAx);
+    const Vec3d ref = (std::abs(n.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
+    Vec3d uAx = cross(ref, n);
+    uAx = uAx * (1.0 / std::max(length(uAx), 1e-30));
+    Vec3d vAx = cross(n, uAx);
+    vAx = vAx * (1.0 / std::max(length(vAx), 1e-30));
 
-    std::vector<Vec2f> cornerUvs(tc * 3);
-    Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+    std::vector<f64> rawU(tc * 3), rawV(tc * 3);
+    f64 mnX = +std::numeric_limits<f64>::infinity();
+    f64 mnY = +std::numeric_limits<f64>::infinity();
+    f64 mxX = -std::numeric_limits<f64>::infinity();
+    f64 mxY = -std::numeric_limits<f64>::infinity();
     for (size_t c = 0; c < tc * 3; ++c) {
-        const Vec3f& p = mesh.positions[mesh.indices[c]];
-        const Vec2f uv{dot(p, uAx), dot(p, vAx)};
-        cornerUvs[c] = uv;
-        mn.x = std::min(mn.x, uv.x); mn.y = std::min(mn.y, uv.y);
-        mx.x = std::max(mx.x, uv.x); mx.y = std::max(mx.y, uv.y);
+        const Vec3f& pf = mesh.positions[mesh.indices[c]];
+        const Vec3d p{pf.x, pf.y, pf.z};
+        const f64 u = dot(p, uAx);
+        const f64 v = dot(p, vAx);
+        if (!std::isfinite(u) || !std::isfinite(v)) return false;
+        rawU[c] = u;
+        rawV[c] = v;
+        mnX = std::min(mnX, u); mnY = std::min(mnY, v);
+        mxX = std::max(mxX, u); mxY = std::max(mxY, v);
     }
-    const f32 span = std::max({mx.x - mn.x, mx.y - mn.y, 1e-5f});
-    const f32 invS = 0.96f / span;
-    for (auto& uv : cornerUvs) {
-        uv.x = 0.02f + (uv.x - mn.x) * invS;
-        uv.y = 0.02f + (uv.y - mn.y) * invS;
+    const f64 span = std::max({mxX - mnX, mxY - mnY, 1e-5});
+    if (!std::isfinite(span) || !(span > 0.0)) return false;
+    const f64 invS = 0.96 / span;
+    std::vector<Vec2f> cornerUvs(tc * 3);
+    for (size_t c = 0; c < tc * 3; ++c) {
+        cornerUvs[c] = {
+            static_cast<f32>(0.02 + (rawU[c] - mnX) * invS),
+            static_cast<f32>(0.02 + (rawV[c] - mnY) * invS)
+        };
     }
+    if (!allCornerUvsFinite(cornerUvs)) return false;
     finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
 
 bool projectUvCylindrical(CanonicalMesh& mesh, u8 axis) {
+    if (!validUvInputMesh(mesh)) return false;
     const size_t tc = mesh.indices.size() / 3;
-    if (tc == 0) return false;
-    mesh.recomputeBounds();
-    const Vec3f c = mesh.bounds.center();
-    const Vec3f ext = mesh.bounds.max - mesh.bounds.min;
+    Vec3d bMin{+std::numeric_limits<f64>::infinity(), +std::numeric_limits<f64>::infinity(), +std::numeric_limits<f64>::infinity()};
+    Vec3d bMax{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
+    for (size_t c = 0; c < tc * 3; ++c) {
+        const Vec3f& p = mesh.positions[mesh.indices[c]];
+        bMin.x = std::min(bMin.x, static_cast<f64>(p.x));
+        bMin.y = std::min(bMin.y, static_cast<f64>(p.y));
+        bMin.z = std::min(bMin.z, static_cast<f64>(p.z));
+        bMax.x = std::max(bMax.x, static_cast<f64>(p.x));
+        bMax.y = std::max(bMax.y, static_cast<f64>(p.y));
+        bMax.z = std::max(bMax.z, static_cast<f64>(p.z));
+    }
+    const Vec3d c = (bMin + bMax) * 0.5;
+    const Vec3d ext = bMax - bMin;
 
-    auto mapPt = [&](Vec3f p) -> Vec2f {
-        const Vec3f r = p - c;
-        f32 px = r.x, py = r.y, pz = r.z, hSpan = std::max(ext.y, 1e-4f);
-        if (axis == 0) { px = r.y; py = r.x; pz = r.z; hSpan = std::max(ext.x, 1e-4f); }
-        else if (axis == 2) { px = r.x; py = r.z; pz = r.y; hSpan = std::max(ext.z, 1e-4f); }
-        const f32 u = std::atan2(pz, px) / (2.0f * kPiF) + 0.5f;
-        const f32 v = py / hSpan + 0.5f;
-        return {u, v};
+    auto mapPt = [&](Vec3f pf) -> Vec2f {
+        const Vec3d r = Vec3d{pf.x, pf.y, pf.z} - c;
+        f64 px = r.x, py = r.y, pz = r.z, hSpan = std::max(ext.y, 1e-4);
+        if (axis == 0) { px = r.y; py = r.x; pz = r.z; hSpan = std::max(ext.x, 1e-4); }
+        else if (axis == 2) { px = r.x; py = r.z; pz = r.y; hSpan = std::max(ext.z, 1e-4); }
+        const f64 u = std::atan2(pz, px) / (2.0 * kPiD) + 0.5;
+        const f64 v = py / hSpan + 0.5;
+        return {static_cast<f32>(u), static_cast<f32>(v)};
     };
 
     std::vector<Vec2f> cornerUvs(tc * 3);
@@ -219,24 +273,37 @@ bool projectUvCylindrical(CanonicalMesh& mesh, u8 axis) {
         cornerUvs[t * 3 + 1] = uv1;
         cornerUvs[t * 3 + 2] = uv2;
     }
+    if (!allCornerUvsFinite(cornerUvs)) return false;
     finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
 
 bool projectUvSpherical(CanonicalMesh& mesh, u8 axis) {
+    if (!validUvInputMesh(mesh)) return false;
     const size_t tc = mesh.indices.size() / 3;
-    if (tc == 0) return false;
-    mesh.recomputeBounds();
-    const Vec3f c = mesh.bounds.center();
+    Vec3d bMin{+std::numeric_limits<f64>::infinity(), +std::numeric_limits<f64>::infinity(), +std::numeric_limits<f64>::infinity()};
+    Vec3d bMax{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
+    for (size_t c = 0; c < tc * 3; ++c) {
+        const Vec3f& p = mesh.positions[mesh.indices[c]];
+        bMin.x = std::min(bMin.x, static_cast<f64>(p.x));
+        bMin.y = std::min(bMin.y, static_cast<f64>(p.y));
+        bMin.z = std::min(bMin.z, static_cast<f64>(p.z));
+        bMax.x = std::max(bMax.x, static_cast<f64>(p.x));
+        bMax.y = std::max(bMax.y, static_cast<f64>(p.y));
+        bMax.z = std::max(bMax.z, static_cast<f64>(p.z));
+    }
+    const Vec3d c = (bMin + bMax) * 0.5;
 
-    auto mapPt = [&](Vec3f p) -> Vec2f {
-        Vec3f r = normalize(p - c);
-        f32 px = r.x, py = r.y, pz = r.z;
+    auto mapPt = [&](Vec3f pf) -> Vec2f {
+        const Vec3d d = Vec3d{pf.x, pf.y, pf.z} - c;
+        const f64 len = length(d);
+        const Vec3d r = (std::isfinite(len) && len > 0.0) ? (d * (1.0 / len)) : Vec3d{0.0, 1.0, 0.0};
+        f64 px = r.x, py = r.y, pz = r.z;
         if (axis == 0) { px = r.y; py = r.x; pz = r.z; }
         else if (axis == 2) { px = r.x; py = r.z; pz = r.y; }
-        const f32 u = std::atan2(pz, px) / (2.0f * kPiF) + 0.5f;
-        const f32 v = std::asin(std::clamp(py, -1.0f, 1.0f)) / kPiF + 0.5f;
-        return {u, v};
+        const f64 u = std::atan2(pz, px) / (2.0 * kPiD) + 0.5;
+        const f64 v = std::asin(std::clamp(py, -1.0, 1.0)) / kPiD + 0.5;
+        return {static_cast<f32>(u), static_cast<f32>(v)};
     };
 
     std::vector<Vec2f> cornerUvs(tc * 3);
@@ -249,14 +316,14 @@ bool projectUvSpherical(CanonicalMesh& mesh, u8 axis) {
         cornerUvs[t * 3 + 1] = uv1;
         cornerUvs[t * 3 + 2] = uv2;
     }
+    if (!allCornerUvsFinite(cornerUvs)) return false;
     finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
 
 bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
-    if (!std::isfinite(params.angleLimitDeg) || !std::isfinite(params.islandMargin)) return false;
+    if (!std::isfinite(params.angleLimitDeg) || !std::isfinite(params.islandMargin) || !validUvInputMesh(mesh)) return false;
     const size_t tc = mesh.indices.size() / 3;
-    if (tc == 0) return false;
 
     const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
 
@@ -337,7 +404,8 @@ bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
         for (int step = 0; step < 6; ++step) {
             const f32 ang = static_cast<f32>(step) * (kPiF / 12.0f);
             const f32 cs = std::cos(ang), sn = std::sin(ang);
-            Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+            Vec2f mn{+std::numeric_limits<f32>::infinity(), +std::numeric_limits<f32>::infinity()};
+            Vec2f mx{-std::numeric_limits<f32>::infinity(), -std::numeric_limits<f32>::infinity()};
             for (const Vec2f& p : isl.cornerUvs) {
                 const f32 rx = p.x * cs - p.y * sn;
                 const f32 ry = p.x * sn + p.y * cs;
@@ -349,7 +417,8 @@ bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
         }
 
         const f32 cs = std::cos(bestAngle), sn = std::sin(bestAngle);
-        Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+        Vec2f mn{+std::numeric_limits<f32>::infinity(), +std::numeric_limits<f32>::infinity()};
+        Vec2f mx{-std::numeric_limits<f32>::infinity(), -std::numeric_limits<f32>::infinity()};
         for (Vec2f& p : isl.cornerUvs) {
             const f32 rx = p.x * cs - p.y * sn;
             const f32 ry = p.x * sn + p.y * cs;
@@ -390,6 +459,7 @@ bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
         }
     }
 
+    if (!allCornerUvsFinite(cornerUvs)) return false;
     finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
@@ -439,13 +509,14 @@ bool transformUv(CanonicalMesh& mesh, const UvTransformParams& params) {
 
 UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh) {
     UvDiagnostics d{};
+    if (!validUvInputMesh(mesh, false)) return d;
     const size_t tc = mesh.indices.size() / 3;
     d.triCount      = static_cast<u32>(tc);
     d.hasAuthoredUv = mesh.hasAuthoredUv && (mesh.uvs.size() == mesh.positions.size());
-    if (tc == 0 || mesh.uvs.size() != mesh.positions.size()) return d;
+    if (mesh.uvs.size() != mesh.positions.size()) return d;
 
-    d.uvMin = {+1e30f, +1e30f};
-    d.uvMax = {-1e30f, -1e30f};
+    d.uvMin = {+std::numeric_limits<f32>::infinity(), +std::numeric_limits<f32>::infinity()};
+    d.uvMax = {-std::numeric_limits<f32>::infinity(), -std::numeric_limits<f32>::infinity()};
     f64 totalUvArea = 0.0;
     f64 totalWorldArea = 0.0;
 
@@ -558,8 +629,8 @@ std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh) {
             islIdx = static_cast<u32>(out.size());
             rootToIsland.emplace(r, islIdx);
             UvIslandInfo info{};
-            info.uvMin = {+1e30f, +1e30f};
-            info.uvMax = {-1e30f, -1e30f};
+            info.uvMin = {+std::numeric_limits<f32>::infinity(), +std::numeric_limits<f32>::infinity()};
+            info.uvMax = {-std::numeric_limits<f32>::infinity(), -std::numeric_limits<f32>::infinity()};
             out.push_back(std::move(info));
         } else {
             islIdx = it->second;
@@ -585,6 +656,9 @@ std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh) {
         if (!isl.vertices.empty()) {
             isl.centroid = {static_cast<f32>(sum.x / isl.vertices.size()),
                             static_cast<f32>(sum.y / isl.vertices.size())};
+        } else {
+            isl.uvMin = {0.0f, 0.0f};
+            isl.uvMax = {0.0f, 0.0f};
         }
     }
     return out;
@@ -594,7 +668,11 @@ u32 pickUvIsland(const CanonicalMesh& mesh,
                  std::span<const UvIslandInfo> islands,
                  Vec2f uv,
                  f32 tolUv) {
-    if (mesh.uvs.size() != mesh.positions.size()) return kInvalidU32;
+    if (!validUvInputMesh(mesh, true) || !std::isfinite(uv.x) || !std::isfinite(uv.y) || !std::isfinite(tolUv)) {
+        return kInvalidU32;
+    }
+    const size_t tc = mesh.indices.size() / 3u;
+    const size_t nv = mesh.uvs.size();
     auto pointInTri = [](Vec2f p, Vec2f a, Vec2f b, Vec2f c) -> bool {
         auto cross2 = [](Vec2f u, Vec2f v) { return u.x * v.y - u.y * v.x; };
         const f32 c0 = cross2(b - a, p - a);
@@ -613,9 +691,14 @@ u32 pickUvIsland(const CanonicalMesh& mesh,
             continue;
         }
         for (u32 t : isl.tris) {
-            const Vec2f u0 = mesh.uvs[mesh.indices[t * 3 + 0]];
-            const Vec2f u1 = mesh.uvs[mesh.indices[t * 3 + 1]];
-            const Vec2f u2 = mesh.uvs[mesh.indices[t * 3 + 2]];
+            if (static_cast<size_t>(t) >= tc) return kInvalidU32;
+            const u32 i0 = mesh.indices[static_cast<size_t>(t) * 3u + 0u];
+            const u32 i1 = mesh.indices[static_cast<size_t>(t) * 3u + 1u];
+            const u32 i2 = mesh.indices[static_cast<size_t>(t) * 3u + 2u];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) return kInvalidU32;
+            const Vec2f u0 = mesh.uvs[i0];
+            const Vec2f u1 = mesh.uvs[i1];
+            const Vec2f u2 = mesh.uvs[i2];
             if (pointInTri(uv, u0, u1, u2)) return ii;
         }
     }
@@ -625,6 +708,7 @@ u32 pickUvIsland(const CanonicalMesh& mesh,
     u32 bestIdx = kInvalidU32;
     for (u32 ii = 0; ii < islands.size(); ++ii) {
         for (u32 vi : islands[ii].vertices) {
+            if (static_cast<size_t>(vi) >= nv) return kInvalidU32;
             const Vec2f d = mesh.uvs[vi] - uv;
             const f32 d2 = d.x * d.x + d.y * d.y;
             if (d2 < bestD2) {
@@ -647,7 +731,8 @@ bool transformUvSelection(CanonicalMesh& mesh,
     }
     if (vertIndices.empty()) return transformUv(mesh, params);
 
-    Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+    Vec2f mn{+std::numeric_limits<f32>::infinity(), +std::numeric_limits<f32>::infinity()};
+    Vec2f mx{-std::numeric_limits<f32>::infinity(), -std::numeric_limits<f32>::infinity()};
     u32 validCount = 0;
     for (u32 vi : vertIndices) {
         if (vi >= mesh.uvs.size()) continue;

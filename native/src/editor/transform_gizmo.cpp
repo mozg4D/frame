@@ -2394,6 +2394,7 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     startMouseX_       = mouseX;
     startMouseY_              = mouseY;
     startUiScale_             = uiScale;
+    lastValidWorldDelta_      = Mat4d::identity();
     beforeHasTempCompPivot_   = hasTempCompPivot_;
     beforeTempCompPivotWorld_ = tempCompPivotWorld_;
     beforeTempCompBasis_      = tempCompBasis_;
@@ -2688,6 +2689,11 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
         moved_ = false;
         finishPivotGestureIfPending();
         return false;
+    }
+
+    if (hasTempCompPivot_) {
+        tempCompPivotWorld_ = lastValidWorldDelta_.transformPoint(tempCompPivotWorld_);
+        tempCompBasis_      = Mat4d::polarDecomposeBasis(Mat4d::mulAffine(lastValidWorldDelta_, tempCompBasis_));
     }
 
     SplineNodeData* sd = scene.splineDataMut(compOwnerId_);

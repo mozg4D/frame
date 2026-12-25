@@ -279,16 +279,24 @@ void applyLogicalVertexDelta(CanonicalMesh& mesh,
                              std::span<const Vec3f> beforePositions,
                              const Mat4d& localDelta) {
     if (beforePositions.size() != mesh.positions.size()) return;
-    mesh.positions.assign(beforePositions.begin(), beforePositions.end());
-
+    for (f64 e : localDelta.m) {
+        if (!std::isfinite(e)) return;
+    }
+    std::vector<std::pair<u32, Vec3f>> staged;
     for (u32 lv : affectedLogicalVerts) {
         if (lv >= topo.logicalToAliases.size()) continue;
         for (u32 aliasIdx : topo.logicalToAliases[lv]) {
             if (aliasIdx >= beforePositions.size()) continue;
             const Vec3f bp = beforePositions[aliasIdx];
             const Vec3d np = localDelta.transformPoint({bp.x, bp.y, bp.z});
-            mesh.positions[aliasIdx] = np.toFloat();
+            const Vec3f nf = np.toFloat();
+            if (!std::isfinite(nf.x) || !std::isfinite(nf.y) || !std::isfinite(nf.z)) return;
+            staged.push_back({aliasIdx, nf});
         }
+    }
+    mesh.positions.assign(beforePositions.begin(), beforePositions.end());
+    for (const auto& [aliasIdx, nf] : staged) {
+        mesh.positions[aliasIdx] = nf;
     }
     mesh.computeSmoothNormals();
     mesh.recomputeBounds();
@@ -1666,21 +1674,31 @@ void applySoftLogicalVertexDelta(CanonicalMesh& mesh,
                                  std::span<const Vec3f> beforePositions,
                                  const Mat4d& localDelta) {
     if (beforePositions.size() != mesh.positions.size()) return;
-    mesh.positions.assign(beforePositions.begin(), beforePositions.end());
+    for (f64 e : localDelta.m) {
+        if (!std::isfinite(e)) return;
+    }
+    std::vector<std::pair<u32, Vec3f>> staged;
     const u32 nv = std::min<u32>(topo.logicalVertexCount(), static_cast<u32>(weights.size()));
     for (u32 lv = 0; lv < nv; ++lv) {
         const f32 w = weights[lv];
         if (!std::isfinite(w) || w <= 1e-5f) continue;
         for (u32 aliasIdx : topo.logicalToAliases[lv]) {
+            if (aliasIdx >= beforePositions.size()) continue;
             const Vec3f p0 = beforePositions[aliasIdx];
             const Vec3d p1 = localDelta.transformPoint({p0.x, p0.y, p0.z});
-            if (!std::isfinite(p1.x) || !std::isfinite(p1.y) || !std::isfinite(p1.z)) continue;
-            mesh.positions[aliasIdx] = {
+            if (!std::isfinite(p1.x) || !std::isfinite(p1.y) || !std::isfinite(p1.z)) return;
+            const Vec3f nf{
                 p0.x + (static_cast<f32>(p1.x) - p0.x) * w,
                 p0.y + (static_cast<f32>(p1.y) - p0.y) * w,
                 p0.z + (static_cast<f32>(p1.z) - p0.z) * w
             };
+            if (!std::isfinite(nf.x) || !std::isfinite(nf.y) || !std::isfinite(nf.z)) return;
+            staged.push_back({aliasIdx, nf});
         }
+    }
+    mesh.positions.assign(beforePositions.begin(), beforePositions.end());
+    for (const auto& [aliasIdx, nf] : staged) {
+        mesh.positions[aliasIdx] = nf;
     }
     mesh.computeSmoothNormals();
     mesh.recomputeBounds();
@@ -2327,7 +2345,13 @@ struct PolyWorkspace {
         hasUV = (uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(fLen) * 6u);
         p.resize(static_cast<size_t>(vLen) * 3u);
         p.reserve(static_cast<size_t>(vLen) * 3u + 48u);
-        for (size_t i = 0; i < p.size(); ++i) p[i] = static_cast<f64>(posPtr[i]);
+        for (size_t i = 0; i < p.size(); ++i) {
+            if (!std::isfinite(posPtr[i])) {
+                outError = "Polygon mesh positions must be finite";
+                return false;
+            }
+            p[i] = static_cast<f64>(posPtr[i]);
+        }
         ix.assign(idxPtr, idxPtr + static_cast<size_t>(fLen) * 3u);
         ix.reserve(static_cast<size_t>(fLen) * 3u + 48u);
         for (u32 idx : ix) {
@@ -4216,6 +4240,13 @@ bool extrudeFaces(const f32* posPtr, u32 vertCount,
     }
 
     ws.finalize(out);
+    for (f32 v : out.vertices) {
+        if (!std::isfinite(v)) {
+            out = {};
+            outError = "Extruded vertex overflows finite range";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -4305,6 +4336,13 @@ bool extrudeEdges(const f32* posPtr, u32 vertCount,
     }
 
     ws.finalize(out);
+    for (f32 v : out.vertices) {
+        if (!std::isfinite(v)) {
+            out = {};
+            outError = "Extruded vertex overflows finite range";
+            return false;
+        }
+    }
     if (out.triCount == origTriCount) out.unchanged = true;
     return true;
 }
@@ -4523,10 +4561,32 @@ bool connectMeshes(std::span<const ConnectPartInput> parts,
     for (const auto& part : parts) {
         if (!part.posPtr || !part.idxPtr || part.vertCount == 0u || part.idxCount < 3u) continue;
         const u32 tc = part.idxCount / 3u;
+        for (size_t i = 0; i < static_cast<size_t>(part.vertCount) * 3u; ++i) {
+            if (!std::isfinite(part.posPtr[i])) {
+                outError = "Connect mesh positions must be finite";
+                return false;
+            }
+        }
+        if (part.relMatrix16) {
+            for (int i = 0; i < 16; ++i) {
+                if (!std::isfinite(part.relMatrix16[i])) {
+                    outError = "Connect transform must be finite";
+                    return false;
+                }
+            }
+        }
         for (u32 c = 0; c < tc * 3u; ++c) {
             if (part.idxPtr[c] >= part.vertCount) {
                 outError = "Connect mesh index out of bounds";
                 return false;
+            }
+        }
+        if (part.uvPtr && part.uvFloatCount >= static_cast<size_t>(tc) * 6u) {
+            for (size_t i = 0; i < static_cast<size_t>(tc) * 6u; ++i) {
+                if (!std::isfinite(part.uvPtr[i])) {
+                    outError = "Connect mesh UVs must be finite";
+                    return false;
+                }
             }
         }
         anyValid = true;
@@ -4584,6 +4644,11 @@ bool connectMeshes(std::span<const ConnectPartInput> parts,
             const size_t o = static_cast<size_t>(v) * 3u;
             if (hasMat) {
                 const Vec3f tp = rel.transformPoint({part.posPtr[o], part.posPtr[o + 1u], part.posPtr[o + 2u]}).toFloat();
+                if (!std::isfinite(tp.x) || !std::isfinite(tp.y) || !std::isfinite(tp.z)) {
+                    out = {};
+                    outError = "Connected vertex overflows finite range";
+                    return false;
+                }
                 out.mesh.vertices.push_back(tp.x);
                 out.mesh.vertices.push_back(tp.y);
                 out.mesh.vertices.push_back(tp.z);

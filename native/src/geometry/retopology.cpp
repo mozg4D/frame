@@ -794,7 +794,10 @@ bool retopologizeSelectedFaces(const CanonicalMesh& input,
                                std::span<const u32> selectedFaces,
                                const RetopoParams& params,
                                CanonicalMesh& outMesh) {
-    if (selectedFaces.empty() || input.indices.size() < 3) {
+    if (input.positions.empty() || input.indices.size() < 3 || !allReferencedPositionsFinite(input)) {
+        return false;
+    }
+    if (selectedFaces.empty()) {
         return retopologizeQem(input, params, outMesh);
     }
     const u32 tc = static_cast<u32>(input.indices.size() / 3u);
@@ -1041,7 +1044,10 @@ bool subdivideMesh(const CanonicalMesh& input,
                    u32 levels,
                    bool smoothLoop,
                    CanonicalMesh& outMesh) {
-    if (input.indices.size() < 3) return false;
+    if (input.positions.empty() || input.indices.size() < 3 ||
+        !std::isfinite(input.creaseAngleDeg) || !allReferencedPositionsFinite(input)) {
+        return false;
+    }
     CanonicalMesh cur = input;
     const u32 lvls = std::clamp(levels, 1u, 3u);
 

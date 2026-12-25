@@ -98,8 +98,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             const std::string& path = *CommandBus::getArg<std::string>(args, "path");
             const std::string pLo = toLowerCopy(path);
-            const f64 frame = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
-            if (frame < 0.0) return {false, "frame must be >= 0"};
+            const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
+            if (fInt < 0 || fInt > 10000000) return {false, "frame must be in [0, 10000000]", {}, "INVALID_ARGUMENT"};
+            const f64 frame = static_cast<f64>(fInt);
 
             InterpMode interp = (pLo == "position" || pLo == "rotation" || pLo == "scale")
                                     ? InterpMode::CubicBezier : InterpMode::Linear;
@@ -146,8 +147,18 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 else { const std::string mp = "mat." + prop; noteRestorer(AnimChannelKind::CustomProperty, mp); anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, mp); }
             } else if (pLo == "position" || pLo == "rotation" || pLo == "scale") {
                 if (vals.size() != 3u) return {false, "PSR key requires a 3-element vector"};
-                if (pLo == "scale" && (std::abs(vals[0]) < 1e-9 || std::abs(vals[1]) < 1e-9 || std::abs(vals[2]) < 1e-9)) {
-                    return {false, "Scale must be nonzero"};
+                if (pLo == "scale") {
+                    for (int k = 0; k < 3; ++k) {
+                        if (vals[k] < 1e-9 || vals[k] > 1e150) {
+                            return {false, "Scale must be positive finite numbers within safe range", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < 3; ++k) {
+                        if (std::abs(vals[k]) > 1e150) {
+                            return {false, "Keyframe transform value overflows safe finite range", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
                 }
                 const f64 unitMul = (pLo == "position") ? 0.001 : 1.0;
                 const AnimChannelKind chs[3] = {
@@ -158,6 +169,18 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 for (int k = 0; k < 3; ++k) {
                     noteRestorer(chs[k]);
                     anim.setKey(g, chs[k], frame, vals[k] * unitMul, interp);
+                }
+                auto worldMatSafe = [](const Mat4d& m) -> bool {
+                    for (f64 v : m.m) {
+                        if (!std::isfinite(v)) return false;
+                    }
+                    return SceneFrame(m).finite();
+                };
+                if (!worldMatSafe(anim.evaluateEntityWorldAt(scene, id, frame)) ||
+                    !worldMatSafe(anim.evaluateEntityWorldAt(scene, id, anim.timeline().currentFrame))) {
+                    anim.tracksMut() = std::move(beforeTracks);
+                    anim.timeline().endFrame = beforeEndFrame;
+                    return {false, "Animated transform overflows finite range", {}, "INVALID_ARGUMENT"};
                 }
             } else {
                 noteRestorer(AnimChannelKind::CustomProperty, path);
@@ -172,7 +195,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             std::vector<AnimationTrack> afterTracks = anim.tracks();
             HistoryCustomOp op{};
-            op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + restoreBefore.size() * 256u + 256u;
+            op.approxBytes = AnimationSystem::trackSnapshotBytes(beforeTracks) +
+                             AnimationSystem::trackSnapshotBytes(afterTracks) +
+                             sizeof(op) +
+                             restoreBefore.capacity() * (sizeof(std::function<void(SceneStore&)>) + 256u) + 256u;
             op.sceneUndoFn = [b = std::move(beforeTracks), beforeEndFrame,
                               restore = std::move(restoreBefore)](SceneStore& self) {
                 self.animation().tracksMut() = b;
@@ -941,20 +967,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 publishUvMesh(std::move(next), "Set UVs", std::move(beforeMorph));
                 return {true, "{\"hasUV\":true,\"domain\":\"mesh\",\"triangleCount\":" + std::to_string(tc) + "}", id};
             }
-            CanonicalMesh next = before;
-            if (!uv_tools::applyUvProjection(next, uv_tools::UvProjectionKind::Box)) return {false, "UV set failed"};
-            std::optional<MorphTag> beforeMorph;
-            if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
-                MorphTag remapped = *mt;
-                if (!remapPolygonMorphForUvMesh(before, next, remapped)) {
-                    return {false, "uv.set cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
-                }
-                beforeMorph = *mt;
-                *mt = std::move(remapped);
-                scene.markCadDirty();
-            }
-            publishUvMesh(std::move(next), "Set UVs", std::move(beforeMorph));
-            return {true, "{\"hasUV\":true}", id};
+            return {false, "uv.set requires triangles, cells, or remove:true", {}, "INVALID_ARGUMENT"};
         });
 
     bus.registerCommand(

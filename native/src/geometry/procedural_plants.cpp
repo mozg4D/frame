@@ -1665,8 +1665,13 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                                 WebPlantResult& out) {
     out = {};
     if (!std::isfinite(params.heightMm) || params.heightMm < 0.0 ||
-        !std::isfinite(params.growth) || !std::isfinite(params.density) ||
-        !std::isfinite(params.dayOfYear) || !std::isfinite(params.creaseAngleDeg)) {
+        !std::isfinite(params.spread) || !std::isfinite(params.coniferShape) ||
+        !std::isfinite(params.branching) || !std::isfinite(params.crookedness) ||
+        !std::isfinite(params.trunkThickness) || !std::isfinite(params.growth) ||
+        !std::isfinite(params.dayOfYear) || !std::isfinite(params.twigThickness) ||
+        !std::isfinite(params.density) || !std::isfinite(params.leafSlenderness) ||
+        !std::isfinite(params.unitScale) || !(params.unitScale > 0.0) ||
+        !std::isfinite(params.creaseAngleDeg)) {
         return false;
     }
     const f64 age = std::clamp(params.growth, 0.0, 100.0) / 100.0;
@@ -2130,7 +2135,15 @@ bool generateProceduralPlantWeb(const PlantParams& params,
     }
 
     const f64 heightWorld = params.heightMm * params.unitScale;
+    if (!std::isfinite(heightWorld) || !std::isfinite(static_cast<f32>(heightWorld))) {
+        out = {};
+        return false;
+    }
     const f64 scale = heightWorld * age / high;
+    if (!std::isfinite(scale) || !std::isfinite(static_cast<f32>(scale))) {
+        out = {};
+        return false;
+    }
 
     std::vector<f64> positionsF64;
     auto& indices = out.indices;
@@ -2323,12 +2336,37 @@ bool generateProceduralPlantWeb(const PlantParams& params,
 
     out.vertices.resize(positionsF64.size());
     for (size_t i = 0; i < positionsF64.size(); ++i) {
-        out.vertices[i] = static_cast<f32>(positionsF64[i]);
+        const f32 v = static_cast<f32>(positionsF64[i]);
+        if (!std::isfinite(v)) {
+            out = {};
+            return false;
+        }
+        out.vertices[i] = v;
+    }
+    for (f32 uv : out.uv) {
+        if (!std::isfinite(uv)) {
+            out = {};
+            return false;
+        }
     }
     out.vertexCount = static_cast<u32>(positionsF64.size() / 3u);
     out.triCount = static_cast<u32>(indices.size() / 3u);
     out.woodTriCount = wood;
     out.diameter = 2.0 * std::sqrt(radiusSquared);
+    if (!std::isfinite(out.diameter)) {
+        out = {};
+        return false;
+    }
+    if (out.hasPreview) {
+        for (size_t i = 0; i + 8u < out.preview.size(); i += 9u) {
+            for (size_t k = 0; k < 8u; ++k) {
+                if (!std::isfinite(out.preview[i + k])) {
+                    out = {};
+                    return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
