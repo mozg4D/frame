@@ -2,6 +2,70 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3a Target placement and reference records
+
+[Measured pair](https://github.com/mozg4D/frame/tree/68c1f2d1c75de78d1ab23faa1f71ef98f85c088c) · [Evidence](evidence/U3a.json) · [Placement test](../tests/document-hierarchy.mjs) · [HASH exchange](../tests/document-hash.mjs)
+
+Creating a Target under a group places it at the group's origin. Moving an existing Target to that group preserves its world frame. On [U2.3i](evidence/U2.3i.json) the desktop created a Target in the root and then applied the second rule. The child started at world zero and local X −42.25 mm under a parent at X 42.25 mm. We repeated the failure on the released pair before changing the writer.
+
+### Shared insertion
+
+The [native editor](src/editor/scene_creation.cpp) and [browser](../index.html) submit the parent to `editor::editHierarchy`. They validate the owner GUID and parent with `editor::writeGroupRow` before inserting at the front of the authored order. [The property writer](src/editor/parent_edit.cpp) now serves both groups and Targets. It rejects a wrapping transform on a new Target and gives it the name Target only when the name is omitted. Host code owns the constraint and the full Target history. Group capture and restore reject the Target bit.
+
+Both editors returned the identity local frame and 42.25 mm world X on the original case. The 20 states per host also included a blank label, a leading byte order mark with non-ASCII text, a nested parent, a root and a translation of 2⁵⁴ mm. Undo restored the prior selection, a failed atomic edit preserved Redo and Redo restored the same GUID. Moving the root Target under the group preserved world zero. Attempts to pass inputs or a missing parent left the scene and pending Redo intact.
+
+The isolated Hub ran this sequence against both released hosts and both private builds. Each trace counted 20 insertions and 20 property writes, including 13 groups and seven Targets. The failed batch created one of the seven before rollback. All writes were inside their commands. The other checks included actual browser events and Win32 messages on a private desktop at 96 dpi. Physical input and interactive WebView2 remain unverified.
+
+### Compact Target records
+
+The [SLP1 writer](src/geometry/spline_patch.cpp) emits an eight-byte record for an unbound Target and a 51-byte record for one object GUID. The browser copies both templates once with the HASH layout. It binds the 32 lowercase ASCII characters of the GUID in a private copy of the second record. The complete table grew from 570 to 629 bytes. A shape with additional fields or a noncanonical name still uses the general shape codec.
+
+The [desktop writer](src/io/hash_codec.cpp) emits that record before the common owner fields. A document with just groups and Targets can omit the generated Default material when it is unused. Explicit assignments, material tags and authored library records still take precedence. A CPU test assigned the generated default to a Target and checked the library UID and the material tag after decoding.
+
+| Target | Parent | Object | Complete file bytes | SLP1 bytes |
+| --- | --- | --- | ---: | ---: |
+| Goal | B | Empty | 715 | 8 |
+| Empty name | Root level | Empty | 669 | 8 |
+| Aim | B | Other | 757 | 51 |
+| Root | Root level | Other | 716 | 51 |
+
+After creation, Undo and Redo each file crossed to the other editor and returned byte-identical. Both directions checked order, record adjacency, binding and placement. The additional probes compared all bytes across 12 unbound and four bound transfers. The original desktop Goal case fell from 1,003 to 715 bytes. The savings were a redundant 122-byte matrix, 155 bytes for the unused material and 11 bytes for an empty reference.
+
+### Timing and history
+
+[Creation timings](../tests/document-timings.mjs) use 34 groups and one new Target. Each trial creates it under a parent at world X 42.25 mm, undoes, redoes and then undoes outside the timed interval. The first two desktop revisions produced an incorrect position. Both current editors had to preserve the corrected local and world coordinates. The table pools 80 warm calls per operation, after five warmups per launch in opposite version orders. All values include host transport and are in milliseconds.
+
+| Host | Call | f0c7990 median | U2.3i median | U3a median | U2.3i p95 | U3a p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Create | 25.529 | 34.625 | 34.782 | 38.095 | 37.869 |
+| Browser | Undo | 7.362 | 7.434 | 7.385 | 8.676 | 8.470 |
+| Browser | Redo | 8.963 | 11.115 | 10.921 | 18.237 | 18.384 |
+| EXE | Create | 0.2866 | 0.2519 | 0.2307 | 0.3649 | 0.3727 |
+| EXE | Undo | 0.2233 | 0.2011 | 0.1905 | 0.2918 | 0.2169 |
+| EXE | Redo | 0.2194 | 0.2046 | 0.1913 | 0.3251 | 0.3182 |
+
+No median, p95 or worst in the Target trial was higher on both current launches than on both U2.3i launches. The slowest browser Redo still rose from 20.13 to 24.00 ms. Browser history charged 6,402 bytes after Create and Redo and 6,579 after Undo, unchanged. Desktop charges went from 7,760 bytes to 7,776 on creation and 7,792 on replay. The browser time since the original revision and the full snapshots are outstanding costs.
+
+We also repeated the small group HASH test twice. Each round produced 80 warm samples per build, host and operation. Seven review signals appeared in the first round and one in the second. None repeated. Browser export medians rose from 2.51–2.73 to 3.00–3.13 ms on the first run and fell from 2.34–2.46 to 2.31–2.32 ms on the second. Median open times clustered near 43–44 ms on both versions in the first run and 30–31 ms in the second. The pooled open medians were 31.38 and 40.17 ms. The two clusters make that comparison sensitive to a few samples. Browser read peaked at 216.15 ms on U2.3i and 11.01 ms on U3a.
+
+Desktop export medians went from 0.095 to 0.103 ms across both rounds and median open times from 0.293 to 0.301 ms. The second round flagged the desktop read median at 0.079 ms against 0.075–0.078 ms. Continue to track small-file latency on both editors.
+
+### Verification and remaining work
+
+The release pair passed on WebGPU at DPR 1 and DX12 on an RTX 2080 Ti. Five native CPU sections passed 3,445 assertions, including a reflected and sheared parent. The WASM contract passed 221 checks. HASH passed 174 CPU and seven browser checks. The history source checks, offline editor and both exported Players passed. The inventory reconciled both linked binaries with 153 commands per host and 44 shared routes.
+
+| Artifact | Change from U2.3i in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +1,048 | +390 |
+| Service worker | 0 | 0 |
+| WASM | +1,623 | +813 |
+| EXE | −2,456 | +199 |
+| Standalone editor | +1,610 | +1,401 |
+
+The internal WASM binding changed from `frame_wasm_write_group_payload_v1` to `frame_wasm_write_owner_payload_v1`. Both packaged hosts use the matching ABI. The export count stayed at 233.
+
+The [next 40 cases](evidence/U3a.json#nextCase) exposed separate errors in the constraint graph. The browser let a new Target bind to a parent or another Target. The desktop reported success while dropping the invalid reference. Moving a Target and changing its reference in one call could produce the same discrepancy. Both hosts also rejected a valid edit when the old reference would have cycled with the new parent. Check the final pair together before any write. Keep a rejected command out of Undo and preserve pending Redo.
+
 ## U2.3 Export cost and cleanup
 
 [Measured pair](https://github.com/mozg4D/frame/tree/5160c10b291b5dc7b4f51b7764ab7d0930a71098) · [Evidence and samples](evidence/U2.3i.json) · [Interchange](../tests/document-hash.mjs) · [Timings](../tests/document-timings.mjs)
