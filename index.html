@@ -15748,7 +15748,7 @@ const FrameSceneControl=(()=>{
    for(const entry of autos){
     if(defaultMounted.has(entry))continue;
     const section=document.createElement('section');defaultOverlayEl.append(section);
-    defaultMounted.set(entry,invokeMount(entry,window,document,section,!entry.defaultNavigation));
+    defaultMounted.set(entry,invokeMount(entry,window,document,section,entry.visible&&defaultConfig.visible!==false&&!entry.defaultNavigation));
    }
    return;
   }
@@ -15765,7 +15765,7 @@ const FrameSceneControl=(()=>{
   for(const entry of autos){
    if(defaultMounted.has(entry))continue;
    const section=doc.createElement('section');root.append(section);
-   defaultMounted.set(entry,invokeMount(entry,child,doc,section,useInline&&!entry.defaultNavigation));
+   defaultMounted.set(entry,invokeMount(entry,child,doc,section,useInline&&entry.visible&&defaultConfig.visible!==false&&!entry.defaultNavigation));
   }
  }
  function teardownSurface(entry,closePopup=true){
@@ -15799,7 +15799,7 @@ const FrameSceneControl=(()=>{
    const inner=document.createElement('div');
    if(inner.style){inner.style.width='100%';inner.style.minHeight='100%';}
    el.append(inner);
-   entry.slot=invokeMount(entry,window,document,inner,!entry.defaultNavigation);
+   entry.slot=invokeMount(entry,window,document,inner,entry.visible&&!entry.defaultNavigation);
    if(typeof ResizeObserver==='function'){
     entry.observer=new ResizeObserver(list=>{
      for(const item of list){
@@ -15884,6 +15884,7 @@ const FrameSceneControl=(()=>{
   entry.visible=true;
   if(entry.mode==='auto')return openDefaultPopup();
   syncEntry(entry,true);
+  if(entry.mode==='overlay'&&entry.slot)syncSlotNav(entry.slot,!entry.defaultNavigation);
   if(entry.mode==='window'&&entry.win&&!entry.win.closed)entry.win.focus();
   return snapshotOf(entry);
  }
@@ -15896,7 +15897,7 @@ const FrameSceneControl=(()=>{
   const entry=entries.get(id);if(!entry)throw Error('Unknown Scene Control surface: '+id);
   entry.visible=false;
   if(entry.mode==='auto')return close();
-  if(entry.mode==='overlay')layoutOverlayEntry(entry);
+  if(entry.mode==='overlay'){if(entry.slot)syncSlotNav(entry.slot,false);layoutOverlayEntry(entry);}
   else if(entry.mode==='window')teardownSurface(entry,true);
   return snapshotOf(entry);
  }
@@ -15929,11 +15930,11 @@ const FrameSceneControl=(()=>{
   }
   if(entry.mode!==prevMode){syncEntry(entry,false);}
   else if(entry.mode==='overlay'){
-   if('defaultNavigation' in p&&entry.slot)syncSlotNav(entry.slot,!entry.defaultNavigation);
+   if(('defaultNavigation' in p||'visible' in p)&&entry.slot)syncSlotNav(entry.slot,entry.visible&&!entry.defaultNavigation);
    layoutOverlayEntry(entry);
   }else if(entry.mode==='auto'){
-   if('defaultNavigation' in p&&defaultMounted.has(entry)){
-    syncSlotNav(defaultMounted.get(entry),(defaultMode==='overlay'||(inline&&defaultMode==='auto'))&&!entry.defaultNavigation);
+   if(('defaultNavigation' in p||'visible' in p)&&defaultMounted.has(entry)){
+    syncSlotNav(defaultMounted.get(entry),(defaultMode==='overlay'||(inline&&defaultMode==='auto'))&&entry.visible&&defaultConfig.visible!==false&&!entry.defaultNavigation);
    }
   }else if(entry.mode==='window'){
    if(!entry.visible)teardownSurface(entry,true);
@@ -74542,6 +74543,7 @@ return splinePipelinePromise;
         false,
         async a => {
         if(a.fromFrame!==undefined&&(playing||timelineFrame!==a.fromFrame))fail('STALE_FRAME','The native playhead moved before this seek');
+        if(a.frame<0||a.frame>10000000)fail('INVALID_ARGUMENT','Frame must be in 0..10000000');
         if(frameCurves.morphPose&&a.frame>100)fail('INVALID_ARGUMENT','Morph pose frames use 0..100');
         timelineTotal=Math.max(timelineTotal,a.frame);setTimelineFrame(a.frame);await settle();
         return {frame:timelineFrame,...a.includeObjects===false?{}:{objects:describeMany(nodes)}};
@@ -74698,15 +74700,19 @@ return splinePipelinePromise;
           }
           const reparentBefore = a.parent !== undefined && FramePlugins.hooks().some(h=>h.beforeReparent) ? snapshot() : null;
           let detached = false;
+          let committed = false;
           if (reparentBefore) {
             frameBatchDepth++;
             try {
               detached = !!(await FramePlugins.dispatch('beforeReparent', n, parent));
+            } catch (err) {
+              restoreSnapshot(reparentBefore);
+              throw err;
             } finally {
-              frameBatchDepth--; }
+              frameBatchDepth--;
+            }
           }
           if (detached) frameBatchDepth++;
-          let committed = false;
           try {
             if (detached) {
               change = prepareParentChange(n, parent);
@@ -74732,6 +74738,7 @@ return splinePipelinePromise;
             if (detached) {
               frameBatchDepth--;
               if (committed) checkpoint(reparentBefore);
+              else if (reparentBefore) restoreSnapshot(reparentBefore);
             }
           }
           await settle();
@@ -75967,7 +75974,7 @@ return splinePipelinePromise;
         if (n.type !== 'mesh' || !mesh || n.tags.some(t => t.kind === 'morph'))
           fail('UNSUPPORTED', 'Choose editable polygons without Morph');
         const p = Float32Array.from(a.vertices), ix = Uint32Array.from(a.indices), T = ix.length / 3;
-        if (!p.length || p.length % 3 || ix.length % 3 || !p.every(Number.isFinite) ||
+        if (!p.length || p.length % 3 || !ix.length || ix.length % 3 || !p.every(Number.isFinite) ||
             ix.some(i => i >= p.length / 3) || a.indices.some(i => i > 0xffffffff))
           fail('INVALID_ARGUMENT', 'Invalid Float32 triangle geometry');
         if (a.sourceFaces && (a.sourceFaces.length !== T || a.sourceFaces.some(f => f >= mesh.triangleCount)))
@@ -76413,10 +76420,32 @@ return splinePipelinePromise;
         if(!scene)fail('NOT_READY','Scene is not ready');
         const planned=[];
         const stagedWorld=new Map(),stagedLocal=new Map();
-        const getWorld=h=>stagedWorld.get(h)||objectWorld(h);
         const getLocal=h=>stagedLocal.get(h)||objectLocal(h);
-        for(const item of a.items){
-          const n=resolve(item.id);
+        const getWorld=h=>{
+          if(stagedWorld.has(h))return stagedWorld.get(h);
+          const p=transformParent(h);
+          if(!p)return objectWorld(h);
+          let anc=p,dirty=false;
+          const seen=new Set();
+          while(anc&&!seen.has(anc)){
+            seen.add(anc);
+            if(stagedWorld.has(anc)||stagedLocal.has(anc)){dirty=true;break;}
+            anc=transformParent(anc);
+          }
+          if(!dirty)return objectWorld(h);
+          const w=FM.mul(getWorld(p),getLocal(h));
+          stagedWorld.set(h,w);
+          return w;
+        };
+        const depthOf=h=>{
+          let d=0,cur=transformParent(h);
+          const seen=new Set();
+          while(cur&&!seen.has(cur)){seen.add(cur);d++;cur=transformParent(cur);}
+          return d;
+        };
+        const entries=a.items.map((item,idx)=>{const n=resolve(item.id);return{item,idx,n,depth:depthOf(n.nativeHash)};});
+        entries.sort((x,y)=>(x.depth-y.depth)||(x.idx-y.idx));
+        for(const {item,n} of entries){
           if(!item.matrix&&!item.position&&!item.rotation&&!item.scale)fail('INVALID_ARGUMENT','Each item requires matrix, position, rotation, or scale');
           if(item.scale?.some(v=>!(v>0&&Number.isFinite(v))))fail('INVALID_ARGUMENT','Scale components must be positive finite numbers');
           let target;
@@ -76988,30 +77017,28 @@ return splinePipelinePromise;
           }),
         false,
         async a => {
+          const targetIdx = a.index !== undefined ? a.index : viewIndex;
           if (a.index !== undefined && (!frameViewSections.has(a.index) ||
                 a.index >= 4 && !FrameViewWindows.available(a.index)))
             fail('INVALID_ARGUMENT', 'Unknown view instance');
           if (a.focus && a.focusSelection)
             fail('INVALID_ARGUMENT', 'Choose object focus or current selection');
+          const focusNode = a.focus ? resolve(a.focus) : null;
           if (a.camera && !validNativeCamera(a.camera))
             fail('INVALID_ARGUMENT', 'Invalid camera record');
-          if (a.camera && cameraNavigationOwned(0))
-            fail('INVALID_ARGUMENT', 'Camera animation owns the main view');
-          if (a.camera) applyNativeCamera(a.camera);
-          if (a.focus) resolve(a.focus);
+          if ((a.camera || a.focus || a.focusSelection) && cameraNavigationOwned(targetIdx))
+            fail('INVALID_ARGUMENT', 'Camera animation owns the active view');
           if (a.index !== undefined && !activateFrameView(a.index))
             fail('BUSY', 'Cannot switch view during a gesture');
+          if (a.camera) applyNativeCamera(a.camera);
           if (a.single !== undefined) frameSetViewLayout(a.single);
           if (a.mode) setViewerMode('element', a.mode);
           if (a.shading) setViewerMode('shading', a.shading);
           setTransformOptions(a);
-          if (a.focus) {
-            const n = resolve(a.focus);
-            await focusSpline(n.nativeHash);
-          }
+          if (focusNode) await focusSpline(focusNode.nativeHash);
           if (a.focusSelection) await focusSpline(null);
           if (a.uv !== undefined)
-            await setUVEditing(a.uv, a.focus ? resolve(a.focus).nativeHash : null);
+            await setUVEditing(a.uv, focusNode ? focusNode.nativeHash : null);
           await draw(true);
           if (renderer?.materialProgram?.pending.size || renderer?.materialProgram?.overlayPending.size ||
               renderer?.replicaPending?.size || renderer?.materialProgram?.replicaPending?.size) {
