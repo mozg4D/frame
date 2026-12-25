@@ -65,7 +65,9 @@ u64 HistoryEntry::approxBytes() const {
             } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
                 total += vectorHeapBytes(item.frozenGroupPivots);
             } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
-                total += snapshotHeapBytes(item.snap);
+                total += snapshotHeapBytes(item.snap) + vectorHeapBytes(item.prunedPlantMaterials) +
+                         vectorHeapBytes(item.stashedMeshPaletteGuids) + vectorHeapBytes(item.stashedMeshTriMats);
+                for (const auto& pm : item.prunedPlantMaterials) total += stringHeapBytes(pm.record.name);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
                 total += snapshotHeapBytes(item.snap) + vectorHeapBytes(item.detachedChildren) + vectorHeapBytes(item.detachedChildLocals);
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
@@ -1382,10 +1384,28 @@ u32 SceneStore::deduplicateMaterialIfIdenticalWithUndo(u32 matId) {
     cop.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns),
                        beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
                        beforeMeshPalettes = std::move(beforeMeshPalettes)](SceneStore& self) {
-        self.materials_ = beforeMats;
-        for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
-        self.materialGuidMap_.clear();
-        for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+        const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
+        std::vector<std::pair<u32, u32>> extEntMats;
+        std::vector<std::pair<u32, std::vector<MaterialFaceTag>>> extFaceTags;
+        if (!extRemap.empty()) {
+            for (u32 i = 0; i < self.count(); ++i) {
+                if (auto it = extRemap.find(self.materialIds_[i]); it != extRemap.end()) {
+                    extEntMats.emplace_back(i, it->second);
+                }
+            }
+            for (const auto& [rawId, tags] : self.materialTags_) {
+                if (!self.isAlive(EntityId{rawId})) continue;
+                std::vector<MaterialFaceTag> remapped;
+                for (const auto& tg : tags) {
+                    if (auto it = extRemap.find(tg.materialId); it != extRemap.end()) {
+                        MaterialFaceTag copy = tg;
+                        copy.materialId = it->second;
+                        remapped.push_back(std::move(copy));
+                    }
+                }
+                if (!remapped.empty()) extFaceTags.emplace_back(rawId, std::move(remapped));
+            }
+        }
         for (u32 i = 0; i < self.count(); ++i) { self.materialIds_[i] = kInvalidU32; self.markDirtySlot(i); }
         for (const auto& [g, mid] : beforeAssigns) {
             EntityId eid = self.findByGuid(g);
@@ -1395,20 +1415,32 @@ u32 SceneStore::deduplicateMaterialIfIdenticalWithUndo(u32 matId) {
                 self.markDirtySlot(s);
             }
         }
+        for (const auto& [s, mid] : extEntMats) {
+            if (s < self.count()) { self.materialIds_[s] = mid; self.markDirtySlot(s); }
+        }
         self.materialTags_.clear();
         for (const auto& [g, tags] : beforeFaceTags) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tags;
+        }
+        for (auto& [rawId, tags] : extFaceTags) {
+            auto& dst = self.materialTags_[rawId];
+            dst.insert(dst.end(), std::make_move_iterator(tags.begin()), std::make_move_iterator(tags.end()));
         }
         self.plantMatBindings_.clear();
         for (const auto& [g, bind] : beforePlantBinds) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
         }
+        std::unordered_set<u32> restoredMeshes;
         if (self.canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
             for (const auto& [mi, pal] : beforeMeshPalettes) {
-                if (mi < self.canonicalMeshesMut_->size()) (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                if (mi < self.canonicalMeshesMut_->size()) {
+                    (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                    restoredMeshes.insert(mi);
+                }
             }
             ++self.meshPaletteRevision_;
         }
+        if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
@@ -1533,8 +1565,12 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
         }
         for (auto& [rawId, bind] : plantMatBindings_) {
             (void)rawId;
-            if (bind.barkMatId < idxRemap.size()) bind.barkMatId = idxRemap[bind.barkMatId];
-            if (bind.foliageMatId < idxRemap.size()) bind.foliageMatId = idxRemap[bind.foliageMatId];
+            if (bind.barkMatId < idxRemap.size()) {
+                bind.barkMatId = (idxRemap[bind.barkMatId] == kInvalidU32) ? 0u : idxRemap[bind.barkMatId];
+            }
+            if (bind.foliageMatId < idxRemap.size()) {
+                bind.foliageMatId = (idxRemap[bind.foliageMatId] == kInvalidU32) ? 0u : idxRemap[bind.foliageMatId];
+            }
         }
         if (canonicalMeshesMut_) {
             bool palMod = false;
@@ -1578,10 +1614,28 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
     cop.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns),
                        beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
                        beforeMeshPalettes = std::move(beforeMeshPalettes), beforeMeshTris = std::move(beforeMeshTris)](SceneStore& self) {
-        self.materials_ = beforeMats;
-        for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
-        self.materialGuidMap_.clear();
-        for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+        const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
+        std::vector<std::pair<u32, u32>> extEntMats;
+        std::vector<std::pair<u32, std::vector<MaterialFaceTag>>> extFaceTags;
+        if (!extRemap.empty()) {
+            for (u32 i = 0; i < self.count(); ++i) {
+                if (auto it = extRemap.find(self.materialIds_[i]); it != extRemap.end()) {
+                    extEntMats.emplace_back(i, it->second);
+                }
+            }
+            for (const auto& [rawId, tags] : self.materialTags_) {
+                if (!self.isAlive(EntityId{rawId})) continue;
+                std::vector<MaterialFaceTag> remapped;
+                for (const auto& tg : tags) {
+                    if (auto it = extRemap.find(tg.materialId); it != extRemap.end()) {
+                        MaterialFaceTag copy = tg;
+                        copy.materialId = it->second;
+                        remapped.push_back(std::move(copy));
+                    }
+                }
+                if (!remapped.empty()) extFaceTags.emplace_back(rawId, std::move(remapped));
+            }
+        }
         for (u32 i = 0; i < self.count(); ++i) { self.materialIds_[i] = kInvalidU32; self.markDirtySlot(i); }
         for (const auto& [g, mid] : beforeAssigns) {
             EntityId eid = self.findByGuid(g);
@@ -1591,73 +1645,88 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
                 self.markDirtySlot(s);
             }
         }
+        for (const auto& [s, mid] : extEntMats) {
+            if (s < self.count()) { self.materialIds_[s] = mid; self.markDirtySlot(s); }
+        }
         self.materialTags_.clear();
         for (const auto& [g, tags] : beforeFaceTags) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tags;
+        }
+        for (auto& [rawId, tags] : extFaceTags) {
+            auto& dst = self.materialTags_[rawId];
+            dst.insert(dst.end(), std::make_move_iterator(tags.begin()), std::make_move_iterator(tags.end()));
         }
         self.plantMatBindings_.clear();
         for (const auto& [g, bind] : beforePlantBinds) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
         }
+        std::unordered_set<u32> restoredMeshes;
         if (self.canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
             for (size_t k = 0; k < beforeMeshPalettes.size(); ++k) {
                 const u32 mi = beforeMeshPalettes[k].first;
                 if (mi < self.canonicalMeshesMut_->size()) {
                     (*self.canonicalMeshesMut_)[mi].materialPalette = beforeMeshPalettes[k].second;
                     (*self.canonicalMeshesMut_)[mi].triMaterialIds  = beforeMeshTris[k].second;
+                    restoredMeshes.insert(mi);
                 }
             }
             ++self.meshPaletteRevision_;
         }
+        if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
     cop.sceneRedoFn = [afterMats = std::move(afterMats), remap = std::move(remap)](SceneStore& self) {
-        self.materials_ = afterMats;
-        for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
-        self.materialGuidMap_.clear();
-        for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+        const auto extRemap = self.replaceMaterialsPreservingExternal(afterMats);
+        auto mapIdx = [&](u32 oldM) -> u32 {
+            if (auto it = extRemap.find(oldM); it != extRemap.end()) return it->second;
+            if (oldM < remap.size()) return remap[oldM];
+            return oldM;
+        };
         for (u32 i = 0; i < self.count(); ++i) {
-            if (self.materialIds_[i] < remap.size()) {
-                self.materialIds_[i] = remap[self.materialIds_[i]];
+            const u32 nm = mapIdx(self.materialIds_[i]);
+            if (nm != self.materialIds_[i]) {
+                self.materialIds_[i] = nm;
                 self.markDirtySlot(i);
             }
         }
         for (auto it = self.materialTags_.begin(); it != self.materialTags_.end();) {
             auto& tags = it->second;
             for (auto tit = tags.begin(); tit != tags.end();) {
-                if (tit->materialId < remap.size() && remap[tit->materialId] == kInvalidU32) tit = tags.erase(tit);
-                else {
-                    if (tit->materialId < remap.size()) tit->materialId = remap[tit->materialId];
-                    ++tit;
-                }
+                const u32 nm = mapIdx(tit->materialId);
+                if (nm == kInvalidU32) tit = tags.erase(tit);
+                else { tit->materialId = nm; ++tit; }
             }
             if (tags.empty()) it = self.materialTags_.erase(it);
             else ++it;
         }
         for (auto& [rawId, bind] : self.plantMatBindings_) {
             (void)rawId;
-            if (bind.barkMatId < remap.size()) bind.barkMatId = remap[bind.barkMatId];
-            if (bind.foliageMatId < remap.size()) bind.foliageMatId = remap[bind.foliageMatId];
+            if (bind.barkMatId != kInvalidU32) {
+                const u32 nm = mapIdx(bind.barkMatId);
+                bind.barkMatId = (nm == kInvalidU32) ? 0u : nm;
+            }
+            if (bind.foliageMatId != kInvalidU32) {
+                const u32 nm = mapIdx(bind.foliageMatId);
+                bind.foliageMatId = (nm == kInvalidU32) ? 0u : nm;
+            }
         }
         if (self.canonicalMeshesMut_) {
             bool palMod = false;
             for (auto& m : *self.canonicalMeshesMut_) {
                 for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
                     const u32 oldM = m.materialPalette[pi];
-                    if (oldM < remap.size()) {
-                        const u32 nm = remap[oldM];
-                        if (nm == kInvalidU32) {
-                            const u16 slotNum = static_cast<u16>(pi + 1u);
-                            for (u16& tm : m.triMaterialIds) {
-                                if (tm == slotNum) tm = 0u;
-                            }
-                            m.materialPalette[pi] = 0u;
-                            palMod = true;
-                        } else if (nm != oldM) {
-                            m.materialPalette[pi] = nm;
-                            palMod = true;
+                    const u32 nm = mapIdx(oldM);
+                    if (nm == kInvalidU32) {
+                        const u16 slotNum = static_cast<u16>(pi + 1u);
+                        for (u16& tm : m.triMaterialIds) {
+                            if (tm == slotNum) tm = 0u;
                         }
+                        m.materialPalette[pi] = 0u;
+                        palMod = true;
+                    } else if (nm != oldM) {
+                        m.materialPalette[pi] = nm;
+                        palMod = true;
                     }
                 }
             }
@@ -1826,10 +1895,28 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     cop.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
                        beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
                        beforeMeshPalettes = std::move(beforeMeshPalettes)](SceneStore& self) {
-        self.materials_ = beforeMats;
-        for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
-        self.materialGuidMap_.clear();
-        for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+        const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
+        std::vector<std::pair<u32, u32>> extEntMats;
+        std::vector<std::pair<u32, std::vector<MaterialFaceTag>>> extFaceTags;
+        if (!extRemap.empty()) {
+            for (u32 i = 0; i < self.count(); ++i) {
+                if (auto it = extRemap.find(self.materialIds_[i]); it != extRemap.end()) {
+                    extEntMats.emplace_back(i, it->second);
+                }
+            }
+            for (const auto& [rawId, tags] : self.materialTags_) {
+                if (!self.isAlive(EntityId{rawId})) continue;
+                std::vector<MaterialFaceTag> remapped;
+                for (const auto& tg : tags) {
+                    if (auto it = extRemap.find(tg.materialId); it != extRemap.end()) {
+                        MaterialFaceTag copy = tg;
+                        copy.materialId = it->second;
+                        remapped.push_back(std::move(copy));
+                    }
+                }
+                if (!remapped.empty()) extFaceTags.emplace_back(rawId, std::move(remapped));
+            }
+        }
         for (u32 i = 0; i < self.count(); ++i) { self.materialIds_[i] = kInvalidU32; self.markDirtySlot(i); }
         for (const auto& [g, mid] : beforeEntMats) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) {
@@ -1838,52 +1925,76 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
                 self.markDirtySlot(s);
             }
         }
+        for (const auto& [s, mid] : extEntMats) {
+            if (s < self.count()) { self.materialIds_[s] = mid; self.markDirtySlot(s); }
+        }
         self.materialTags_.clear();
         for (const auto& [g, tags] : beforeFaceTags) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tags;
+        }
+        for (auto& [rawId, tags] : extFaceTags) {
+            auto& dst = self.materialTags_[rawId];
+            dst.insert(dst.end(), std::make_move_iterator(tags.begin()), std::make_move_iterator(tags.end()));
         }
         self.plantMatBindings_.clear();
         for (const auto& [g, bind] : beforePlantBinds) {
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
         }
+        std::unordered_set<u32> restoredMeshes;
         if (self.canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
             for (const auto& [mi, pal] : beforeMeshPalettes) {
-                if (mi < self.canonicalMeshesMut_->size()) (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                if (mi < self.canonicalMeshesMut_->size()) {
+                    (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                    restoredMeshes.insert(mi);
+                }
             }
             ++self.meshPaletteRevision_;
         }
+        if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
     cop.sceneRedoFn = [newMats = std::move(newMats), finalRemap = std::move(finalRemap),
                        afterMeshPalettes = std::move(afterMeshPalettes)](SceneStore& self) {
-        self.materials_ = newMats;
-        for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
-        self.materialGuidMap_.clear();
-        for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+        const auto extRemap = self.replaceMaterialsPreservingExternal(newMats);
+        auto mapIdx = [&](u32 oldM) -> u32 {
+            if (auto it = extRemap.find(oldM); it != extRemap.end()) return it->second;
+            if (oldM < finalRemap.size()) return finalRemap[oldM];
+            return oldM;
+        };
         for (u32 i = 0; i < self.count(); ++i) {
-            if (self.materialIds_[i] < finalRemap.size()) {
-                self.materialIds_[i] = finalRemap[self.materialIds_[i]];
+            const u32 nm = mapIdx(self.materialIds_[i]);
+            if (nm != self.materialIds_[i]) {
+                self.materialIds_[i] = nm;
                 self.markDirtySlot(i);
             }
         }
         for (auto& [rawId, tags] : self.materialTags_) {
             (void)rawId;
-            for (auto& tg : tags) {
-                if (tg.materialId < finalRemap.size()) tg.materialId = finalRemap[tg.materialId];
-            }
+            for (auto& tg : tags) tg.materialId = mapIdx(tg.materialId);
         }
         for (auto& [rawId, bind] : self.plantMatBindings_) {
             (void)rawId;
-            if (bind.barkMatId < finalRemap.size()) bind.barkMatId = finalRemap[bind.barkMatId];
-            if (bind.foliageMatId < finalRemap.size()) bind.foliageMatId = finalRemap[bind.foliageMatId];
+            if (bind.barkMatId != kInvalidU32) {
+                const u32 nm = mapIdx(bind.barkMatId);
+                bind.barkMatId = (nm == kInvalidU32) ? 0u : nm;
+            }
+            if (bind.foliageMatId != kInvalidU32) {
+                const u32 nm = mapIdx(bind.foliageMatId);
+                bind.foliageMatId = (nm == kInvalidU32) ? 0u : nm;
+            }
         }
+        std::unordered_set<u32> restoredMeshes;
         if (self.canonicalMeshesMut_ && !afterMeshPalettes.empty()) {
             for (const auto& [mi, pal] : afterMeshPalettes) {
-                if (mi < self.canonicalMeshesMut_->size()) (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                if (mi < self.canonicalMeshesMut_->size()) {
+                    (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
+                    restoredMeshes.insert(mi);
+                }
             }
             ++self.meshPaletteRevision_;
         }
+        if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
@@ -1916,15 +2027,54 @@ bool SceneStore::isMaterialReferencedLive(u32 matIdx, const std::vector<Canonica
     return false;
 }
 
+std::unordered_map<u32, u32> SceneStore::replaceMaterialsPreservingExternal(const std::vector<MaterialRecord>& targetMats) {
+    std::unordered_map<Guid128, u32, Guid128Hash> targetUidIdx;
+    targetUidIdx.reserve(targetMats.size());
+    for (u32 i = 0; i < static_cast<u32>(targetMats.size()); ++i) {
+        if (targetMats[i].uid.isValid()) targetUidIdx.emplace(targetMats[i].uid, i);
+    }
+    std::vector<MaterialRecord> nextMats = targetMats;
+    std::unordered_map<u32, u32> extRemap;
+    for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
+        if (!materials_[i].isRuntimeExternal) continue;
+        if (materials_[i].uid.isValid()) {
+            if (auto it = targetUidIdx.find(materials_[i].uid); it != targetUidIdx.end()) {
+                extRemap.emplace(i, it->second);
+                continue;
+            }
+        }
+        const u32 newIdx = static_cast<u32>(nextMats.size());
+        nextMats.push_back(materials_[i]);
+        extRemap.emplace(i, newIdx);
+    }
+    materials_ = std::move(nextMats);
+    for (auto& m : materials_) resolveMaterialTextureGuids(m);
+    materialGuidMap_.clear();
+    for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
+        if (materials_[i].uid.isValid()) materialGuidMap_[materials_[i].uid] = i;
+    }
+    return extRemap;
+}
+
+void SceneStore::remapExternalMaterialReferences(const std::unordered_map<u32, u32>& extRemap,
+                                                 const std::unordered_set<u32>* skipMeshIndices) {
+    if (extRemap.empty() || !canonicalMeshesMut_) return;
+    bool palMod = false;
+    for (u32 mi = 0; mi < static_cast<u32>(canonicalMeshesMut_->size()); ++mi) {
+        if (skipMeshIndices && skipMeshIndices->contains(mi)) continue;
+        auto& pal = (*canonicalMeshesMut_)[mi].materialPalette;
+        for (u32& gMid : pal) {
+            if (auto it = extRemap.find(gMid); it != extRemap.end() && it->second != gMid) {
+                gMid = it->second;
+                palMod = true;
+            }
+        }
+    }
+    if (palMod) ++meshPaletteRevision_;
+}
+
 void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride) {
     if (removeIdx >= materials_.size()) return;
-    if (removeIdx + 1u == materials_.size()) {
-        materialGuidMap_.erase(materials_.back().uid);
-        materials_.pop_back();
-        ++materialRevision_;
-        fullGpuUploadPending_ = true;
-        return;
-    }
     materials_.erase(materials_.begin() + static_cast<ptrdiff_t>(removeIdx));
     materialGuidMap_.clear();
     for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
@@ -2077,6 +2227,7 @@ void SceneStore::prepareHistoryTextureLeases(HistoryEntry& entry) const {
             entry.textureLeases.insert(entry.textureLeases.end(), custom->textureLeases.begin(), custom->textureLeases.end());
         } else if (auto* created = std::get_if<HistoryEntityCreateOp>(&op)) {
             if (created->snap.hasCamera) appendCamera(created->snap.cameraParams);
+            for (auto& pm : created->prunedPlantMaterials) appendMaterial(pm.record);
         } else if (auto* deleted = std::get_if<HistoryEntityDeleteOp>(&op)) {
             if (deleted->snap.hasCamera) appendCamera(deleted->snap.cameraParams);
         } else if (auto* meta = std::get_if<HistoryEntityMetaOp>(&op); meta && meta->field == EntityMetaField::CameraParams) {

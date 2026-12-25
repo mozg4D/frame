@@ -402,12 +402,12 @@ CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraPar
             disablePrevCams.emplace_back(scene.entityIds()[i], false);
         }
     }
-    const u32 startDepth = scene.undoDepth();
+    const SceneStore::UndoMark undoMark = scene.undoMark();
     if (!disablePrevCams.empty()) {
         scene.setEnabledBatchWithUndo(disablePrevCams);
     }
     const EntityId cid = createSelectedEntityWithUndo(scene, d, "Create Camera");
-    scene.coalesceUndoEntriesSince(startDepth, "Create Camera");
+    scene.coalesceUndoEntriesSince(undoMark, "Create Camera");
     return {true, "Created Camera", cid};
 }
 

@@ -161,16 +161,27 @@ void SceneStore::publishHistory(HistoryEntry&& entry) {
     }
     std::vector<HistoryEntry>{}.swap(redoStack_);
     if (hadRedo) ++historyEvictionRevision_;
+    if (entry.seq == 0u) entry.seq = nextHistorySeq_++;
     historyBytes_ += entry.approxBytes();
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
 }
 
+void SceneStore::coalesceUndoEntriesSince(UndoMark mark, std::string label) {
+    if (atomic_.active || mark.seq == 0u || undoStack_.size() < 2u) return;
+    auto it = std::lower_bound(undoStack_.begin(), undoStack_.end(), mark.seq,
+        [](const HistoryEntry& e, u64 s) { return e.seq < s; });
+    const size_t startIdx = static_cast<size_t>(std::distance(undoStack_.begin(), it));
+    if (undoStack_.size() <= startIdx + 1u) return;
+    coalesceUndoEntriesSince(static_cast<u32>(startIdx), std::move(label));
+}
+
 void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     if (atomic_.active || undoStack_.size() <= static_cast<size_t>(startDepth) + 1u) return;
     HistoryEntry combined{};
     combined.label = std::move(label);
+    combined.seq   = undoStack_[startDepth].seq;
     std::vector<HistoryEntry> absorbed;
     absorbed.reserve(undoStack_.size() - startDepth);
     for (size_t i = startDepth; i < undoStack_.size(); ++i) {
@@ -586,7 +597,24 @@ public:
         return std::visit([&](const auto& item) -> bool {
             using T = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
-                return lifetime(item.snap, !undo);
+                if (!lifetime(item.snap, !undo)) return false;
+                if (!undo && !item.prunedPlantMaterials.empty()) {
+                    for (const auto& pm : item.prunedPlantMaterials) {
+                        if (pm.record.uid.isValid()) {
+                            if (!materialPresence) materialPresence.emplace();
+                            const bool exists = materialPresence->contains(pm.record.uid)
+                                ? (*materialPresence)[pm.record.uid]
+                                : (scene.findMaterialByGuid(pm.record.uid) != kInvalidU32);
+                            if (!exists) {
+                                (*materialPresence)[pm.record.uid] = true;
+                                ++materialCount;
+                            }
+                        } else {
+                            ++materialCount;
+                        }
+                    }
+                }
+                return true;
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
                 if (!lifetime(item.snap, undo)) return false;
                 for (auto child : item.detachedChildren)
@@ -679,10 +707,32 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             if (isUndo) {
                 EntityId id = findByGuid(item.snap.guid);
                 if (id.isValid()) {
-                    // Collect any procedural plant material UIDs bound to this created entity
-                    // before destroying it, then prune them if no surviving entity references them (C-35).
+                    const u32 slot = handles_.toDense(id);
+                    if (!atomic_.active) {
+                        if (item.snap.meshIndex == kInvalidU32 && meshIndices_[slot] != kInvalidU32) {
+                            item.snap.meshIndex = meshIndices_[slot];
+                            item.snap.localSphere = localSpheres_[slot];
+                        }
+                        if (canonicalMeshesMut_ && item.snap.meshIndex < canonicalMeshesMut_->size()) {
+                            const auto& cm = (*canonicalMeshesMut_)[item.snap.meshIndex];
+                            if (!cm.materialPalette.empty()) {
+                                item.stashedMeshPaletteGuids.clear();
+                                item.stashedMeshPaletteGuids.reserve(cm.materialPalette.size());
+                                for (u32 pm : cm.materialPalette) {
+                                    item.stashedMeshPaletteGuids.push_back(pm < materials_.size() ? materials_[pm].uid : Guid128{});
+                                }
+                                item.stashedMeshTriMats = cm.triMaterialIds;
+                            }
+                        }
+                    }
                     std::vector<Guid128> plantMatUids;
                     if (auto pit = plantMatBindings_.find(id.raw); pit != plantMatBindings_.end()) {
+                        if (!atomic_.active) {
+                            item.hasStashedPlantBinding = true;
+                            item.stashedPlantBinding    = pit->second;
+                            item.stashedBarkMatGuid     = (pit->second.barkMatId < materials_.size()) ? materials_[pit->second.barkMatId].uid : Guid128{};
+                            item.stashedFoliageMatGuid  = (pit->second.foliageMatId < materials_.size()) ? materials_[pit->second.foliageMatId].uid : Guid128{};
+                        }
                         const auto notePlantMat = [&](u32 mid) {
                             if (mid < materials_.size() && !isDefaultMaterial(mid)) {
                                 const Guid128 u = materials_[mid].uid;
@@ -695,16 +745,55 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                         notePlantMat(pit->second.foliageMatId);
                     }
                     destroyEntity(id);
+                    item.prunedPlantMaterials.clear();
                     for (const Guid128& u : plantMatUids) {
                         const u32 idx = findMaterialByGuid(u);
                         if (idx < materials_.size() && !isDefaultMaterial(idx) && !isMaterialReferencedLive(idx)) {
+                            if (!atomic_.active) {
+                                MaterialRecord rec = materials_[idx];
+                                captureMaterialTextureGuids(rec);
+                                item.prunedPlantMaterials.push_back(StashedPlantMaterial{idx, std::move(rec)});
+                            }
                             eraseMaterialAtAndRemap(idx);
                         }
                     }
                 }
             } else {
-                if (!findByGuid(item.snap.guid).isValid()) {
-                    ok = restoreEntitySnapshot(item.snap).isValid();
+                if (!item.prunedPlantMaterials.empty()) {
+                    for (size_t pi = item.prunedPlantMaterials.size(); pi-- > 0;) {
+                        const auto& pm = item.prunedPlantMaterials[pi];
+                        if (!pm.record.uid.isValid() || findMaterialByGuid(pm.record.uid) == kInvalidU32) {
+                            insertMaterialAtAndRemap(pm.originalIndex, pm.record);
+                        }
+                    }
+                    item.prunedPlantMaterials.clear();
+                }
+                EntityId restored = findByGuid(item.snap.guid);
+                if (!restored.isValid()) {
+                    restored = restoreEntitySnapshot(item.snap);
+                    if (!restored.isValid()) ok = false;
+                }
+                if (restored.isValid()) {
+                    if (item.hasStashedPlantBinding) {
+                        PlantMaterialBinding restoredBind = item.stashedPlantBinding;
+                        restoredBind.barkMatId    = item.stashedBarkMatGuid.isValid() ? findMaterialByGuid(item.stashedBarkMatGuid) : kInvalidU32;
+                        restoredBind.foliageMatId = item.stashedFoliageMatGuid.isValid() ? findMaterialByGuid(item.stashedFoliageMatGuid) : kInvalidU32;
+                        if (restoredBind.barkMatId != kInvalidU32 || restoredBind.foliageMatId != kInvalidU32) {
+                            plantMatBindings_[restored.raw] = std::move(restoredBind);
+                        }
+                    }
+                    if (!item.stashedMeshPaletteGuids.empty() && canonicalMeshesMut_ &&
+                        item.snap.meshIndex < canonicalMeshesMut_->size()) {
+                        auto& cm = (*canonicalMeshesMut_)[item.snap.meshIndex];
+                        cm.materialPalette.resize(item.stashedMeshPaletteGuids.size());
+                        for (size_t pi = 0; pi < item.stashedMeshPaletteGuids.size(); ++pi) {
+                            const Guid128& pg = item.stashedMeshPaletteGuids[pi];
+                            const u32 resolved = pg.isValid() ? findMaterialByGuid(pg) : kInvalidU32;
+                            cm.materialPalette[pi] = (resolved != kInvalidU32) ? resolved : 0u;
+                        }
+                        if (!item.stashedMeshTriMats.empty()) cm.triMaterialIds = item.stashedMeshTriMats;
+                        ++meshPaletteRevision_;
+                    }
                 }
             }
         } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
@@ -903,7 +992,19 @@ bool SceneStore::transferHistory(bool isUndo) {
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return false; }
 #endif
+    const u64 beforeBytes = entry.approxBytes();
+    std::vector<Guid128> oldLeases = entry.textureLeases;
     if (!replayHistory(entry, replay)) return false;
+    prepareHistoryTextureLeases(entry);
+    if (entry.textureLeases != oldLeases) {
+        // Retain new leases BEFORE releasing old leases (C-19).
+        adjustHistoryTextureLeases(entry, true);
+        HistoryEntry releaseTmp{};
+        releaseTmp.textureLeases = std::move(oldLeases);
+        adjustHistoryTextureLeases(releaseTmp, false);
+    }
+    const u64 afterBytes = entry.approxBytes();
+    historyBytes_ = historyBytes_ - std::min(historyBytes_, beforeBytes) + afterBytes;
     to.push_back(std::move(entry));
     from.pop_back();
     if (from.empty()) std::vector<HistoryEntry>{}.swap(from);
@@ -951,15 +1052,24 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
-        std::vector<Guid128> pendingCreatePlantMats;
+        struct PendingPlantCreatePrune {
+            HistoryEntityCreateOp* createOp = nullptr;
+            Guid128                matGuid{};
+        };
+        std::vector<PendingPlantCreatePrune> pendingCreatePlantMats;
         auto flushPendingDestroy = [&]() {
             if (pendingDestroy.empty()) return;
             destroyEntitiesBatch(pendingDestroy);
             pendingDestroy.clear();
             if (!pendingCreatePlantMats.empty()) {
-                for (const Guid128& u : pendingCreatePlantMats) {
-                    const u32 idx = findMaterialByGuid(u);
+                for (const auto& pm : pendingCreatePlantMats) {
+                    const u32 idx = findMaterialByGuid(pm.matGuid);
                     if (idx < materials_.size() && !isDefaultMaterial(idx) && !isMaterialReferencedLive(idx)) {
+                        if (!atomic_.active && pm.createOp) {
+                            MaterialRecord rec = materials_[idx];
+                            captureMaterialTextureGuids(rec);
+                            pm.createOp->prunedPlantMaterials.push_back(StashedPlantMaterial{idx, std::move(rec)});
+                        }
                         eraseMaterialAtAndRemap(idx);
                     }
                 }
@@ -995,12 +1105,39 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                     !saveGroupPayload(*snap, handles_.toDense(id), true))) restored = false;
                 else {
                     if (isUndo && create != nullptr) {
+                        const u32 slot = handles_.toDense(id);
+                        if (!atomic_.active) {
+                            create->prunedPlantMaterials.clear();
+                            if (create->snap.meshIndex == kInvalidU32 && meshIndices_[slot] != kInvalidU32) {
+                                create->snap.meshIndex = meshIndices_[slot];
+                                create->snap.localSphere = localSpheres_[slot];
+                            }
+                            if (canonicalMeshesMut_ && create->snap.meshIndex < canonicalMeshesMut_->size()) {
+                                const auto& cm = (*canonicalMeshesMut_)[create->snap.meshIndex];
+                                if (!cm.materialPalette.empty()) {
+                                    create->stashedMeshPaletteGuids.clear();
+                                    create->stashedMeshPaletteGuids.reserve(cm.materialPalette.size());
+                                    for (u32 pm : cm.materialPalette) {
+                                        create->stashedMeshPaletteGuids.push_back(pm < materials_.size() ? materials_[pm].uid : Guid128{});
+                                    }
+                                    create->stashedMeshTriMats = cm.triMaterialIds;
+                                }
+                            }
+                        }
                         if (auto pit = plantMatBindings_.find(id.raw); pit != plantMatBindings_.end()) {
+                            if (!atomic_.active) {
+                                create->hasStashedPlantBinding = true;
+                                create->stashedPlantBinding    = pit->second;
+                                create->stashedBarkMatGuid     = (pit->second.barkMatId < materials_.size()) ? materials_[pit->second.barkMatId].uid : Guid128{};
+                                create->stashedFoliageMatGuid  = (pit->second.foliageMatId < materials_.size()) ? materials_[pit->second.foliageMatId].uid : Guid128{};
+                            }
                             const auto notePlantMat = [&](u32 mid) {
                                 if (mid < materials_.size() && !isDefaultMaterial(mid)) {
                                     const Guid128 u = materials_[mid].uid;
-                                    if (u.isValid() && std::find(pendingCreatePlantMats.begin(), pendingCreatePlantMats.end(), u) == pendingCreatePlantMats.end()) {
-                                        pendingCreatePlantMats.push_back(u);
+                                    const bool seen = std::any_of(pendingCreatePlantMats.begin(), pendingCreatePlantMats.end(),
+                                        [&](const PendingPlantCreatePrune& p) { return p.matGuid == u; });
+                                    if (u.isValid() && !seen) {
+                                        pendingCreatePlantMats.push_back(PendingPlantCreatePrune{create, u});
                                     }
                                 }
                             };
