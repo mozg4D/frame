@@ -43,6 +43,11 @@ DD ddMulDouble(DD a, f64 b) {
     return twoSum(p.hi, p.lo + a.lo * b);
 }
 
+DD ddMul(DD a, DD b) {
+    const DD p = twoProd(a.hi, b.hi);
+    return twoSum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
+}
+
 DD ddDot(Vec3d a, Vec3d b) {
     return ddAdd(ddAdd(twoProd(a.x, b.x), twoProd(a.y, b.y)), twoProd(a.z, b.z));
 }
@@ -85,17 +90,34 @@ PositionResult placePosition(const Mat4d& local, const Mat4d& parent, Vec3d pivo
         return PositionResult::Unchanged;
     }
 
+    // Refine column `axis` of `inverse` by one double-double Newton step so
+    // basis * (dirHi + dirLo) == e_axis to ~106 bits even when basis * inverse
+    // differs from identity by 1 ULP (e.g. glibc cos(pi/4) != sin(pi/4)).
+    const Vec3d dirHi{inverse.m[4 * axis], inverse.m[4 * axis + 1], inverse.m[4 * axis + 2]};
+    Vec3d invRes{};
+    for (u32 r = 0; r < 3; ++r) {
+        const Vec3d rowR{basis.m[r], basis.m[4 + r], basis.m[8 + r]};
+        const DD errR = ddSub(DD{r == axis ? 1.0 : 0.0, 0.0}, ddDot(rowR, dirHi));
+        const f64 rv = errR.hi + errR.lo;
+        if (r == 0) invRes.x = rv;
+        else if (r == 1) invRes.y = rv;
+        else invRes.z = rv;
+    }
+    Vec3d dirLo = inverse.transformVector(invRes);
+    if (!validPosition(dirLo)) dirLo = {0.0, 0.0, 0.0};
+
     // Resolve the coordinate directly for an axis-aligned row, or with double-double
     // residual propagation for rotated/sheared rows so 2^54 cancellation never truncates fractions.
     const auto solve = [&](u32 k) {
-        const auto direction = inverse.m[4 * axis + k];
+        const auto direction = component(dirHi, k);
         const auto start = component(before, k);
-        if (direction == 0.) return start;
+        if (direction == 0. && component(dirLo, k) == 0.) return start;
         const auto weight = basis.m[4 * k + axis];
         if (weight != 0. && basis.m[4 * ((k + 1) % 3) + axis] == 0. &&
             basis.m[4 * ((k + 2) % 3) + axis] == 0.)
             return requested / weight - component(offset, k);
-        const DD sum = ddAdd(DD{start, 0.0}, ddMulDouble(deltaDD, direction));
+        const DD dirDD = twoSum(direction, component(dirLo, k));
+        const DD sum = ddAdd(DD{start, 0.0}, ddMul(deltaDD, dirDD));
         return sum.hi + sum.lo;
     };
     const Vec3d after{solve(0), solve(1), solve(2)};

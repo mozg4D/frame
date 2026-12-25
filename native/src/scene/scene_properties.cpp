@@ -208,7 +208,8 @@ bool isMeshSlotSharedInStore(const SceneStore& self, EntityId owner, u32 mi) {
     for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] != owner && mis[i] == mi) return true;
     }
-    return false;
+    const Guid128 ownerGuid = (owner.isValid() && self.isAlive(owner)) ? self.guids()[self.toDense(owner)] : Guid128{};
+    return self.isMeshSlotReferencedInHistory(mi, ownerGuid);
 }
 
 std::vector<PropTagMatBinding> capturePropTagBindings(const SceneStore& self,

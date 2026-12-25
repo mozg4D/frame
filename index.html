@@ -44827,7 +44827,10 @@ window.frameEngine=(()=>{
       for (const h of roots) {
         // Uniform scale commutes with parent linear map: compute directly in local space without
         // inverting parent or cancelling 2^54 translation against pivot (B-19).
-        const local = objectLocal(h), next = new Float64Array(local);
+        const parent = transformParent(h);
+        const local = typeof objectLocal === 'function' ? objectLocal(h) :
+          (parent ? FM.mul(FM.inv(objectWorld(parent)), objectWorld(h)) : objectWorld(h));
+        const next = new Float64Array(local);
         for (let c = 0; c < 3; c++) {
           next[c * 4] *= factor;
           next[c * 4 + 1] *= factor;
