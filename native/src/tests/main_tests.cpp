@@ -6921,6 +6921,61 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             const auto rInsp = bus.dispatch("scene.inspect");
             CHECK(rInsp.ok && rInsp.message.find("\"shading\":\"solid\"") != std::string::npos,
                   "scene.inspect reports active view shading (solid)");
+
+            // C-47 / U3H-08: Non-camera view.set preserves host-orbited viewport camera
+            ViewportCamera liveHostCam(ViewKind::Perspective);
+            liveHostCam.resetEmptyPerspective();
+            liveHostCam.orbit(1.25, 0.35);
+            const f64 orbYaw = liveHostCam.yawRad(), orbPitch = liveHostCam.pitchRad();
+            editor::HostViewportAccessor host{};
+            host.getActive = [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
+                outCam = liveHostCam; outW = 1280u; outH = 720u; return true;
+            };
+            host.setActive = [&](const ViewportCamera& cam) { liveHostCam = cam; };
+            editor::CommandBus hostBus;
+            editor::registerCanonicalFrameAiCommands(hostBus, sc, &ms, {}, host);
+            CHECK(hostBus.dispatch("view.set", {{"shading", std::string("solid")}}).ok &&
+                  std::abs(liveHostCam.yawRad() - orbYaw) < 1e-12 &&
+                  std::abs(liveHostCam.pitchRad() - orbPitch) < 1e-12,
+                  "C-47/U3H-08 non-camera view.set preserves host-orbited viewport camera");
+
+            // C-05: Navigated Camera HistoryPositionOp + ancestor move Undo/Redo
+            SceneStore navSc;
+            std::vector<CanonicalMesh> navMs;
+            editor::CommandBus navBus;
+            editor::registerCanonicalFrameAiCommands(navBus, navSc, &navMs);
+            navBus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Rig")}});
+            const EntityId rigId = navSc.selectedEntity();
+            navBus.dispatch("scene.create", {{"type", std::string("camera")}, {"name", std::string("ChildCam")},
+                                             {"parent", rigId}});
+            const EntityId camId = navSc.selectedEntity();
+            navSc.setLocalTransform(camId, SceneFrame::fromMm(Mat4d::translation({0.0, 50.0, 100.0})));
+            navSc.evaluateHierarchy(jobs);
+            navSc.markCameraNavigated(camId);
+            CHECK(navSc.setObjectPositionMm(camId, 0u, 250.0, false, true) && navSc.undo(),
+                  "C-05 setObjectPositionMm on navigated Camera Undoes cleanly");
+            CHECK(std::abs(navSc.localFrames()[navSc.toDense(camId)].packedMm()[9]) < 1e-6,
+                  "C-05 navigated Camera HistoryPositionOp Undo restores local X=0");
+            navSc.setObjectPositionMm(rigId, 0u, 200.0, false, true);
+            navSc.undo();
+            navSc.evaluateHierarchy(jobs);
+            CHECK(std::abs(navSc.localFrames()[navSc.toDense(camId)].packedMm()[9]) < 1e-6 &&
+                  std::abs(navSc.worldFrames()[navSc.toDense(camId)].packedMm()[9]) < 1e-6,
+                  "C-05 ancestor Rig move Undo preserves navigated child Camera local frame");
+
+            // C-15.2: Camera mutual-exclusivity across scene.update + Undo
+            navBus.dispatch("scene.create", {{"type", std::string("camera")}, {"name", std::string("Cam2")}});
+            const EntityId cam2Id = navSc.selectedEntity();
+            navSc.setEnabledWithUndo(camId, true);
+            CHECK(navBus.dispatch("scene.update", {{"id", cam2Id}, {"enabled", true}}).ok,
+                  "C-15.2 scene.update enables Cam2");
+            CHECK((navSc.flags()[navSc.toDense(camId)] & kEntityEnabled) == 0u &&
+                  (navSc.flags()[navSc.toDense(cam2Id)] & kEntityEnabled) != 0u,
+                  "C-15.2 scene.update disables previously enabled Cam1");
+            CHECK(navSc.undo(), "C-15.2 scene.update Camera switch Undo succeeds");
+            CHECK((navSc.flags()[navSc.toDense(camId)] & kEntityEnabled) != 0u &&
+                  (navSc.flags()[navSc.toDense(cam2Id)] & kEntityEnabled) == 0u,
+                  "C-15.2 scene.update Camera switch Undo restores Cam1 enabled");
         }
 
         // 8b. TransformGizmo vertex snap: Solid occlusion vs Wireframe pass-through, Ortho occlusion, moving descendant exclusion
@@ -17544,6 +17599,19 @@ static void testSharedPwaCore(JobSystem& jobs) {
         const auto freeCamFar = orientTargetWorldFrame(rolledCam, Mat4d::identity(), false, {}, true);
         CHECK(std::abs(freeCamFar.m[9]) < 1e-12 && length(freeCamFar.translationVec() - distant) == 0.,
               "Camera-only horizon leveling preserves distant zero-pivot origin bit-exact");
+        // B-04 / B-15: Sheared Camera aimed at Target preserves exact polar forward aim, zero horizon, and metric
+        Mat4d shearCam{};
+        shearCam.m[0] = 1.5; shearCam.m[1] = 0.2; shearCam.m[2] = 0.0;
+        shearCam.m[4] = 0.125; shearCam.m[5] = 1.2; shearCam.m[6] = 0.3;
+        shearCam.m[8] = 0.0; shearCam.m[9] = 0.25; shearCam.m[10] = 0.8;
+        shearCam.m[12] = -40.0; shearCam.m[13] = 20.0; shearCam.m[14] = 30.0;
+        const Vec3d shearGoal{60.0, 45.0, -90.0};
+        const Mat4d shearAimed = orientTargetWorldFrame(shearCam, Mat4d::identity(), true, shearGoal, true);
+        const Mat4d shearRig = Mat4d::polarDecomposeBasis(shearAimed);
+        const Vec3d shearWant = normalize(shearGoal - shearCam.translationVec());
+        CHECK(dot(Vec3d{shearRig.m[0], shearRig.m[1], shearRig.m[2]}, shearWant) > 1.0 - 1e-12 &&
+              std::abs(shearRig.m[9]) < 1e-12,
+              "B-04 sheared Camera Target aim + horizon leveling aligns polar forward exactly with zero horizon");
 
         // 4. author_rules validation & CAS status
         CHECK(author_rules::isForbiddenPropertyKey("__proto__") && !author_rules::isForbiddenPropertyKey("data"),

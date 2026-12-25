@@ -3562,11 +3562,13 @@ int main(int argc, char** argv) {
         if (scene.kinds()[s] != EntityKind::Camera) return false;
         const Mat4d& w = scene.worldTransforms()[s];
         const Vec3d pos = w.translationVec();
-        // Canonical Web Camera axes (index.html cameraPlacement/syncCameraView, BUG-P039 & BUG-D007):
-        // col0 (+X) = forward, col1 (+Y) = up, col2 (+Z) = -screenRight (det = +1 proper rigid frame)
-        Vec3d fwd = normalize(Vec3d{w.m[0], w.m[1], w.m[2]});
+        // Canonical Web Camera axes (index.html cameraPlacement/syncCameraView, BUG-P039, BUG-D007 & B-15):
+        // Extract the shear-free polar rotation basis matching PWA FM.rigid(objectWorld):
+        // col0 (+X) = forward, col1 (+Y) = up, col2 (+Z) = -screenRight (det = +1 proper rigid frame).
+        const Mat4d rig = Mat4d::polarDecomposeBasis(w);
+        Vec3d fwd = normalize(Vec3d{rig.m[0], rig.m[1], rig.m[2]});
         if (length(fwd) < 1e-6) fwd = {0.0, 0.0, -1.0};
-        Vec3d camUp = normalize(Vec3d{w.m[4], w.m[5], w.m[6]});
+        Vec3d camUp = normalize(Vec3d{rig.m[4], rig.m[5], rig.m[6]});
         if (length(camUp) < 1e-6) camUp = {0.0, 1.0, 0.0};
         auto itDist = cameraPivotDistMap.find(camId.raw);
         const f64 dist = (itDist != cameraPivotDistMap.end() && itDist->second > 1e-4)
@@ -3726,7 +3728,7 @@ int main(int argc, char** argv) {
 
         Mat4d newLocal = camW;
         const u32 pSlot = scene.parentSlots()[s];
-        if (pSlot != kInvalidU32) {
+        if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
             newLocal = Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[pSlot]), camW);
         }
         const Mat4d prevLocal = beforeLocalOpt ? *beforeLocalOpt : scene.localTransforms()[s];

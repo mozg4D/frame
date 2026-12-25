@@ -1519,12 +1519,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 ViewportCamera cam = state->activeViewCam;
                 u32 vw = state->activeViewW, vh = state->activeViewH;
                 if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
-                const Vec3f rF = cam.right(), uF = cam.up(), fF = cam.forward();
+                Vec3d rD{}, uD{}, fD{};
+                cam.basisFloat64(rD, uD, fD);
                 const Vec3d pos = cam.positionWorld();
                 Mat4d camPose = Mat4d::identity();
-                camPose.m[0]  = fF.x;  camPose.m[1]  = fF.y;  camPose.m[2]  = fF.z;
-                camPose.m[4]  = uF.x;  camPose.m[5]  = uF.y;  camPose.m[6]  = uF.z;
-                camPose.m[8]  = -rF.x; camPose.m[9]  = -rF.y; camPose.m[10] = -rF.z;
+                camPose.m[0]  = fD.x;  camPose.m[1]  = fD.y;  camPose.m[2]  = fD.z;
+                camPose.m[4]  = uD.x;  camPose.m[5]  = uD.y;  camPose.m[6]  = uD.z;
+                camPose.m[8]  = -rD.x; camPose.m[9]  = -rD.y; camPose.m[10] = -rD.z;
                 camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
                 res = createCamera(scene, camPose);
             } else if (t == "plant" || t == "tree") {
@@ -1794,6 +1795,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
+            std::vector<Guid128> disabledPeerCams;
+            if (afterEn && !beforeEn && kind == EntityKind::Camera) {
+                for (u32 ci = 0; ci < scene.count(); ++ci) {
+                    if (scene.entityIds()[ci] != id && scene.kinds()[ci] == EntityKind::Camera &&
+                        (scene.flags()[ci] & kEntityEnabled) != 0) {
+                        disabledPeerCams.push_back(scene.guids()[ci]);
+                    }
+                }
+            }
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
 
             bool paramsChanged = false;
@@ -1804,32 +1814,38 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     scene.evaluateCadGenerators(*meshes, reb);
                 }
             }
-            (void)kind;
 
             const auto afterLocal = scene.localFrames()[scene.toDense(id)];
             if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
                 const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
                 HistoryCustomOp op{};
-                op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity();
-                op.undoFn = [&scene, restoreParams, g, beforeName, beforeVis, beforeEn, beforeLocal, beforeBag, paramsChanged]() {
-                    const EntityId eid = scene.findByGuid(g);
-                    if (!eid.isValid() || !scene.isAlive(eid)) return;
-                    scene.setName(eid, beforeName);
-                    scene.setVisible(eid, beforeVis);
-                    scene.setEnabled(eid, beforeEn);
+                op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity() +
+                                 disabledPeerCams.size() * 32u;
+                op.sceneUndoFn = [restoreParams, g, beforeName, beforeVis, beforeEn, beforeLocal, beforeBag,
+                                  paramsChanged, disabledPeerCams](SceneStore& self) {
+                    const EntityId eid = self.findByGuid(g);
+                    if (!eid.isValid() || !self.isAlive(eid)) return;
+                    self.setName(eid, beforeName);
+                    self.setVisible(eid, beforeVis);
+                    self.setEnabled(eid, beforeEn);
+                    for (const auto& pg : disabledPeerCams) {
+                        const EntityId pid = self.findByGuid(pg);
+                        if (pid.isValid() && self.isAlive(pid)) self.setEnabled(pid, true);
+                    }
                     if (paramsChanged) {
-                        scene.setLocalTransform(eid, beforeLocal);
+                        self.setLocalTransform(eid, beforeLocal);
                         restoreParams(eid, beforeBag);
                     }
                 };
-                op.redoFn = [&scene, restoreParams, g, afterName, afterVis, afterEn, afterLocal, afterBag, paramsChanged]() {
-                    const EntityId eid = scene.findByGuid(g);
-                    if (!eid.isValid() || !scene.isAlive(eid)) return;
-                    scene.setName(eid, afterName);
-                    scene.setVisible(eid, afterVis);
-                    scene.setEnabled(eid, afterEn);
+                op.sceneRedoFn = [restoreParams, g, afterName, afterVis, afterEn, afterLocal, afterBag,
+                                  paramsChanged](SceneStore& self) {
+                    const EntityId eid = self.findByGuid(g);
+                    if (!eid.isValid() || !self.isAlive(eid)) return;
+                    self.setName(eid, afterName);
+                    self.setVisible(eid, afterVis);
+                    self.setEnabled(eid, afterEn);
                     if (paramsChanged) {
-                        scene.setLocalTransform(eid, afterLocal);
+                        self.setLocalTransform(eid, afterLocal);
                         restoreParams(eid, afterBag);
                     }
                 };

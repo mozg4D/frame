@@ -145,9 +145,24 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 const std::string lc = toLowerCopy(*c);
                 if (lc != "world" && lc != "object") return {false, "Invalid coordinates: " + *c};
             }
+            // Sync live host viewport camera before applying non-camera changes so shading/mode/snap
+            // updates never overwrite a host-orbited viewport camera (C-47 / U3H-08).
+            if (state->viewport.getActive) {
+                ViewportCamera live{};
+                u32 lw = state->activeViewW, lh = state->activeViewH;
+                if (state->viewport.getActive(live, lw, lh)) {
+                    state->activeViewW = std::max(lw, 1u);
+                    state->activeViewH = std::max(lh, 1u);
+                    if (state->activeViewIndex < 4u) state->viewCams[state->activeViewIndex] = live;
+                    state->activeViewCam = live;
+                }
+            }
+
+            bool cameraOrViewChanged = false;
             if (args.contains("camera")) {
                 const auto applied = applyViewCamera(scene, args, state->viewCams[0]);
                 if (!applied.ok) return applied;
+                cameraOrViewChanged = true;
                 const auto& supplied = scene.savedHashCamera();
                 if (supplied.size() >= 23) {
                     for (u32 vi = 1u; vi < 4u; ++vi) {
@@ -163,8 +178,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (newIndex) {
                 state->activeViewIndex = *newIndex;
                 scene.setSavedActiveViewIndex(static_cast<u8>(*newIndex));
+                cameraOrViewChanged = true;
             }
-            state->activeViewCam = state->viewCams[state->activeViewIndex];
+            if (cameraOrViewChanged) {
+                state->activeViewCam = state->viewCams[state->activeViewIndex];
+            }
             if (const auto* sg = CommandBus::getArg<bool>(args, "single")) {
                 state->activeViewSingle = *sg;
                 scene.setSavedSingleView(*sg);
@@ -223,6 +241,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     const Vec3f c = box.center();
                     const f64 r = std::max<f64>(box.radius() * 1.45, 1e-4);
                     state->activeViewCam.frameBounds({c.x, c.y, c.z}, r);
+                    cameraOrViewChanged = true;
                 }
             };
             if (const auto* foc = CommandBus::getArg<std::string>(args, "focus"); foc && !foc->empty()) {
@@ -244,9 +263,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             } else if (const auto* fs = CommandBus::getArg<bool>(args, "focusSelection"); fs && *fs) {
                 frameEntities(scene.selectedEntities());
             }
-            state->activeViewCam.updateMatrices(static_cast<f32>(state->activeViewW) / static_cast<f32>(state->activeViewH), {});
-            state->viewCams[state->activeViewIndex] = state->activeViewCam;
-            if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
+            if (cameraOrViewChanged) {
+                state->activeViewCam.updateMatrices(static_cast<f32>(state->activeViewW) / static_cast<f32>(state->activeViewH), {});
+                state->viewCams[state->activeViewIndex] = state->activeViewCam;
+                if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
+            }
             const auto record = hash::cameraRecord(scene, state->perspective());
             const auto camArr = record.values();
             std::ostringstream oss;

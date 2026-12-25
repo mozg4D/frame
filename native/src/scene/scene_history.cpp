@@ -1034,13 +1034,34 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             if (rev == 0u) continue;
             const EntityId cid = findByGuid(cg);
             if (!cid.isValid() || !isAlive(cid)) continue;
-            // Only preserve if this history entry is NOT an explicit authored transform on this camera
+            // Collect camera and its transform-inheriting ancestor chain (Cloner children ignore Cloner transform).
+            std::vector<Guid128> chainGuids;
+            std::vector<EntityId> chainIds;
+            chainGuids.push_back(cg);
+            chainIds.push_back(cid);
+            u32 curSlot = handles_.toDense(cid);
+            for (u32 depth = 0; curSlot != kInvalidU32 && depth < count(); ++depth) {
+                const u32 pSlot = parentSlots_[curSlot];
+                if (pSlot == kInvalidU32 || kinds_[pSlot] == EntityKind::Cloner) break;
+                chainGuids.push_back(guids_[pSlot]);
+                chainIds.push_back(entityIds_[pSlot]);
+                curSlot = pSlot;
+            }
+            const auto inChainGuid = [&](Guid128 g) {
+                return std::find(chainGuids.begin(), chainGuids.end(), g) != chainGuids.end();
+            };
+            const auto inChainId = [&](EntityId id) {
+                return std::find(chainIds.begin(), chainIds.end(), id) != chainIds.end();
+            };
+            // Only preserve if this history entry is NOT an explicit authored transform on this camera or its ancestors.
             bool explicitCameraTransform = false;
             for (const auto& op : entry.ops) {
                 if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
                     for (const auto& it : td->items) {
-                        if (it.guid == cg || it.id == cid) { explicitCameraTransform = true; break; }
+                        if (inChainGuid(it.guid) || inChainId(it.id)) { explicitCameraTransform = true; break; }
                     }
+                } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
+                    if (inChainGuid(po->owner)) explicitCameraTransform = true;
                 }
                 if (explicitCameraTransform) break;
             }

@@ -467,8 +467,31 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
         const Vec3d toAim = (goal - world.translationVec()) - world.transformVector(pivot);
         Vec3d dstX{}, curX{};
         f64 dist = 0.0, curLen = 0.0;
-        if (safeUnit(toAim, dstX, dist, 1e-10) &&
-            safeUnit(world.transformVector({localPivot.m[0], localPivot.m[1], localPivot.m[2]}), curX, curLen)) {
+        bool hasCurX = false;
+        if (isCamera) {
+            // Unify Camera aim axis with the polar optical frame used by horizon leveling
+            // and viewport sync (B-04 / B-15), preserving sign on reflected cameras (det < 0).
+            const Mat4d initPivotW = Mat4d::mulAffine(constrainedW, localPivot);
+            f64 maxAbs = 0.0;
+            const int idx[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+            for (int k : idx) maxAbs = std::max(maxAbs, std::abs(initPivotW.m[k]));
+            if (maxAbs > 0.0 && std::isfinite(maxAbs)) {
+                const f64 invM = 1.0 / maxAbs;
+                const Vec3d c0{initPivotW.m[0] * invM, initPivotW.m[1] * invM, initPivotW.m[2] * invM};
+                const Vec3d c1{initPivotW.m[4] * invM, initPivotW.m[5] * invM, initPivotW.m[6] * invM};
+                const Vec3d c2{initPivotW.m[8] * invM, initPivotW.m[9] * invM, initPivotW.m[10] * invM};
+                const f64 sDet = dot(c0, cross(c1, c2));
+                if (std::isfinite(sDet) && std::abs(sDet) > 1e-30) {
+                    const Mat4d rig0 = Mat4d::polarDecomposeBasis(initPivotW);
+                    const f64 sgn = (sDet < 0.0) ? -1.0 : 1.0;
+                    hasCurX = safeUnit(Vec3d{rig0.m[0] * sgn, rig0.m[1] * sgn, rig0.m[2] * sgn}, curX, curLen);
+                }
+            }
+        }
+        if (!hasCurX) {
+            hasCurX = safeUnit(world.transformVector({localPivot.m[0], localPivot.m[1], localPivot.m[2]}), curX, curLen);
+        }
+        if (safeUnit(toAim, dstX, dist, 1e-10) && hasCurX) {
             const Vec3d cr = cross(curX, dstX);
             const f64 sine = length(cr);
             const f64 cosA = std::clamp(dot(curX, dstX), -1.0, 1.0);
