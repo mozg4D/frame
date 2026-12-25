@@ -4,6 +4,7 @@
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
 
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -165,8 +166,15 @@ public:
     bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }
     f64  lastPlaybackSpeed() const { return lastPlaybackSpeed_; }
 
-    // Evaluates animated parent world transform chain at `frame` (for Motion Path render/pick/drag parity!)
+    // Evaluates animated parent / entity world transform chain at `frame` read-only (preserving shear & reflection)
     Mat4d evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const;
+    Mat4d evaluateEntityWorldAt(const SceneStore& scene, EntityId id, f64 frame) const;
+
+    // Captures a GUID-keyed restorer for an unkeyed channel/property so Undo of the first keyframe restores authored values
+    std::function<void(SceneStore&)> captureUnkeyedAuthoringRestorer(SceneStore& scene,
+                                                                     Guid128 target,
+                                                                     AnimChannelKind channel,
+                                                                     std::string_view propertyPath = {}) const;
 
     // Samples 3D world motion path + keyframe marker world positions for viewport Motion Path helper
     bool sampleEntityMotionPath(const SceneStore& scene,

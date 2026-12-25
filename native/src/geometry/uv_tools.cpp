@@ -380,16 +380,29 @@ bool applyUvProjection(CanonicalMesh& mesh, UvProjectionKind kind, const UvUnwra
 
 bool transformUv(CanonicalMesh& mesh, const UvTransformParams& params) {
     if (mesh.uvs.size() != mesh.positions.size()) return false;
-    const f32 rad = params.rotationDeg * (kPiF / 180.0f);
-    const f32 cs = std::cos(rad), sn = std::sin(rad);
-    for (Vec2f& uv : mesh.uvs) {
-        Vec2f p = uv - Vec2f{0.5f, 0.5f};
-        if (params.flipU) p.x = -p.x;
-        if (params.flipV) p.y = -p.y;
-        p = {p.x * cs - p.y * sn, p.x * sn + p.y * cs};
-        uv = {p.x * params.scale.x + 0.5f + params.offset.x,
-              p.y * params.scale.y + 0.5f + params.offset.y};
+    if (!std::isfinite(params.offset.x) || !std::isfinite(params.offset.y) ||
+        !std::isfinite(params.scale.x)  || !std::isfinite(params.scale.y)  ||
+        !std::isfinite(params.rotationDeg)) {
+        return false;
     }
+    const f64 rad = static_cast<f64>(params.rotationDeg) * (kPiD / 180.0);
+    const f64 cs = std::cos(rad), sn = std::sin(rad);
+    if (!std::isfinite(cs) || !std::isfinite(sn)) return false;
+    std::vector<Vec2f> next(mesh.uvs.size());
+    for (size_t i = 0; i < mesh.uvs.size(); ++i) {
+        const Vec2f& uv = mesh.uvs[i];
+        f64 px = static_cast<f64>(uv.x) - 0.5;
+        f64 py = static_cast<f64>(uv.y) - 0.5;
+        if (params.flipU) px = -px;
+        if (params.flipV) py = -py;
+        const f64 rx = px * cs - py * sn;
+        const f64 ry = px * sn + py * cs;
+        const f32 nx = static_cast<f32>(rx * static_cast<f64>(params.scale.x) + 0.5 + static_cast<f64>(params.offset.x));
+        const f32 ny = static_cast<f32>(ry * static_cast<f64>(params.scale.y) + 0.5 + static_cast<f64>(params.offset.y));
+        if (!std::isfinite(nx) || !std::isfinite(ny)) return false;
+        next[i] = {nx, ny};
+    }
+    mesh.uvs = std::move(next);
     mesh.hasAuthoredUv = true;
     return true;
 }

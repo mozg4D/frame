@@ -174,10 +174,10 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         };
     }
     if (channel == AnimChannelKind::LightIntensity ||
-        (channel == AnimChannelKind::CustomProperty && path == "light.intensity"))
+        (channel == AnimChannelKind::CustomProperty && (path == "light.intensity" || path == "param:intensity")))
         return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::intensity);
     if (channel == AnimChannelKind::ExtrudeDepth ||
-        (channel == AnimChannelKind::CustomProperty && path == "extrude.depth"))
+        (channel == AnimChannelKind::CustomProperty && (path == "extrude.depth" || path == "param:offset")))
         return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams, &cad::ExtrudeParams::depth);
     if (channel != AnimChannelKind::CustomProperty) return {};
     if (path == "camera.fov")
@@ -201,25 +201,30 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::radius);
     if (path == "cloner.angle")
         return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::endAngleDeg);
+    if (path == "cloner.splineStep")
+        return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::splineStep);
+    if (path == "cloner.splineOffset")
+        return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::splineOffset);
     if (path == "light.radius")
         return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::radius);
     if (path == "light.temperatureK")
-        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::temperatureK);
+        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams,
+                                      &LightParams::temperatureK, &LightParams::color);
     if (path == "extrude.endBevel")
         return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams, &cad::ExtrudeParams::endBevelSize);
-    if (path == "camera.samples")
+    if (path == "camera.samples" || path == "param:samples")
         return captureParameterFields(scene, target, &SceneStore::cameraParams, &SceneStore::setCameraParams, &CameraParams::samples);
-    if (path == "camera.resX")
+    if (path == "camera.resX" || path == "param:resolution x")
         return captureParameterFields(scene, target, &SceneStore::cameraParams, &SceneStore::setCameraParams, &CameraParams::resX);
-    if (path == "camera.resY")
+    if (path == "camera.resY" || path == "param:resolution y")
         return captureParameterFields(scene, target, &SceneStore::cameraParams, &SceneStore::setCameraParams, &CameraParams::resY);
-    if (path == "camera.environment")
+    if (path == "camera.environment" || path == "param:environment")
         return captureParameterFields(scene, target, &SceneStore::cameraParams, &SceneStore::setCameraParams, &CameraParams::environment);
-    if (path == "symmetry.x")
+    if (path == "symmetry.x" || path == "param:X")
         return captureParameterFields(scene, target, &SceneStore::symmetryParams, &SceneStore::setSymmetryParams, &SymmetryParams::axisX);
-    if (path == "symmetry.y")
+    if (path == "symmetry.y" || path == "param:Y")
         return captureParameterFields(scene, target, &SceneStore::symmetryParams, &SceneStore::setSymmetryParams, &SymmetryParams::axisY);
-    if (path == "symmetry.z")
+    if (path == "symmetry.z" || path == "param:Z")
         return captureParameterFields(scene, target, &SceneStore::symmetryParams, &SceneStore::setSymmetryParams, &SymmetryParams::axisZ);
     if (path.starts_with("mat.")) {
         const u32 material = scene.findMaterialByGuid(target);
@@ -266,21 +271,40 @@ u64 trackSnapshotBytes(const std::vector<AnimationTrack>& tracks) {
     return bytes;
 }
 
+u64 pointTrackSnapshotBytes(const std::vector<PointDeformTrack>& tracks) {
+    u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(PointDeformTrack);
+    for (const auto& pt : tracks) {
+        bytes += pt.keys.capacity() * sizeof(PointDeformKey);
+        for (const auto& k : pt.keys) bytes += k.positions.capacity() * sizeof(Vec3f);
+    }
+    return bytes;
+}
+
 void commitTrackHistory(SceneStore& scene, std::string label, std::vector<AnimationTrack> before,
                         std::vector<AnimationTrack> after, AuthoringRestorers restoreBefore = {},
-                        AuthoringRestorers restoreAfter = {}) {
+                        AuthoringRestorers restoreAfter = {},
+                        bool includePoints = false,
+                        std::vector<PointDeformTrack> beforePoints = {},
+                        std::vector<PointDeformTrack> afterPoints = {}) {
     HistoryCustomOp op{};
     // Include key/handle payloads and conservative bounds for the small field
     // captures, so animation history participates in the shared RAM budget.
     op.approxBytes = trackSnapshotBytes(before) + trackSnapshotBytes(after) + sizeof(op) +
                     (restoreBefore.capacity() + restoreAfter.capacity()) * (sizeof(RestoreAuthoring) + 256u) + 256u;
-    op.sceneUndoFn = [tracks = std::move(before), restore = std::move(restoreBefore)](SceneStore& self) {
+    if (includePoints) {
+        op.approxBytes += pointTrackSnapshotBytes(beforePoints) + pointTrackSnapshotBytes(afterPoints);
+    }
+    op.sceneUndoFn = [tracks = std::move(before), restore = std::move(restoreBefore),
+                      includePoints, pts = std::move(beforePoints)](SceneStore& self) {
         self.animation().tracksMut() = tracks;
+        if (includePoints) self.animation().pointTracksMut() = pts;
         for (const auto& apply : restore) apply(self);
         self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
     };
-    op.sceneRedoFn = [tracks = std::move(after), restore = std::move(restoreAfter)](SceneStore& self) {
+    op.sceneRedoFn = [tracks = std::move(after), restore = std::move(restoreAfter),
+                      includePoints, pts = std::move(afterPoints)](SceneStore& self) {
         self.animation().tracksMut() = tracks;
+        if (includePoints) self.animation().pointTracksMut() = pts;
         for (const auto& apply : restore) apply(self);
         self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
     };
@@ -518,21 +542,18 @@ void AnimationSystem::removeAllTracksFor(Guid128 target) {
 
 bool AnimationSystem::removeAllTracksForWithUndo(SceneStore& scene, Guid128 target) {
     if (!target.isValid()) return false;
-    bool hasAny = false;
+    bool hasScalar = false;
+    bool hasPoints = false;
     AuthoringRestorers restoreAfter;
     for (const auto& tr : tracks_) {
-        if (tr.targetGuid == target && !tr.keys.empty()) {
-            hasAny = true;
-            // Temporarily capture current authoring so redoing removal preserves current values
-        }
+        if (tr.targetGuid == target && !tr.keys.empty()) { hasScalar = true; break; }
     }
-    if (!hasAny) {
-        for (const auto& pt : pointTracks_) {
-            if (pt.targetGuid == target && !pt.keys.empty()) { hasAny = true; break; }
-        }
+    for (const auto& pt : pointTracks_) {
+        if (pt.targetGuid == target && !pt.keys.empty()) { hasPoints = true; break; }
     }
-    if (!hasAny) return false;
+    if (!hasScalar && !hasPoints) return false;
     std::vector<AnimationTrack> beforeTracks = tracks_;
+    std::vector<PointDeformTrack> beforePoints = hasPoints ? pointTracks_ : std::vector<PointDeformTrack>{};
     std::vector<AnimationTrack> removedList;
     for (const auto& tr : tracks_) {
         if (tr.targetGuid == target) removedList.push_back(tr);
@@ -542,7 +563,8 @@ bool AnimationSystem::removeAllTracksForWithUndo(SceneStore& scene, Guid128 targ
         if (auto r = captureUnkeyedAuthoring(scene, tr.targetGuid, tr.channel, tr.propertyPath))
             restoreAfter.push_back(std::move(r));
     }
-    commitTrackHistory(scene, "Remove Animation", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter));
+    commitTrackHistory(scene, "Remove Animation", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter),
+                       hasPoints, std::move(beforePoints), hasPoints ? pointTracks_ : std::vector<PointDeformTrack>{});
     return true;
 }
 
@@ -710,19 +732,49 @@ bool AnimationSystem::deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityI
     if (!id.isValid() || !scene.isAlive(id)) return false;
     const Guid128 guid = scene.guids()[scene.toDense(id)];
     std::vector<AnimationTrack> beforeTracks = tracks_;
+    std::vector<PointDeformTrack> beforePoints = pointTracks_;
+
+    struct TargetChan {
+        AnimChannelKind ch;
+        std::string     path;
+    };
+    std::vector<TargetChan> targets;
+    for (const auto& tr : tracks_) {
+        if (tr.targetGuid == guid) targets.push_back({tr.channel, tr.propertyPath});
+    }
 
     bool anyRemoved = false;
     AuthoringRestorers restoreAfter;
-    for (u8 c = 0; c <= static_cast<u8>(AnimChannelKind::ExtrudeDepth); ++c) {
-        const auto channel = static_cast<AnimChannelKind>(c);
-        if (removeKey(guid, channel, frame)) {
+    for (const auto& tc : targets) {
+        if (removeKey(guid, tc.ch, frame, 0.25, tc.path)) {
             anyRemoved = true;
-            if (auto restore = captureUnkeyedAuthoring(scene, guid, channel)) restoreAfter.push_back(std::move(restore));
+            if (auto restore = captureUnkeyedAuthoring(scene, guid, tc.ch, tc.path))
+                restoreAfter.push_back(std::move(restore));
+        }
+    }
+    bool removedPoint = false;
+    for (auto it = pointTracks_.begin(); it != pointTracks_.end();) {
+        if (it->targetGuid != guid) { ++it; continue; }
+        auto kit = std::remove_if(it->keys.begin(), it->keys.end(),
+            [frame](const PointDeformKey& k) { return std::abs(k.frame - frame) <= 0.25; });
+        if (kit != it->keys.end()) {
+            it->keys.erase(kit, it->keys.end());
+            removedPoint = true;
+            anyRemoved = true;
+            ++revision_;
+        }
+        if (it->keys.empty()) {
+            pointBindings_.erase(guid);
+            it = pointTracks_.erase(it);
+        } else {
+            ++it;
         }
     }
     if (!anyRemoved) return false;
 
-    commitTrackHistory(scene, "Delete Keyframe", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter));
+    commitTrackHistory(scene, "Delete Keyframe", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter),
+                       removedPoint, removedPoint ? std::move(beforePoints) : std::vector<PointDeformTrack>{},
+                       removedPoint ? pointTracks_ : std::vector<PointDeformTrack>{});
     return true;
 }
 
@@ -1131,6 +1183,34 @@ bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     timeline_.currentFrame = next;
     lastAdvanceSteppedFrame_ = true;
     return evaluateIntoScene(scene, timeline_.currentFrame);
+}
+
+Mat4d AnimationSystem::evaluateEntityWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {
+    if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
+    std::vector<EntityId> chain;
+    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+        chain.push_back(cur);
+        if (chain.size() > 64) break;
+    }
+    std::reverse(chain.begin(), chain.end());
+    Mat4d acc = Mat4d::identity();
+    for (EntityId node : chain) {
+        const u32 ns = scene.toDense(node);
+        const Guid128 ng = scene.guids()[ns];
+        const Mat4d& loc = scene.localTransforms()[ns];
+        PsrEval pe;
+        for (const auto& tr : tracks_) {
+            if (tr.targetGuid != ng || tr.keys.empty()) continue;
+            setPsrValue(pe, loc, tr.channel, tr.evaluate(frame));
+        }
+        acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
+    }
+    return acc;
+}
+
+std::function<void(SceneStore&)> AnimationSystem::captureUnkeyedAuthoringRestorer(
+    SceneStore& scene, Guid128 target, AnimChannelKind channel, std::string_view propertyPath) const {
+    return captureUnkeyedAuthoring(scene, target, channel, propertyPath);
 }
 
 Mat4d AnimationSystem::evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {

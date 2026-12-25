@@ -120,19 +120,30 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 vals = parseFlatNumbers(*s);
             }
             if (vals.empty()) return {false, "value is required"};
+            for (f64 v : vals) {
+                if (!std::isfinite(v)) return {false, "Keyframe value must be finite"};
+            }
 
             auto& anim = scene.animation();
             std::vector<AnimationTrack> beforeTracks = anim.tracks();
+            const f64 beforeEndFrame = anim.timeline().endFrame;
+            const u64 beforeRev = anim.revision();
+            std::vector<std::function<void(SceneStore&)>> restoreBefore;
+            auto noteRestorer = [&](AnimChannelKind ch, std::string_view prop = {}) {
+                if (auto fn = anim.captureUnkeyedAuthoringRestorer(scene, g, ch, prop)) {
+                    restoreBefore.push_back(std::move(fn));
+                }
+            };
 
             if (isMatTarget) {
                 std::string prop = path;
                 if (prop.rfind("material:", 0) == 0) prop.erase(0, 9);
                 else if (prop.rfind("mat.", 0) == 0) prop.erase(0, 4);
-                if (prop == "h") anim.setKey(g, AnimChannelKind::MatHue, frame, vals[0], interp);
-                else if (prop == "rough") anim.setKey(g, AnimChannelKind::MatRough, frame, vals[0], interp);
-                else if (prop == "metal") anim.setKey(g, AnimChannelKind::MatMetal, frame, vals[0], interp);
-                else if (prop == "opac") anim.setKey(g, AnimChannelKind::MatOpac, frame, vals[0], interp);
-                else anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, "mat." + prop);
+                if (prop == "h") { noteRestorer(AnimChannelKind::MatHue); anim.setKey(g, AnimChannelKind::MatHue, frame, vals[0], interp); }
+                else if (prop == "rough") { noteRestorer(AnimChannelKind::MatRough); anim.setKey(g, AnimChannelKind::MatRough, frame, vals[0], interp); }
+                else if (prop == "metal") { noteRestorer(AnimChannelKind::MatMetal); anim.setKey(g, AnimChannelKind::MatMetal, frame, vals[0], interp); }
+                else if (prop == "opac") { noteRestorer(AnimChannelKind::MatOpac); anim.setKey(g, AnimChannelKind::MatOpac, frame, vals[0], interp); }
+                else { const std::string mp = "mat." + prop; noteRestorer(AnimChannelKind::CustomProperty, mp); anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, mp); }
             } else if (pLo == "position" || pLo == "rotation" || pLo == "scale") {
                 if (vals.size() != 3u) return {false, "PSR key requires a 3-element vector"};
                 if (pLo == "scale" && (std::abs(vals[0]) < 1e-9 || std::abs(vals[1]) < 1e-9 || std::abs(vals[2]) < 1e-9)) {
@@ -145,23 +156,34 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     (pLo == "position") ? AnimChannelKind::PosZ : (pLo == "rotation" ? AnimChannelKind::RotZ : AnimChannelKind::SclZ),
                 };
                 for (int k = 0; k < 3; ++k) {
+                    noteRestorer(chs[k]);
                     anim.setKey(g, chs[k], frame, vals[k] * unitMul, interp);
                 }
             } else {
+                noteRestorer(AnimChannelKind::CustomProperty, path);
                 anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, path);
             }
 
-            anim.timeline().endFrame = std::max(anim.timeline().endFrame, frame);
+            const f64 afterEndFrame = std::max(beforeEndFrame, frame);
+            anim.timeline().endFrame = afterEndFrame;
+            if (anim.revision() == beforeRev && afterEndFrame == beforeEndFrame) {
+                return {true, "{\"id\":" + jsonEscapeStr(g.toHex()) + ",\"path\":" + jsonEscapeStr(path) +
+                              ",\"frame\":" + std::to_string(static_cast<i64>(std::llround(frame))) + "}", id};
+            }
             std::vector<AnimationTrack> afterTracks = anim.tracks();
             HistoryCustomOp op{};
-            op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + 256u;
-            op.undoFn = [&scene, b = std::move(beforeTracks)]() {
-                scene.animation().tracksMut() = b;
-                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + restoreBefore.size() * 256u + 256u;
+            op.sceneUndoFn = [b = std::move(beforeTracks), beforeEndFrame,
+                              restore = std::move(restoreBefore)](SceneStore& self) {
+                self.animation().tracksMut() = b;
+                self.animation().timeline().endFrame = beforeEndFrame;
+                for (const auto& apply : restore) apply(self);
+                self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
             };
-            op.redoFn = [&scene, a = std::move(afterTracks)]() {
-                scene.animation().tracksMut() = a;
-                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            op.sceneRedoFn = [a = std::move(afterTracks), afterEndFrame](SceneStore& self) {
+                self.animation().tracksMut() = a;
+                self.animation().timeline().endFrame = afterEndFrame;
+                self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
             };
             scene.commitHistory(HistoryEntry{"Set Animation Key", {std::move(op)}});
             anim.evaluateIntoScene(scene, anim.timeline().currentFrame);
@@ -212,6 +234,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 scene.restoreAllSplinePhysicsToRest();
             }
             scene.animation().evaluateIntoScene(scene, f);
+            if (meshes) {
+                scene.animation().evaluatePointDeforms(scene, *meshes, f);
+            }
             if (meshes && fInt == 0 && scene.hasActivePhysics()) {
                 std::vector<u32> reb;
                 scene.evaluateCadGenerators(*meshes, reb);
@@ -234,16 +259,13 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const f64 tSec = readDouble(args, "timeSec", 0.0);
             if (!std::isfinite(tSec)) return {false, "timeSec must be finite"};
             const auto& tl = scene.animation().timeline();
-            const f64 savedF = tl.currentFrame;
             const f64 targetF = tSec * std::max(1.0, tl.fps);
-            JobSystem jobs(1);
-            scene.animation().evaluateIntoScene(scene, targetF);
-            scene.evaluateHierarchy(jobs);
             std::ostringstream oss;
             oss.precision(12);
             oss << "{\"timeSec\":" << tSec << ",\"items\":[";
             for (size_t i = 0; i < ids.size(); ++i) {
-                const Mat4d& wm = scene.worldTransforms()[scene.toDense(ids[i])];
+                // Pure read-only world evaluation at targetF (never clobbers live transforms or transformRevision, C13-01c)
+                const Mat4d wm = scene.animation().evaluateEntityWorldAt(scene, ids[i], targetF);
                 const Vec3d wp = wm.translationVec();
                 if (i > 0) oss << ",";
                 oss << "{\"id\":" << ids[i].raw
@@ -257,8 +279,6 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 oss << "]}";
             }
             oss << "]}";
-            scene.animation().evaluateIntoScene(scene, savedF);
-            scene.evaluateHierarchy(jobs);
             return {true, oss.str(), ids[0]};
         });
 
@@ -353,23 +373,39 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 }
                 if (hitTrack) afterSnaps.push_back({tr.channel, tr.keys});
             }
-            if (touched > 0) {
+            auto sameKeyframe = [](const Keyframe& a, const Keyframe& b) -> bool {
+                return a.frame == b.frame && a.value == b.value && a.interp == b.interp &&
+                       a.autoTangent == b.autoTangent &&
+                       a.hasInTangent == b.hasInTangent && a.hasOutTangent == b.hasOutTangent &&
+                       std::abs(a.inTangent.x - b.inTangent.x) <= 1e-12 &&
+                       std::abs(a.inTangent.y - b.inTangent.y) <= 1e-12 &&
+                       std::abs(a.outTangent.x - b.outTangent.x) <= 1e-12 &&
+                       std::abs(a.outTangent.y - b.outTangent.y) <= 1e-12;
+            };
+            bool anyChanged = (beforeSnaps.size() != afterSnaps.size());
+            for (size_t si = 0; !anyChanged && si < beforeSnaps.size(); ++si) {
+                if (beforeSnaps[si].keys.size() != afterSnaps[si].keys.size()) { anyChanged = true; break; }
+                for (size_t ki = 0; ki < beforeSnaps[si].keys.size(); ++ki) {
+                    if (!sameKeyframe(beforeSnaps[si].keys[ki], afterSnaps[si].keys[ki])) { anyChanged = true; break; }
+                }
+            }
+            if (touched > 0 && anyChanged) {
                 HistoryEntry he{};
                 he.label = "Edit Animation Tangent";
                 HistoryCustomOp op{};
                 op.approxBytes = 512u;
-                auto applySnap = [&scene, g](const std::vector<TrackKeysSnap>& snaps) {
+                auto applySnap = [g](SceneStore& self, const std::vector<TrackKeysSnap>& snaps) {
                     for (const auto& s : snaps) {
-                        if (auto* tr = scene.animation().findTrack(g, s.channel)) {
+                        if (auto* tr = self.animation().findTrack(g, s.channel)) {
                             tr->keys = s.keys;
                         }
                     }
-                    scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                    self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
                     JobSystem jobs(1);
-                    scene.evaluateHierarchy(jobs);
+                    self.evaluateHierarchy(jobs);
                 };
-                op.undoFn = [applySnap, bs = std::move(beforeSnaps)]() { applySnap(bs); };
-                op.redoFn = [applySnap, as = std::move(afterSnaps)]() { applySnap(as); };
+                op.sceneUndoFn = [applySnap, bs = std::move(beforeSnaps)](SceneStore& self) { applySnap(self, bs); };
+                op.sceneRedoFn = [applySnap, as = std::move(afterSnaps)](SceneStore& self) { applySnap(self, as); };
                 he.ops.push_back(std::move(op));
                 scene.commitHistory(std::move(he));
                 scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
@@ -393,40 +429,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
                                      ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
                                      : scene.animation().timeline().currentFrame;
-            // Read-only world evaluation at reqFrame without mutating SceneStore
-            std::vector<EntityId> chain;
-            for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
-                chain.push_back(cur);
-                if (chain.size() > 64) break;
-            }
-            std::reverse(chain.begin(), chain.end());
-            Mat4d acc = Mat4d::identity();
-            for (EntityId node : chain) {
-                const u32 ns = scene.toDense(node);
-                const Guid128 ng = scene.guids()[ns];
-                const Mat4d& loc = scene.localTransforms()[ns];
-                Vec3d p = loc.translationVec();
-                Vec3d r = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
-                Vec3d s = loc.columnLengths();
-                bool anim = false;
-                for (const auto& tr : scene.animation().tracks()) {
-                    if (tr.targetGuid != ng || tr.keys.empty()) continue;
-                    const f64 v = tr.evaluate(reqFrame);
-                    switch (tr.channel) {
-                    case AnimChannelKind::PosX: p.x = v; anim = true; break;
-                    case AnimChannelKind::PosY: p.y = v; anim = true; break;
-                    case AnimChannelKind::PosZ: p.z = v; anim = true; break;
-                    case AnimChannelKind::RotX: r.x = v; anim = true; break;
-                    case AnimChannelKind::RotY: r.y = v; anim = true; break;
-                    case AnimChannelKind::RotZ: r.z = v; anim = true; break;
-                    case AnimChannelKind::SclX: s.x = std::max(v, 1e-4); anim = true; break;
-                    case AnimChannelKind::SclY: s.y = std::max(v, 1e-4); anim = true; break;
-                    case AnimChannelKind::SclZ: s.z = std::max(v, 1e-4); anim = true; break;
-                    default: break;
-                    }
-                }
-                acc = Mat4d::mulAffine(acc, anim ? Mat4d::trs(p, r * (kPiD / 180.0), s) : loc);
-            }
+            // Pure read-only world evaluation at reqFrame preserving shear & reflection (C20-05c)
+            const Mat4d acc = scene.animation().evaluateEntityWorldAt(scene, id, reqFrame);
             const Vec3d sampleW = acc.translationVec() * 1000.0;
 
             std::ostringstream oss;
@@ -679,6 +683,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             CanonicalMesh before = (*meshes)[mi];
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+                if (!before.hasAuthoredUv && before.uvs.empty()) {
+                    return {true, "{\"hasUV\":false}", id};
+                }
                 (*meshes)[mi].hasAuthoredUv = false;
                 (*meshes)[mi].uvs.clear();
                 commitMeshUndo(id, mi, std::move(before), "Remove UVs");
@@ -696,12 +703,18 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 next.normals.resize(cornerCount);
                 next.uvs.resize(cornerCount);
                 next.indices.resize(cornerCount);
+                const bool hasEdgeFlags   = !before.vertexEdgeFlags.empty();
+                const bool hasSoftWeights = !before.vertexSoftWeights.empty();
+                if (hasEdgeFlags)   next.vertexEdgeFlags.resize(cornerCount);
+                if (hasSoftWeights) next.vertexSoftWeights.resize(cornerCount);
                 for (size_t f = 0; f < tc; ++f) {
                     for (size_t k = 0; k < 3u; ++k) {
                         const size_t ci = f * 3u + k;
                         const u32 oldVi = before.indices[ci];
                         next.positions[ci] = before.positions[oldVi];
                         next.normals[ci] = (oldVi < before.normals.size()) ? before.normals[oldVi] : Vec3f{0.0f, 1.0f, 0.0f};
+                        if (hasEdgeFlags)   next.vertexEdgeFlags[ci]   = (oldVi < before.vertexEdgeFlags.size()) ? before.vertexEdgeFlags[oldVi] : 0u;
+                        if (hasSoftWeights) next.vertexSoftWeights[ci] = (oldVi < before.vertexSoftWeights.size()) ? before.vertexSoftWeights[oldVi] : 0.0f;
                         const f32 u = static_cast<f32>(nums[ci * 2u + 0u]);
                         const f32 v = static_cast<f32>(nums[ci * 2u + 1u]);
                         if (!std::isfinite(u) || !std::isfinite(v)) return {false, "UV coordinates must be finite"};
@@ -736,18 +749,46 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             uv_tools::UvTransformParams tp{};
             if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
                 const auto nums = parseFlatNumbers(*tStr);
-                if (nums.size() >= 2u) tp.offset = {static_cast<f32>(nums[0]), static_cast<f32>(nums[1])};
+                if (nums.size() >= 2u) {
+                    const f32 ox = static_cast<f32>(nums[0]), oy = static_cast<f32>(nums[1]);
+                    if (!std::isfinite(ox) || !std::isfinite(oy)) return {false, "UV translate must be finite in Float32 range"};
+                    tp.offset = {ox, oy};
+                }
             }
             if (const auto* sStr = CommandBus::getArg<std::string>(args, "scale"); sStr && !sStr->empty()) {
                 const auto nums = parseFlatNumbers(*sStr);
-                if (nums.size() >= 2u) tp.scale = {static_cast<f32>(nums[0]), static_cast<f32>(nums[1])};
-                else if (nums.size() == 1u) tp.scale = {static_cast<f32>(nums[0]), static_cast<f32>(nums[0])};
+                if (nums.size() >= 2u) {
+                    const f32 sx = static_cast<f32>(nums[0]), sy = static_cast<f32>(nums[1]);
+                    if (!std::isfinite(sx) || !std::isfinite(sy)) return {false, "UV scale must be finite in Float32 range"};
+                    tp.scale = {sx, sy};
+                } else if (nums.size() == 1u) {
+                    const f32 sx = static_cast<f32>(nums[0]);
+                    if (!std::isfinite(sx)) return {false, "UV scale must be finite in Float32 range"};
+                    tp.scale = {sx, sx};
+                }
             }
             if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) tp.scale.x = -tp.scale.x;
             if (const auto* fv = CommandBus::getArg<bool>(args, "flipV"); fv && *fv) tp.scale.y = -tp.scale.y;
-            tp.rotationDeg = static_cast<f32>(readDouble(args, "rotate", 0.0));
+            const f64 rotD = readDouble(args, "rotate", 0.0);
+            const f32 rotF = static_cast<f32>(rotD);
+            if (!std::isfinite(rotD) || !std::isfinite(rotF)) {
+                return {false, "UV rotate must be finite in Float32 range"};
+            }
+            tp.rotationDeg = rotF;
             if (!uv_tools::transformUv((*meshes)[mi], tp)) return {false, "UV transform failed"};
-            commitMeshUndo(id, mi, std::move(before), "Transform UVs");
+            bool uvChanged = ((*meshes)[mi].hasAuthoredUv != before.hasAuthoredUv) ||
+                             ((*meshes)[mi].uvs.size() != before.uvs.size());
+            if (!uvChanged) {
+                for (size_t k = 0; k < before.uvs.size(); ++k) {
+                    if ((*meshes)[mi].uvs[k].x != before.uvs[k].x || (*meshes)[mi].uvs[k].y != before.uvs[k].y) {
+                        uvChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (uvChanged) {
+                commitMeshUndo(id, mi, std::move(before), "Transform UVs");
+            }
             return {true, "Transformed UVs", id};
         });
 
