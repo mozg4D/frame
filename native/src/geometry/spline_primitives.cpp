@@ -533,9 +533,65 @@ bool buildProfilePrimitive(ProfileKind kind,
                            const ProfileParams& params,
                            BuiltPrimitive& out,
                            std::string* outError) {
-    const f64 approxClamped = std::clamp(
-        std::isfinite(params.approximation) ? jsRound(params.approximation) : 10.0,
-        1.0, 180.0);
+    out = BuiltPrimitive{};
+    if (!std::isfinite(params.outputScale) || !(params.outputScale > 0.0) || !std::isfinite(params.approximation)) {
+        if (outError) *outError = "Invalid spline primitive scale or approximation";
+        return false;
+    }
+    switch (kind) {
+    case ProfileKind::Square:
+        if (!std::isfinite(params.w) || !std::isfinite(params.h) || params.w < 0.0 || params.h < 0.0) {
+            if (outError) *outError = "Invalid square dimensions";
+            return false;
+        }
+        break;
+    case ProfileKind::Circle:
+        if (!std::isfinite(params.diameter) || params.diameter < 0.0) {
+            if (outError) *outError = "Invalid circle diameter";
+            return false;
+        }
+        break;
+    case ProfileKind::Polyhedron:
+        if (!std::isfinite(params.diameter) || params.diameter < 0.0 || !std::isfinite(params.faces) || params.faces < 0.0) {
+            if (outError) *outError = "Invalid polyhedron parameters";
+            return false;
+        }
+        break;
+    case ProfileKind::Helix:
+        if (!std::isfinite(params.startDiameter) || params.startDiameter < 0.0 ||
+            !std::isfinite(params.endDiameter) || params.endDiameter < 0.0 ||
+            !std::isfinite(params.turns) || params.turns < 0.0 ||
+            !std::isfinite(params.pitch) || params.pitch < 0.0) {
+            if (outError) *outError = "Invalid helix parameters";
+            return false;
+        }
+        break;
+    case ProfileKind::Gear:
+        if (!std::isfinite(params.teeth) || params.teeth < 0.0 ||
+            !std::isfinite(params.moduleMm) || params.moduleMm < 0.0 ||
+            !std::isfinite(params.boreDiameter) || params.boreDiameter < 0.0) {
+            if (outError) *outError = "Invalid gear parameters";
+            return false;
+        }
+        break;
+    case ProfileKind::Pulley:
+        if (!std::isfinite(params.teeth) || params.teeth < 0.0 ||
+            !std::isfinite(params.boreDiameter) || params.boreDiameter < 0.0) {
+            if (outError) *outError = "Invalid pulley parameters";
+            return false;
+        }
+        break;
+    case ProfileKind::Text:
+        if (!std::isfinite(params.textHeight) || !(params.textHeight > 0.0)) {
+            if (outError) *outError = "Invalid text height";
+            return false;
+        }
+        break;
+    default:
+        break;
+    }
+
+    const f64 approxClamped = std::clamp(jsRound(params.approximation), 1.0, 180.0);
     CageBuilder cb(approxClamped);
 
     switch (kind) {
@@ -631,6 +687,12 @@ bool buildProfilePrimitive(ProfileKind kind,
         const f64 rf = std::max(0.05 * m, rp - 1.25 * m);
         const f64 rootT = std::sqrt(std::max(0.0, (rf / rb) * (rf / rb) - 1.0));
         const f64 tipT = std::sqrt(std::max(0.0, (ra / rb) * (ra / rb) - 1.0));
+        if (!std::isfinite(rp) || !std::isfinite(rb) || !(rb > 0.0) ||
+            !std::isfinite(ra) || !std::isfinite(rf) ||
+            !std::isfinite(rootT) || !std::isfinite(tipT)) {
+            if (outError) *outError = "Gear dimensions overflow";
+            return false;
+        }
         const f64 invA = std::tan(alpha) - alpha;
         const f64 halfTooth = kPiD / (2.0 * static_cast<f64>(z));
 
@@ -976,12 +1038,31 @@ bool buildProfilePrimitive(ProfileKind kind,
     if (params.outputScale != 1.0) {
         const f64 sc = params.outputScale;
         for (auto& v : cb.out.cage.vertices) {
-            v.pos = {cleanZero(v.pos.x * sc), cleanZero(v.pos.y * sc), cleanZero(v.pos.z * sc)};
+            const f64 x = v.pos.x * sc, y = v.pos.y * sc, z = v.pos.z * sc;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                out = BuiltPrimitive{};
+                if (outError) *outError = "Scaled spline vertex overflow";
+                return false;
+            }
+            v.pos = {cleanZero(x), cleanZero(y), cleanZero(z)};
         }
         for (auto& s : cb.out.cage.segments) {
-            s.ha = {cleanZero(s.ha.x * sc), cleanZero(s.ha.y * sc), cleanZero(s.ha.z * sc)};
-            s.hb = {cleanZero(s.hb.x * sc), cleanZero(s.hb.y * sc), cleanZero(s.hb.z * sc)};
+            const f64 ax = s.ha.x * sc, ay = s.ha.y * sc, az = s.ha.z * sc;
+            const f64 bx = s.hb.x * sc, by = s.hb.y * sc, bz = s.hb.z * sc;
+            if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az) ||
+                !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
+                out = BuiltPrimitive{};
+                if (outError) *outError = "Scaled spline handle overflow";
+                return false;
+            }
+            s.ha = {cleanZero(ax), cleanZero(ay), cleanZero(az)};
+            s.hb = {cleanZero(bx), cleanZero(by), cleanZero(bz)};
         }
+    }
+    if (!isValidSplineCageGeometry(cb.out.cage)) {
+        out = BuiltPrimitive{};
+        if (outError) *outError = "Spline primitive generated non-finite geometry";
+        return false;
     }
 
     out = std::move(cb.out);

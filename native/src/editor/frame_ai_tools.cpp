@@ -2579,7 +2579,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         merged.cage.vertices.push_back(std::move(v));
                     }
                     for (auto seg : tmpCage.segments) {
-                        seg.id = allocUniqueId(usedSegIds, "e", std::move(seg.id));
+                        seg.id = allocUniqueId(usedSegIds, "s", std::move(seg.id));
                         seg.a += vOff;
                         seg.b += vOff;
                         seg.ha = rel.transformVector(seg.ha);
@@ -2593,15 +2593,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         merged.cage.freeHandles.push_back(std::move(fh));
                     }
                     for (auto seq : tmpCage.sequences) {
+                        const std::string oldSeqId = seq.id;
                         seq.id = allocUniqueId(usedSeqIds, "q", std::move(seq.id));
                         if (seq.first != kInvalidU32) seq.first += vOff;
-                        for (u32& si : seq.segments) si += sOff;
+                        for (u32& si : seq.segments) {
+                            si += sOff;
+                            if (si < merged.cage.segments.size()) merged.cage.segments[si].sequence = seq.id;
+                        }
+                        if (!oldSeqId.empty()) {
+                            for (size_t si = sOff; si < merged.cage.segments.size(); ++si) {
+                                if (merged.cage.segments[si].sequence == oldSeqId) {
+                                    merged.cage.segments[si].sequence = seq.id;
+                                }
+                            }
+                        }
                         merged.cage.sequences.push_back(std::move(seq));
                     }
-                    merged.cage.nextId = std::max(merged.cage.nextId, std::max(tmpCage.nextId, nextUniqueId));
+                    merged.cage.nextId = std::max(merged.cage.nextId, tmpCage.nextId);
                     consumedSplines.push_back(id);
                 }
                 if (consumedSplines.size() >= 2 && !merged.cage.vertices.empty()) {
+                    merged.cage.nextId = syncSplineNextId(merged.cage);
                     const EntityId par = scene.parentOf(list[0]);
                     const EntityId tfPar = scene.transformParentOf(list[0]);
                     const Mat4d localM = tfPar.isValid()

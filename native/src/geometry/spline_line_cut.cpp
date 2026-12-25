@@ -259,6 +259,16 @@ bool execute(const SplineCageData& input,
              Result& outResult,
              std::string* outError) {
     outResult = Result{};
+    if (!isValidSplineCageGeometry(input)) {
+        if (outError) *outError = "Invalid spline cage geometry";
+        return false;
+    }
+    for (const auto& lp : options.line) {
+        if (!std::isfinite(lp.x) || !std::isfinite(lp.y)) {
+            if (outError) *outError = "Non-finite line cut coordinate";
+            return false;
+        }
+    }
     Plan plan;
 
     if (options.hasPlan) {
@@ -332,6 +342,8 @@ bool execute(const SplineCageData& input,
                     else if (t >= 1.0 - 1e-6) t = 1.0;
                     const Vec3d pt = evalCubic(cc.cp, t);
                     const Proj4 q = projectPoint(c, pt);
+                    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) ||
+                        !std::isfinite(q.depth) || std::abs(q.w) <= 1e-12) continue;
                     if (q.depth < c.near || q.depth > c.far) continue;
                     const f64 xy0 = q.x / q.w;
                     const f64 xy1 = q.y / q.w;

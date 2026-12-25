@@ -524,6 +524,7 @@ DynCage toDynCage(const SplineCageData& src) {
     }
     d.segOrder.reserve(src.segments.size());
     for (const auto& s : src.segments) {
+        if (s.a >= src.vertices.size() || s.b >= src.vertices.size()) continue;
         DynSeg ds{};
         ds.id = s.id;
         ds.a = src.vertices[s.a].id;
@@ -2786,6 +2787,10 @@ bool bevelCage(const SplineCageData& input,
     outResult = BevelResult{};
     if (!std::isfinite(args.size) || args.size < 0.0) {
         if (outError) *outError = "Bevel size must be finite and non-negative";
+        return false;
+    }
+    if (!isValidSplineCageGeometry(input)) {
+        if (outError) *outError = "Invalid spline cage geometry";
         return false;
     }
     if (args.curve) return runVertexBevel(input, args, outResult, outError);

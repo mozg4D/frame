@@ -1825,13 +1825,18 @@ bool prepareOutline(const std::vector<OutlineInputPath>& inputPaths,
         return false;
     }
     const f64 extent = std::max(hi.x - lo.x, hi.y - lo.y);
-    if (!(extent > 0.0)) {
-        if (outError) *outError = "Outline: collapsed input";
+    if (!(extent > 0.0) || !std::isfinite(extent)) {
+        if (outError) *outError = "Outline: collapsed or overflowing input";
         return false;
     }
     const f64 scale = std::ldexp(1.0, static_cast<int>(std::ceil(std::log2(extent))));
     const Vec2d mid = mix2(lo, hi, 0.5);
     const Vec2d origin{std::floor(mid.x / scale) * scale, std::floor(mid.y / scale) * scale};
+    if (!std::isfinite(scale) || !(scale > 0.0) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+        outPrepared = {};
+        if (outError) *outError = "Outline: bounds overflow";
+        return false;
+    }
     outPrepared.scale = scale;
     outPrepared.origin = origin;
 
@@ -1895,8 +1900,17 @@ bool offsetOutline(const PreparedOutline& prepared,
         if (outError) *outError = "Outline: distance must be finite";
         return false;
     }
+    if (!std::isfinite(prepared.scale) || !(prepared.scale > 0.0) ||
+        !std::isfinite(prepared.origin.x) || !std::isfinite(prepared.origin.y)) {
+        if (outError) *outError = "Outline: invalid prepared bounds";
+        return false;
+    }
     const f64 effMiter = (std::isfinite(miterLimit) && miterLimit > 0.0) ? miterLimit : 4.0;
     const f64 d = distance / prepared.scale;
+    if (!std::isfinite(d)) {
+        if (outError) *outError = "Outline: offset overflow";
+        return false;
+    }
     OutlineStats stats = prepared.stats;
 
     std::vector<OutlinePath> raw;
@@ -2075,7 +2089,26 @@ bool offsetOutline(const PreparedOutline& prepared,
     stats.fitTolerance = prepared.tol * prepared.scale;
     stats.sampleTolerance = prepared.sampleTolerance * prepared.scale;
     outResult.stats = std::move(stats);
-    return refinePlanarOffsetFixedCubics(prepared, outResult, distance, outError);
+    if (!refinePlanarOffsetFixedCubics(prepared, outResult, distance, outError)) return false;
+    for (const auto& l : outResult.loops) {
+        for (const auto& q : l.polyline) {
+            if (!std::isfinite(q.x) || !std::isfinite(q.y)) {
+                outResult = {};
+                if (outError) *outError = "Outline: non-finite output polyline";
+                return false;
+            }
+        }
+        for (const auto& f : l.pieces) {
+            for (const auto& q : f.cp) {
+                if (!std::isfinite(q.x) || !std::isfinite(q.y)) {
+                    outResult = {};
+                    if (outError) *outError = "Outline: non-finite output curve";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace frame::spline_outline

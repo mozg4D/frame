@@ -1132,7 +1132,8 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     const f64 smoothingMm = std::max(0.0, params.smoothing * kMetersToMm);
     if (!std::isfinite(smoothingMm)) return false;
 
-    // 1. Collect & transform operand triangles into canonical millimeters (matching PWA 1:1).
+    // 1. Collect & transform operand triangles into Float64 millimeters, then rebase to local
+    //    Floating Origin before narrowing to float32 so distant parts keep full sub-mm precision (C-260).
     u64 totalInputTris = 0u;
     for (const auto& op : operands) {
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
@@ -1141,20 +1142,47 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     }
     if (totalInputTris == 0u || totalInputTris > std::numeric_limits<u32>::max()) return false;
 
+    std::vector<std::vector<Vec3d>> worldVertsMm(operands.size());
+    Vec3d bboxMinMm{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+    Vec3d bboxMaxMm{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
+    for (size_t oi = 0u; oi < operands.size(); ++oi) {
+        const auto& op = operands[oi];
+        if (!op.mesh || op.mesh->indices.size() < 3) continue;
+        const auto& pos = op.mesh->positions;
+        worldVertsMm[oi].resize(pos.size());
+        for (size_t i = 0; i < pos.size(); ++i) {
+            const Vec3d p = op.relativeTransform.transformPoint({pos[i].x, pos[i].y, pos[i].z}) * kMetersToMm;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+            worldVertsMm[oi][i] = p;
+            bboxMinMm.x = std::min(bboxMinMm.x, p.x); bboxMaxMm.x = std::max(bboxMaxMm.x, p.x);
+            bboxMinMm.y = std::min(bboxMinMm.y, p.y); bboxMaxMm.y = std::max(bboxMaxMm.y, p.y);
+            bboxMinMm.z = std::min(bboxMinMm.z, p.z); bboxMaxMm.z = std::max(bboxMaxMm.z, p.z);
+        }
+    }
+    const Vec3d rebaseOriginMm{
+        bboxMinMm.x * 0.5 + bboxMaxMm.x * 0.5,
+        bboxMinMm.y * 0.5 + bboxMaxMm.y * 0.5,
+        bboxMinMm.z * 0.5 + bboxMaxMm.z * 0.5,
+    };
+    if (!std::isfinite(rebaseOriginMm.x) || !std::isfinite(rebaseOriginMm.y) || !std::isfinite(rebaseOriginMm.z)) {
+        return false;
+    }
+
     const u32 inputFaces = static_cast<u32>(totalInputTris);
     std::vector<unite_kernel::V> soup(static_cast<size_t>(inputFaces) * 3u);
     size_t outCursor = 0u;
-    for (const auto& op : operands) {
+    for (size_t oi = 0u; oi < operands.size(); ++oi) {
+        const auto& op = operands[oi];
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
         const auto& pos = op.mesh->positions;
         const auto& idx = op.mesh->indices;
         const bool flipped = op.relativeTransform.determinant3x3() < 0.0;
         std::vector<unite_kernel::V> transformed(pos.size());
         for (size_t i = 0; i < pos.size(); ++i) {
-            const Vec3d p = op.relativeTransform.transformPoint({pos[i].x, pos[i].y, pos[i].z});
-            const f32 mx = static_cast<f32>(p.x * kMetersToMm);
-            const f32 my = static_cast<f32>(p.y * kMetersToMm);
-            const f32 mz = static_cast<f32>(p.z * kMetersToMm);
+            const Vec3d localMm = worldVertsMm[oi][i] - rebaseOriginMm;
+            const f32 mx = static_cast<f32>(localMm.x);
+            const f32 my = static_cast<f32>(localMm.y);
+            const f32 mz = static_cast<f32>(localMm.z);
             if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) return false;
             transformed[i] = {mx, my, mz};
         }
@@ -1166,6 +1194,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             soup[outCursor++] = transformed[flipped ? i1 : i2];
         }
     }
+    worldVertsMm.clear();
 
     // 2. Shared C++23 unite_kernel::prepare (shell orientation, nesting levels, sub-cell debris drop).
     std::vector<u32> levels(inputFaces, 0u);
@@ -1354,13 +1383,13 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
 
     if (nv == 0u || ni == 0u) return true;
 
-    // 6. Convert output millimeters -> Native meters & build CanonicalMesh.
+    // 6. Restore Floating Origin in Float64 mm -> Native meters & build CanonicalMesh.
     outMesh.positions.resize(nv);
     for (u32 i = 0u; i < nv; ++i) {
         outMesh.positions[i] = {
-            static_cast<f32>(static_cast<f64>(vertsMm[3u * i])      * kMmToMeters),
-            static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 1u]) * kMmToMeters),
-            static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 2u]) * kMmToMeters),
+            static_cast<f32>((static_cast<f64>(vertsMm[3u * i])      + rebaseOriginMm.x) * kMmToMeters),
+            static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 1u]) + rebaseOriginMm.y) * kMmToMeters),
+            static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 2u]) + rebaseOriginMm.z) * kMmToMeters),
         };
     }
     outMesh.indices = std::move(idxs);

@@ -79,7 +79,13 @@ static inline bool encloses(const Island& s, D point, const std::vector<V>& p, c
 }
 
 static inline U dropSpecks(std::vector<V>& p, std::vector<U>& t, double pitch) {
-    if (t.empty()) return 0;
+    if (t.empty() || p.empty() || (t.size() % 3u) != 0u || !std::isfinite(pitch) || !(pitch > 0.0)) return 0;
+    for (const V& v : p) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return 0;
+    }
+    for (U idx : t) {
+        if (idx >= p.size()) return 0;
+    }
     Components sets(p.size());
     for (size_t i = 0; i < t.size(); i += 3) {
         sets.join(t[i], t[i + 1]);
@@ -153,8 +159,13 @@ void resize_surface(Surface* s, U points, U indices) {
 }
 
 void finish_surface(Surface* s, double pitch, U* stats) {
+    if (stats) std::fill_n(stats, 6u, U{0});
     if (!s || !stats) return;
     std::vector<U>().swap(s->vertices.slots);
+    if ((s->indices.size() % 3u) != 0u || !std::isfinite(pitch) || !(pitch > 0.0)) return;
+    for (U idx : s->indices) {
+        if (idx >= s->vertices.points.size()) return;
+    }
     if (s->fallbackTiles) unite_surface::compact(s->vertices.points, s->indices);
     stats[0] = s->referenceFaces ? s->referenceFaces : static_cast<U>(s->indices.size() / 3);
     stats[1] = unite_surface::dropSpecks(s->vertices.points, s->indices, pitch);

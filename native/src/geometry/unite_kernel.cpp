@@ -677,6 +677,9 @@ static int regular_grid(Surface* s, const int16_t* field, int nx, int ny, int nz
 int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int firstZ,
                  double ox, double oy, double oz, double pitch, unsigned optimize,
                  const double* xs, const double* ys, const double* zs) {
+    if (!s || !field || nx < 2 || ny < 2 || nz < 2 ||
+        !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+        !std::isfinite(pitch) || !(pitch > 0.0)) return 1;
     const Axes axes{{ox, oy, oz}, pitch, {xs, ys, zs}};
     if (optimize) return unite_contour::adaptive(*s, field, nx, ny, nz, firstZ, axes, optimize);
     return regular_grid(s, field, nx, ny, nz, 0, 0, firstZ, axes);
@@ -688,7 +691,10 @@ int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int f
 
 Volume::Volume(int x, int y, int z) : raw(x, y, z) {}
 Volume::~Volume() = default;
-Volume* begin_volume(int x, int y, int z) { return new Volume(x, y, z); }
+Volume* begin_volume(int x, int y, int z) {
+    if (x <= 0 || y <= 0 || z <= 0 || x > 4096 || y > 4096 || z > 4096) return nullptr;
+    return new Volume(x, y, z);
+}
 void end_volume(Volume* v) { delete v; }
 
 } // namespace frame::unite_kernel
