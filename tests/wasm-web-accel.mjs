@@ -2497,11 +2497,17 @@ async function main() {
         const cat = core.hardwareCatalogue();
         assert.deepEqual(cat, loader.hardwareCatalogue(), 'hardwareCatalogue loader vs core');
         assert.equal(Object.keys(cat.carPaintPresets).length, 10, '10 carPaintPresets from C++');
-        assert.equal(Object.keys(cat.boltLabels).length, 8, '8 DIN/ISO bolt types');
+        const {families} = JSON.parse(fs.readFileSync(new URL('./hardware-length-reference.json', import.meta.url), 'utf8'));
+        assert.deepEqual(cat.boltLabels, Object.fromEntries(Object.entries(families).map(([id, family]) => [id, family.label])));
+        const {WoodTX, ...standards} = cat.bolts;
+        assert.equal(Object.keys(standards).length, 8, '8 DIN/ISO bolt types');
+        assert.deepEqual(Object.keys(WoodTX.rows), Object.keys(families.WoodTX.rows), 'Wood TX diameters');
+        for (const [size, row] of Object.entries(families.WoodTX.rows))
+            assert.deepEqual(WoodTX.lengths[size], row.lengths, 'Wood TX lengths for ' + size);
         assert.equal(cat.nutTypes.length, 7, '7 DIN/ISO nut types');
         assert.equal(cat.washerTypes.length, 4, '4 DIN/ISO washer types');
         let boltSizes = 0, boltLengths = 0;
-        for (const t of Object.values(cat.bolts)) {
+        for (const t of Object.values(standards)) {
             boltSizes += Object.keys(t.rows).length;
             for (const lens of Object.values(t.lengths)) boltLengths += lens.length;
         }
