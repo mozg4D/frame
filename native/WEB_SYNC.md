@@ -2,6 +2,32 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3k Plant Paste Undo, deep-hierarchy, HASH interop, COW and Linux CI hardening
+
+[Measured pair](https://github.com/mozg4D/frame/tree/63b62bf7193a771a3db8bf2c26c186a2cbc4384f) · [Evidence](evidence/U3k.json)
+
+Across 5 commits on top of `U3j` (`d44a252 -> 63b62bf`), both editors closed all 15 post-U3j independent audit findings across Waves 45–50 (`C-108..C-122`), Wave 51 Fuzzer V7 (`C59-01`, `C59-03`, `seed-28`), and both Linux GCC CI failures observed on `d44a252`:
+
+- **Plant Paste Undo & Material Palette Remapping (`C-114`, `C-119`, `C-120`, `C59-01`, `C59-03`):** Prevented `applyHistoryEntry` from auto-pruning Plant materials already owned by a `HistoryMaterialOp{isAdd=true}` in the same `HistoryEntry`, and attached shared lazily-pruned Plant materials to the earliest forward `HistoryEntityCreateOp` so multi-Plant Paste -> Undo -> Redo restores both Oaks cleanly without deadlocking. Preserved direct `materialPalette`/`triMaterialIds` on Undo and bumped `meshPaletteRevision_`/`materialRevision_`/`fullGpuUploadPending_` in `material.assign`/`material.remove`. Remapped all COW/rebuilt mesh palettes by material UID across Undo/Redo in `deleteMaterialsBatchWithUndo`, `cleanupAndDeduplicateMaterialsWithUndo`, and `deleteEntitiesWithUndo`.
+- **Deep Hierarchy Stack Safety (`C-116`):** Replaced recursive DFS/chain traversals with explicit O(1)-stack iterative loops in `duplicateEntities`, `subtreeOf`, `deleteEntitiesWithUndo`, `SceneClipboard::copySelected`, `hash_codec::importHashToSceneImpl` (`calcDepth`), and `morph_math::computeWorld` — eliminating `0xC00000FD` stack overflow at 1,200+ nested levels.
+- **HASH Interop, Security & Tag/Ref Integrity (`C-108`, `C-109`, `C-110`, `C-115`, `C-117`, `C55-04`):** Replaced nondeterministic HASH Target/Instance cycle breaking with a deterministic incremental detach-and-reattach pass preserving all unrelated valid Targets (`40/40`); unified `retainedTagUid` onto `claimTag`/`makeUniqueTagUid` across all exported tag kinds; matched PWA `FrameHash.index` chunking rules (disabling `kFlagChunked` on `RecordType::Text`/`Value` >1.5 MiB so PWA opens large native `.hash` files cleanly), validated chunk `bFlags` & table bounds BEFORE allocating `rawLen`, and bounded `K::all` decoding to `rows.size * 3 * 16`; preserved parent-inherited materials on promoted roots in `scene.saveAs({ids})`; and properly JSON-escaped/unescaped `AuthorRecord::refsJson` across `HASH -> Duplicate -> HASH`.
+- **COW Leases, Bake Precedence & Validation (`C-111`, `C-112`, `C-113`, `C-118`, `C-121`, `C-122`):** Checked `isMeshSlotReferencedInHistory` in `ensureUniqueMeshSlot`, `enterMorphEditSession`, `isMeshSlotSharedInStore`, and (excluding custom self-leases) `isMeshSlotShared`; isolated shared `meshIndex` slots across `convertMeshEntityToSplinePatchInPlace` and `bakeQuadPatchTagToSplinePatchWithUndo` Undo/Redo; enforced owner material override precedence and masked face-tag clearing on `Instance`/`Cloner`/`Symmetry` `bakeGeneratorToEntities`; preflighted finite frames and froze group pivots in `rescaleSelectedOrScene`; rejected inverted Tube `innerDiameter >= outerDiameter` in `scene.create`/`scene.update`, unknown `uv.unwrap` methods, and empty `MorphTag::uid` in `ensureMorphTag`.
+- **Linux GCC CI Cross-Platform Parity (`B-13`, `B-19`):** Added 1-step double-double iterative refinement of the inverse column in `editor::placePosition` so rotated `2^54` cancellation stays exact (`0.0 mm` error) across both MSVC UCRT and glibc/V8 `cos`/`sin`; guarded `objectLocal` in `index.html::rescaleScene` for isolated JS contract harnesses (`pro-w3c-html-core-contracts` 106/106, `performance-cpu` 344/344).
+
+### Verification
+
+The measured build (`63b62bf7193a771a3db8bf2c26c186a2cbc4384f`, version `2026 25 dec 17:45`, core `c45c70da87a375f70720b7625af85319238624dc57cc6d7ab63a7f829cd31fe2`) passed all **44 native CPU suites (`509,061` assertions, `0` failures)**, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (106), `performance-cpu.mjs` (344), `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs` (Web + EXE Players), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs, `test_inventory.py` (12/12), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`), and all Role C Waves 45–51 suites (`c53` 6/6, `c54` 7/7, `pwa_c54_07_interop_check` PASS, `c55` C55-01..04/06/07 + C-116 1200-level full pass, `c56` 7/7, `c57` 6/6, `c58` 6/6, `c59 --strict-all` 4/4 incl. 30/30 Fuzzer V7 = 4,500 rich-subsystem ops + periodic HASH round-trip).
+
+| Artifact | Change from U3j in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +185 | +45 |
+| Service worker | 0 | 0 |
+| WASM | +1,939 | +636 |
+| Packaged EXE | +21,395 | +8,886 |
+| Standalone editor HTML | +908 | +437 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `+772` bytes).
+
 ## U3j CI, shared-mesh COW, WASM Morph, ParamSpline and HASH hardening
 
 [Measured pair](https://github.com/mozg4D/frame/tree/ef4b083a81158b090877c18ac63fdb64f3ad4421) · [Evidence](evidence/U3j.json)
