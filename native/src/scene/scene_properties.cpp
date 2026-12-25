@@ -877,7 +877,9 @@ const MorphTag* SceneStore::morphTag(EntityId id) const {
 }
 MorphTag& SceneStore::ensureMorphTag(EntityId id) {
     ++cadGeneratorRevision_;
-    return morphTags_[id.raw];
+    MorphTag& mt = morphTags_[id.raw];
+    if (mt.uid.empty()) mt.uid = allocateFreshGuid().toHex();
+    return mt;
 }
 void SceneStore::removeMorphTag(EntityId id) {
     if (morphTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;

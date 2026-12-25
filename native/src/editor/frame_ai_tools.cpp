@@ -1384,6 +1384,30 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const std::string* paramsJson = CommandBus::getArg<std::string>(args, "params");
             const std::string pView = paramsJson ? *paramsJson : std::string{};
+            auto validateTubeParamsJson = [](f64 baseOuterMm, f64 baseInnerMm, std::string_view pj, std::string& outErr) -> bool {
+                f64 outerMm = baseOuterMm;
+                f64 innerMm = baseInnerMm;
+                f64 nv = 0.0;
+                if (extractJsonNumberField(pj, "outer diameter", nv) || extractJsonNumberField(pj, "outerDiameter", nv)) {
+                    if (!std::isfinite(nv) || !(nv > 0.0)) {
+                        outErr = "Tube outer diameter must be finite and positive";
+                        return false;
+                    }
+                    outerMm = nv;
+                }
+                if (extractJsonNumberField(pj, "inner diameter", nv) || extractJsonNumberField(pj, "innerDiameter", nv)) {
+                    if (!std::isfinite(nv) || !(nv > 0.0)) {
+                        outErr = "Tube inner diameter must be finite and positive";
+                        return false;
+                    }
+                    innerMm = nv;
+                }
+                if (!(innerMm < outerMm)) {
+                    outErr = "Tube inner diameter must be less than outer diameter";
+                    return false;
+                }
+                return true;
+            };
             std::optional<Guid128> reference;
             if (t == "target" && !pView.empty()) {
                 SimpleJson params{};
@@ -1392,6 +1416,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (!pView.empty()) {
                 std::string pErr;
                 if (!validateCanonicalParamsKeys(t, pView, pErr)) return {false, pErr};
+                if (t == "tube") {
+                    const parametric::ParamSolidDesc defTube{};
+                    if (!validateTubeParamsJson(defTube.outerDiameter * 1000.0, defTube.innerDiameter * 1000.0, pView, pErr)) {
+                        return {false, pErr, {}, "INVALID_ARGUMENT"};
+                    }
+                }
                 if (t == "nut" || t == "washer" || t == "bolt") {
                     const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
                                                 : (t == "washer") ? SplineShapeType::Washer
@@ -1813,6 +1843,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         std::string error;
                         if (!validateHardwareParamsJson(cur->shape, cur->hardwareType, cur->hardwareSize, *pj, error)) {
                             return {false, error};
+                        }
+                        if (cur->shape == SplineShapeType::Tube) {
+                            f64 outerMm = cur->exactOuterDiameter.resolve(cur->outerDiameter, 1000.0);
+                            f64 innerMm = cur->exactInnerDiameter.resolve(cur->innerDiameter, 1000.0);
+                            f64 nv = 0.0;
+                            if (extractJsonNumberField(*pj, "outer diameter", nv) || extractJsonNumberField(*pj, "outerDiameter", nv)) {
+                                if (!std::isfinite(nv) || !(nv > 0.0)) return {false, "Tube outer diameter must be finite and positive", {}, "INVALID_ARGUMENT"};
+                                outerMm = nv;
+                            }
+                            if (extractJsonNumberField(*pj, "inner diameter", nv) || extractJsonNumberField(*pj, "innerDiameter", nv)) {
+                                if (!std::isfinite(nv) || !(nv > 0.0)) return {false, "Tube inner diameter must be finite and positive", {}, "INVALID_ARGUMENT"};
+                                innerMm = nv;
+                            }
+                            if (!(innerMm < outerMm)) {
+                                return {false, "Tube inner diameter must be less than outer diameter", {}, "INVALID_ARGUMENT"};
+                            }
                         }
                     }
                 }

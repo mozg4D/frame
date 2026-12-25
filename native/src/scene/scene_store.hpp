@@ -1179,6 +1179,8 @@ public:
     u64                                    materialRevision() const { return materialRevision_; }
     void                                   bumpMaterialRevision() { ++materialRevision_; }
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
+    void                                   markMeshPaletteDirty() { ++meshPaletteRevision_; ++materialRevision_; fullGpuUploadPending_ = true; }
+    std::vector<CanonicalMesh>*            canonicalMeshesMut() { return canonicalMeshesMut_; }
     void                                   setEvaluatingAnimation(bool active) { evaluatingAnimation_ = active; }
     void                                   clearManualAnimOverrides() { manualAnimOverrideRev_.clear(); }
     std::unordered_set<Guid128, Guid128Hash> activeManualAnimOverrideGuids() {
@@ -1199,7 +1201,7 @@ public:
     // Mesh slot garbage-collection & retention tracking across live entities + Undo/Redo history
     void collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const;
     void collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const;
-    bool isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid = {}) const;
+    bool isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid = {}, bool includeCustomLeases = true) const;
     u32  reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots = nullptr) const;
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 

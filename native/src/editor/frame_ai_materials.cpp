@@ -90,8 +90,25 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 targetMi = static_cast<u32>(meshes->size());
                 meshes->push_back((*meshes)[origMi]);
             }
+            // Capture pre-edit direct mesh palette & triMaterialIds so Undo never wipes
+            // imported/Plant/Boolean multi-material meshes without materialTags_ (C-119 / C57-02).
+            std::vector<u16> beforeTriMats;
+            std::vector<Guid128> beforePalGuids;
+            std::vector<u32> beforePalFallback;
+            if (meshes && origMi < meshes->size()) {
+                const auto& cm = (*meshes)[origMi];
+                beforeTriMats = cm.triMaterialIds;
+                beforePalFallback = cm.materialPalette;
+                beforePalGuids.reserve(cm.materialPalette.size());
+                for (u32 pm : cm.materialPalette) {
+                    beforePalGuids.push_back(pm < scene.materials().size() ? scene.materials()[pm].uid : Guid128{});
+                }
+            }
 
-            auto applyMatState = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings](
+            auto applyMatState = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings,
+                                  beforeTriMats = std::move(beforeTriMats),
+                                  beforePalGuids = std::move(beforePalGuids),
+                                  beforePalFallback = std::move(beforePalFallback)](
                 SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
                 const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
                 const EntityId eid = self.findByGuid(ownerGuid);
@@ -99,20 +116,36 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const u32 baseMat = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
                 self.setEntityMaterial(eid, baseMat);
                 self.setMaterialTags(eid, resolveTagBindings(self, bindings));
-                if (meshes) {
+                auto* liveMeshes = self.canonicalMeshesMut() ? self.canonicalMeshesMut() : meshes;
+                if (liveMeshes) {
                     const u32 desiredMi = isUndoStep ? origMi : targetMi;
-                    if (didCow && desiredMi < meshes->size()) {
-                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    if (didCow && desiredMi < liveMeshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*liveMeshes)[desiredMi].sphere);
                     }
                     if (!(didCow && isUndoStep)) {
                         const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                        if (mIdx < meshes->size()) {
-                            (*meshes)[mIdx].triMaterialIds.clear();
-                            (*meshes)[mIdx].materialPalette.clear();
-                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        if (mIdx < liveMeshes->size()) {
+                            auto& cm = (*liveMeshes)[mIdx];
+                            if (isUndoStep && bindings.empty() && !beforeTriMats.empty() && !beforePalGuids.empty()) {
+                                cm.triMaterialIds = beforeTriMats;
+                                cm.materialPalette.resize(beforePalGuids.size());
+                                for (size_t pi = 0; pi < beforePalGuids.size(); ++pi) {
+                                    const u32 resolved = beforePalGuids[pi].isValid()
+                                        ? self.findMaterialByGuid(beforePalGuids[pi]) : kInvalidU32;
+                                    cm.materialPalette[pi] = (resolved != kInvalidU32)
+                                        ? resolved
+                                        : (pi < beforePalFallback.size() && beforePalFallback[pi] < self.materials().size()
+                                               ? beforePalFallback[pi] : 0u);
+                                }
+                            } else {
+                                cm.triMaterialIds.clear();
+                                cm.materialPalette.clear();
+                                self.applyMaterialTagsToMesh(eid, cm);
+                            }
                         }
                     }
                 }
+                self.markMeshPaletteDirty();
             };
 
             applyMatState(scene, afterBase, afterBaseGuid, afterBindings, false);
@@ -315,25 +348,58 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 targetMi = static_cast<u32>(meshes->size());
                 meshes->push_back((*meshes)[origMi]);
             }
-            auto applyTags = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings](
+            // Capture pre-edit direct mesh palette & triMaterialIds so Undo never wipes
+            // imported/Plant/Boolean multi-material meshes without materialTags_ (C-119 / C57-01).
+            std::vector<u16> beforeTriMats;
+            std::vector<Guid128> beforePalGuids;
+            std::vector<u32> beforePalFallback;
+            if (meshes && origMi < meshes->size()) {
+                const auto& cm = (*meshes)[origMi];
+                beforeTriMats = cm.triMaterialIds;
+                beforePalFallback = cm.materialPalette;
+                beforePalGuids.reserve(cm.materialPalette.size());
+                for (u32 pm : cm.materialPalette) {
+                    beforePalGuids.push_back(pm < scene.materials().size() ? scene.materials()[pm].uid : Guid128{});
+                }
+            }
+            auto applyTags = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings,
+                              beforeTriMats = std::move(beforeTriMats),
+                              beforePalGuids = std::move(beforePalGuids),
+                              beforePalFallback = std::move(beforePalFallback)](
                 SceneStore& self, const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
                 const EntityId eid = self.findByGuid(ownerGuid);
                 if (!eid.isValid() || !self.isAlive(eid)) return;
                 self.setMaterialTags(eid, resolveTagBindings(self, bindings));
-                if (meshes) {
+                auto* liveMeshes = self.canonicalMeshesMut() ? self.canonicalMeshesMut() : meshes;
+                if (liveMeshes) {
                     const u32 desiredMi = isUndoStep ? origMi : targetMi;
-                    if (didCow && desiredMi < meshes->size()) {
-                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    if (didCow && desiredMi < liveMeshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*liveMeshes)[desiredMi].sphere);
                     }
                     if (!(didCow && isUndoStep)) {
                         const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                        if (mIdx < meshes->size()) {
-                            (*meshes)[mIdx].triMaterialIds.clear();
-                            (*meshes)[mIdx].materialPalette.clear();
-                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        if (mIdx < liveMeshes->size()) {
+                            auto& cm = (*liveMeshes)[mIdx];
+                            if (isUndoStep && bindings.empty() && !beforeTriMats.empty() && !beforePalGuids.empty()) {
+                                cm.triMaterialIds = beforeTriMats;
+                                cm.materialPalette.resize(beforePalGuids.size());
+                                for (size_t pi = 0; pi < beforePalGuids.size(); ++pi) {
+                                    const u32 resolved = beforePalGuids[pi].isValid()
+                                        ? self.findMaterialByGuid(beforePalGuids[pi]) : kInvalidU32;
+                                    cm.materialPalette[pi] = (resolved != kInvalidU32)
+                                        ? resolved
+                                        : (pi < beforePalFallback.size() && beforePalFallback[pi] < self.materials().size()
+                                               ? beforePalFallback[pi] : 0u);
+                                }
+                            } else {
+                                cm.triMaterialIds.clear();
+                                cm.materialPalette.clear();
+                                self.applyMaterialTagsToMesh(eid, cm);
+                            }
                         }
                     }
                 }
+                self.markMeshPaletteDirty();
             };
 
             applyTags(scene, afterBindings, false);

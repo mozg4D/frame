@@ -416,7 +416,7 @@ void SceneStore::collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outR
     markStack(atomic_.entries);
 }
 
-bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid) const {
+bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid, bool includeCustomLeases) const {
     if (meshIdx == kInvalidU32) return false;
     auto scanStack = [&](const std::vector<HistoryEntry>& stack) -> bool {
         for (const auto& entry : stack) {
@@ -439,11 +439,16 @@ bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEn
                         }
                     } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                         if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
-                            if (mb->before.meshIndex == meshIdx || mb->after.meshIndex == meshIdx) hit = true;
+                            if ((mb->before.meshIndex == meshIdx || mb->after.meshIndex == meshIdx) &&
+                                (!ignoreSameEntityGuid.isValid() || item.entityGuid != ignoreSameEntityGuid)) {
+                                hit = true;
+                            }
                         }
                     } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-                        for (u32 mi : item.meshLeases) {
-                            if (mi == meshIdx) { hit = true; break; }
+                        if (includeCustomLeases) {
+                            for (u32 mi : item.meshLeases) {
+                                if (mi == meshIdx) { hit = true; break; }
+                            }
                         }
                     }
                 }, op);

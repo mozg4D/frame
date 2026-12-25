@@ -563,7 +563,7 @@ inline bool isMeshSlotShared(const SceneStore& scene, EntityId id, u32 mi) {
     for (u32 i = 0u; i < n; ++i) {
         if (i != slot && scene.meshIndices()[i] == mi) return true;
     }
-    return false;
+    return scene.isMeshSlotReferencedInHistory(mi, scene.guids()[slot], /*includeCustomLeases=*/false);
 }
 
 inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* meshes) {
