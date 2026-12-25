@@ -452,17 +452,20 @@ inline auto makeCaptureCompSel(SceneStore& scene, const std::shared_ptr<FrameAiS
 }
 
 inline auto makeRestoreCompSel(SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
-    return [&scene, state](const CompSelSnap& s) {
+    const SceneStore* origScene = &scene;
+    return [origScene, state](SceneStore& self, const CompSelSnap& s) {
         std::vector<EntityId> ids;
         ids.reserve(s.owners.size());
         for (const Guid128& og : s.owners) {
-            const EntityId eid = scene.findByGuid(og);
-            if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+            const EntityId eid = self.findByGuid(og);
+            if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
         }
-        scene.setSelection(ids);
-        setLiveSelectionMode(state, s.mode);
-        state->selectedComponents = s.components;
-        state->selectionScope = (s.mode != "object" && !s.components.empty()) ? "components" : "objects";
+        self.setSelection(ids);
+        if (&self == origScene && state) {
+            setLiveSelectionMode(state, s.mode);
+            state->selectedComponents = s.components;
+            state->selectionScope = (s.mode != "object" && !s.components.empty()) ? "components" : "objects";
+        }
     };
 }
 
@@ -524,7 +527,7 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                 self.setMeshIndex(eid, kInvalidU32, BoundingSphere4f{});
                 if (hasMatTags) self.setMaterialTags(eid, bt);
             }
-            if (bSel) restoreCompSel(*bSel);
+            if (bSel) restoreCompSel(self, *bSel);
         };
         op.sceneRedoFn = [meshes, restoreCompSel, mi, g, a = std::move(after),
                           aSel = std::move(afterSel), hasMatTags, at = std::move(aTags)](SceneStore& self) {
@@ -536,7 +539,7 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                     if (hasMatTags) self.setMaterialTags(eid, at);
                 }
             }
-            if (aSel) restoreCompSel(*aSel);
+            if (aSel) restoreCompSel(self, *aSel);
         };
         he.ops.push_back(std::move(op));
         scene.commitHistory(std::move(he));

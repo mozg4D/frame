@@ -1930,19 +1930,19 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const EntitySnapshot snapshot = scene.snapshotEntity(id);
             HistoryCustomOp operation{};
             operation.approxBytes = sizeof(EntitySnapshot) + snapshot.name.size() + encoded.size() + previousSelection.size() * sizeof(Guid128) + 256u;
-            operation.undoFn = [&scene, guid = snapshot.guid, previousSelection]() {
-                const EntityId current = scene.findByGuid(guid);
-                if (scene.isAlive(current)) scene.destroyEntity(current);
-                scene.clearSelection();
+            operation.sceneUndoFn = [guid = snapshot.guid, previousSelection](SceneStore& self) {
+                const EntityId current = self.findByGuid(guid);
+                if (self.isAlive(current)) self.destroyEntity(current);
+                self.clearSelection();
                 for (Guid128 selected : previousSelection) {
-                    const EntityId restored = scene.findByGuid(selected);
-                    if (scene.isAlive(restored)) scene.setSelected(restored, true);
+                    const EntityId restored = self.findByGuid(selected);
+                    if (self.isAlive(restored)) self.setSelected(restored, true);
                 }
             };
-            operation.redoFn = [&scene, snapshot, encoded]() {
-                const EntityId restored = scene.restoreEntitySnapshot(snapshot);
-                scene.setOpaqueObjectParams(restored, encoded);
-                scene.selectSingle(restored);
+            operation.sceneRedoFn = [snapshot, encoded](SceneStore& self) {
+                const EntityId restored = self.restoreEntitySnapshot(snapshot);
+                self.setOpaqueObjectParams(restored, encoded);
+                self.selectSingle(restored);
             };
             scene.commitHistory(HistoryEntry{"Create Plugin Authoring", {std::move(operation)}});
             return {true, "{\"plugin\":" + jsonEscapeStr(pid) + ",\"type\":" + jsonEscapeStr(type) +

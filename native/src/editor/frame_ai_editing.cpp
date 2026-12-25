@@ -1033,6 +1033,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
                         if (!isNoOp) {
                             const CompSelSnap beforeSel = captureCompSel();
+                            const EntityKind beforeSpKind = scene.kinds()[spSl];
+                            std::optional<parametric::ParamSplineDesc> beforeSpParamDesc;
+                            if (beforeSpKind == EntityKind::ParamSpline) {
+                                if (const auto* pd = scene.paramSplineDesc(splineEid)) beforeSpParamDesc = *pd;
+                            }
                             const SplineNodeData beforeSd = *curSd;
                             SplineNodeData nextSd = beforeSd;
                             std::vector<Vec3d> beforeVerts;
@@ -1063,27 +1068,28 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             he.label = "Transform Spline Component";
                             HistoryCustomOp op{};
                             op.approxBytes = 2048u;
-                            op.undoFn = [&scene, meshes, restoreCompSelFn, spGuid, beforeSd, beforeSel]() {
-                                if (EntityId eid = scene.findByGuid(spGuid); eid.isValid() && scene.isAlive(eid)) {
-                                    scene.setSplineData(eid, beforeSd, false);
-                                    scene.markCadDirty();
-                                    if (meshes && scene.hasCadGenerators()) {
+                            const SceneStore* origScene = &scene;
+                            op.sceneUndoFn = [origScene, meshes, restoreCompSelFn, spGuid, beforeSd, beforeSpKind, beforeSpParamDesc, beforeSel](SceneStore& self) {
+                                if (EntityId eid = self.findByGuid(spGuid); eid.isValid() && self.isAlive(eid)) {
+                                    self.restoreSplineDataNoUndo(eid, beforeSd, beforeSpKind, beforeSpParamDesc);
+                                    self.markCadDirty();
+                                    if (&self == origScene && meshes && self.hasCadGenerators()) {
                                         std::vector<u32> reb;
-                                        scene.evaluateCadGenerators(*meshes, reb);
+                                        self.evaluateCadGenerators(*meshes, reb);
                                     }
                                 }
-                                restoreCompSelFn(beforeSel);
+                                restoreCompSelFn(self, beforeSel);
                             };
-                            op.redoFn = [&scene, meshes, restoreCompSelFn, spGuid, nextSd, afterSel]() {
-                                if (EntityId eid = scene.findByGuid(spGuid); eid.isValid() && scene.isAlive(eid)) {
-                                    scene.setSplineData(eid, nextSd, false);
-                                    scene.markCadDirty();
-                                    if (meshes && scene.hasCadGenerators()) {
+                            op.sceneRedoFn = [origScene, meshes, restoreCompSelFn, spGuid, nextSd, afterSel](SceneStore& self) {
+                                if (EntityId eid = self.findByGuid(spGuid); eid.isValid() && self.isAlive(eid)) {
+                                    self.setSplineData(eid, nextSd, false);
+                                    self.markCadDirty();
+                                    if (&self == origScene && meshes && self.hasCadGenerators()) {
                                         std::vector<u32> reb;
-                                        scene.evaluateCadGenerators(*meshes, reb);
+                                        self.evaluateCadGenerators(*meshes, reb);
                                     }
                                 }
-                                restoreCompSelFn(afterSel);
+                                restoreCompSelFn(self, afterSel);
                             };
                             he.ops.push_back(std::move(op));
                             scene.commitHistory(std::move(he));
@@ -1754,6 +1760,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         [&scene, meshes, ensureMeshSlot, commitMeshUndo](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const u32 entSlot = scene.toDense(id);
+            if (scene.kinds()[entSlot] != EntityKind::Mesh || scene.morphTag(id) != nullptr) {
+                return {false, "Choose editable polygons without Morph"};
+            }
             const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
             const auto* iStr = CommandBus::getArg<std::string>(args, "indices");
             if (!vStr || !iStr) return {false, "vertices and indices are required"};

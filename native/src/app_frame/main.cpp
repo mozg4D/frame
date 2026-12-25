@@ -2,6 +2,7 @@
 #include "mcp_bridge_client.hpp"
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
+#include <cstring>
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
 
@@ -1970,6 +1971,8 @@ int main(int argc, char** argv) {
     spline_edit::SplineHandleRef splineDirectDragHandle{};
     u32                splineDirectDragVert     = kInvalidU32;
     SplineNodeData     splineDirectDragBefore{};
+    EntityKind         splineDirectDragBeforeKind = EntityKind::Spline;
+    std::optional<parametric::ParamSplineDesc> splineDirectDragBeforeDesc;
     Vec3d              splineDirectDragPlaneN{};
     Vec3d              splineDirectDragAnchorW{};
     Vec3d              splineDirectDragStartHitL{};
@@ -1985,6 +1988,8 @@ int main(int argc, char** argv) {
     u8                 splineDragToolMode    = 0u; // 0=none, 1=outline, 2=bevel
     EntityId           splineDragToolEntity  = EntityId::invalid();
     SplineNodeData     splineDragToolBefore{};
+    EntityKind         splineDragToolBeforeKind = EntityKind::Spline;
+    std::optional<parametric::ParamSplineDesc> splineDragToolBeforeDesc;
     std::vector<u32>   splineDragToolSegs;
     std::vector<u32>   splineDragToolVerts;
     f32                splineDragToolStartX  = 0.0f;
@@ -1993,6 +1998,8 @@ int main(int argc, char** argv) {
     bool               splineDrawHasPendingUndo = false;
     bool               splineDrawPendingWasDraft = false;
     SplineNodeData     splineDrawUndoBefore{};
+    EntityKind         splineDrawUndoBeforeKind = EntityKind::Spline;
+    std::optional<parametric::ParamSplineDesc> splineDrawUndoBeforeDesc;
     bool               splineDirectDragWasBroken = false;
     SplineNodeData     splineDirectDragLatch{};
     Vec3d              splineDirectDragLatchVec{};
@@ -2961,7 +2968,7 @@ int main(int argc, char** argv) {
 
     auto performSplineOutline = [&](f64 explicitOffset = -1.0, bool interactiveDrag = false) {
         if (splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
-            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
             splineDragToolMode = 0u;
         }
         const EntityId sid = syncSplineSelOwner();
@@ -2980,6 +2987,9 @@ int main(int argc, char** argv) {
             splineDragToolMode   = 1u; // Outline
             splineDragToolEntity = sid;
             splineDragToolBefore = *sd;
+            splineDragToolBeforeKind = scene.kinds()[scene.toDense(sid)];
+            if (const auto* pd = scene.paramSplineDesc(sid)) splineDragToolBeforeDesc = *pd;
+            else splineDragToolBeforeDesc.reset();
             splineDragToolSegs   = std::move(segs);
             splineDragToolStartX = mainWin.input().mouseX;
             splineDragToolStartY = mainWin.input().mouseY;
@@ -3000,7 +3010,7 @@ int main(int argc, char** argv) {
 
     auto performSplineBevel = [&](f64 explicitRadius = -1.0, bool interactiveDrag = false) {
         if (splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
-            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
             splineDragToolMode = 0u;
         }
         const EntityId sid = syncSplineSelOwner();
@@ -3013,6 +3023,9 @@ int main(int argc, char** argv) {
             splineDragToolMode   = 2u; // Bevel
             splineDragToolEntity = sid;
             splineDragToolBefore = *sd;
+            splineDragToolBeforeKind = scene.kinds()[scene.toDense(sid)];
+            if (const auto* pd = scene.paramSplineDesc(sid)) splineDragToolBeforeDesc = *pd;
+            else splineDragToolBeforeDesc.reset();
             splineDragToolVerts  = std::move(verts);
             splineDragToolStartX = mainWin.input().mouseX;
             splineDragToolStartY = mainWin.input().mouseY;
@@ -6231,7 +6244,7 @@ int main(int argc, char** argv) {
     // P1-06: Serialize Undo/Redo behind any in-flight interactive gesture or modal tool!
     auto admitHistoryBarrier = [&]() {
         if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
-            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
             splineDragToolMode = 0u;
         }
         if (meshLineCutActive || meshBridgeActive || meshCloseHoleActive || meshLoopSelectActive) {
@@ -6260,14 +6273,14 @@ int main(int argc, char** argv) {
             morphSolveDragOwner  = EntityId::invalid();
         }
         if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
-            scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
+            scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
             splineDirectDragActive   = false;
             splineDirectDragModified = false;
             splineDirectDragEntity   = EntityId::invalid();
         }
         if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
             splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
-            scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+            scene.restoreSplineDataNoUndo(splineDrawEntity, splineDrawUndoBefore, splineDrawUndoBeforeKind, splineDrawUndoBeforeDesc);
             splineDrawHasPendingUndo = false;
         }
         splineDrawDraggingH     = false;
@@ -6705,13 +6718,13 @@ int main(int argc, char** argv) {
                     if (std::abs(splineDragToolVal) > 1e-5) {
                         if (const auto* cur = scene.splineData(splineDragToolEntity)) {
                             SplineNodeData after = *cur;
-                            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                            scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                             scene.setSplineData(splineDragToolEntity, after, true);
                         }
                         if (splineDragToolMode == 2u) splineSel.clear();
                         statusBanner = "Applied interactive spline tool";
                     } else {
-                        scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                        scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                         statusBanner = "Cancelled spline tool (0)";
                     }
                     splineDragToolMode = 0u;
@@ -6882,7 +6895,7 @@ int main(int argc, char** argv) {
                     mainViewportPressOwned = false;
                     statusBanner           = "Cancelled motion path edit";
                 } else if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
-                    scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                    scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                     splineDragToolMode     = 0u;
                     mainViewportPressOwned = false;
                     statusBanner           = "Cancelled spline tool";
@@ -6891,7 +6904,7 @@ int main(int argc, char** argv) {
                     mainViewportPressOwned = false;
                     statusBanner           = "Polygon tool cancelled";
                 } else if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
-                    scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
+                    scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
                     splineDirectDragActive   = false;
                     splineDirectDragModified = false;
                     splineDirectDragEntity   = EntityId::invalid();
@@ -6903,7 +6916,7 @@ int main(int argc, char** argv) {
                         splineSel.clear();
                     } else if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
                                splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
-                        scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+                        scene.restoreSplineDataNoUndo(splineDrawEntity, splineDrawUndoBefore, splineDrawUndoBeforeKind, splineDrawUndoBeforeDesc);
                     }
                     splineDrawHasPendingUndo  = false;
                     splineDrawPendingWasDraft = false;
@@ -7209,7 +7222,7 @@ int main(int argc, char** argv) {
         // Focus-loss / capture-loss cleanup (Frame contract: immediately restore authored state & release lock!)
         if (in.focusLost) {
             if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
-                scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                 splineDragToolMode = 0u;
             }
             if (gizmoOwnerWindowId == 0u) {
@@ -7248,7 +7261,7 @@ int main(int argc, char** argv) {
             }
             if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
                 splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
-                scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+                scene.restoreSplineDataNoUndo(splineDrawEntity, splineDrawUndoBefore, splineDrawUndoBeforeKind, splineDrawUndoBeforeDesc);
                 splineDrawHasPendingUndo = false;
             }
             if (lookThroughNavActive && lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
@@ -7264,7 +7277,7 @@ int main(int argc, char** argv) {
                 motionKeyBeforeTracks.clear();
             }
             if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
-                scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
+                scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
                 splineDirectDragActive   = false;
                 splineDirectDragModified = false;
                 splineDirectDragEntity   = EntityId::invalid();
@@ -9567,18 +9580,18 @@ int main(int argc, char** argv) {
                     if (std::abs(splineDragToolVal) > 1e-5) {
                         if (const auto* cur = scene.splineData(splineDragToolEntity)) {
                             SplineNodeData after = *cur;
-                            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                            scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                             scene.setSplineData(splineDragToolEntity, after, true);
                         }
                         if (splineDragToolMode == 2u) splineSel.clear();
                         statusBanner = (splineDragToolMode == 1u) ? "Applied Spline Outline" : "Applied Spline Bevel";
                     } else {
-                        scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                        scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                         statusBanner = "Cancelled spline tool (0)";
                     }
                     splineDragToolMode = 0u;
                 } else if (in.rightJustPressed) {
-                    scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                    scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                     splineDragToolMode = 0u;
                     statusBanner = "Cancelled spline tool";
                 }
@@ -9652,7 +9665,7 @@ int main(int argc, char** argv) {
                                 he.ops.push_back(std::move(op));
                                 scene.commitHistory(std::move(he));
                             } else {
-                                scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+                                scene.restoreSplineDataNoUndo(splineDrawEntity, splineDrawUndoBefore, splineDrawUndoBeforeKind, splineDrawUndoBeforeDesc);
                                 scene.setSplineData(splineDrawEntity, finalData, true);
                             }
                         }
@@ -9729,7 +9742,7 @@ int main(int argc, char** argv) {
                                     splineSel.activeHandle.clear();
                                 }
                             }
-                            scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
+                            scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
                             scene.setSplineData(splineDirectDragEntity, after, true);
                         }
                         statusBanner = splineDirectDragIsHandle ? "Edited spline tangent" : "Moved spline vertex";
@@ -10585,6 +10598,9 @@ int main(int argc, char** argv) {
                                         scene.setSplineData(splineDrawEntity, next, true);
                                     } else {
                                         splineDrawUndoBefore      = *sd;
+                                        splineDrawUndoBeforeKind  = scene.kinds()[scene.toDense(splineDrawEntity)];
+                                        if (const auto* pd = scene.paramSplineDesc(splineDrawEntity)) splineDrawUndoBeforeDesc = *pd;
+                                        else splineDrawUndoBeforeDesc.reset();
                                         splineDrawHasPendingUndo  = true;
                                         splineDrawPendingWasDraft = false;
                                         scene.setSplineData(splineDrawEntity, next, false);
@@ -10737,6 +10753,9 @@ int main(int argc, char** argv) {
                                     splineDirectDragIsHandle  = hitHandle;
                                     splineDirectDragEntity    = activeSplineId;
                                     splineDirectDragBefore    = *sd;
+                                    splineDirectDragBeforeKind = scene.kinds()[scene.toDense(activeSplineId)];
+                                    if (const auto* pd = scene.paramSplineDesc(activeSplineId)) splineDirectDragBeforeDesc = *pd;
+                                    else splineDirectDragBeforeDesc.reset();
                                     splineDirectDragPlaneN    = pN;
                                     splineDirectDragAnchorW   = anchorW;
                                     splineDirectDragStartHitL = Mat4d::inverseAffine(sw).transformPoint(startW);

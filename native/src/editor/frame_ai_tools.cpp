@@ -1299,7 +1299,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 }
                                 scene.setMaterialTags(id, std::move(loaded.materialTags));
                                 const u32 mIdx = scene.meshIndices()[sSlot];
-                                if (mIdx < meshes->size()) {
+                                if (mIdx < meshes->size() && !isMeshSlotShared(scene, id, mIdx)) {
                                     (*meshes)[mIdx] = std::move(loaded.mesh);
                                     scene.setMeshIndex(id, mIdx, (*meshes)[mIdx].sphere);
                                 } else {
@@ -1657,6 +1657,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<plants::PlantParams>         plant;
                 std::optional<StockAssetParams>            stockAsset;
                 std::optional<CanonicalMesh>               stockMesh;
+                u32                                        stockMeshIndex = kInvalidU32;
                 std::optional<std::vector<MaterialFaceTag>> stockMaterialTags;
                 std::optional<u32>                         stockMaterialId;
                 struct MeshCreaseSnap {
@@ -1696,7 +1697,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const u32 mIdx = scene.meshIndices()[slot];
                     if (mIdx < meshes->size()) {
                         b.meshCreases.push_back({scene.guids()[slot], mIdx, (*meshes)[mIdx].creaseAngleDeg});
-                        if (scene.kinds()[slot] == EntityKind::StockAsset) b.stockMesh = (*meshes)[mIdx];
+                        if (scene.kinds()[slot] == EntityKind::StockAsset) {
+                            b.stockMesh = (*meshes)[mIdx];
+                            b.stockMeshIndex = mIdx;
+                        }
                     }
                     if (scene.kinds()[slot] == EntityKind::StockAsset) {
                         for (EntityId subId : scene.subtreeOf(eid)) {
@@ -1733,10 +1737,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (b.stockAsset->kind == "car") self.applyStockCarColorPreset(eid, b.stockAsset->preset, false);
                 }
                 if (b.stockMesh && meshes) {
-                    const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                    if (mIdx < meshes->size()) {
-                        (*meshes)[mIdx] = *b.stockMesh;
-                        self.setMeshIndex(eid, mIdx, (*meshes)[mIdx].sphere);
+                    const u32 curMi = self.meshIndices()[self.toDense(eid)];
+                    const u32 targetMi = (b.stockMeshIndex < meshes->size()) ? b.stockMeshIndex : curMi;
+                    if (targetMi < meshes->size()) {
+                        if (!isMeshSlotShared(self, eid, targetMi)) {
+                            (*meshes)[targetMi] = *b.stockMesh;
+                            self.setMeshIndex(eid, targetMi, (*meshes)[targetMi].sphere);
+                        } else if (b.stockMeshIndex < meshes->size() &&
+                                   (*meshes)[targetMi].positions.size() == b.stockMesh->positions.size() &&
+                                   (*meshes)[targetMi].indices.size() == b.stockMesh->indices.size()) {
+                            // Rebind to preserved shared original mesh slot without overwriting sibling geometry.
+                            self.setMeshIndex(eid, targetMi, (*meshes)[targetMi].sphere);
+                        } else {
+                            const u32 cowMi = static_cast<u32>(meshes->size());
+                            const BoundingSphere4f sph = b.stockMesh->sphere;
+                            meshes->push_back(*b.stockMesh);
+                            self.setMeshIndex(eid, cowMi, sph);
+                        }
                     }
                 }
                 if (needCad) {

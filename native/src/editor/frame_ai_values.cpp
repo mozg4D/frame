@@ -1,5 +1,6 @@
 #include "frame_ai_internal.hpp"
 #include <bit>
+#include <cstring>
 
 namespace frame::editor::ai_detail {
 
@@ -911,21 +912,79 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
 }
 
 std::vector<f64> parseFlatNumbers(std::string_view text) {
+    size_t l = 0, r = text.size();
+    while (l < r && std::isspace(static_cast<unsigned char>(text[l]))) ++l;
+    while (r > l && std::isspace(static_cast<unsigned char>(text[r - 1]))) --r;
+    if (l >= r) return {};
+    const std::string_view trimmed = text.substr(l, r - l);
     std::vector<f64> out;
+    if (trimmed[0] == '[') {
+        SimpleJson root{};
+        if (!parseSimpleJson(trimmed, root) || root.k != SimpleJson::K::Arr) return {};
+        auto flatten = [&](auto& self, const SimpleJson& node, int depth) -> bool {
+            if (depth > 16) return false;
+            if (node.k == SimpleJson::K::Num) {
+                if (!std::isfinite(node.n)) return false;
+                out.push_back(node.n);
+                return true;
+            }
+            if (node.k == SimpleJson::K::Arr) {
+                for (const auto& el : node.a) {
+                    if (!self(self, el, depth + 1)) return false;
+                }
+                return true;
+            }
+            return false;
+        };
+        if (!flatten(flatten, root, 0)) return {};
+        return out;
+    }
+    // Strict plain finite decimal list (e.g. "42" or "0.2,0.3" or "10 20 30"):
+    // reject any stray characters, hex floats, NaN/Inf, or empty/trailing commas.
     size_t i = 0;
-    while (i < text.size()) {
-        const char c = text[i];
-        if (c == '-' || c == '+' || c == '.' || std::isdigit(static_cast<unsigned char>(c))) {
-            const char* start = text.data() + i;
-            char* end = nullptr;
-            const f64 v = std::strtod(start, &end);
-            if (end && end > start && std::isfinite(v)) {
-                out.push_back(v);
-                i = static_cast<size_t>(end - text.data());
-                continue;
+    while (i < trimmed.size()) {
+        const size_t start = i;
+        if (trimmed[i] == '+' || trimmed[i] == '-') ++i;
+        if (i >= trimmed.size()) return {};
+        bool hasDigit = false;
+        if (trimmed[i] == '0' && i + 1 < trimmed.size() && (trimmed[i + 1] == 'x' || trimmed[i + 1] == 'X')) {
+            return {};
+        }
+        while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
+            hasDigit = true;
+            ++i;
+        }
+        if (i < trimmed.size() && trimmed[i] == '.') {
+            ++i;
+            while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
+                hasDigit = true;
+                ++i;
             }
         }
-        ++i;
+        if (!hasDigit) return {};
+        if (i < trimmed.size() && (trimmed[i] == 'e' || trimmed[i] == 'E')) {
+            ++i;
+            if (i < trimmed.size() && (trimmed[i] == '+' || trimmed[i] == '-')) ++i;
+            const size_t expDigits = i;
+            while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) ++i;
+            if (i == expDigits) return {};
+        }
+        const std::string tok(trimmed.substr(start, i - start));
+        char* ep = nullptr;
+        const f64 v = std::strtod(tok.c_str(), &ep);
+        if (!ep || ep != tok.c_str() + tok.size() || !std::isfinite(v)) return {};
+        out.push_back(v);
+        if (i >= trimmed.size()) break;
+        const size_t sepStart = i;
+        while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+        bool sawComma = false;
+        if (i < trimmed.size() && trimmed[i] == ',') {
+            sawComma = true;
+            ++i;
+            while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+        }
+        if (sawComma && i >= trimmed.size()) return {}; // trailing comma
+        if (!sawComma && i == sepStart) return {};       // trailing garbage attached to number
     }
     return out;
 }

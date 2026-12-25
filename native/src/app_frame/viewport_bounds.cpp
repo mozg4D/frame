@@ -1,4 +1,5 @@
 #include "viewport_tools.hpp"
+#include <cstring>
 
 namespace frame::app {
 

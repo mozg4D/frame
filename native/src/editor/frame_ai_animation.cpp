@@ -773,15 +773,14 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             uv_tools::UvTransformParams tp{};
             if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
                 const auto nums = parseFlatNumbers(*tStr);
-                if (nums.size() >= 2u) {
-                    const f32 ox = static_cast<f32>(nums[0]), oy = static_cast<f32>(nums[1]);
-                    if (!std::isfinite(ox) || !std::isfinite(oy)) return {false, "UV translate must be finite in Float32 range"};
-                    tp.offset = {ox, oy};
-                }
+                if (nums.size() != 2u) return {false, "UV translate requires [u, v] finite numbers"};
+                const f32 ox = static_cast<f32>(nums[0]), oy = static_cast<f32>(nums[1]);
+                if (!std::isfinite(ox) || !std::isfinite(oy)) return {false, "UV translate must be finite in Float32 range"};
+                tp.offset = {ox, oy};
             }
             if (const auto* sStr = CommandBus::getArg<std::string>(args, "scale"); sStr && !sStr->empty()) {
                 const auto nums = parseFlatNumbers(*sStr);
-                if (nums.size() >= 2u) {
+                if (nums.size() == 2u) {
                     const f32 sx = static_cast<f32>(nums[0]), sy = static_cast<f32>(nums[1]);
                     if (!std::isfinite(sx) || !std::isfinite(sy)) return {false, "UV scale must be finite in Float32 range"};
                     tp.scale = {sx, sy};
@@ -789,6 +788,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     const f32 sx = static_cast<f32>(nums[0]);
                     if (!std::isfinite(sx)) return {false, "UV scale must be finite in Float32 range"};
                     tp.scale = {sx, sx};
+                } else {
+                    return {false, "UV scale requires [u, v] or scalar finite number"};
                 }
             }
             if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) tp.scale.x = -tp.scale.x;

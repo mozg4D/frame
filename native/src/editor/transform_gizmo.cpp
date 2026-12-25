@@ -1716,21 +1716,21 @@ void TransformGizmo::endDrag(SceneStore& scene) {
             if (!hist.ops.empty()) {
                 HistoryCustomOp selOp{};
                 selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-                selOp.undoFn = [&scene, beforeSelGuids]() {
+                selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
                     std::vector<EntityId> ids;
                     for (const Guid128& g : beforeSelGuids) {
-                        const EntityId eid = scene.findByGuid(g);
-                        if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+                        const EntityId eid = self.findByGuid(g);
+                        if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
                     }
-                    scene.setSelection(ids);
+                    self.setSelection(ids);
                 };
-                selOp.redoFn = [&scene, afterSelGuids]() {
+                selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
                     std::vector<EntityId> ids;
                     for (const Guid128& g : afterSelGuids) {
-                        const EntityId eid = scene.findByGuid(g);
-                        if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+                        const EntityId eid = self.findByGuid(g);
+                        if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
                     }
-                    scene.setSelection(ids);
+                    self.setSelection(ids);
                 };
                 hist.ops.push_back(std::move(selOp));
                 scene.commitHistory(std::move(hist));
@@ -2399,6 +2399,9 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     compOwnerWorld_    = ownerWorld;
     compOwnerWorldInv_ = Mat4d::inverseAffine(ownerWorld);
     splineBeforeData_  = *sd;
+    splineBeforeKind_  = scene.kinds()[slot];
+    if (const auto* pd = scene.paramSplineDesc(ownerId)) splineBeforeParamDesc_ = *pd;
+    else splineBeforeParamDesc_.reset();
     splineBeforeSel_   = sel;
     splineTopologyMutated_ = false;
 
@@ -2671,12 +2674,13 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
 
     if (wasPivotEdit || !moved_ || !scene.isAlive(compOwnerId_)) {
         if (!wasPivotEdit && splineTopologyMutated_ && scene.isAlive(compOwnerId_)) {
-            scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+            scene.restoreSplineDataNoUndo(compOwnerId_, splineBeforeData_, splineBeforeKind_, splineBeforeParamDesc_);
             sel = splineBeforeSel_;
         }
         splineBeforePos_.clear();
         splineBeforeHandles_.clear();
         splineBeforeSel_.clear();
+        splineBeforeParamDesc_.reset();
         splineTopologyMutated_ = false;
         moved_ = false;
         finishPivotGestureIfPending();
@@ -2702,13 +2706,15 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     if (outBeforeSel) *outBeforeSel = splineBeforeSel_;
 
     SplineNodeData afterData = *sd;
-    // Restore beforeData momentarily so setSplineData(..., true) records exact before -> after Undo!
-    scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+    // Restore beforeData (and ParamSpline kind/desc if applicable) momentarily so setSplineData(..., true)
+    // records exact before -> after Undo including ParamSpline restoration!
+    scene.restoreSplineDataNoUndo(compOwnerId_, splineBeforeData_, splineBeforeKind_, splineBeforeParamDesc_);
     scene.setSplineData(compOwnerId_, afterData, true);
 
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();
     splineBeforeSel_.clear();
+    splineBeforeParamDesc_.reset();
     splineTopologyMutated_ = false;
     moved_ = false;
     finishPivotGestureIfPending();
@@ -2718,7 +2724,7 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
 void TransformGizmo::cancelSplineDrag(SceneStore& scene, spline_edit::SplineSelection* outSel) {
     if (!dragging_ || !splineDrag_) return;
     if (scene.isAlive(compOwnerId_)) {
-        scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+        scene.restoreSplineDataNoUndo(compOwnerId_, splineBeforeData_, splineBeforeKind_, splineBeforeParamDesc_);
     }
     if (outSel && splineTopologyMutated_) {
         *outSel = splineBeforeSel_;
@@ -2731,6 +2737,7 @@ void TransformGizmo::cancelSplineDrag(SceneStore& scene, spline_edit::SplineSele
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();
     splineBeforeSel_.clear();
+    splineBeforeParamDesc_.reset();
     splineHandleLatchHandles_.clear();
     splineHandleHasLatch_  = false;
     splineTopologyMutated_ = false;

@@ -1222,16 +1222,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     auto commitAuthorEnvelope = [&scene, state, authorEnvelopeBytes](Guid128 owner, const AuthorEnvelope& before,
                                                                     const AuthorEnvelope& after, const std::string& label) {
         scene.authorData().restoreEnvelope(owner, after);
-        auto restore = [&scene, state, owner](const AuthorEnvelope& envelope) {
+        const SceneStore* origScene = &scene;
+        auto restore = [origScene, state, owner](SceneStore& self, const AuthorEnvelope& envelope) {
             // Runtime reservations deliberately outlive this restoration, and
             // a new observation epoch prevents CAS tokens from surviving ABA.
-            state->collabDocEpoch = scene.allocateFreshGuid().toHex();
-            scene.authorData().restoreEnvelope(owner, envelope);
+            if (&self == origScene && state) {
+                state->collabDocEpoch = self.allocateFreshGuid().toHex();
+            }
+            self.authorData().restoreEnvelope(owner, envelope);
         };
         HistoryCustomOp operation{};
         operation.approxBytes = authorEnvelopeBytes(before) + authorEnvelopeBytes(after) + 256u;
-        operation.undoFn = [restore, before]() { restore(before); };
-        operation.redoFn = [restore, after]() { restore(after); };
+        operation.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
+        operation.sceneRedoFn = [restore, after](SceneStore& self) { restore(self, after); };
         scene.commitHistory(HistoryEntry{label, {std::move(operation)}});
     };
     auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
