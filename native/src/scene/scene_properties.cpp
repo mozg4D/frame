@@ -1474,6 +1474,28 @@ void SceneStore::setLightParams(EntityId id, const LightParams& p, bool recordUn
     }
 }
 
+void SceneStore::restoreSplineDataNoUndo(EntityId id,
+                                         const SplineNodeData& d,
+                                         EntityKind restoreKind,
+                                         const std::optional<parametric::ParamSplineDesc>& restoreParamDesc) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    splineData_[id.raw] = d;
+    localSpheres_[slot] = spline_edit::computeCageSphere(d.cage);
+    if (restoreKind == EntityKind::ParamSpline && restoreParamDesc.has_value()) {
+        kinds_[slot] = EntityKind::ParamSpline;
+        paramSplineDescs_[id.raw] = *restoreParamDesc;
+    } else if (restoreKind == EntityKind::SplinePatch) {
+        kinds_[slot] = EntityKind::SplinePatch;
+    } else {
+        paramSplineDescs_.erase(id.raw);
+        kinds_[slot] = EntityKind::Spline;
+    }
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+}
+
 void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;

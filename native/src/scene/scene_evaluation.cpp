@@ -685,6 +685,24 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     };
 
+    // Copy-on-write helper: detach shared meshIndex before in-place geometry/tag evaluation.
+    auto ensureUniqueMeshSlot = [&](u32 slot) -> u32 {
+        const u32 curMi = meshIndices_[slot];
+        if (curMi == kInvalidU32 || curMi >= meshes.size()) return kInvalidU32;
+        bool shared = false;
+        for (u32 j = 0u; j < n; ++j) {
+            if (j != slot && meshIndices_[j] == curMi) { shared = true; break; }
+        }
+        if (!shared) return curMi;
+        const u32 newMi = static_cast<u32>(meshes.size());
+        meshes.push_back(meshes[curMi]);
+        meshIndices_[slot] = newMi;
+        localSpheres_[slot] = meshes[newMi].sphere;
+        ++structureRevision_;
+        fullGpuUploadPending_ = true;
+        return newMi;
+    };
+
     // Fast path: Auto-LOD only changed a subset of independent SplinePatch entities (no full CAD/Plant rebuild!)
     if (!genOrStructDirty) {
         for (u32 rawId : lodOnlyIds) {
@@ -952,22 +970,25 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                 }
             } else if (meshIndices_[i] != kInvalidU32 && meshIndices_[i] < meshes.size()) {
-                CanonicalMesh& mesh = meshes[meshIndices_[i]];
                 // Morph precedes the non-destructive geometry tags. A previous
                 // evaluation may have left their generated mesh in this slot;
                 // recover the earliest source, not that derived vertex domain.
-                const CanonicalMesh* source = &mesh;
+                const CanonicalMesh* backupSrc = nullptr;
                 auto* curvature = curvatureTags(id);
                 auto* quad = quadPatchTag(id);
-                if (quad && quad->hasSourceBackup && quad->sourceBackup) source = quad->sourceBackup.get();
+                if (quad && quad->hasSourceBackup && quad->sourceBackup) backupSrc = quad->sourceBackup.get();
                 if (curvature) {
                     for (const auto& tag : *curvature) {
-                        if (tag.hasSourceBackup) { source = &tag.sourceBackup; break; }
+                        if (tag.hasSourceBackup) { backupSrc = &tag.sourceBackup; break; }
                     }
                 }
-                if (source->positions.size() != mt->restPositions.size()) continue;
-                if (source != &mesh) {
-                    mesh = *source;
+                const CanonicalMesh& checkSrc = backupSrc ? *backupSrc : meshes[meshIndices_[i]];
+                if (checkSrc.positions.size() != mt->restPositions.size()) continue;
+                const u32 targetMi = ensureUniqueMeshSlot(i);
+                if (targetMi == kInvalidU32 || targetMi >= meshes.size()) continue;
+                CanonicalMesh& mesh = meshes[targetMi];
+                if (backupSrc) {
+                    mesh = *backupSrc;
                     for (size_t pi = 0; pi < mesh.materialPalette.size(); ++pi) {
                         if (mesh.materialPalette[pi] >= materials_.size()) {
                             const u16 sNum = static_cast<u16>(pi + 1u);
@@ -994,7 +1015,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         quad->appliedCells = 0u;
                     }
                     localSpheres_[i] = mesh.sphere;
-                    outRebuiltMeshIndices.push_back(meshIndices_[i]);
+                    outRebuiltMeshIndices.push_back(targetMi);
                     markDirtySlot(i);
                     fullGpuUploadPending_ = true;
                 }
@@ -1555,7 +1576,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (quadPatchTags_.find(eid.raw) != quadPatchTags_.end()) continue;
             }
             const u32 slot = handles_.toDense(eid);
-            const u32 mIdx = meshIndices_[slot];
+            const u32 mIdx = ensureUniqueMeshSlot(slot);
             if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
             meshes[mIdx] = *r.backup;
             sanitizeRestoredMeshPalette(eid, meshes[mIdx]);
@@ -1575,10 +1596,31 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (!isAlive(id)) continue;
             const u32 slot = handles_.toDense(id);
             if (meshIndices_[slot] == kInvalidU32 || meshIndices_[slot] >= meshes.size()) continue;
-            CanonicalMesh& m = meshes[meshIndices_[slot]];
-            bool meshChanged = false;
+            bool needRetopo = false;
             bool anyMasked   = false;
             bool anyUnmasked = false;
+            for (const auto& ct : tagList) {
+                if (ct.retopology || ct.hasSourceBackup) needRetopo = true;
+                if (!ct.maskedFaces.empty()) anyMasked = true;
+                else anyUnmasked = true;
+            }
+            bool needMaskUpdate = false;
+            if (anyMasked && !anyUnmasked) {
+                const auto& curM = meshes[meshIndices_[slot]];
+                const size_t triCount = curM.indices.size() / 3;
+                std::vector<u8> checkMask(triCount, 0u);
+                for (const auto& ct : tagList) {
+                    for (u32 fi : ct.maskedFaces) if (fi < triCount) checkMask[fi] = 1u;
+                }
+                needMaskUpdate = (curM.triCurvatureMask != checkMask);
+            } else if (!meshes[meshIndices_[slot]].triCurvatureMask.empty()) {
+                needMaskUpdate = true;
+            }
+            if (!needRetopo && !needMaskUpdate) continue;
+            const u32 targetMi = ensureUniqueMeshSlot(slot);
+            if (targetMi == kInvalidU32 || targetMi >= meshes.size()) continue;
+            CanonicalMesh& m = meshes[targetMi];
+            bool meshChanged = false;
             for (auto& ct : tagList) {
                 if (ct.hasSourceBackup) sanitizeRestoredMeshPalette(id, ct.sourceBackup);
                 if (ct.retopology || ct.hasSourceBackup) {
@@ -1588,8 +1630,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         meshChanged = true;
                     }
                 }
-                if (!ct.maskedFaces.empty()) anyMasked = true;
-                else anyUnmasked = true;
             }
             const size_t triCount = m.indices.size() / 3;
             if (anyMasked && !anyUnmasked) {
@@ -1608,7 +1648,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 meshChanged = true;
             }
             if (meshChanged) {
-                outRebuiltMeshIndices.push_back(meshIndices_[slot]);
+                outRebuiltMeshIndices.push_back(targetMi);
                 markDirtySlot(slot);
                 fullGpuUploadPending_ = true;
             }
@@ -1624,12 +1664,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             const u32 slot = handles_.toDense(id);
             const u32 mIdx = meshIndices_[slot];
             if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
-            CanonicalMesh& m = meshes[mIdx];
-            if (m.positions.empty() || m.indices.size() < 3u) continue;
+            if (meshes[mIdx].positions.empty() || meshes[mIdx].indices.size() < 3u) continue;
             qt.cells = std::clamp<u32>(qt.cells, 6u, 6000u);
 
             if (!qt.hasSourceBackup || !qt.sourceBackup) {
-                qt.sourceBackup    = std::make_shared<CanonicalMesh>(m);
+                qt.sourceBackup    = std::make_shared<CanonicalMesh>(meshes[mIdx]);
                 qt.hasSourceBackup = true;
                 qt.appliedCells    = 0u;
                 qt.cachedBvh       = std::make_shared<cad::QuadPatchGpuBvh>();
@@ -1655,13 +1694,16 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     if (evaluateSplinePatch(*cage, spOpts, evalMesh)) {
                         applyMaterialTagsToMesh(id, evalMesh);
                         evalMesh.recomputeBounds();
-                        m = std::move(evalMesh);
-                        localSpheres_[slot] = m.sphere;
-                        qt.liveCage     = std::move(cage);
-                        qt.appliedCells = qt.cells;
-                        outRebuiltMeshIndices.push_back(mIdx);
-                        markDirtySlot(slot);
-                        fullGpuUploadPending_ = true;
+                        const u32 targetMi = ensureUniqueMeshSlot(slot);
+                        if (targetMi != kInvalidU32 && targetMi < meshes.size()) {
+                            meshes[targetMi] = std::move(evalMesh);
+                            localSpheres_[slot] = meshes[targetMi].sphere;
+                            qt.liveCage     = std::move(cage);
+                            qt.appliedCells = qt.cells;
+                            outRebuiltMeshIndices.push_back(targetMi);
+                            markDirtySlot(slot);
+                            fullGpuUploadPending_ = true;
+                        }
                     }
                 }
             }
@@ -1729,7 +1771,22 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
     } else if (canonicalMeshesMut_) {
         const u32 sl = handles_.toDense(id);
         if (sl != kInvalidU32 && meshIndices_[sl] < canonicalMeshesMut_->size()) {
-            mt->evaluatePolygon((*canonicalMeshesMut_)[meshIndices_[sl]]);
+            const u32 curMi = meshIndices_[sl];
+            bool shared = false;
+            for (u32 j = 0u; j < static_cast<u32>(meshIndices_.size()); ++j) {
+                if (j != sl && meshIndices_[j] == curMi) { shared = true; break; }
+            }
+            u32 targetMi = curMi;
+            if (shared) {
+                targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+                canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[curMi]);
+                meshIndices_[sl] = targetMi;
+                localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
+                ++structureRevision_;
+                fullGpuUploadPending_ = true;
+            }
+            mt->evaluatePolygon((*canonicalMeshesMut_)[targetMi]);
+            localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
         }
     }
     mt->editSession.suspendAutoEval = true;

@@ -2651,6 +2651,13 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                 }
                                 if (const FrameValue* v = pv.findKey("min")) mp.minWeight = v->asNumber(0.0);
                                 if (const FrameValue* v = pv.findKey("max")) mp.maxWeight = v->asNumber(1.0);
+                                if (!std::isfinite(mp.minWeight)) mp.minWeight = 0.0;
+                                if (!std::isfinite(mp.maxWeight)) mp.maxWeight = 1.0;
+                                if (!(mp.maxWeight > mp.minWeight)) {
+                                    mp.minWeight = 0.0;
+                                    mp.maxWeight = 1.0;
+                                }
+                                if (!std::isfinite(mp.weight)) mp.weight = mp.minWeight;
                                 if (const FrameValue* v = pv.findKey("nativeCurves"); v && v->kind == FrameValue::Kind::Bool) mp.nativeCurves = v->boolVal;
                                 if (const FrameValue* v = pv.findKey("interpolation"); v && v->kind == FrameValue::Kind::String) {
                                     if (v->strVal == "Arc") mp.interp = MorphInterp::Arc;
@@ -3202,8 +3209,13 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             trs[a].targetGuid = desc.guid;
                             trs[a].channel = chs[a];
                         }
+                        auto isFiniteNum = [](const FrameValue& v) -> bool {
+                            return v.kind == FrameValue::Kind::Int ||
+                                   (v.kind == FrameValue::Kind::Double && std::isfinite(v.dblVal));
+                        };
                         for (const auto& kv : kArr->arrayVal) {
                             if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 2) continue;
+                            if (!isFiniteNum(kv.arrayVal[0])) continue;
                             const f64 f = kv.arrayVal[0].asNumber(0.0);
                             const FrameValue& kd = kv.arrayVal[1];
                             if (kd.kind != FrameValue::Kind::Object) continue;
@@ -3218,10 +3230,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                     }
                                 }
                                 for (size_t a = 0; a < 3; ++a) {
-                                    if (!axisEnabled[a]) continue;
+                                    if (!axisEnabled[a] || !isFiniteNum(vv->arrayVal[a])) continue;
                                     Keyframe kf{};
                                     kf.frame = f;
                                     kf.value = vv->arrayVal[a].asNumber(0.0) * valScale;
+                                    if (!std::isfinite(kf.value)) continue;
                                     populateKeyTangents(kf, kd, a, valScale);
                                     trs[a].keys.push_back(kf);
                                 }
@@ -3249,15 +3262,21 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             tr.channel      = AnimChannelKind::CustomProperty;
                             tr.propertyPath = path;
                         }
+                        auto isFiniteNum = [](const FrameValue& v) -> bool {
+                            return v.kind == FrameValue::Kind::Int ||
+                                   (v.kind == FrameValue::Kind::Double && std::isfinite(v.dblVal));
+                        };
                         for (const auto& kv : kArr->arrayVal) {
                             if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 2) continue;
+                            if (!isFiniteNum(kv.arrayVal[0])) continue;
                             const f64 f = kv.arrayVal[0].asNumber(0.0);
                             const FrameValue& kd = kv.arrayVal[1];
                             if (kd.kind != FrameValue::Kind::Object) continue;
-                            if (const FrameValue* vv = kd.findKey("v")) {
+                            if (const FrameValue* vv = kd.findKey("v"); vv && isFiniteNum(*vv)) {
                                 Keyframe kf{};
                                 kf.frame = f;
                                 kf.value = vv->asNumber(0.0) * valScale;
+                                if (!std::isfinite(kf.value)) continue;
                                 populateKeyTangents(kf, kd, 0u, valScale);
                                 tr.keys.push_back(kf);
                             }
@@ -3660,13 +3679,20 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 tr.targetGuid = mg;
                 tr.channel = ch;
                 tr.propertyPath = path;
+                auto isFiniteNum = [](const FrameValue& v) -> bool {
+                    return v.kind == FrameValue::Kind::Int ||
+                           (v.kind == FrameValue::Kind::Double && std::isfinite(v.dblVal));
+                };
                 for (const auto& kPair : kArr->arrayVal) {
                     if (kPair.kind != FrameValue::Kind::Array || kPair.arrayVal.size() < 2) continue;
+                    if (!isFiniteNum(kPair.arrayVal[0])) continue;
                     if (kPair.arrayVal[1].kind != FrameValue::Kind::Object) continue;
+                    const FrameValue& ko = kPair.arrayVal[1];
+                    const FrameValue* v = ko.findKey("v");
+                    if (v && !isFiniteNum(*v)) continue;
                     Keyframe kf{};
                     kf.frame = kPair.arrayVal[0].asNumber(0.0);
-                    const FrameValue& ko = kPair.arrayVal[1];
-                    if (const FrameValue* v = ko.findKey("v")) kf.value = v->asNumber(0.0);
+                    if (v) kf.value = v->asNumber(0.0);
                     if (const FrameValue* iv = ko.findKey("interp"); iv && iv->kind == FrameValue::Kind::String) {
                         if (iv->strVal == "hard" || iv->strVal == "linear") kf.interp = InterpMode::Linear;
                         else if (iv->strVal == "step") kf.interp = InterpMode::Step;

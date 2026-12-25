@@ -779,6 +779,10 @@ public:
     void setLightParams(EntityId id, const LightParams& p, bool recordUndo = false);
     void setCameraParams(EntityId id, const CameraParams& p, bool recordUndo = false);
     void setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo = false);
+    void restoreSplineDataNoUndo(EntityId id,
+                                 const SplineNodeData& d,
+                                 EntityKind restoreKind,
+                                 const std::optional<parametric::ParamSplineDesc>& restoreParamDesc);
     void setSplinePatchParams(EntityId id, const SplinePatchParams& p, bool recordUndo = false);
     void setTargetParams(EntityId id, const TargetParams& p, bool recordUndo = false);
     void setExtrudeParams(EntityId id, const cad::ExtrudeParams& p, bool recordUndo = false);
