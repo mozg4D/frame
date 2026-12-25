@@ -568,7 +568,10 @@ const FrameSceneControl = (() => {
   const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/, BG_BAD = /[;{}<>]/;
   const entries = new Map(), defaultMounted = new Map();
   let seq = 0, navigationOwners = 0, defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
-  let defaultConfig = { anchor: 'top-left', x: 16, y: 16, right: null, bottom: null, width: 360, height: 480, minWidth: null, minHeight: null, maxWidth: null, maxHeight: null, zIndex: 50, visible: true, title: 'Scene Control | Frame', resizable: true, background: '#202020' };
+  function defaultConfigDefaults() {
+    return { anchor: 'top-left', x: 16, y: 16, right: null, bottom: null, width: 360, height: 480, minWidth: null, minHeight: null, maxWidth: null, maxHeight: null, zIndex: 50, visible: true, title: 'Scene Control | Frame', resizable: true, background: '#202020' };
+  }
+  let defaultConfig = defaultConfigDefaults();
   const report = err => console.error('Scene Control panel failed', err);
 
   function validateOpts(raw, isPatch = false) {
@@ -688,6 +691,14 @@ R"FRAME_SC_1B(
     if (slot.ownsNavigation) { slot.ownsNavigation = false; navigationOwners = Math.max(0, navigationOwners - 1); }
     try { slot.dispose?.(); } catch (err) { report(err); }
     try { slot.root?.remove?.(); } catch {}
+  }
+
+  function syncSlotNav(slot, want) {
+    if (!slot) return;
+    const next = !!want;
+    if (next === slot.ownsNavigation) return;
+    slot.ownsNavigation = next;
+    navigationOwners = Math.max(0, navigationOwners + (next ? 1 : -1));
   }
 
   function invokeMount(entry, win, doc, root, ownsNav) {
@@ -948,7 +959,7 @@ R"FRAME_SC_1C(
       const mountHost = doc.createElement('div');
       mountHost.setAttribute('data-surface-id', entry.id);
       root.replaceChildren(mountHost);
-      entry.slot = invokeMount(entry, childWin, doc, mountHost, entry.mode === 'overlay' && !entry.defaultNavigation);
+      entry.slot = invokeMount(entry, childWin, doc, mountHost, entry.mode === 'overlay' && entry.visible && !entry.defaultNavigation);
       if (entry.observer) { try { entry.observer.disconnect(); } catch {} entry.observer = null; }
       if (entry.mode === 'overlay' && typeof childWin.ResizeObserver === 'function') {
         const measure = () => {
@@ -1005,6 +1016,7 @@ R"FRAME_SC_1C(
     entry.visible = true;
     if (entry.mode === 'auto') return open();
     openNativeSurface(entry);
+    if (entry.mode === 'overlay' && entry.slot) syncSlotNav(entry.slot, !entry.defaultNavigation);
     post({ type: 'surfaceFocus', id: entry.id });
     publishStatus();
     return snapshotOf(entry);
@@ -1027,6 +1039,7 @@ R"FRAME_SC_1C(
     entry.visible = false;
     if (entry.mode === 'auto') return close();
     if (entry.mode === 'overlay') {
+      if (entry.slot) syncSlotNav(entry.slot, false);
       post({ type: 'surfaceSync', surface: serializeSurfaceCfg(entry.id, entry, entry.order) });
     } else if (entry.mode === 'window') {
       teardownSurface(entry, true);
@@ -1070,15 +1083,12 @@ R"FRAME_SC_1D(
     for (const k of ['mode', 'anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background', 'defaultNavigation']) {
       if (k in p) entry[k] = p[k];
     }
-    if ('defaultNavigation' in p) {
+    if ('defaultNavigation' in p || 'visible' in p) {
       const slot = entry.slot || defaultMounted.get(entry) || null;
       const canOwnNav = entry.mode === 'overlay' || (entry.mode === 'auto' && effectiveDefaultOverlay());
       if (slot && canOwnNav) {
-        const wantNav = !entry.defaultNavigation;
-        if (wantNav !== slot.ownsNavigation) {
-          slot.ownsNavigation = wantNav;
-          navigationOwners = Math.max(0, navigationOwners + (wantNav ? 1 : -1));
-        }
+        const wantNav = entry.visible && (entry.mode === 'overlay' || defaultConfig.visible !== false) && !entry.defaultNavigation;
+        syncSlotNav(slot, wantNav);
       }
     }
     if (entry.mode !== prevMode) {
@@ -1182,6 +1192,7 @@ R"FRAME_SC_1D(
     if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
     defaultOverlayOpen = false;
     defaultMode = 'auto';
+    defaultConfig = defaultConfigDefaults();
     syncDefault();
   }
 
@@ -1265,7 +1276,11 @@ const plans = (() => {
     for (const [ownerHash, env] of Object.entries(docState.objectAuthorData || {})) {
       recordsByOwner.set(ownerHash, new Map((env?.records || []).map(r => [r.id, r])));
     }
-    const objByHash = new Map((docState.objects || []).map(o => [o.hash, o]));
+    const objsByHash = new Map();
+    for (const o of docState.objects || []) {
+      if (!objsByHash.has(o.hash)) objsByHash.set(o.hash, []);
+      objsByHash.get(o.hash).push(o);
+    }
     const used = new Set();
     function record(ref) {
       if (!ref || ref.kind !== 'record' || ref.unresolved) err('MISSING_SOURCE', 'A resolved typed record reference is required');
@@ -1306,7 +1321,7 @@ const plans = (() => {
       }));
     }
     const list = [];
-    function visit(ownerNs, recs) {
+    function visit(ownerNs, recs, ownerObj = null) {
       for (const r of recs || []) {
         if (r.kind !== 'opaque' || r.payload?.format !== format) continue;
         const plan = { owner: ownerNs, id: r.id, name: r.name, revision: r.revision, availability: 'available', signature: '', source: null, imports: {}, bindings: {}, params: {}, context: 'main', start: 'manual' };
@@ -1328,7 +1343,7 @@ const plans = (() => {
           plan.bindings = table(d.bindings, i => binding(refAt(r, i)));
           plan.params = d.params || {};
           plan.signature = frameValueKey([r.id, r.revision, r.refs, d, plan.bindings, plan.source.signature, Object.entries(plan.imports).map(([k, v]) => [k, v.signature])]);
-          if (ownerNs !== 'scene' && objByHash.get(ownerNs)?.enabled === false) {
+          if (ownerNs !== 'scene' && ownerObj?.enabled === false) {
             plan.availability = 'disabled';
             plan.error = { code: 'OWNER_DISABLED', message: 'The program owner is disabled' };
           }
@@ -1342,7 +1357,25 @@ const plans = (() => {
     }
     visit('scene', docState.rootAuthorData?.records);
     for (const [ownerHash, env] of Object.entries(docState.objectAuthorData || {})) {
-      if (ident.test(ownerHash)) visit(ownerHash, env?.records);
+      if (!ident.test(ownerHash)) continue;
+      const matches = objsByHash.get(ownerHash) || [];
+      if (matches.length === 1) {
+        visit(ownerHash, env?.records, matches[0]);
+      } else {
+        const isAmb = matches.length > 1;
+        for (const r of env?.records || []) {
+          if (r.kind !== 'opaque' || r.payload?.format !== format) continue;
+          list.push({
+            owner: ownerHash, id: r.id, name: r.name, revision: r.revision,
+            availability: 'unavailable',
+            signature: (isAmb ? 'ambiguous:' : 'missing:') + r.id,
+            error: isAmb
+              ? { code: 'AMBIGUOUS_OWNER', message: 'Program owner is not unique' }
+              : { code: 'MISSING_OWNER', message: 'Program owner does not exist in scene' },
+            context: 'main', start: 'manual', source: null, imports: {}, bindings: {}, params: {}
+          });
+        }
+      }
     }
     for (const k of versions.keys()) if (!used.has(k)) versions.delete(k);
     cached = list;
@@ -2289,8 +2322,14 @@ bool SceneControlHost::isCompiledWithWebView2() const {
 }
 
 bool SceneControlHost::hasReadySceneControlProgram(const SceneStore& scene) {
-    for (const auto& [ownerGuid, env] : scene.authorData().all()) {
-        (void)ownerGuid;
+    for (const [ownerGuid, env] : scene.authorData().all()) {
+        if (ownerGuid.isValid()) {
+            const EntityId eid = scene.findByGuid(ownerGuid);
+            if (!eid.isValid() || !scene.isAlive(eid) ||
+                (scene.flags()[scene.toDense(eid)] & kEntityEnabled) == 0u) {
+                continue;
+            }
+        }
         for (const auto& [rid, rec] : env.records) {
             (void)rid;
             bool any = false;
@@ -3346,16 +3385,17 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
             << ",\"title\":" << jsonEsc(p.title)
             << ",\"enabled\":" << (p.enabled ? "true" : "false")
             << ",\"widgets\":[";
+        auto jsonNum = [](f64 v) -> f64 { return std::isfinite(v) ? v : 0.0; };
         for (size_t wi = 0; wi < p.widgets.size(); ++wi) {
             if (wi > 0u) oss << ",";
             const auto& w = p.widgets[wi];
             oss << "{\"id\":" << jsonEsc(w.id)
                 << ",\"kind\":" << jsonEsc(w.kind)
                 << ",\"label\":" << jsonEsc(w.label)
-                << ",\"min\":" << w.minVal
-                << ",\"max\":" << w.maxVal
-                << ",\"step\":" << w.step
-                << ",\"value\":" << w.value
+                << ",\"min\":" << jsonNum(w.minVal)
+                << ",\"max\":" << jsonNum(w.maxVal)
+                << ",\"step\":" << jsonNum(w.step)
+                << ",\"value\":" << jsonNum(w.value)
                 << ",\"boolVal\":" << (w.boolVal ? "true" : "false")
                 << ",\"command\":" << jsonEsc(w.command) << "}";
         }
