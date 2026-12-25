@@ -737,13 +737,16 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         if (splineDrag_ && eid == compOwnerId_) return false;
         if ((flags[slot] & kEntitySelected) != 0u) return false;
         if (kinds[slot] != EntityKind::Spline && kinds[slot] != EntityKind::ParamSpline) return false;
-        for (EntityId p = scene.parentOf(eid); p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
-            const u32 ps = scene.toDense(p);
-            if (ps >= n) break;
-            const EntityKind pk = kinds[ps];
-            if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
-                 pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
-                (flags[ps] & kEntityEnabled) != 0u) {
+        const EntityId p = scene.parentOf(eid);
+        if (!p.isValid() || !scene.isAlive(p)) return false;
+        const u32 ps = scene.toDense(p);
+        if (ps >= n) return false;
+        const EntityKind pk = kinds[ps];
+        if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+             pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
+            (flags[ps] & kEntityEnabled) != 0u) {
+            const u32 pmi = mIdxs[ps];
+            if (pmi != kInvalidU32 && pmi < meshes.size() && !meshes[pmi].positions.empty()) {
                 return true;
             }
         }
@@ -2439,7 +2442,7 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
             mn[0] = std::min(mn[0], p0); mx[0] = std::max(mx[0], p0);
             mn[1] = std::min(mn[1], p1); mx[1] = std::max(mx[1], p1);
             mn[2] = std::min(mn[2], p2); mx[2] = std::max(mx[2], p2);
-            maxAbs = std::max({maxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+            maxAbs = std::max({maxAbs, std::abs(d.x), std::abs(d.y), std::abs(d.z)});
             anyPt = true;
         };
         if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < sd->cage.segments.size()) {
@@ -3310,12 +3313,12 @@ bool TransformGizmo::beginUvProjectionDrag(const Mat4d& ownerWorld,
     // Measure projection cube [-0.5, 0.5]^3 extents along gizmo basis for linear boundary scaling!
     f64 minDot[3] = {1e30, 1e30, 1e30}, maxDot[3] = {-1e30, -1e30, -1e30};
     for (int i = 0; i < 3; ++i) { startScaleSpan_[i] = 0.0; startScaleFlat_[i] = false; }
-    f64 worldMaxAbs = 1.0;
+    f64 worldMaxAbs = 0.0;
     for (int c = 0; c < 8; ++c) {
         const Vec3d lp{(c & 1) ? 0.5 : -0.5, (c & 2) ? 0.5 : -0.5, (c & 4) ? 0.5 : -0.5};
         const Vec3d wp = worldProj.transformPoint(lp);
-        worldMaxAbs = std::max({worldMaxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
         const Vec3d rel = wp - pivot;
+        worldMaxAbs = std::max({worldMaxAbs, std::abs(rel.x), std::abs(rel.y), std::abs(rel.z)});
         for (int i = 0; i < 3; ++i) {
             const f64 d = dot(rel, basisAxis(basis, i));
             minDot[i] = std::min(minDot[i], d);

@@ -2784,6 +2784,10 @@ bool bevelCage(const SplineCageData& input,
                BevelResult& outResult,
                std::string* outError) {
     outResult = BevelResult{};
+    if (!std::isfinite(args.size) || args.size < 0.0) {
+        if (outError) *outError = "Bevel size must be finite and non-negative";
+        return false;
+    }
     if (args.curve) return runVertexBevel(input, args, outResult, outError);
     return runEdgeBevel(input, args, outResult, outError);
 }
