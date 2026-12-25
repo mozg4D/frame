@@ -27,11 +27,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -221,7 +223,42 @@ struct FrameAiSessionState {
     io::FileInstanceManager                  fileMgr;
     // Public IDs are opaque strings. A numeric prefix does not own a file.
     std::unordered_map<std::string, std::vector<u8>> exportHandles;
+    std::deque<std::string>                          exportHandleOrder;
+    size_t                                           exportHandleBytes = 0;
     u32                                      nextExportHandle = 1;
+    static constexpr size_t kMaxExportHandles = 16u;
+    static constexpr size_t kMaxExportBytes   = 128u * 1024u * 1024u;
+    void clearExportHandles() {
+        exportHandles.clear();
+        exportHandleOrder.clear();
+        exportHandleBytes = 0;
+    }
+    bool releaseExportHandle(const std::string& id) {
+        auto it = exportHandles.find(id);
+        if (it == exportHandles.end()) return false;
+        exportHandleBytes -= std::min(exportHandleBytes, it->second.size());
+        exportHandles.erase(it);
+        exportHandleOrder.erase(std::remove(exportHandleOrder.begin(), exportHandleOrder.end(), id), exportHandleOrder.end());
+        return true;
+    }
+    bool retainExportHandle(const std::string& id, std::vector<u8>&& data) {
+        const size_t sz = data.size();
+        while (!exportHandleOrder.empty() &&
+               (exportHandles.size() >= kMaxExportHandles ||
+                (exportHandleBytes + sz > kMaxExportBytes && !exportHandles.empty()))) {
+            const std::string victim = exportHandleOrder.front();
+            exportHandleOrder.pop_front();
+            if (auto vit = exportHandles.find(victim); vit != exportHandles.end()) {
+                exportHandleBytes -= std::min(exportHandleBytes, vit->second.size());
+                exportHandles.erase(vit);
+            }
+        }
+        auto [it, inserted] = exportHandles.try_emplace(id, std::move(data));
+        if (!inserted) return false;
+        exportHandleBytes += sz;
+        exportHandleOrder.push_back(id);
+        return true;
+    }
     std::string                              currentFilePath;
     bool                                     externalModified = false;
     bool                                     pendingFileReq   = false;
