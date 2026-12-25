@@ -2294,45 +2294,53 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 }
 
 bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
-    if (!std::isfinite(factor) || factor <= 1e-9) return false;
+    if (!std::isfinite(factor) || factor <= 1e-9 || std::abs(factor - 1.0) <= 1e-15) return false;
 
     std::vector<EntityId> targets;
     const bool hasSelection = (selectedCount_ > 0);
     if (hasSelection) {
         targets = selectedRoots();
     } else {
-        // Frame contract: with no selection, scale all roots about world origin and retain empty selection
+        // Frame contract: with no selection, scale all world-root entities (including Cloner direct
+        // children whose world frames are independent of the Cloner) about world origin (B-19).
         for (u32 i = 0; i < count(); ++i) {
-            if (parentSlots_[i] == kInvalidU32) targets.push_back(entityIds_[i]);
+            const u32 pSlot = parentSlots_[i];
+            if (pSlot == kInvalidU32 || kinds_[pSlot] == EntityKind::Cloner) targets.push_back(entityIds_[i]);
         }
     }
     if (targets.empty()) return false;
 
     TransformDeltaEntry delta{};
     delta.items.reserve(targets.size());
-    const Mat4d sMat = Mat4d::scale({factor, factor, factor});
 
     for (EntityId id : targets) {
         const u32 slot = handles_.toDense(id);
         const auto beforeLocal = localTransforms_[slot];
-        const auto beforeWorld = worldTransforms_[slot].millimetres();
-        Mat4d afterWorld = beforeWorld;
+        const Mat4d localMm = beforeLocal.millimetres();
+        Mat4d afterLocal = localMm;
 
-        if (hasSelection) {
-            // Scale about each selected root's world pivot
-            const Vec3d pivotW = Mat4d::mulAffine(beforeWorld, localPivots_[slot].millimetres()).translationVec();
-            const Mat4d deltaW = Mat4d::mulAffine(Mat4d::translation(pivotW),
-                                                  Mat4d::mulAffine(sMat, Mat4d::translation(-pivotW)));
-            afterWorld = Mat4d::mulAffine(deltaW, beforeWorld);
-        } else {
-            // Scale all roots about world origin (0, 0, 0)
-            afterWorld = Mat4d::mulAffine(sMat, beforeWorld);
+        // Uniform scale S(f) commutes with every parent linear map P_A:
+        //   selected (about own local pivot p): L'_A = f*L_A, L'_t = L_t + (1 - f)*(L_A * p)
+        //   unselected (world root about 0):    L'_A = f*L_A, L'_t = f*L_t
+        // Computing directly in local mm avoids parent inversion and 2^54 cancellation (B-19).
+        for (int c = 0; c < 3; ++c) {
+            afterLocal.m[c * 4 + 0] *= factor;
+            afterLocal.m[c * 4 + 1] *= factor;
+            afterLocal.m[c * 4 + 2] *= factor;
         }
-
-        const u32 pSlot = parentSlots_[slot];
-        const Mat4d afterLocal = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner)
-                                     ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].millimetres()), afterWorld)
-                                     : afterWorld;
+        if (hasSelection) {
+            const Vec3d p = localPivots_[slot].millimetres().translationVec();
+            if (p.x != 0.0 || p.y != 0.0 || p.z != 0.0) {
+                const Vec3d shift = localMm.transformVector(p) * (1.0 - factor);
+                afterLocal.m[12] += shift.x;
+                afterLocal.m[13] += shift.y;
+                afterLocal.m[14] += shift.z;
+            }
+        } else {
+            afterLocal.m[12] *= factor;
+            afterLocal.m[13] *= factor;
+            afterLocal.m[14] *= factor;
+        }
 
         const auto frame = SceneFrame::fromMm(afterLocal);
         setLocalTransform(id, frame);
@@ -2357,6 +2365,21 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
 
     const EntityId primary = selectedEntity();
     const bool applySym = (selectedCount() == 1 && activeSymOcc_.active && activeSymOcc_.sourceId == primary);
+
+    // Measure bounds in millimetres relative to the primary root's world origin so 10 mm geometry
+    // at 2^54 mm never cancels against the global origin (B-19).
+    const u32 refRootSlot = handles_.toDense(roots[0]);
+    const Mat4d refRootWorldMm = worldTransforms_[refRootSlot].millimetres();
+    const Vec3d refOriginMm = applySym
+                                  ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, refRootWorldMm).translationVec()
+                                  : refRootWorldMm.translationVec();
+    auto toRelMm = [&](const Mat4d& worldMm) -> Mat4d {
+        Mat4d rel = worldMm;
+        rel.m[12] -= refOriginMm.x;
+        rel.m[13] -= refOriginMm.y;
+        rel.m[14] -= refOriginMm.z;
+        return rel;
+    };
 
     Vec3d boxMin{+1e30, +1e30, +1e30};
     Vec3d boxMax{-1e30, -1e30, -1e30};
@@ -2384,12 +2407,15 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
         if (!subtreeRaws.contains(occ.ownerId.raw)) continue;
         if (occ.meshIndex < meshes.size() && !meshes[occ.meshIndex].positions.empty()) {
             ownersWithOcc.insert(occ.ownerId.raw);
+            Mat4d occMm = occ.world;
+            occMm.m[12] *= 1000.0; occMm.m[13] *= 1000.0; occMm.m[14] *= 1000.0;
+            const Mat4d relW = toRelMm(occMm);
             const Aabb3f& b = meshes[occ.meshIndex].bounds;
             for (int c = 0; c < 8; ++c) {
-                pushPt(occ.world.transformPoint({
-                    (c & 1) ? b.max.x : b.min.x,
-                    (c & 2) ? b.max.y : b.min.y,
-                    (c & 4) ? b.max.z : b.min.z
+                pushPt(relW.transformPoint({
+                    static_cast<f64>((c & 1) ? b.max.x : b.min.x) * 1000.0,
+                    static_cast<f64>((c & 2) ? b.max.y : b.min.y) * 1000.0,
+                    static_cast<f64>((c & 4) ? b.max.z : b.min.z) * 1000.0
                 }));
             }
         }
@@ -2414,26 +2440,32 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
         for (EntityId nid : subtreeOf(root)) {
             if (!isAlive(nid) || ownersWithOcc.contains(nid.raw) || consumedBySelectedGen(nid)) continue;
             const u32 ns = handles_.toDense(nid);
-            const Mat4d dispW = applySym
-                                    ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, worldTransforms_[ns].metres())
-                                    : worldTransforms_[ns].metres();
+            Mat4d dispMm = worldTransforms_[ns].millimetres();
+            if (applySym) {
+                Mat4d symMm = activeSymOcc_.sourceToOcc;
+                symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
+                dispMm = Mat4d::mulAffine(symMm, dispMm);
+            }
+            const Mat4d relW = toRelMm(dispMm);
             const u32 mi = meshIndices_[ns];
             if (mi < meshes.size() && !meshes[mi].positions.empty()) {
                 const Aabb3f& b = meshes[mi].bounds;
                 for (int c = 0; c < 8; ++c) {
-                    pushPt(dispW.transformPoint({
-                        (c & 1) ? b.max.x : b.min.x,
-                        (c & 2) ? b.max.y : b.min.y,
-                        (c & 4) ? b.max.z : b.min.z
+                    pushPt(relW.transformPoint({
+                        static_cast<f64>((c & 1) ? b.max.x : b.min.x) * 1000.0,
+                        static_cast<f64>((c & 2) ? b.max.y : b.min.y) * 1000.0,
+                        static_cast<f64>((c & 4) ? b.max.z : b.min.z) * 1000.0
                     }));
                 }
             } else if (const auto* sd = splineData(nid); sd && !sd->cage.vertices.empty()) {
-                for (const auto& v : sd->cage.vertices) pushPt(dispW.transformPoint(v.pos));
+                for (const auto& v : sd->cage.vertices) pushPt(relW.transformPoint(v.pos * 1000.0));
             } else {
                 const auto& ls = localSpheres_[ns];
-                const Vec3d wc = dispW.transformPoint({ls.x, ls.y, ls.z});
-                const f64 wr = static_cast<f64>(ls.r) * dispW.maxAxisScale();
-                if (wr > 1e-6) {
+                const Vec3d wc = relW.transformPoint({static_cast<f64>(ls.x) * 1000.0,
+                                                      static_cast<f64>(ls.y) * 1000.0,
+                                                      static_cast<f64>(ls.z) * 1000.0});
+                const f64 wr = static_cast<f64>(ls.r) * 1000.0 * relW.maxAxisScale();
+                if (wr > 1e-3) {
                     for (int c = 0; c < 8; ++c) {
                         pushPt({
                             wc.x + ((c & 1) ? wr : -wr),
@@ -2442,15 +2474,16 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
                         });
                     }
                 } else {
-                    pushPt(dispW.translationVec());
+                    pushPt(relW.translationVec());
                 }
             }
         }
     }
     if (!anyPt) return false;
 
-    const Vec3d eye = cameraEyeWorld ? *cameraEyeWorld : Vec3d{-7.0710678, 5.0, -7.0710678};
-    Vec3d best = boxMin;
+    const Vec3d eyeMm = cameraEyeWorld ? (*cameraEyeWorld * 1000.0) : Vec3d{-7071.0678, 5000.0, -7071.0678};
+    const Vec3d eyeRelMm = eyeMm - refOriginMm;
+    Vec3d bestRelMm = boxMin;
     f64 bestDistSq = -1.0;
     for (int mask = 0; mask < 8; ++mask) {
         const Vec3d corner{
@@ -2458,15 +2491,12 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
             (mask & 2) ? boxMax.y : boxMin.y,
             (mask & 4) ? boxMax.z : boxMin.z
         };
-        const Vec3d diff = corner - eye;
+        const Vec3d diff = corner - eyeRelMm;
         const f64 d2 = dot(diff, diff);
         if (d2 > bestDistSq) {
             bestDistSq = d2;
-            best = corner;
+            bestRelMm = corner;
         }
-    }
-    if (applySym) {
-        best = Mat4d::inverseAffine(activeSymOcc_.sourceToOcc).transformPoint(best);
     }
 
     TransformDeltaEntry delta{};
@@ -2474,17 +2504,28 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
 
     for (EntityId id : roots) {
         const u32 slot = handles_.toDense(id);
-        const auto beforePivot = localPivots_[slot].metres();
-        Mat4d afterPivot = beforePivot;
-        const Vec3d chosenLocal = Mat4d::inverseAffine(worldTransforms_[slot].metres()).transformPoint(best);
-        afterPivot.m[12] = chosenLocal.x;
-        afterPivot.m[13] = chosenLocal.y;
-        afterPivot.m[14] = chosenLocal.z;
-        if (mat4dAlmostEqual(beforePivot, afterPivot)) continue;
+        const Mat4d beforePivotMm = localPivots_[slot].millimetres();
+        Mat4d afterPivotMm = beforePivotMm;
+        Mat4d rootW = worldTransforms_[slot].millimetres();
+        Vec3d relTarget = (refOriginMm - rootW.translationVec()) + bestRelMm;
+        if (applySym) {
+            Mat4d symMm = activeSymOcc_.sourceToOcc;
+            symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
+            const Vec3d worldBestMm = Mat4d::inverseAffine(symMm).transformPoint(refOriginMm + bestRelMm);
+            relTarget = worldBestMm - rootW.translationVec();
+        }
+        Mat4d linearW = rootW;
+        linearW.m[12] = linearW.m[13] = linearW.m[14] = 0.0;
+        const Vec3d chosenLocalMm = Mat4d::inverseAffine(linearW).transformVector(relTarget);
+        afterPivotMm.m[12] = chosenLocalMm.x;
+        afterPivotMm.m[13] = chosenLocalMm.y;
+        afterPivotMm.m[14] = chosenLocalMm.z;
+        if (mat4dAlmostEqual(beforePivotMm, afterPivotMm)) continue;
 
         const auto prior = localPivots_[slot];
-        setLocalPivot(id, afterPivot);
-        delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], prior, afterPivot, true, guids_[slot]});
+        const auto afterFrame = SceneFrame::fromMm(afterPivotMm);
+        setLocalPivot(id, afterFrame);
+        delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], prior, afterFrame, true, guids_[slot]});
     }
 
     if (!delta.items.empty() && recordUndo) {

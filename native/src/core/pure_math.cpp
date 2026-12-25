@@ -481,7 +481,7 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
                 const Vec3d c1{initPivotW.m[4] * invM, initPivotW.m[5] * invM, initPivotW.m[6] * invM};
                 const Vec3d c2{initPivotW.m[8] * invM, initPivotW.m[9] * invM, initPivotW.m[10] * invM};
                 const f64 sDet = dot(c0, cross(c1, c2));
-                if (std::isfinite(sDet) && std::abs(sDet) > 1e-30) {
+                if (std::isfinite(sDet) && std::abs(sDet) > 1e-100) {
                     const Mat4d rig0 = Mat4d::polarDecomposeBasis(initPivotW);
                     const f64 sgn = (sDet < 0.0) ? -1.0 : 1.0;
                     hasCurX = safeUnit(Vec3d{rig0.m[0] * sgn, rig0.m[1] * sgn, rig0.m[2] * sgn}, curX, curLen);

@@ -42887,12 +42887,23 @@ window.frameEngine=(()=>{
         unit = a => scale(a, 1 / Math.max(1e-30, Math.hypot(...a)));
       const determinant=a=>dot(Array.from(a.slice(0,3)),cross(Array.from(a.slice(4,7)),Array.from(a.slice(8,11))));
       const inv = a => {
-        const x = Array.from(a.slice(0, 3)), y = Array.from(a.slice(4, 7)), z =
-          Array.from(a.slice(8, 11)), d = dot(x, cross(y, z));
-        if (!Number.isFinite(d) || d === 0)
+        const maxAbs = Math.max(
+          Math.abs(a[0]), Math.abs(a[1]), Math.abs(a[2]),
+          Math.abs(a[4]), Math.abs(a[5]), Math.abs(a[6]),
+          Math.abs(a[8]), Math.abs(a[9]), Math.abs(a[10])
+        );
+        if (!(maxAbs > 0) || !Number.isFinite(maxAbs))
+          throw Error('Singular transformation');
+        const invS = 1 / maxAbs;
+        const x = [a[0] * invS, a[1] * invS, a[2] * invS],
+          y = [a[4] * invS, a[5] * invS, a[6] * invS],
+          z = [a[8] * invS, a[9] * invS, a[10] * invS],
+          d = dot(x, cross(y, z)),
+          invDet = invS / d;
+        if (!Number.isFinite(d) || d === 0 || !Number.isFinite(invDet))
           throw Error('Singular transformation');
         const rows = [
-          scale(cross(y, z), 1 / d), scale(cross(z, x), 1 / d), scale(cross(x, y), 1 / d)
+          scale(cross(y, z), invDet), scale(cross(z, x), invDet), scale(cross(x, y), invDet)
         ], b = I();
         for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) b[j * 4 + i] = rows[i][j];
         b.set(point(b, Array.from(a.slice(12, 15)), -0).map(n => -n), 12);
@@ -42910,7 +42921,11 @@ window.frameEngine=(()=>{
       };
       const stretch=(axis,k)=>{const a=I(),u=unit(axis);for(let i=0;i<3;i++)for(let j=0;j<3;j++)a[j*4+i]+=(k-1)*u[i]*u[j];return a;};
       const applyStretch = (m, axis, k, pivot) => {
-        const u = unit(axis), out = new Float64Array(m);
+        const maxAxis = Math.max(Math.abs(axis[0]), Math.abs(axis[1]), Math.abs(axis[2]));
+        const u = maxAxis > 0 && Number.isFinite(maxAxis)
+          ? (() => { const s = scale(axis, 1 / maxAxis); return scale(s, 1 / Math.hypot(...s)); })()
+          : [0, 0, 0];
+        const out = new Float64Array(m);
         for (let j = 0; j < 3; j++) {
           const c = [m[j * 4], m[j * 4 + 1], m[j * 4 + 2]], len = Math.hypot(...c);
           if (!(len > 0)) continue;
@@ -42973,7 +42988,7 @@ window.frameEngine=(()=>{
       };
       const euler = a => {
         const r = rigid(a), y = Math.asin(Math.max(-1, Math.min(1, r[8])));
-        return (Math.abs(r[8]) < .9999999 ? [Math.atan2(-r[9], r[10]), y, Math.atan2(-r[4], r[0])] :
+        return (Math.hypot(r[0], r[4]) > 1e-6 ? [Math.atan2(-r[9], r[10]), y, Math.atan2(-r[4], r[0])] :
             [Math.atan2(r[6], r[5]), y, 0]).map(v => Math.abs(v) < 1e-12 ? 0 : v);
       };
       const fromEuler=e=>mul(mul(rotation([1,0,0],e[0]),rotation([0,1,0],e[1])),rotation([0,0,1],e[2]));
@@ -44607,7 +44622,7 @@ window.frameEngine=(()=>{
             rest = Math.max(rest, Math.abs(value));
         }
       }
-      const world = Math.max(...selectionBox.min.map(Math.abs), ...selectionBox.max.map(Math.abs));
+      const world = Math.max(...selectionBox.max.map((v, i) => Math.abs(v - selectionBox.min[i])));
       return Math.max(1e-20, rest, world) * 2 ** -20;
     }
     function scaleResponse(axis, pivot, extent) {
@@ -44803,22 +44818,32 @@ window.frameEngine=(()=>{
       if(![.1,10].includes(factor)||!scene||editDrag||editFinishing)return;
       const all=!selected.size,hashes=selected.size?[...selected].map(id=>node(id)?.nativeHash).filter(Boolean):poseObjects().map(o=>o.hash);if(!hashes.length)return;
       const treeParents=new Map(poseObjects().map(o=>[o.hash,o.parent])),chosen=new Set(hashes);
-      const isSurfaceCloner = h => {
-        const n = frameNodeByHash(h);
-        if (n?.type !== 'cloner' || n.params.type !== 'object')
-          return false;
-        const target = objectReference(n.params.object);
-        return !!(target && scene.meshes.some(m => m.hashId === target.nativeHash));
-      };
-      const roots=hashes.filter(h=>{let p=treeParents.get(h);while(p){if(chosen.has(p)&&!isSurfaceCloner(p))return false;p=treeParents.get(p);}return true;}),before=snapshotFrames();
+      const isWorldCloner = h => frameNodeByHash(h)?.type === 'cloner';
+      const roots=hashes.filter(h=>{let p=treeParents.get(h);while(p){if(chosen.has(p)&&!isWorldCloner(p))return false;p=treeParents.get(p);}return true;}),before=snapshotFrames();
       freezePivots(roots);
       for (const h of roots) {
-        const world = objectWorld(h), pivot = all ? [0, 0, 0] : FM.point(world,
-          FM.point(objectPivot(h), [0, 0, 0])
-        ), linear = FM.I();
-        linear[0] = linear[5] = linear[10] = factor;
-        const result = FM.mul(FM.about(linear, pivot), world), parent = transformParent(h);
-        putFrame(h, 'matrix', FM.mul(parent ? FM.inv(before.worlds.get(parent)) : FM.I(), result));
+        // Uniform scale commutes with parent linear map: compute directly in local space without
+        // inverting parent or cancelling 2^54 translation against pivot (B-19).
+        const local = objectLocal(h), next = new Float64Array(local);
+        for (let c = 0; c < 3; c++) {
+          next[c * 4] *= factor;
+          next[c * 4 + 1] *= factor;
+          next[c * 4 + 2] *= factor;
+        }
+        if (all) {
+          next[12] *= factor;
+          next[13] *= factor;
+          next[14] *= factor;
+        } else {
+          const p = objectPivot(h), px = p[12], py = p[13], pz = p[14];
+          if (px !== 0 || py !== 0 || pz !== 0) {
+            const s = 1 - factor;
+            next[12] += (local[0] * px + local[4] * py + local[8] * pz) * s;
+            next[13] += (local[1] * px + local[5] * py + local[9] * pz) * s;
+            next[14] += (local[2] * px + local[6] * py + local[10] * pz) * s;
+          }
+        }
+        putFrame(h, 'matrix', next);
       }
       syncPoseWorld();syncReplicas();selectionBox=all?null:objectBoundsUnion(hashes);if(!commitFrames(before))notifyTransformUI();draw();
     }

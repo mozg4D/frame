@@ -1482,7 +1482,8 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         minDot[0] = std::min(minDot[0], p0); maxDot[0] = std::max(maxDot[0], p0);
         minDot[1] = std::min(minDot[1], p1); maxDot[1] = std::max(maxDot[1], p1);
         minDot[2] = std::min(minDot[2], p2); maxDot[2] = std::max(maxDot[2], p2);
-        worldMaxAbs = std::max({worldMaxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+        // Measure translation-invariant span relative to pivot (not distance from world origin, B-18).
+        worldMaxAbs = std::max({worldMaxAbs, std::abs(d.x), std::abs(d.y), std::abs(d.z)});
         anyGeometry = true;
     };
     std::unordered_set<u32> selectedSubtreeRaws;
@@ -1885,7 +1886,8 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
             mn[0] = std::min(mn[0], p0); mx[0] = std::max(mx[0], p0);
             mn[1] = std::min(mn[1], p1); mx[1] = std::max(mx[1], p1);
             mn[2] = std::min(mn[2], p2); mx[2] = std::max(mx[2], p2);
-            maxAbs = std::max({maxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z),
+            // Measure translation-invariant span relative to pivot (not distance from world origin, B-18).
+            maxAbs = std::max({maxAbs, std::abs(d.x), std::abs(d.y), std::abs(d.z),
                                static_cast<f64>(std::abs(lp.x)), static_cast<f64>(std::abs(lp.y)), static_cast<f64>(std::abs(lp.z))});
             anyPt = true;
         }
