@@ -38,11 +38,6 @@ DD ddSub(DD a, DD b) {
     return ddAdd(a, {-b.hi, -b.lo});
 }
 
-DD ddMulDouble(DD a, f64 b) {
-    const DD p = twoProd(a.hi, b);
-    return twoSum(p.hi, p.lo + a.lo * b);
-}
-
 DD ddMul(DD a, DD b) {
     const DD p = twoProd(a.hi, b.hi);
     return twoSum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
