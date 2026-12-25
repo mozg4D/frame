@@ -395,6 +395,40 @@ export async function wasmContractMatrix() {
     }finally{api.exports.frame_wasm_free(p);}
   });
 
+  await check('Target evaluation puts dependencies first and selects the last active binding',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const none=0xffffffff,row=(parent=none,object=none)=>({parent,object});
+    const rows=[row(none,3),row(none,2),row(),row(2),row(2,3)];
+    function sequence(list){
+      const head=core.targetLinks(list,true);
+      const positions=new Map();
+      for(let i=head;i!==none;i=list[i].next){
+        assert.ok(i<list.length&&!positions.has(i));
+        positions.set(i,positions.size);
+      }
+      assert.equal(positions.size,list.length);
+      for(const [i,r] of list.entries()){
+        if(r.parent!==none)assert.ok(positions.get(r.parent)<positions.get(i));
+        if(r.aim!==none)assert.ok(positions.get(r.aim)<positions.get(i));
+      }
+    }
+    sequence(rows);
+    assert.deepEqual(rows.map(r=>r.aim),[none,none,1,4,none]);
+    assert.equal(core.targetLinks([row(1,1),row()],true),none);
+    assert.equal(core.targetLinks([row(1),row(0)],true),none);
+    assert.equal(core.targetLinks([],true),none);
+    sequence(Array.from({length:100003},(_,i)=>row(i?i-1:none)));
+    const order=api.exports.frame_wasm_target_order_v1,p=api.exports.frame_wasm_alloc(32);
+    try{
+      const end=api.memory.buffer.byteLength,raw=new Uint32Array(api.memory.buffer,p,8);
+      raw.fill(none);
+      for(const [ptr,count]of [[0,1],[p,0],[p+1,1],[end-12,1],[p,0x10000000],[p,none]])
+        assert.equal(order(ptr,count)>>>0,none);
+      assert.ok(raw.every(n=>n===none));
+      assert.equal(order(p,1),0);
+      assert.ok(raw.slice(4).every(n=>n===none));
+    }finally{api.exports.frame_wasm_free(p);}
+  });
   await check('Group property batches preserve explicit names, live flags and optional authored frames',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const matrix=x=>new Float64Array([1,0,0,2**-42,1,0,0,0,1,x,0,0]);

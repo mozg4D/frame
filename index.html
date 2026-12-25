@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-LGRXPaMXqYC2N9p6czZdH0YdY6BRd8MW1Fx545TYG50=">
-<meta name="frame-version" content="2026 25 dec 03:41">
+<meta name="frame-wasm" content="sha256-s90kIy/P/ITeC1PETDQYvt6MscH9EnEeQaUo82ea1po=">
+<meta name="frame-version" content="2026 25 dec 04:10">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18356,7 +18356,8 @@ function numberOptions(type,key){
   if(type==='unite'&&key==='smoothing')Object.assign(o,{min:0,prec:6});
   return o;
 }
-function frameConstraintHierarchyValid(owner,parent,reference){
+function frameTargetRows(owner,parent,reference){
+  const evaluating=!owner;
   // Only Targets, their constrained owners and the parent paths above them
   // can take part in a constraint cycle. Include the pending creation here.
   const rows=[],slots=new Map(),none=0xffffffff;
@@ -18370,23 +18371,26 @@ function frameConstraintHierarchyValid(owner,parent,reference){
     }
     return i;
   }
-  for(const n of nodes)if(n.type==='target'&&n!==owner&&n.params.object){
+  for(const n of nodes)if(n.type==='target'&&n!==owner&&n.params.object&&(!evaluating||n.enabled)){
     const ref=objectReference(n.params.object,n);
     if(ref)rows[slot(n)].object=slot(ref);
   }
-  if(owner.type==='target'){
+  if(owner?.type==='target'){
     const ref=reference===undefined?objectReference(owner.params.object,owner):reference;
     if(ref)rows[slot(owner)].object=slot(ref);
   }
-  if(!rows.length)return true;
   for(let i=0;i<rows.length;i++){
     const row=rows[i],id=row.node===owner?parent:row.node.parent;
     if(id==null)continue;
     const p=node(id);
-    if(!p)return false;
-    row.parent=slot(p);
+    if(!p)return null;
+    if(!evaluating||p.type!=='cloner')row.parent=slot(p);
   }
-  return globalThis.frameWasm.targetLinks(rows);
+  return rows;
+}
+function frameConstraintHierarchyValid(owner,parent,reference){
+  const rows=frameTargetRows(owner,parent,reference);
+  return !!rows&&(!rows.length||globalThis.frameWasm.targetLinks(rows));
 }
 function frameTargetValid(target,ref){
   const object=objectReference(ref);
@@ -38524,12 +38528,11 @@ const FrameWasmCore=(()=>{
         return {slots,primary:count?primary-1:null};
       }finally{ex.frame_wasm_free(ptr);}
     },
-    // One caller-owned batch per exchange. Keep names and Float64 frames
-    // in the journal as the same opaque bytes returned by the writer.
-    targetLinks(rows){
+    // Validate proposed edits or materialize the active dependency order.
+    targetLinks(rows,order=false){
       requireReady();
       const count=rows.length;
-      if(!count||count>0x0fffffff)return false;
+      if(!count||count>0x0fffffff)return order?0xffffffff:false;
       const ptr=ex.frame_wasm_alloc(count*16)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
@@ -38538,9 +38541,17 @@ const FrameWasmCore=(()=>{
           data[4*i]=rows[i].parent;
           data[4*i+1]=rows[i].object;
         }
-        return ex.frame_wasm_target_links_v1(ptr,count)===1;
+        if(!order)return ex.frame_wasm_target_links_v1(ptr,count)===1;
+        const head=ex.frame_wasm_target_order_v1(ptr,count)>>>0;
+        if(head!==0xffffffff)for(let i=0;i<count;i++){
+          rows[i].aim=data[i*4+2];
+          rows[i].next=data[i*4+3];
+        }
+        return head;
       }finally{ex.frame_wasm_free(ptr);}
     },
+    // One caller-owned batch per exchange. Keep names and Float64 frames
+    // in the journal as the same opaque bytes returned by the writer.
     ownerPayload(rows,mode,saved){
       requireReady();
       const names=mode===2?null:rows.map(n=>n.name===undefined?null:te.encode(n.name));
@@ -42947,7 +42958,7 @@ window.frameEngine=(()=>{
       objectSelection = [], objectSelectionOccurrence = null, componentPivot = null,
       coordinateMode = 'object', pivotEditing = false, quantize = false, snapping = false;
     let metaUndo=[],metaRedo=[],transformSequence=0,coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
-    const poseWorlds=new Map();let poseRecordCache=null,poseConstraints=new Map();
+    const poseWorlds=new Map(),poseConstraints=new Map();let poseRecordCache=null;
     function nativeValue(h,field){if(!h)return undefined;return scene?.records?.get(FrameHash.address(h,field))?.value;}
     function poseObjects(){const records=scene?.records;if(!records)return [];if(poseRecordCache?.records!==records)poseRecordCache={records,objects:nativeObjects(records)};return poseRecordCache.objects;}
     function objectLocal(h){return FM.unpack(nativeValue(h,'matrix'));}
@@ -43633,8 +43644,20 @@ window.frameEngine=(()=>{
       if (owners) {
         for (const h of owners) poseWorlds.delete(h); } else {
         poseWorlds.clear();
-        const constraints = nodes.filter(n => n.type === 'target' && n.enabled);
-        poseConstraints = new Map(constraints.map(n => [objectReference(n.params.object, n)?.nativeHash, n]));
+        poseConstraints.clear();
+        const rows=frameTargetRows();
+        if(!rows)throw Error('Invalid Target hierarchy');
+        if(rows.length){
+          const head=FrameWasmCore.targetLinks(rows,true);
+          if(head===0xffffffff)throw Error('Invalid Target dependencies');
+          // Targets are resolved in the same authored order as the native
+          // editor. Cache parent and locator frames before their consumers.
+          for(let i=head;i!==0xffffffff;i=rows[i].next){
+            const {node:n,aim}=rows[i];
+            if(aim!==0xffffffff)poseConstraints.set(n.nativeHash,rows[aim].node);
+            objectWorld(n.nativeHash);
+          }
+        }
       }
       let geometryChanged = false;
       const changedSources = new Set();

@@ -399,6 +399,83 @@ export async function solidPlacement(host,call){
   return checks;
 }
 
+// Compare the evaluated frame with a second public view of the same
+// object. The projected point is reported in world mm before clipping.
+export async function targetDependencies(host,call){
+  let checks=0;
+  const x=[1,0,0],y=[0,1,0],z=[0,0,1];
+  function close(actual,expected,label){
+    for(let i=0;i<3;i++)assert.ok(Math.abs(actual[i]-expected[i])<1e-8,
+      label+' axis '+i+' expected '+expected[i]+' got '+actual[i]);
+  }
+  const snapshot=async(label,stage,subject,expected,pos=[0,0,0])=>{
+    const row=(await call('scene.inspect')).objects.find(o=>o.hash===subject);
+    const why=host+' '+label+' '+stage;
+    close(row.worldMatrix.slice(0,3),expected,why+' +X');
+    close(row.worldMatrix.slice(12,15),pos,why+' position');
+    const point=async p=>(await call('view.project',{id:subject,point:p})).point;
+    const origin=await point([0,0,0]),tip=await point(x);
+    close(origin,pos,why+' origin');
+    close(tip.map((v,i)=>v-origin[i]),expected,why+' projected +X');
+    checks++;
+  };
+  const make=async(name,parent,type='group')=>(await call('scene.create',{type,name,...parent&&{parent}})).hash;
+  const move=async(id,x,y,z)=>{
+    for(const [axis,value] of [x,y,z].entries())if(value)
+      await call('transform.set',{ids:[id],channel:'position',value,axis,coordinates:'world'});
+  };
+  const update=(id,patch)=>call('scene.update',{id,...patch});
+  const bind=(id,object)=>update(id,{params:{object}});
+  const history=action=>call('edit.history',{action});
+  for(const label of ['child','locator','same'])for(const reverse of [false,true]){
+    await call('scene.new');
+    const outer=await make('Outer');
+    const owner=label==='same'?outer:await make('Aim',label==='child'?outer:null);
+    if(label==='child')await move(owner,100,0,0);
+    let t,u;
+    for(const kind of reverse?['b','a']:['a','b']){
+      if(kind==='a'){
+        t=await make('Turn',null,'target');
+        await move(t,0,100,0);
+      }else{
+        u=await make('Goal',label==='locator'?outer:null,'target');
+        if(label==='locator')await move(u,100,0,0);
+        else if(label==='same')await move(u,0,0,100);
+        else await move(u,100,100,0);
+      }
+    }
+    const check=stage=>{
+      const active=stage!=='off'&&stage!=='redo';
+      const axis=label==='child'?(active?x:y):label==='locator'?(active?y:x):active&&!reverse?y:z;
+      const pos=label==='child'?(active?[0,100,0]:[100,0,0]):[0,0,0];
+      return snapshot(label+(reverse?' reverse':' forward'),stage,owner,axis,pos);
+    };
+    await bind(t,outer);
+    await bind(u,owner);
+    await check('bound');
+    await history('clear');
+    await update(t,{enabled:false});
+    await check('off');
+    await history('undo');
+    await check('undo');
+    await history('redo');
+    await check('redo');
+    await update(t,{enabled:true});
+    await check('on');
+  }
+  for(const [label,offset,Y]of [['tiny',0,1e-8],['regular',0,25],['far',2**54,25]]){
+    await call('scene.new');
+    const owner=await make('Aim'),t=await make('Goal',null,'target');
+    await move(owner,offset,0,0);
+    await move(t,offset,Y,0);
+    await bind(t,owner);
+    await snapshot(label,'bound',owner,y,[offset,0,0]);
+  }
+  assert.equal(checks,33);
+  console.log('PASS',host,checks,'Target dependencies, competing bindings, tiny distances and projected axes');
+  return checks;
+}
+
 export async function targetReplies(host,call,raw=call){
   const edit=async(name,args)=>{
     if(call===raw)return call(name,args);

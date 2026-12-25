@@ -178,57 +178,51 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         if (updatedCount > 0 && hasActiveGenerators()) fullGpuUploadPending_ = true;
     }
 
-    // Apply active EntityKind::Target shortest-rotation constraints (0 cost when targetParams_.empty()!).
-    // Frame contract (index.html orientWorldFrame / poseConstraints): Target's `object` (`tp.targetGuid`)
-    // is the CONSTRAINED entity whose pivot +X axis aims toward the Target locator's world position,
-    // leaving the Target's parent and unrelated siblings completely untouched!
     if (!targetParams_.empty()) {
-        std::vector<std::pair<u32, u32>> orderedTargets;
-        orderedTargets.reserve(targetParams_.size());
-        for (const auto& [rawId, tp] : targetParams_) {
-            const EntityId tid{rawId};
-            if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
-            const u32 tSlot = handles_.toDense(tid);
-            if (tSlot < n && (flags_[tSlot] & kEntityEnabled) != 0) {
-                orderedTargets.emplace_back(tSlot, rawId);
+        TargetGraph graph;
+        if (!readTargetGraph(graph, true) || graph.rows.empty()) return updatedCount;
+        const auto& [rows, owners] = graph;
+        const u32 head = editor::targetOrder(graph.rows);
+        if (head == editor::TargetRow::none) return updatedCount;
+        auto slot = [&](u32 i) { return handles_.toDense(owners[i]); };
+        // Rebuild each constrained local frame from its authored value.
+        // Reusing a previous aimed frame would accumulate rotations after
+        // sparse edits. A locator may itself inherit a constrained owner.
+        hierarchyWork_.clear();
+        auto publish = [&](u32 i, const SceneFrame& frame) {
+            worldTransforms_[i] = frame;
+            markDirtySlot(i);
+            dirtyTransform_[i] = 2;
+            hierarchyWork_.push_back(i);
+        };
+        for (u32 i = head; i != editor::TargetRow::none; i = rows[i].incoming) {
+            const auto& row = rows[i];
+            const u32 parent = row.parent == editor::TargetRow::none ? kInvalidU32 : slot(row.parent);
+            const bool constrained = row.first != editor::TargetRow::none;
+            if (!constrained && (parent == kInvalidU32 || dirtyTransform_[parent] != 2)) continue;
+            const u32 s = slot(i);
+            auto world = parent == kInvalidU32 ? localTransforms_[s]
+                : SceneFrame::compose(worldTransforms_[parent], localTransforms_[s]);
+            if (constrained) {
+                const auto goal = worldTransforms_[slot(row.first)].millimetres().translationVec();
+                world = SceneFrame::fromMm(orientTargetWorldFrame(world.millimetres(), localPivots_[s].millimetres(),
+                                                                    true, goal, kinds_[s] == EntityKind::Camera));
+                ++updatedCount;
+            }
+            publish(s, world);
+        }
+        // Propagate once through remaining descendants. Every slot on a
+        // dependency path has its final pose already, including children
+        // with constraints of their own. Direct Cloner inputs do not inherit.
+        for (size_t i = 0; i < hierarchyWork_.size(); ++i) {
+            const u32 parent = hierarchyWork_[i];
+            if (kinds_[parent] == EntityKind::Cloner) continue;
+            for (u32 child : childSlotsOf(parent)) {
+                if (dirtyTransform_[child] == 2) continue;
+                publish(child, SceneFrame::compose(worldTransforms_[parent], localTransforms_[child]));
             }
         }
-        std::sort(orderedTargets.begin(), orderedTargets.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (const auto& [tSlot, rawId] : orderedTargets) {
-            const EntityId tid{rawId};
-            const TargetParams& tp = targetParams_.at(rawId);
-
-            const EntityId ownerId = findByGuid(tp.targetGuid);
-            if (!ownerId.isValid() || ownerId == tid || isAncestorOf(ownerId, tid)) continue; // cycle-safe!
-            const u32 ownerSlot = handles_.toDense(ownerId);
-            if (ownerSlot >= n) continue;
-
-            const Mat4d constrainedW = orientTargetWorldFrame(
-                worldTransforms_[ownerSlot].metres(),
-                localPivots_[ownerSlot].metres(),
-                true,
-                worldTransforms_[tSlot].metres().translationVec(),
-                kinds_[ownerSlot] == EntityKind::Camera);
-
-            worldTransforms_[ownerSlot] = constrainedW;
-            markDirtySlot(ownerSlot);
-            // Propagate only through inheriting descendants, using the same
-            // adjacency as sparse hierarchy evaluation. Cloner inputs are an
-            // independent authored hierarchy and terminate this traversal.
-            hierarchyWork_.clear();
-            hierarchyWork_.push_back(ownerSlot);
-            for (size_t i = 0; i < hierarchyWork_.size(); ++i) {
-                const u32 ps = hierarchyWork_[i];
-                if (kinds_[ps] == EntityKind::Cloner) continue;
-                for (u32 ds : childSlotsOf(ps)) {
-                    worldTransforms_[ds] = SceneFrame::compose(worldTransforms_[ps], localTransforms_[ds]);
-                    markDirtySlot(ds);
-                    hierarchyWork_.push_back(ds);
-                }
-            }
-            ++updatedCount;
-        }
+        for (u32 slotIndex : hierarchyWork_) dirtyTransform_[slotIndex] = 0;
     }
 
     return updatedCount;

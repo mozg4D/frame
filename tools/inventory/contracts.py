@@ -344,12 +344,20 @@ def public_rows(scan, sources, registry):
     for name in ('scene.create', 'scene.update'):
         add(name, 'Target constraint validation',
             locate(sources, 'editor/parent_edit.cpp', 'bool validTargetLinks(') +
-            locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::validTargetGraph(', 'editor::validTargetLinks(rows)') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::validTargetGraph(', 'editor::validTargetLinks(graph.rows)') +
             locate(sources, 'editor/frame_ai_tools.cpp', 'bool readTargetReference(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_target_links_v1(', 'editor::validTargetLinks({rows, count})') +
             locate(sources, WEB, 'function frameConstraintHierarchyValid(', 'globalThis.frameWasm.targetLinks(rows)', 'ex.frame_wasm_target_links_v1('),
             'Check the proposed parent and Target binding as a single dependency graph before publishing.',
             'U3', 'shared')
+    add('scene.update', 'Target dependency order',
+        locate(sources, 'editor/parent_edit.cpp', 'static bool solveTargetGraph(', 'u32 targetOrder(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::readTargetGraph(') +
+        locate(sources, 'scene/scene_evaluation.cpp', 'editor::targetOrder(graph.rows)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_target_order_v1(', 'editor::targetOrder({rows, count})') +
+        locate(sources, WEB, 'function frameTargetRows(', 'FrameWasmCore.targetLinks(rows,true)', 'ex.frame_wasm_target_order_v1('),
+        'Select the last active Target for each owner and evaluate transform dependencies first.',
+        'U3', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup', 'edit.history'):
         add(name, 'portable owner properties', locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerPayload(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'static void installOwnerPayload(',
