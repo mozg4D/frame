@@ -74199,26 +74199,34 @@ return splinePipelinePromise;
         else if(a.action==='solve')result=await FrameMorph.solve(n);
         else if(a.action==='remove'){FrameMorph.closePose(false);await FrameMorph.mode(n,'Modelling');n.tags=n.tags.filter(tag=>tag!==t);frameShowCurves(false);}
         else if(['set','key','options'].includes(a.action)){
-          FrameMorph.closePose(false);frameShowCurves(false);if(a.pose)t.active=active.id;
-          if (a.deltas) {
-            const p = t.poses.find(p => p.id === t.active);
-            const useLinear = (a.interpolation || p.interpolation) === 'Linear';
-            delete p.keys;
-            delete p.curveMeta;
-            p.nativeCurves = false;
-            p.deltas = structuredClone(a.deltas);
-            p.min ??= 0;
-            p.max ??= 1;
-            if (useLinear) {
-              p.interpolation = 'Linear'; } else {
-              p.keys = FrameMorph.model(n, t, ref).morphs.find(m => m.id === p.id).keys;
-              p.deltas = [];
+          FrameMorph.closePose(false);frameShowCurves(false);
+          const prevState={active:t.active,params:structuredClone(t.params),poses:structuredClone(t.poses)};
+          try{
+            if(a.pose)t.active=active.id;
+            if (a.deltas) {
+              const p = t.poses.find(p => p.id === t.active);
+              const useLinear = (a.interpolation || p.interpolation) === 'Linear';
+              delete p.keys;
+              delete p.curveMeta;
+              p.nativeCurves = false;
+              p.deltas = structuredClone(a.deltas);
+              p.min ??= 0;
+              p.max ??= 1;
+              if (useLinear) {
+                p.interpolation = 'Linear'; } else {
+                p.keys = FrameMorph.model(n, t, ref).morphs.find(m => m.id === p.id).keys;
+                p.deltas = [];
+              }
+              frameMorphCurveCache.delete(p);
+              FrameMorph.invalidateCache(t);
             }
-            frameMorphCurveCache.delete(p);
+            if(a.regions!==undefined||a.groups!==undefined||a.nativeCurves!==undefined||a.interpolation||a.action==='key')await FrameMorph.setKey(n,a);
+            Object.assign(t.params,values);t.params.mode='Solve';await FrameMorph.apply(n);
+          }catch(err){
+            t.active=prevState.active;t.params=prevState.params;t.poses=prevState.poses;
             FrameMorph.invalidateCache(t);
+            throw err;
           }
-          if(a.regions!==undefined||a.groups!==undefined||a.nativeCurves!==undefined||a.interpolation||a.action==='key')await FrameMorph.setKey(n,a);
-          Object.assign(t.params,values);t.params.mode='Solve';await FrameMorph.apply(n);
         }
         checkpoint(before);frameSyncEngineVisibility();await settle();return {object:describe(n),tag:copy(t),...result?{result}:{}};
       });
@@ -74297,20 +74305,6 @@ return splinePipelinePromise;
         const before=snapshot();
         const t=await FrameMorph.ensure(targetNode);
         const ref=await FrameMorph.reference(targetNode,t);
-        if(a.clearExisting){
-          t.poses=[];
-          for(const k of Object.keys(t.params))if(k!=='mode')delete t.params[k];
-          const tr=frameChannels.get(targetNode.id);
-          if(tr)for(const path of [...tr.keys()])if(path.startsWith('tag:'+t.uid+':'))tr.delete(path);
-        }
-        const clipPrefix=(anim?.name||'Anim').replace(/[:]/g,'_');
-        const bakedPoses=[];
-        const pushPose=(deltas,si)=>{
-          let pname=`${clipPrefix}_${si}`,suffix=1;
-          while(t.poses.some(p=>p.name===pname))pname=`${clipPrefix}_${si}_${suffix++}`;
-          const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
-          t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
-        };
         const isSpline=t.domain==='spline';
         const vIds=isSpline?Object.keys(ref.vertices):(t.vertexIds||Object.keys(ref.vertices));
         const vPts=vIds.map(id=>ref.vertices[id]);
@@ -74336,6 +74330,20 @@ return splinePipelinePromise;
           targetSegments,
           sampleTimes
         });
+        if(a.clearExisting){
+          t.poses=[];
+          for(const k of Object.keys(t.params))if(k!=='mode')delete t.params[k];
+          const tr=frameChannels.get(targetNode.id);
+          if(tr)for(const path of [...tr.keys()])if(path.startsWith('tag:'+t.uid+':'))tr.delete(path);
+        }
+        const clipPrefix=(anim?.name||'Anim').replace(/[:]/g,'_');
+        const bakedPoses=[];
+        const pushPose=(deltas,si)=>{
+          let pname=`${clipPrefix}_${si}`,suffix=1;
+          while(t.poses.some(p=>p.name===pname))pname=`${clipPrefix}_${si}_${suffix++}`;
+          const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
+          t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
+        };
         for(let si=0;si<bakedDeltas.length;si++)pushPose(bakedDeltas[si],si);
         t.params.mode='Solve';t.active=bakedPoses[0]?.id||t.active;
         FrameMorph.invalidateCache(t);
@@ -74698,6 +74706,7 @@ return splinePipelinePromise;
               frameBatchDepth--; }
           }
           if (detached) frameBatchDepth++;
+          let committed = false;
           try {
             if (detached) {
               change = prepareParentChange(n, parent);
@@ -74718,10 +74727,11 @@ return splinePipelinePromise;
                 Object.assign(n.params, FramePlugins.parameterPatch(n, params));
                 if (a.name === undefined && auto) n.name = hardwareName(n);
               },{compact});
+            committed = true;
           } finally {
             if (detached) {
               frameBatchDepth--;
-              checkpoint(reparentBefore);
+              if (committed) checkpoint(reparentBefore);
             }
           }
           await settle();
@@ -75252,6 +75262,8 @@ return splinePipelinePromise;
             return { ok: diag.ok, valid: diag.valid, id: n.nativeHash, warningCount: diag.warningCount, warnings: diag.warnings };
           }
           if (!a.name) fail('INVALID_ARGUMENT', `name is required for action '${action}'`);
+          if (['__proto__', 'constructor', 'prototype'].includes(a.name))
+            fail('INVALID_ARGUMENT', 'Invalid surface name: ' + a.name);
           if (action === 'delete') {
             if (!n.namedSurfaces || !Object.hasOwn(n.namedSurfaces, a.name))
               fail('NOT_FOUND', 'Named surface not found: ' + a.name);
@@ -75273,7 +75285,7 @@ return splinePipelinePromise;
               fail('INVALID_ARGUMENT', 'Specify cells or selection:true when defining a named surface');
             }
             commit(() => {
-              n.namedSurfaces ??= {};
+              n.namedSurfaces ??= Object.create(null);
               n.namedSurfaces[a.name] = { cells: sel.cells, cellKeys: sel.cellKeys };
               if (mesh && layout) {
                 for (const tag of n.tags) {
@@ -75719,6 +75731,10 @@ return splinePipelinePromise;
             for(const loop of out)if(loop)for(const p of loop){if(p[0]<loU)loU=p[0];if(p[0]>hiU)hiU=p[0];if(p[1]<loV)loV=p[1];if(p[1]>hiV)hiV=p[1];}
             const span=Math.max(1e-6,hiU-loU,hiV-loV),avail=1-2*pad;
             out=out.map(loop=>loop?loop.map(p=>[pad+(p[0]-loU)/span*avail,pad+(p[1]-loV)/span*avail]):null);
+          }
+          for(const loop of out)if(loop)for(const p of loop){
+            if(!Number.isFinite(p[0])||!Number.isFinite(p[1])||!Number.isFinite(Math.fround(p[0]))||!Number.isFinite(Math.fround(p[1])))
+              fail('INVALID_ARGUMENT','UV transform produced non-finite coordinates');
           }
           return out;
         };
@@ -76246,7 +76262,7 @@ return splinePipelinePromise;
         false,
         async a => {
           const { owner, n } = editableSplineOf(a.id);
-          if (!a.segments.length || a.segments.some(id => !n.splineData.segments[id]))
+          if (!a.segments.length || a.segments.some(id => !Object.hasOwn(n.splineData.segments, id)))
             fail('INVALID_ARGUMENT', 'Choose valid spline segments');
           commit(() => {
               n.splineData = structuredClone(n.splineData);
@@ -76266,7 +76282,7 @@ return splinePipelinePromise;
         async a => {
           const { n } = editableSplineOf(a.id);
           for (const v of a.vertices)
-            if (!n.splineData.vertices[v])
+            if (!Object.hasOwn(n.splineData.vertices, v))
             fail('INVALID_ARGUMENT', 'Unknown spline vertex');
           await choose([n]);
           FrameSpline.command(a.action, a.vertices);
@@ -76396,6 +76412,9 @@ return splinePipelinePromise;
         const coords=a.coordinates||'local';
         if(!scene)fail('NOT_READY','Scene is not ready');
         const planned=[];
+        const stagedWorld=new Map(),stagedLocal=new Map();
+        const getWorld=h=>stagedWorld.get(h)||objectWorld(h);
+        const getLocal=h=>stagedLocal.get(h)||objectLocal(h);
         for(const item of a.items){
           const n=resolve(item.id);
           if(!item.matrix&&!item.position&&!item.rotation&&!item.scale)fail('INVALID_ARGUMENT','Each item requires matrix, position, rotation, or scale');
@@ -76408,7 +76427,7 @@ return splinePipelinePromise;
             target=Float64Array.from(item.matrix);
             if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Matrix must be finite and invertible');
           }else{
-            const cur=coords==='world'?objectWorld(n.nativeHash):objectLocal(n.nativeHash);
+            const cur=coords==='world'?getWorld(n.nativeHash):getLocal(n.nativeHash);
             const sx0=Math.hypot(cur[0],cur[1],cur[2])||1,sy0=Math.hypot(cur[4],cur[5],cur[6])||1,sz0=Math.hypot(cur[8],cur[9],cur[10])||1;
             const sc=item.scale||[sx0,sy0,sz0];
             const basis=item.rotation?FM.fromEuler(item.rotation.map(v=>v*Math.PI/180)):FM.rigid(cur);
@@ -76423,16 +76442,19 @@ return splinePipelinePromise;
             target[12]=pos[0];target[13]=pos[1];target[14]=pos[2];target[15]=1;
             if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Transform is not finite and invertible');
           }
-          planned.push({hash:n.nativeHash,target});
-        }
-        for(const p of planned){
-          let local=p.target;
-          if(coords==='world'){
-            const parent=transformParent(p.hash);
-            if(parent)local=FM.mul(FM.inv(objectWorld(parent)),p.target);
+          const parent=transformParent(n.nativeHash);
+          let local=target;
+          if(coords==='world'&&parent){
+            const invP=FM.inv(getWorld(parent));
+            local=FM.mul(invP,target);
           }
-          putFrame(p.hash,'matrix',local);
+          if(!Array.from(local).every(Number.isFinite)||Math.abs(FM.determinant(local))<1e-24)
+            fail('INVALID_ARGUMENT','Transform is not finite and invertible in parent space');
+          stagedLocal.set(n.nativeHash,local);
+          stagedWorld.set(n.nativeHash,coords==='world'?target:(parent?FM.mul(getWorld(parent),local):local));
+          planned.push({hash:n.nativeHash,local});
         }
+        for(const p of planned)putFrame(p.hash,'matrix',p.local);
         syncPoseWorld();notifyTransformUI();draw(false);
         return {updated:planned.length,coordinates:coords};
       });
@@ -76734,7 +76756,7 @@ return splinePipelinePromise;
             }
             if (a.create?.material) {
               const matIdx = materials.findIndex(m => m.uid === a.create.material || m.name === a.create.material);
-              if (matIdx >= 0) createdNode.tags.push({ uid: frameTagUID(), kind: 'material', material: matIdx });
+              if (matIdx >= 0) createdNode.tags.push({ uid: frameTagUID(), kind: 'material', material: matIdx, materialUID: materials[matIdx].uid });
             }
           });
           await settle();
