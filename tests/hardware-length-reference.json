@@ -7362,6 +7362,660 @@
           }
         }
       }
+    },
+    "WoodTX": {
+      "label": "Wood TX flange",
+      "rows": {
+        "D3": {
+          "lengths": [
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "20": {
+              "source": "seimatec9250"
+            },
+            "25": {
+              "source": "seimatec9250"
+            },
+            "30": {
+              "source": "seimatec9250"
+            },
+            "35": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250"
+            },
+            "45": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250"
+            }
+          }
+        },
+        "D4": {
+          "lengths": [
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            80
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "20": {
+              "source": "seimatec9250"
+            },
+            "25": {
+              "source": "seimatec9250"
+            },
+            "30": {
+              "source": "seimatec9250"
+            },
+            "35": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "45": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "55": {
+              "source": "seimatec9250"
+            },
+            "60": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "65": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250"
+            },
+            "80": {
+              "source": "seimatec9250"
+            }
+          }
+        },
+        "D4.5": {
+          "lengths": [
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            80,
+            90,
+            100
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "20": {
+              "source": "seimatec9250"
+            },
+            "25": {
+              "source": "seimatec9250"
+            },
+            "30": {
+              "source": "seimatec9250"
+            },
+            "35": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250"
+            },
+            "45": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "55": {
+              "source": "seimatec9250"
+            },
+            "60": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "65": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250"
+            },
+            "80": {
+              "source": "seimatec9250"
+            },
+            "90": {
+              "source": "seimatec9250"
+            },
+            "100": {
+              "source": "seimatec9250"
+            }
+          }
+        },
+        "D5": {
+          "lengths": [
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            80,
+            90,
+            100,
+            120
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "25": {
+              "source": "seimatec9250"
+            },
+            "30": {
+              "source": "seimatec9250"
+            },
+            "35": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250"
+            },
+            "45": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "55": {
+              "source": "seimatec9250"
+            },
+            "60": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "65": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250"
+            },
+            "80": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "90": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "100": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "120": {
+              "source": "seimatec9250, krepKompTX"
+            }
+          }
+        },
+        "D6": {
+          "lengths": [
+            30,
+            35,
+            40,
+            45,
+            50,
+            55,
+            60,
+            65,
+            70,
+            80,
+            90,
+            100,
+            110,
+            120,
+            130,
+            140,
+            150,
+            160,
+            170,
+            180,
+            190,
+            200,
+            220,
+            240,
+            260,
+            280,
+            300
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "30": {
+              "source": "seimatec9250, krepKompTX, krepgrad630, rusconnectCT",
+              "article": "CT 06030"
+            },
+            "35": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06040"
+            },
+            "45": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06050"
+            },
+            "55": {
+              "source": "seimatec9250"
+            },
+            "60": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06060"
+            },
+            "65": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06070"
+            },
+            "80": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06080"
+            },
+            "90": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06090"
+            },
+            "100": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 06100"
+            },
+            "110": {
+              "source": "seimatec9250, rusconnectCT",
+              "article": "CT 06101"
+            },
+            "120": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0612"
+            },
+            "130": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0613"
+            },
+            "140": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0614"
+            },
+            "150": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0615"
+            },
+            "160": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0616"
+            },
+            "170": {
+              "source": "seimatec9250"
+            },
+            "180": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0618"
+            },
+            "190": {
+              "source": "seimatec9250"
+            },
+            "200": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0620"
+            },
+            "220": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 0622"
+            },
+            "240": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 0624"
+            },
+            "260": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 0626"
+            },
+            "280": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 0628"
+            },
+            "300": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 0630"
+            }
+          }
+        },
+        "D8": {
+          "lengths": [
+            30,
+            40,
+            50,
+            60,
+            70,
+            80,
+            90,
+            100,
+            110,
+            120,
+            130,
+            140,
+            150,
+            160,
+            170,
+            180,
+            190,
+            200,
+            220,
+            225,
+            240,
+            250,
+            260,
+            280,
+            300,
+            320,
+            325,
+            340,
+            350,
+            360,
+            380,
+            400,
+            420,
+            440,
+            450
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "30": {
+              "source": "seimatec9250"
+            },
+            "40": {
+              "source": "seimatec9250"
+            },
+            "50": {
+              "source": "seimatec9250"
+            },
+            "60": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250"
+            },
+            "80": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08080"
+            },
+            "90": {
+              "source": "seimatec9250"
+            },
+            "100": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08100"
+            },
+            "110": {
+              "source": "seimatec9250"
+            },
+            "120": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08120"
+            },
+            "130": {
+              "source": "seimatec9250"
+            },
+            "140": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08140"
+            },
+            "150": {
+              "source": "seimatec9250"
+            },
+            "160": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08160"
+            },
+            "170": {
+              "source": "seimatec9250"
+            },
+            "180": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08180"
+            },
+            "190": {
+              "source": "seimatec9250"
+            },
+            "200": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08200"
+            },
+            "220": {
+              "source": "seimatec9250, rusconnectCT",
+              "article": "CT 08220"
+            },
+            "225": {
+              "source": "seimatec9250"
+            },
+            "240": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08240"
+            },
+            "250": {
+              "source": "seimatec9250"
+            },
+            "260": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08260"
+            },
+            "280": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08280"
+            },
+            "300": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08300"
+            },
+            "320": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08320"
+            },
+            "325": {
+              "source": "seimatec9250"
+            },
+            "340": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08340"
+            },
+            "350": {
+              "source": "seimatec9250"
+            },
+            "360": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08360"
+            },
+            "380": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08380"
+            },
+            "400": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 08400"
+            },
+            "420": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 08420"
+            },
+            "440": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 08440"
+            },
+            "450": {
+              "source": "krepKompTX, rusconnectCT",
+              "article": "CT 08450"
+            }
+          }
+        },
+        "D10": {
+          "lengths": [
+            60,
+            70,
+            80,
+            90,
+            100,
+            110,
+            120,
+            130,
+            140,
+            150,
+            160,
+            170,
+            180,
+            190,
+            200,
+            220,
+            240,
+            250,
+            260,
+            280,
+            300,
+            320,
+            340,
+            350,
+            360,
+            380,
+            400
+          ],
+          "previousLengths": [],
+          "catalogue": {
+            "60": {
+              "source": "seimatec9250"
+            },
+            "70": {
+              "source": "seimatec9250"
+            },
+            "80": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "90": {
+              "source": "seimatec9250"
+            },
+            "100": {
+              "source": "seimatec9250, krepKompTX"
+            },
+            "110": {
+              "source": "seimatec9250"
+            },
+            "120": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10120"
+            },
+            "130": {
+              "source": "seimatec9250"
+            },
+            "140": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10140"
+            },
+            "150": {
+              "source": "seimatec9250"
+            },
+            "160": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10160"
+            },
+            "170": {
+              "source": "seimatec9250"
+            },
+            "180": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10180"
+            },
+            "190": {
+              "source": "seimatec9250"
+            },
+            "200": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10200"
+            },
+            "220": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10220"
+            },
+            "240": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10240"
+            },
+            "250": {
+              "source": "seimatec9250"
+            },
+            "260": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10260"
+            },
+            "280": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10280"
+            },
+            "300": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10300"
+            },
+            "320": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10320"
+            },
+            "340": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10340"
+            },
+            "350": {
+              "source": "seimatec9250"
+            },
+            "360": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10360"
+            },
+            "380": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10380"
+            },
+            "400": {
+              "source": "seimatec9250, krepKompTX, rusconnectCT",
+              "article": "CT 10400"
+            }
+          }
+        }
+      }
     }
   },
   "crossChecks": [
@@ -7397,6 +8051,22 @@
       "url": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
       "sha256": "548f6b67b3f88fd758d721f2845d02c17aa2fc99edb45550322d57497c81af44",
       "kind": "Original supplier product variant data in the public HTML, not filter cross-products."
+    },
+    {
+      "id": "seimatec9250",
+      "url": "https://www.schrauben-seimatec.de/media/pdf/55/a0/e9/9250-Tellerkopfschrauben-schrauben-seimatec.pdf#page=1"
+    },
+    {
+      "id": "krepKompTX",
+      "url": "https://krep-komp.ru/catalog/krepezh/samorezy/konstruktsionnye/s-pressshayboy-sam/"
+    },
+    {
+      "id": "krepgrad630",
+      "url": "https://krepgrad.ru/catalog/konstruktsionnye_s_pressshayboy/samorezy_s_pressshayboy_torx_po_derevu_zheltyy_tsink_6_0kh_30_mm_krep_komp_200_sht_/"
+    },
+    {
+      "id": "rusconnectCT",
+      "url": "https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20"
     }
   ]
 }

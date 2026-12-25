@@ -79,6 +79,18 @@ The release exports 236 Frame functions in WASM. The new entry processes a span 
 
 In [25 states per host](evidence/U3e.json#nextCase) the local camera and child matrices agreed. The evaluated frames differed in nine cases. Roll, inherited roll and shear each differed on the initial read, on disabling the Target and on Redo. With a 0.45 radian roll, a point 10 mm along the child Y axis differed by up to 8.6993 mm between hosts in the world coordinates returned by `view.project`. Active bindings, the level camera and the vertical camera agreed. The browser levels evaluated camera frames even when no Target is active. Windows currently applies the shared leveling function only inside the Target pass.
 
+### Catalogue integration
+
+The [published screw catalogue](https://github.com/mozg4D/frame/commit/eff4b9eb45895e98476955287f74d1f44d01fce2) arrived during the U3e measurements. The [integrated release](evidence/U3e-catalogue.json) rebuilds the WASM module, EXE and standalone editor with both changes. The timing and size table above describes the measured pair at `20ce27e`. The integration receipt gives the shipping digests and sizes separately. It also checks the four catalogue source and test files against `eff4b9e`, all 275 browser catalogue assertions, both Target adapters, both HASH directions and the same 50 camera captures.
+
+The [catalogue CI run](https://github.com/mozg4D/frame/actions/runs/51705750712) failed because the WASM test counted the new family among eight DIN/ISO families. The test now checks every family label, retains the eight standards with 71 sizes and 1,422 lengths, and compares the Wood TX diameters and every length with the catalogue fixture. All 33 WASM acceleration checks passed locally.
+
+## 2026-12-25 | Wood TX flange
+
+The shared hardware catalogue adds 136 washer-head wood screw sizes across D3, D4, D4.5, D5, D6, D8 and D10. Web and desktop use the same cage generator and length lists. Length is measured from the bearing face to the point. The smooth nominal shank represents the thread envelope.
+
+[Length sources](../tests/hardware-length-reference.json) combine [Art. 9250](https://www.schrauben-seimatec.de/media/pdf/55/a0/e9/9250-Tellerkopfschrauben-schrauben-seimatec.pdf#page=1), [KREP-KOMP](https://krep-komp.ru/catalog/krepezh/samorezy/konstruktsionnye/s-pressshayboy-sam/) and [Rusconnect](https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20). [Dimensions](../tests/hardware-reference.json) use the 9250 head envelopes and [hexalobular drive geometry](https://www.nedcad.eu/en/docs/ys-tables/iso-10664/). D4.5 takes TX25 and D6 takes TX30 for the selected commercial series, including [6 × 30](https://krepgrad.ru/catalog/konstruktsionnye_s_pressshayboy/samorezy_s_pressshayboy_torx_po_derevu_zheltyy_tsink_6_0kh_30_mm_krep_komp_200_sht_/). Point length, shoulder shape and socket depth are modelling conventions. Check the purchased part before tooling.
+
 ## U3d Target evaluation order
 
 [Measured pair](https://github.com/mozg4D/frame/tree/f56ad5e79884658172be3d4b4d17d77ab93f9b1a) · [Evidence](evidence/U3d.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous 33 states per host](evidence/U3c.json#nextCase)

@@ -1666,6 +1666,83 @@
         "index7982",
         "wurthPDF"
       ]
+    },
+    "Wood TX flange": {
+      "kind": "bolt",
+      "columns": [
+        "d",
+        "head",
+        "h",
+        "drive",
+        "depth"
+      ],
+      "rows": [
+        [
+          3,
+          9,
+          2.2,
+          2.8,
+          1.2
+        ],
+        [
+          4,
+          12,
+          3,
+          3.95,
+          1.6
+        ],
+        [
+          4.5,
+          13,
+          3.2,
+          4.5,
+          1.9
+        ],
+        [
+          5,
+          14,
+          3.5,
+          4.5,
+          2
+        ],
+        [
+          6,
+          15,
+          3.8,
+          5.6,
+          2.4
+        ],
+        [
+          8,
+          20,
+          4.6,
+          6.75,
+          2.8
+        ],
+        [
+          10,
+          25,
+          5,
+          6.75,
+          3.2
+        ]
+      ],
+      "bits": [
+        "TX10",
+        "TX20",
+        "TX25",
+        "TX25",
+        "TX30",
+        "TX40",
+        "TX40"
+      ],
+      "sources": [
+        "seimatec9250",
+        "krepKompTX",
+        "krepgrad630",
+        "rusconnectCT",
+        "tx10664"
+      ]
     }
   },
   "sources": {
@@ -1712,7 +1789,12 @@
     "boellhoff7982": "https://eshop.boellhoff.de/out/media/pdf/DIN_7982_Edelstahl_A2___en.pdf",
     "index7982": "https://www.indexfix.com/wp-content/uploads/CMP6735/files/FT_ROS_en_rev9.pdf",
     "orbitalM6x35": "https://www.orbitalfasteners.co.uk/products/m6-x-35-socket-cap-screw-high-tensile-bright-zinc-plated",
-    "diboltM6x35": "https://dibolt.co.uk/products/m6-x-35mm-socket-cap-screw-stainless-steel-a2-304-din-912/"
+    "diboltM6x35": "https://dibolt.co.uk/products/m6-x-35mm-socket-cap-screw-stainless-steel-a2-304-din-912/",
+    "seimatec9250": "https://www.schrauben-seimatec.de/media/pdf/55/a0/e9/9250-Tellerkopfschrauben-schrauben-seimatec.pdf#page=1",
+    "krepKompTX": "https://krep-komp.ru/catalog/krepezh/samorezy/konstruktsionnye/s-pressshayboy-sam/",
+    "krepgrad630": "https://krepgrad.ru/catalog/konstruktsionnye_s_pressshayboy/samorezy_s_pressshayboy_torx_po_derevu_zheltyy_tsink_6_0kh_30_mm_krep_komp_200_sht_/",
+    "rusconnectCT": "https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20",
+    "tx10664": "https://www.nedcad.eu/en/docs/ys-tables/iso-10664/"
   },
   "notes": [
     "Nominal reference geometry; threads are represented by the nominal envelope, not a helical manufacturing model.",

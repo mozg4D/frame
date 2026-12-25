@@ -2053,12 +2053,21 @@ const {hardwareCatalogueChecks} = await (async () => {
       }
       return rows;
     },reference));
-    check('Every documented diameter and all 1276 offered lengths are audited',audited.length===58&&audited.reduce((sum,row)=>sum+row.count,0)===1276,audited);
+    check('Every documented diameter and all 1412 offered lengths are audited',audited.length===65&&audited.reduce((sum,row)=>sum+row.count,0)===1412,audited);
+    const wood=await page.evaluate(()=>{
+      const K=FrameSpline.K(),params={type:'Wood TX flange',size:'D6',length:30};
+      const {dimensions}=K.catalogue('bolt',params);
+      const points=Object.values(K.primitive('bolt',params).vertices);
+      const ring=points.filter(([x,y,z])=>Math.abs(y-3.8)<1e-6&&Math.hypot(x,z)<3);
+      const atRadius=r=>ring.filter(([x,,z])=>Math.abs(Math.hypot(x,z)-r)<1e-6).length;
+      return {dimensions,peaks:atRadius(2.8),roots:atRadius(2.8*.72),tip:Math.min(...points.map(p=>p[1]))};
+    });
+    check('D6 x 30 has six TX30 lobes and a 15 mm bearing head',wood.peaks===6&&wood.roots===6&&wood.dimensions.head===15&&Math.abs(wood.tip+30)<1e-6,wood);
     const example=await call('scene.catalogue',{type:'bolt',params:{type:'DIN 912',size:'M6',length:60}});
     check('DIN 912 M6 x 60 has independent nominal dimensions',example.length===60&&example.dimensions.head===10&&example.dimensions.h===6&&example.dimensions.drive===5&&example.dimensions.pitch===1,example);
     await call('render.stop');await call('scene.new');
     for(const row of audited){
-      const ref=dimensions.families[row.type],d=ref.rows.find(r=>r[0]===Number(row.size.replace(/^(?:M|ST)/,''))),h=d[ref.columns.indexOf('h')];
+      const ref=dimensions.families[row.type],d=ref.rows.find(r=>r[0]===Number(row.size.replace(/^(?:M|ST|D)/,''))),h=d[ref.columns.indexOf('h')];
       for(const length of [row.min,row.max]){
         const n=await measure(row.type+' '+row.size+' x '+length+' completed surface',1800,()=>call('scene.create',{type:'bolt',params:{type:row.type,size:row.size,length,'angle approximation':20}}));
         const expected=length+(['DIN965','DIN7991','DIN7982'].includes(row.family)?0:h),height=n.bounds.max[1]-n.bounds.min[1];
@@ -2076,7 +2085,7 @@ const {hardwareCatalogueChecks} = await (async () => {
     const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'hardware-catalogue.hash',base64:saved.base64});
     check('M6 x 60 survives HASH and keeps the native generated surface',(await call('scene.inspect')).objects[0].params.length===60);
     const before=await call('scene.inspect');
-    for(const params of [{type:'DIN 912',size:'M2',length:40},{type:'DIN 912',size:'M6',length:60.5},{type:'DIN 7982 C-H',size:'M6',length:20}]){
+    for(const params of [{type:'Wood TX flange',size:'D6',length:25},{type:'Wood TX flange',size:'M6',length:30},{type:'DIN 912',size:'M2',length:40},{type:'DIN 912',size:'M6',length:60.5},{type:'DIN 7982 C-H',size:'M6',length:20}]){
       let rejected=false;try{await call('scene.create',{type:'bolt',params});}catch(e){rejected=/not listed in this hardware catalogue/.test(e.message);}
       check('Unlisted combination rejects atomically '+JSON.stringify(params),rejected&&(await call('scene.inspect')).objects.length===before.objects.length);
     }
@@ -2099,7 +2108,7 @@ try{
  const audited=await measure('All hardware catalogue geometry',3000,()=>page.evaluate(reference=>{const K=FrameSpline.K();
 function bounds(d){const min=[Infinity,Infinity,Infinity],max=min.map(()=>-Infinity);for(const id of Object.keys(d.segments)){const cp=K.segmentPoints(d,id);for(let k=0;k<3;k++){const [a,b,c,e]=cp.map(p=>p[k]),A=-a+3*b-3*c+e,B=2*(a-2*b+c),C=b-a,ts=[0,1];if(Math.abs(A)<1e-15){if(Math.abs(B)>1e-15)ts.push(-C/B);}else{const D=B*B-4*A*C;if(D>=0)ts.push((-B-Math.sqrt(D))/(2*A),(-B+Math.sqrt(D))/(2*A));}for(const t of ts)if(t>=0&&t<=1){const v=K.cubicPoint(cp,t)[k];min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);}}}return {min,max,size:min.map((v,i)=>max[i]-v)};}
 const checks=[],timings=[],near=(a,b)=>Math.abs(a-b)<=Math.max(1e-7,Math.abs(b)*.001),check=(name,pass,detail)=>{checks.push({name,pass,detail});};
-for(const [family,f]of Object.entries(reference.families)){const sizes=[];for(const row of f.rows){const r=Object.fromEntries(f.columns.map((k,i)=>[k,row[i]])),size=family==='T-slot slide'?r.slot+'/M'+r.d:(family==='DIN 7982 C-H'?'ST':'M')+r.d;sizes.push(size);const p={type:family,size,length:20,'angle approximation':20},options=K.catalogue(f.kind,p);check(family+' '+size+' catalogue',options.size===size&&Object.entries(r).every(([k,v])=>k==='d'&&f.kind==='washer'||options.dimensions[k]===v),{expected:r,actual:options.dimensions});for(const length of options.lengths||[undefined]){const started=performance.now(),d=K.primitive(f.kind,{...p,...length?{length}:{}}),b=bounds(d),ms=performance.now()-started;let x,z,h;
+for(const [family,f]of Object.entries(reference.families)){const sizes=[];for(const row of f.rows){const r=Object.fromEntries(f.columns.map((k,i)=>[k,row[i]])),size=family==='T-slot slide'?r.slot+'/M'+r.d:(family==='DIN 7982 C-H'?'ST':family==='Wood TX flange'?'D':'M')+r.d;sizes.push(size);const p={type:family,size,length:20,'angle approximation':20},options=K.catalogue(f.kind,p);check(family+' '+size+' catalogue',options.size===size&&Object.entries(r).every(([k,v])=>k==='d'&&f.kind==='washer'||options.dimensions[k]===v),{expected:r,actual:options.dimensions});for(const length of options.lengths||[undefined]){const started=performance.now(),d=K.primitive(f.kind,{...p,...length?{length}:{}}),b=bounds(d),ms=performance.now()-started;let x,z,h;
  if(f.kind==='nut'){h=family==='rivet nut'?r.L+r.K:family==='rivet nut CSK'?r.L:r.h;if(family==='T-slot slide'){x=r.l;z=r.w;}else if(family.startsWith('rivet'))x=z=r.head;else if(family==='flange'){x=Math.max(2*r.s/Math.sqrt(3),r.flange);z=Math.max(r.s,r.flange);}else{x=2*r.s/Math.sqrt(3);z=r.s;}}
  else if(f.kind==='washer'){x=z=family==='DIN 127A'?r.id+2*r.b:r.od;if(family==='DIN 127A')x*=(1+Math.cos(8*Math.PI/180))/2;h=family==='DIN 127A'?r.h:family==='DIN 6797J'?r.e:r.t;}
  else{x=family==='DIN 933'?2*r.drive/Math.sqrt(3):r.head;z=family==='DIN 933'?r.drive:r.head;h=length+(['DIN 965 H','DIN 7991','DIN 7982 C-H'].includes(family)?0:r.h);}
