@@ -1767,12 +1767,44 @@ bool capturePoseKey(const ReferenceData& reference,
     const f64 eps = maxNorm * 1e-7;
 
     std::vector<u32> movedSlots;
+    std::vector<u8> movedMask(ref.size(), 0u);
     std::vector<u8> todoMask(ref.size(), 0u);
     for (u32 i = 0; i < ref.size(); ++i) {
         const Vec3d* tp = target.find(ref.ids[i]);
         if (tp && norm3(ref.pts[i] - *tp) > eps) {
             movedSlots.push_back(i);
+            movedMask[i] = 1u;
             todoMask[i] = 1u;
+        }
+    }
+
+    // Collect stationary non-handle controls so multi-component poses never anchor
+    // one rigid component's basis on another component that moves in the same key.
+    std::vector<std::string> stationaryIds;
+    std::vector<u32> stationarySlots;
+    stationaryIds.reserve(ref.size());
+    stationarySlots.reserve(ref.size());
+    for (u32 i = 0; i < ref.size(); ++i) {
+        if (!movedMask[i] && !isHandlePointId(ref.ids[i])) {
+            stationaryIds.push_back(ref.ids[i]);
+            stationarySlots.push_back(i);
+        }
+    }
+    bool hasNonCollinearStationary = false;
+    if (stationarySlots.size() >= 3u) {
+        const Vec3d pa = ref.pts[stationarySlots[0]];
+        u32 sb = stationarySlots[0];
+        for (u32 s : stationarySlots) {
+            if (norm3(ref.pts[s] - pa) > 1e-7) { sb = s; break; }
+        }
+        if (sb != stationarySlots[0]) {
+            const Vec3d ab = ref.pts[sb] - pa;
+            for (u32 s : stationarySlots) {
+                if (norm3(cross(ab, ref.pts[s] - pa)) > 1e-7) {
+                    hasNonCollinearStationary = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -1803,7 +1835,20 @@ bool capturePoseKey(const ReferenceData& reference,
             tr.center = f.center;
             tr.position = f.translation;
             MorphRegion r{};
-            if (!buildRegion(ref, compIds, tr, allIds, r, outError)) return false;
+            const bool hasOtherMoved = (compSlots.size() < movedSlots.size());
+            if (hasOtherMoved && hasNonCollinearStationary) {
+                std::vector<u8> inComp(ref.size(), 0u);
+                for (u32 s : compSlots) inComp[s] = 1u;
+                PointMap safeRef{};
+                safeRef.reserve(ref.size());
+                for (u32 i = 0; i < ref.size(); ++i) {
+                    if (!movedMask[i] || inComp[i]) safeRef.set(ref.ids[i], ref.pts[i]);
+                }
+                if (!buildRegion(safeRef, compIds, tr, stationaryIds, r, outError)) return false;
+            } else {
+                if (hasOtherMoved) tr.referenceFrame = true;
+                if (!buildRegion(ref, compIds, tr, allIds, r, outError)) return false;
+            }
             const MorphBasis b = computeBasis(r.frame, ref);
             const Vec3d axisLocal = toLocalBasis({f.rotation[0], f.rotation[1], f.rotation[2]}, b);
             r.r = {axisLocal.x, axisLocal.y, axisLocal.z, f.rotation[3]};

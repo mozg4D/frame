@@ -9,6 +9,7 @@
 #include "scene/viewport_camera.hpp"
 
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -119,7 +120,7 @@ struct FrameValue {
 
     f64 asNumber(f64 fallback = 0.0) const {
         if (kind == Kind::Int) return static_cast<f64>(intVal);
-        if (kind == Kind::Double) return dblVal;
+        if (kind == Kind::Double) return std::isfinite(dblVal) ? dblVal : fallback;
         return fallback;
     }
 };
