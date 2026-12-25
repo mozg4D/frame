@@ -1891,8 +1891,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 entSlot = scene.toDense(id);
-            if (scene.kinds()[entSlot] != EntityKind::Mesh || scene.morphTag(id) != nullptr) {
-                return {false, "Choose editable polygons without Morph", {}, "UNSUPPORTED"};
+            if (scene.kinds()[entSlot] != EntityKind::Mesh) {
+                return {false, "Use an editable polygon object", {}, "UNSUPPORTED"};
+            }
+            if (const MorphTag* mt = scene.morphTag(id); mt && mt->mode != MorphMode::Modelling) {
+                return {false, "Use Morph Modelling before changing topology", {}, "UNSUPPORTED"};
             }
             const u32 origMi = scene.meshIndices()[entSlot];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
@@ -2324,17 +2327,26 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (didMutate && (hasSourceFacesMap || !sourceFaces.empty()) && beforeMatTags.has_value()) {
                 scene.remapEntityMaterialFaceTagsBySourceFaces(id, sourceFaces);
             }
+            std::optional<MorphTag> beforeMorph;
+            if (didMutate) {
+                if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && mt->mode == MorphMode::Modelling) {
+                    beforeMorph = *mt;
+                    mt->adaptPolygonReference(finalMesh);
+                    scene.markCadDirty();
+                }
+            }
             if (captureSelHistory) {
                 const CompSelSnap afterSel = captureCompSel();
                 const bool selChanged = (beforeSel.mode != afterSel.mode || beforeSel.components != afterSel.components ||
                                          beforeSel.owners != afterSel.owners);
                 if (didMutate || selChanged) {
                     commitMeshUndo(id, targetMi, std::move(before), "Mesh Edit (" + op + ")", beforeSel, afterSel,
-                                   didMutate ? std::move(beforeMatTags) : std::nullopt, true, origMi);
+                                   didMutate ? std::move(beforeMatTags) : std::nullopt, true, origMi,
+                                   didMutate ? std::move(beforeMorph) : std::nullopt);
                 }
             } else if (didMutate) {
                 commitMeshUndo(id, targetMi, std::move(before), "Mesh Edit (" + op + ")", std::nullopt, std::nullopt,
-                               std::move(beforeMatTags), true, origMi);
+                               std::move(beforeMatTags), true, origMi, std::move(beforeMorph));
             }
             const u32 outLogVerts = mesh_edit::LogicalMeshTopology::build(finalMesh).logicalVertexCount();
             const u32 outTris     = static_cast<u32>(finalMesh.indices.size() / 3u);
