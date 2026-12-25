@@ -2555,6 +2555,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
 
+            auto resetOpenedDocument = [&](const std::string& pathStr, const std::filesystem::path& boundPath, const char* eventKind) {
+                if (meshes) scene.setSurfaceClonerMeshes(*meshes);
+                state->currentFilePath       = pathStr;
+                state->externalModified      = false;
+                state->collabDocId           = scene.allocateFreshGuid().toHex();
+                state->collabDocEpoch        = state->collabDocId;
+                state->collabObservedDocGen  = scene.documentGeneration();
+                state->collabClaims.clear();
+                state->collabClaimOrder.clear();
+                state->fieldCasGeneration    = 0;
+                state->fieldObservedRevisions.fill(0);
+                state->fileMgr.setRootScenePath(boundPath);
+                state->fileMgr.noteRootDocumentEvent(boundPath, eventKind, scene);
+            };
+
             if (hasB64) {
                 std::vector<u8> raw;
                 if (!decodeBase64Any(*b64, raw) || raw.empty()) {
@@ -2593,14 +2608,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     else                    ok = io::loadExtraFormatFile(tmpPath, scene, mv, jobs, ir, false, 0.001, &err);
                 }
                 if (!ok) return {false, err.empty() ? ("Failed to open base64 " + fileName) : err};
-                if (meshes) scene.setSurfaceClonerMeshes(*meshes);
-                state->currentFilePath.clear();
-                state->externalModified = false;
-                state->collabDocId    = scene.allocateFreshGuid().toHex();
-                state->collabDocEpoch = state->collabDocId;
-                state->collabObservedDocGen = scene.documentGeneration();
-                state->collabClaims.clear();
-                state->collabClaimOrder.clear();
+                resetOpenedDocument({}, {}, "reset");
                 return {true, "Opened " + fileName};
             }
 
@@ -2609,6 +2617,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 hash::HashImportResult ir{};
                 if (!hash::importShareUrlToScene(p, scene, mv, jobs, ir)) return {false, "Invalid #hash share URL"};
                 restoreView();
+                resetOpenedDocument({}, {}, "reset");
                 return {true, "Loaded share URL (" + std::to_string(ir.importedEntities) + " entities)"};
             }
             const std::filesystem::path fp = pathFromUtf8(p);
@@ -2641,16 +2650,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::vector<u32> changedMeshes;
                 state->fileMgr.syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
                 scene.evaluateHierarchy(jobs);
-                scene.setSurfaceClonerMeshes(*meshes);
             }
-            state->currentFilePath  = p;
-            state->externalModified = false;
-            state->collabDocId    = scene.allocateFreshGuid().toHex();
-            state->collabDocEpoch = state->collabDocId;
-            state->collabObservedDocGen = scene.documentGeneration();
-            state->collabClaims.clear();
-            state->collabClaimOrder.clear();
-            state->fileMgr.noteRootDocumentEvent(fp, "opened", scene);
+            resetOpenedDocument(p, fp, "opened");
             return {true, "Opened " + p};
         });
 
