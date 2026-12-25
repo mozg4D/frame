@@ -667,6 +667,7 @@ bool execute(const SplineCageData& input,
 
     // Apply plan onto a copy of `input`.
     SplineCageData result = input;
+    result.nextId = syncSplineNextId(result);
     std::unordered_map<std::string, u32> segIdToIdx;
     segIdToIdx.reserve(result.segments.size() * 2u + 16u);
     for (u32 i = 0; i < result.segments.size(); ++i) segIdToIdx.emplace(result.segments[i].id, i);
@@ -824,9 +825,12 @@ u32 executeWorldCut(SplineCageData& cage,
                     Vec3d viewDir,
                     std::span<const u32> allowedSegments,
                     bool allowCellBridges) {
+    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    if (!fin3(cutA) || !fin3(cutB) || !fin3(viewDir)) return 0u;
     const Vec3d cutDir = cutB - cutA;
     const f64 cutLen = length(cutDir);
-    if (cutLen < 1e-6 || length(viewDir) < 1e-6) return 0u;
+    const f64 viewLen = length(viewDir);
+    if (!std::isfinite(cutLen) || cutLen < 1e-6 || !std::isfinite(viewLen) || viewLen < 1e-6) return 0u;
     const Vec3d zAxis = normalize(viewDir);
     const Vec3d xAxisRaw = cutDir - zAxis * dot(cutDir, zAxis);
     const f64 xLen = length(xAxisRaw);
@@ -870,8 +874,7 @@ u32 executeWorldCut(SplineCageData& cage,
     }
 
     // Ensure unique base-36 IDs and consistent segment.sequence for native cages.
-    u32 minNext = std::max(cage.nextId, static_cast<u32>(cage.vertices.size() + cage.segments.size() + cage.sequences.size() + 1u));
-    cage.nextId = minNext;
+    cage.nextId = syncSplineNextId(cage);
     for (const auto& seq : cage.sequences) {
         for (u32 si : seq.segments) {
             if (si < cage.segments.size() && cage.segments[si].sequence.empty()) {

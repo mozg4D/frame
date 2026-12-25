@@ -530,6 +530,7 @@ bool unsplitCubic(const std::array<Vec3d, 4>& left,
 }
 
 DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElementsInput& input) {
+    cage.nextId = syncSplineNextId(cage);
     DeleteElementsResult res;
     std::unordered_map<std::string, u32> vById, sById;
     vById.reserve(cage.vertices.size());
@@ -672,6 +673,7 @@ std::string weldSplineVertices(SplineCageData& cage,
                                const std::string& sourceId,
                                bool hasMotionFrames) {
     if (targetId == sourceId) return targetId;
+    cage.nextId = syncSplineNextId(cage);
     u32 target = kInvalidU32, source = kInvalidU32;
     for (u32 i = 0; i < cage.vertices.size(); ++i) {
         if (cage.vertices[i].id == targetId) target = i;
@@ -1021,6 +1023,7 @@ bool setSplineSoft(SplineCageData& cage,
 
 SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
                                         const std::vector<std::string>& segmentIds) {
+    cage.nextId = syncSplineNextId(cage);
     SetSequenceResult res;
     std::unordered_map<std::string, u32> sById;
     sById.reserve(cage.segments.size());
@@ -1103,11 +1106,22 @@ SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
         return res;
     }
 
+    std::unordered_set<u32> flippedSegs;
     for (size_t i = 0; i < ordered.size(); ++i) {
         if (flipped[i]) {
             auto& seg = cage.segments[ordered[i]];
             std::swap(seg.a, seg.b);
             std::swap(seg.ha, seg.hb);
+            flippedSegs.insert(ordered[i]);
+        }
+    }
+    if (!flippedSegs.empty()) {
+        for (auto& cell : cage.sourceCells) {
+            for (auto& loop : cell.loops) {
+                for (auto& er : loop) {
+                    if (flippedSegs.contains(er.edge)) er.reversed = !er.reversed;
+                }
+            }
         }
     }
 
@@ -1351,7 +1365,9 @@ SplineValidationResult validateSplineRaw(const RawValidationCage& raw) {
     std::unordered_map<std::string, size_t> vMap;
     vMap.reserve(raw.vertices.size());
     for (size_t i = 0; i < raw.vertices.size(); ++i) {
-        vMap.emplace(raw.vertices[i].id, i);
+        if (!vMap.emplace(raw.vertices[i].id, i).second) {
+            res.errors.push_back("duplicate vertex id " + raw.vertices[i].id);
+        }
         if (!raw.vertices[i].validFinite || !isFinitePt(raw.vertices[i].pos)) {
             res.errors.push_back("vertex " + raw.vertices[i].id + " is not finite");
         }
@@ -1369,7 +1385,9 @@ SplineValidationResult validateSplineRaw(const RawValidationCage& raw) {
     std::unordered_set<std::string> usedVerts;
     for (size_t i = 0; i < raw.segments.size(); ++i) {
         const auto& s = raw.segments[i];
-        sMap.emplace(s.id, i);
+        if (!sMap.emplace(s.id, i).second) {
+            res.errors.push_back("duplicate segment id " + s.id);
+        }
         if (!vMap.contains(s.a) || !vMap.contains(s.b)) {
             res.errors.push_back("segment " + s.id + " has missing endpoint");
         }
@@ -1388,7 +1406,12 @@ SplineValidationResult validateSplineRaw(const RawValidationCage& raw) {
         }
     }
 
+    std::unordered_set<std::string> seenSeqIds;
+    seenSeqIds.reserve(raw.sequences.size());
     for (const auto& seq : raw.sequences) {
+        if (!seenSeqIds.insert(seq.id).second) {
+            res.errors.push_back("duplicate sequence id " + seq.id);
+        }
         if (seq.segments.empty()) {
             res.warnings.push_back("sequence " + seq.id + " is empty");
             continue;

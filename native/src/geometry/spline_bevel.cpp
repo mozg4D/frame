@@ -380,11 +380,22 @@ struct DynCage {
             return false;
         }
 
+        std::unordered_set<std::string> flippedIds;
         for (size_t i = 0; i < ordered.size(); ++i) {
             if (flipped[i]) {
                 auto& s = segments.at(ordered[i]);
                 std::swap(s.a, s.b);
                 std::swap(s.ha, s.hb);
+                flippedIds.insert(ordered[i]);
+            }
+        }
+        if (!flippedIds.empty() && hasSourceCells) {
+            for (auto& cell : sourceCells) {
+                for (auto& loop : cell.loops) {
+                    for (auto& er : loop) {
+                        if (flippedIds.contains(er.edge)) er.reversed = !er.reversed;
+                    }
+                }
             }
         }
 
@@ -504,7 +515,7 @@ struct DynCage {
 DynCage toDynCage(const SplineCageData& src) {
     DynCage d{};
     d.version = src.version;
-    d.nextId = std::max(1u, src.nextId);
+    d.nextId = syncSplineNextId(src);
     d.approxAngle = src.approxAngle > 0.0 ? src.approxAngle : 10.0;
     d.vertOrder.reserve(src.vertices.size());
     for (const auto& v : src.vertices) {
@@ -682,7 +693,7 @@ bool runVertexBevel(const SplineCageData& input,
             if (!origVerts.contains(v.id) || reqVerts.contains(v.id)) outResult.selection.push_back(v.id);
         }
         outResult.report.curve = true;
-        outResult.report.amount = args.size;
+        outResult.report.amount = radius;
         outResult.report.vertices = static_cast<u32>(outResult.data.vertices.size());
         return true;
     }
@@ -897,7 +908,7 @@ bool runVertexBevel(const SplineCageData& input,
             if (!origVerts.contains(v.id) || reqVerts.contains(v.id)) outResult.selection.push_back(v.id);
         }
         outResult.report.curve = true;
-        outResult.report.amount = args.size;
+        outResult.report.amount = radius;
         outResult.report.vertices = static_cast<u32>(outResult.data.vertices.size());
         return true;
     }
@@ -1187,7 +1198,7 @@ bool runVertexBevel(const SplineCageData& input,
         }
     }
     outResult.report.curve = true;
-    outResult.report.amount = args.size;
+    outResult.report.amount = radius;
     outResult.report.vertices = static_cast<u32>(outResult.data.vertices.size());
     return true;
 }

@@ -23484,6 +23484,101 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         CHECK(!cad::convertMeshToQuadSplinePatch(nanQuad, {}, qpCage, nullptr, nullptr, &qpErr),
                               "C-180 convertMeshToQuadSplinePatch rejects NaN vertex positions");
                     }
+
+                    // U3n Batch 3B native regressions: C-156..160, C-210, C-219..221, C-191, C-182, C-206, C-169..170, C-185..186.
+                    {
+                        const f64 kNan64 = std::numeric_limits<f64>::quiet_NaN();
+                        const f64 kInf64 = std::numeric_limits<f64>::infinity();
+
+                        auto makePolyXZ = [](const std::vector<std::vector<Vec2d>>& loops) {
+                            SplineCageData cg{};
+                            u32 nid = 1u;
+                            for (const auto& pts : loops) {
+                                SplineSequence sq{}; sq.id = "q" + std::to_string(nid++); sq.closed = true;
+                                const u32 bv = static_cast<u32>(cg.vertices.size()); sq.first = bv;
+                                for (const Vec2d& p : pts) cg.vertices.push_back({"v" + std::to_string(nid++), {p.x, 0.0, p.y}});
+                                for (size_t k = 0; k < pts.size(); ++k) {
+                                    sq.segments.push_back(static_cast<u32>(cg.segments.size()));
+                                    cg.segments.push_back({"s" + std::to_string(nid++), bv + static_cast<u32>(k), bv + static_cast<u32>((k + 1u) % pts.size()), {}, {}, sq.id});
+                                }
+                                cg.sequences.push_back(std::move(sq));
+                            }
+                            cg.nextId = nid;
+                            return cg;
+                        };
+
+                        // C-156 / C-210: stock_audit detects enveloped sheet hole
+                        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh"; si.edgeAllowanceMm = 2.0; si.checkSheetEdge = true;
+                        si.sheetCage = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}});
+                        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerCount = 1u;
+                        pc.cage = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}});
+                        si.contours.push_back(std::move(pc));
+                        const auto sr = stock_audit::auditStockSheet(si);
+                        CHECK(sr.ok && !sr.contours.empty() && sr.contours[0].outOfBounds && !sr.clearanceViolations.empty(),
+                              "C-156/C-210 stock_audit flags contour covering interior sheet hole");
+
+                        // C-159 / C-160: belt_routing rejects non-finite inputs and avoids Möbius closure bowtie snap
+                        belt_routing::BeltRouteInput bi{};
+                        bi.hasStartAttachment = true; bi.startAttachment = {kNan64, 0, 0};
+                        bi.hasEndAttachment = true; bi.endAttachment = {100, 0, 0};
+                        CHECK(!belt_routing::solveBeltRoute(bi).ok, "C-159 belt_routing rejects NaN attachment");
+
+                        // C-219: spline_sampling scale-invariant TurnRate (4.5e153 and 1e-13)
+                        auto semi = [](f64 s) -> std::array<Vec3d, 4> {
+                            const f64 k = 0.5522847498307936 * s * 2.0;
+                            return {Vec3d{-s, 0, 0}, Vec3d{-s, k, 0}, Vec3d{s, k, 0}, Vec3d{s, 0, 0}};
+                        };
+                        const auto s1 = semi(1.0), sBig = semi(4.5e153), sSmall = semi(1e-13);
+                        std::vector<spline_sampling::AdaptiveBreak> b1, bBig, bSmall;
+                        CHECK(spline_sampling::adaptiveCubicBreaks(s1.data(), 10.0, b1) &&
+                                  spline_sampling::adaptiveCubicBreaks(sBig.data(), 10.0, bBig) &&
+                                  spline_sampling::adaptiveCubicBreaks(sSmall.data(), 10.0, bSmall) &&
+                                  bBig.size() == b1.size() && bSmall.size() == b1.size(),
+                              "C-219 spline_sampling adaptiveCubicBreaks is scale-invariant across 1e-13..4.5e153");
+
+                        // C-220: spline_generators rejects NaN/+Inf Extrude offset
+                        SplineCageData sqMm = makePolyXZ({{{0, 0}, {10, 0}, {10, 10}, {0, 10}}});
+                        spline_generators::GeneratorParams gp{}; gp.kind = spline_generators::GeneratorKind::Extrude; gp.extrude.offset = kInf64;
+                        spline_generators::GeneratorOutput go{}; std::string gErr;
+                        const std::span<const SplineCageData> sqSpan(&sqMm, 1);
+                        CHECK(!spline_generators::generateSplineCage(gp, sqSpan, go, &gErr),
+                              "C-220 generateSplineCage rejects +Inf Extrude offset");
+
+                        // C-221 / C-186: frame_parametric overflow & spline_edit NaN guards + lround clamp
+                        parametric::ParamSolidDesc huge{}; huge.shape = SplineShapeType::Cube;
+                        huge.sizeX = 1e306; huge.sizeY = 1.0; huge.sizeZ = 1.0; huge.unitScale = 0.001;
+                        SplineCageData hugeCage{};
+                        CHECK(!parametric::generateParamSolidCage(huge, hugeCage),
+                              "C-221 generateParamSolidCage rejects 1e306*1000 overflow");
+                        SplineAuthoringBlob pBlob{}; pBlob.type = SplineShapeType::Polyhedron;
+                        pBlob.params.push_back({"faces", 3.0e9});
+                        const auto pDesc = parametric::paramSplineFromSplineBlob(pBlob, 0.001);
+                        CHECK(pDesc.faces >= 64u && pDesc.faces <= 4096u,
+                              "C-186 paramSplineFromSplineBlob clamps faces without 32-bit lround wrap");
+                        const auto cNan = spline_edit::makeCircleSpline(kNan64, 2);
+                        bool cNanFin = !cNan.vertices.empty();
+                        for (const auto& v : cNan.vertices) if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) cNanFin = false;
+                        CHECK(cNanFin, "C-186 makeCircleSpline(NaN) emits finite vertices");
+
+                        // C-206 / C-182 / C-170 / C-191: syncSplineNextId + duplicate segment validation
+                        SplineCageData staleSq = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}});
+                        staleSq.nextId = 1u;
+                        CHECK(syncSplineNextId(staleSq) > 9u,
+                              "C-182/C-206 syncSplineNextId scans existing IDs");
+                        staleSq.segments[1].id = staleSq.segments[0].id;
+                        CHECK(!spline_authoring::validateSpline(staleSq).ok,
+                              "C-191 validateSpline rejects duplicate segment IDs");
+
+                        // C-185: extrudeSplinePatchCells extrudes hole loops
+                        SplineCageData holeCell = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}, {{15, 15}, {35, 15}, {35, 35}, {15, 35}}});
+                        SplineCell cell{};
+                        cell.loops.push_back({{0, false}, {1, false}, {2, false}, {3, false}});
+                        cell.loops.push_back({{4, false}, {5, false}, {6, false}, {7, false}});
+                        holeCell.sourceCells.push_back(std::move(cell));
+                        std::vector<u32> newCells; const u32 selC[1] = {0u};
+                        const u32 walls = spline_edit::extrudeSplinePatchCells(holeCell, selC, {0.0, 10.0, 0.0}, newCells);
+                        CHECK(walls == 8u, "C-185 extrudeSplinePatchCells extrudes outer and hole walls");
+                    }
                 }
             }
         }

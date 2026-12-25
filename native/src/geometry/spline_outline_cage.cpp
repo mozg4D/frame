@@ -496,7 +496,7 @@ struct OutCage {
 OutCage toOutCage(const SplineCageData& src) {
     OutCage d{};
     d.version = src.version;
-    d.nextId = std::max(1u, src.nextId);
+    d.nextId = syncSplineNextId(src);
     d.approxAngle = src.approxAngle > 0.0 ? src.approxAngle : 10.0;
     d.vertOrder.reserve(src.vertices.size());
     for (const auto& v : src.vertices) {

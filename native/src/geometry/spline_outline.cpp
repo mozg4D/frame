@@ -1895,7 +1895,7 @@ bool offsetOutline(const PreparedOutline& prepared,
         if (outError) *outError = "Outline: distance must be finite";
         return false;
     }
-    const f64 effMiter = miterLimit != 0.0 ? miterLimit : 4.0;
+    const f64 effMiter = (std::isfinite(miterLimit) && miterLimit > 0.0) ? miterLimit : 4.0;
     const f64 d = distance / prepared.scale;
     OutlineStats stats = prepared.stats;
 
