@@ -112,7 +112,10 @@ void collectCompanionDependencies(const std::filesystem::path& path,
             if (!(fields >> token) || token != "mtllib") continue;
             std::string name;
             std::getline(fields >> std::ws, name);
-            if (!name.empty()) recordDependency(dependencies, path.parent_path() / pathFromUtf8(name));
+            std::filesystem::path safeComp;
+            if (!name.empty() && resolveSafeRelativePath(path.parent_path(), name, safeComp)) {
+                recordDependency(dependencies, safeComp);
+            }
         }
     } else if (ext == ".gltf") {
         // importGltfJsonFile consumes the first buffer URI; it exposes no resource list.
@@ -124,8 +127,10 @@ void collectCompanionDependencies(const std::filesystem::path& path,
         const auto end = start == std::string::npos ? std::string::npos : json.find('"', start + 1u);
         if (end != std::string::npos) {
             const auto name = json.substr(start + 1u, end - start - 1u);
-            if (!name.empty() && name.find("base64,") == std::string::npos) {
-                recordDependency(dependencies, path.parent_path() / pathFromUtf8(name));
+            std::filesystem::path safeComp;
+            if (!name.empty() && name.find("base64,") == std::string::npos &&
+                resolveSafeRelativePath(path.parent_path(), name, safeComp)) {
+                recordDependency(dependencies, safeComp);
             }
         }
     }
@@ -139,21 +144,42 @@ std::vector<u32> importExternalAppearance(const SceneStore& source,
     std::vector<u32> textures(source.textureAssets().size(), kInvalidU32);
     for (size_t i = 0; i < source.textureAssets().size(); ++i) {
         TextureAssetRecord asset = source.textureAssets()[i];
-        if (!asset.path.empty()) {
-            auto path = pathFromUtf8(asset.path);
-            if (path.is_relative()) path = sourcePath.parent_path() / path;
-            path = resolvedFilePath(path);
-            asset.path = pathToUtf8(path);
-            if (asset.encodedBytes.empty() && dependencies) {
-                recordDependency(*dependencies, path);
-                // Snapshot path-backed images so same-size/same-mtime replacements
-                // get a new payload identity and do not depend on renderer mtime caches.
-                std::ifstream input(path, std::ios::binary);
-                if (input) {
-                    asset.encodedBytes.assign(std::istreambuf_iterator<char>(input),
-                                              std::istreambuf_iterator<char>());
-                    if (input.bad()) asset.encodedBytes.clear();
+        if (!asset.path.empty() && !asset.path.starts_with("data:")) {
+            const auto baseDir = sourcePath.parent_path();
+            std::filesystem::path safePath;
+            const bool safeRel = resolveSafeRelativePath(baseDir, asset.path, safePath);
+            if (asset.encodedBytes.empty()) {
+                // Path-backed asset from an external source must stay strictly inside sourcePath.parent_path().
+                if (!safeRel) {
+                    asset.path.clear();
+                } else {
+                    asset.path = pathToUtf8(safePath);
+                    if (dependencies) {
+                        recordDependency(*dependencies, safePath);
+                        // Snapshot path-backed images so same-size/same-mtime replacements
+                        // get a new payload identity and do not depend on renderer mtime caches.
+                        std::ifstream input(safePath, std::ios::binary);
+                        if (input) {
+                            asset.encodedBytes.assign(std::istreambuf_iterator<char>(input),
+                                                      std::istreambuf_iterator<char>());
+                            if (input.bad()) asset.encodedBytes.clear();
+                        }
+                    }
                 }
+            } else if (safeRel) {
+                asset.path = pathToUtf8(safePath);
+            } else {
+                // Importers may record a canonical absolute path for already-embedded images.
+                // Retain it only if it stays contained within sourcePath.parent_path().
+                const auto baseCanon = resolvedFilePath(baseDir.empty() ? std::filesystem::current_path() : baseDir);
+                const auto assetCanon = resolvedFilePath(pathFromUtf8(asset.path));
+                const auto rel = assetCanon.lexically_relative(baseCanon);
+                bool inside = !rel.empty() && rel != "." && !rel.is_absolute();
+                for (const auto& part : rel) {
+                    if (part == "..") { inside = false; break; }
+                }
+                if (inside) asset.path = pathToUtf8(assetCanon);
+                else asset.path.clear();
             }
         }
         for (size_t j = 0; j < destination.textureAssets().size(); ++j) {
@@ -253,8 +279,12 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         const EntityId tid = tmpScene.entityIds()[ti];
         const auto* tip = tmpScene.instanceParams(tid);
         if (!tip || tip->externalFile.empty() || tip->sourceGuid.isValid()) continue;
-        std::filesystem::path childP = pathFromUtf8(tip->externalFile);
-        if (childP.is_relative()) childP = path.parent_path() / childP;
+        std::filesystem::path childP;
+        if (!resolveSafeRelativePath(path.parent_path(), tip->externalFile, childP)) {
+            visitedChain.erase(key);
+            if (outError) *outError = "External File Instance path escapes parent directory: " + tip->externalFile;
+            return false;
+        }
         CanonicalMesh nestedMesh{};
         if (!loadExternalFileAsCombinedMesh(childP, tmpScene, jobs, nestedMesh, visitedChain, dependencies, outError)) {
             visitedChain.erase(key);
@@ -533,8 +563,12 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         }
 
         if (isNestedExtFile) {
-            std::filesystem::path childP = pathFromUtf8(snap.instanceParams.externalFile);
-            if (childP.is_relative()) childP = path.parent_path() / childP;
+            std::filesystem::path childP;
+            if (!resolveSafeRelativePath(path.parent_path(), snap.instanceParams.externalFile, childP)) {
+                visitedChain.erase(key);
+                if (outError) *outError = "External File Instance path escapes parent directory: " + snap.instanceParams.externalFile;
+                return false;
+            }
             if (!localizeExternalFileRecursive(childP, dstScene, dstMeshes, jobs, newEid,
                                                visitedChain, outCreated, hist, recordUndo, outError)) {
                 visitedChain.erase(key);

@@ -93,17 +93,6 @@ bool readAllFileBytes(const std::filesystem::path& path, std::vector<u8>& out, s
     return true;
 }
 
-std::filesystem::path canonicalOrAbs(const std::filesystem::path& p) {
-    std::error_code ec;
-    auto r = std::filesystem::weakly_canonical(p, ec);
-    if (ec) r = p;
-    if (r.is_relative()) {
-        auto a = std::filesystem::absolute(r, ec);
-        if (!ec) r = a;
-    }
-    return r.lexically_normal();
-}
-
 std::string sanitizeFilenameSegment(std::string s) {
     std::string out;
     out.reserve(s.size());
@@ -257,7 +246,8 @@ void collectObjCompanions(const std::filesystem::path& objPath,
         if (rel.empty()) continue;
         std::string norm;
         if (!normalizeSafeRelativePath(rel, norm)) continue;
-        const std::filesystem::path full = objPath.parent_path() / pathFromUtf8(norm);
+        std::filesystem::path full;
+        if (!resolveSafeRelativePath(objPath.parent_path(), norm, full)) continue;
         std::error_code ec;
         if (std::filesystem::is_regular_file(full, ec) && !ec && seen.insert(norm).second) {
             outCompanions.emplace_back(full, norm);
@@ -317,11 +307,20 @@ void collectObjCompanions(const std::filesystem::path& objPath,
             if (filePart.empty()) continue;
             std::string norm;
             if (!normalizeSafeRelativePath(filePart, norm)) continue;
-            // Relative to mtl directory, then mapped relative to obj directory
-            const std::filesystem::path full = mtlPath.parent_path() / pathFromUtf8(norm);
+            // Relative to mtl directory, and must stay contained inside obj directory (blocks symlinks & traversal).
+            std::filesystem::path full;
+            if (!resolveSafeRelativePath(mtlPath.parent_path(), norm, full)) continue;
             std::error_code ec;
             if (!std::filesystem::is_regular_file(full, ec) || ec) continue;
-            const auto relToObj = full.lexically_relative(objPath.parent_path());
+            const auto objBase = std::filesystem::weakly_canonical(objPath.parent_path(), ec);
+            if (ec || objBase.empty()) continue;
+            const auto relToObj = full.lexically_relative(objBase);
+            if (relToObj.empty() || relToObj == "." || relToObj.is_absolute()) continue;
+            bool escapesObj = false;
+            for (const auto& part : relToObj) {
+                if (part == "..") { escapesObj = true; break; }
+            }
+            if (escapesObj) continue;
             std::string relKey;
             if (!normalizeSafeRelativePath(pathToUtf8(relToObj), relKey)) continue;
             if (seen.insert(relKey).second) {
@@ -352,7 +351,8 @@ void collectGltfCompanions(const std::filesystem::path& gltfPath,
         if (uri.empty() || uri.starts_with("data:") || uri.starts_with("http://") || uri.starts_with("https://")) continue;
         std::string norm;
         if (!normalizeSafeRelativePath(uri, norm)) continue;
-        const std::filesystem::path full = gltfPath.parent_path() / pathFromUtf8(norm);
+        std::filesystem::path full;
+        if (!resolveSafeRelativePath(gltfPath.parent_path(), norm, full)) continue;
         std::error_code ec;
         if (std::filesystem::is_regular_file(full, ec) && !ec && seen.insert(norm).second) {
             outCompanions.emplace_back(full, norm);
@@ -1257,24 +1257,20 @@ struct ExePackState {
                          std::filesystem::path& outResolved) const {
         if (rawPath.empty()) return false;
         std::error_code ec;
-        const std::filesystem::path p = pathFromUtf8(rawPath);
-        if (p.is_absolute()) {
-            if (std::filesystem::is_regular_file(p, ec) && !ec) {
-                outResolved = canonicalOrAbs(p);
-                return true;
-            }
-            return false;
-        }
         std::vector<std::filesystem::path> roots;
         if (!baseDir.empty()) roots.push_back(baseDir);
         if (!opts.sceneBaseDir.empty() && opts.sceneBaseDir != baseDir) roots.push_back(opts.sceneBaseDir);
         if (!opts.appRootDir.empty()) roots.push_back(opts.appRootDir);
-        roots.push_back(std::filesystem::current_path(ec));
+        if (roots.empty()) {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (!ec && !cwd.empty()) roots.push_back(cwd);
+        }
         for (const auto& r : roots) {
             if (r.empty()) continue;
-            const auto cand = r / p;
-            if (std::filesystem::is_regular_file(cand, ec) && !ec) {
-                outResolved = canonicalOrAbs(cand);
+            std::filesystem::path cand;
+            if (resolveSafeRelativePath(r, rawPath, cand) &&
+                std::filesystem::is_regular_file(cand, ec) && !ec) {
+                outResolved = cand;
                 return true;
             }
         }

@@ -2888,12 +2888,26 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         restoreView();
                     }
                 } else {
-                    const auto tmpDir = std::filesystem::temp_directory_path();
-                    const auto tmpPath = tmpDir / ("frame_open_" + scene.allocateFreshGuid().toHex() + ext);
-                    struct TempGuard {
-                        std::filesystem::path path;
-                        ~TempGuard() { std::error_code ec; std::filesystem::remove(path, ec); }
-                    } guard{tmpPath};
+                    std::string safeExt;
+                    for (char c : ext) {
+                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.') safeExt.push_back(c);
+                    }
+                    if (safeExt.empty() || safeExt.front() != '.' || safeExt.size() == 1u ||
+                        safeExt.find("..") != std::string::npos) {
+                        safeExt = ".bin";
+                    }
+                    std::error_code tmpEc;
+                    const auto baseTmp = std::filesystem::temp_directory_path(tmpEc);
+                    if (tmpEc) return {false, "Failed to locate temporary directory"};
+                    const auto stagingDir = baseTmp / ("frame_open_" + scene.allocateFreshGuid().toHex());
+                    if (!std::filesystem::create_directories(stagingDir, tmpEc) || tmpEc) {
+                        return {false, "Failed to create isolated staging directory"};
+                    }
+                    struct TempDirGuard {
+                        std::filesystem::path dir;
+                        ~TempDirGuard() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+                    } guard{stagingDir};
+                    const auto tmpPath = stagingDir / ("import" + safeExt);
                     {
                         std::ofstream ofs(tmpPath, std::ios::binary);
                         if (!ofs.is_open()) return {false, "Failed to stage base64 import"};
