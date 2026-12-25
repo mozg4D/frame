@@ -1728,6 +1728,9 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
     cop.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns),
                        beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
                        beforeMeshPalettes = std::move(beforeMeshPalettes), beforeMeshTris = std::move(beforeMeshTris)](SceneStore& self) {
+        std::vector<Guid128> prevMatUids;
+        prevMatUids.reserve(self.materials_.size());
+        for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
         const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
         std::vector<std::pair<u32, u32>> extEntMats;
         std::vector<std::pair<u32, std::vector<MaterialFaceTag>>> extFaceTags;
@@ -1775,16 +1778,34 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
         }
         std::unordered_set<u32> restoredMeshes;
-        if (self.canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
+        if (self.canonicalMeshesMut_) {
+            bool palChanged = false;
             for (size_t k = 0; k < beforeMeshPalettes.size(); ++k) {
                 const u32 mi = beforeMeshPalettes[k].first;
                 if (mi < self.canonicalMeshesMut_->size()) {
                     (*self.canonicalMeshesMut_)[mi].materialPalette = beforeMeshPalettes[k].second;
                     (*self.canonicalMeshesMut_)[mi].triMaterialIds  = beforeMeshTris[k].second;
                     restoredMeshes.insert(mi);
+                    palChanged = true;
                 }
             }
-            ++self.meshPaletteRevision_;
+            // Also remap any meshes allocated AFTER the delete (e.g. COW/Plant rebuild) by material UID (C59-03).
+            for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
+                if (restoredMeshes.contains(mi)) continue;
+                auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
+                if (pal.empty()) continue;
+                for (u32& pm : pal) {
+                    if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                        const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
+                        const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                        if (nextM != pm) { pm = nextM; palChanged = true; }
+                    } else if (pm >= self.materials_.size()) {
+                        pm = 0u; palChanged = true;
+                    }
+                }
+                restoredMeshes.insert(mi);
+            }
+            if (palChanged) ++self.meshPaletteRevision_;
         }
         if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
@@ -2009,6 +2030,9 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     cop.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
                        beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
                        beforeMeshPalettes = std::move(beforeMeshPalettes)](SceneStore& self) {
+        std::vector<Guid128> prevMatUids;
+        prevMatUids.reserve(self.materials_.size());
+        for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
         const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
         std::vector<std::pair<u32, u32>> extEntMats;
         std::vector<std::pair<u32, std::vector<MaterialFaceTag>>> extFaceTags;
@@ -2055,14 +2079,32 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
             if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
         }
         std::unordered_set<u32> restoredMeshes;
-        if (self.canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
+        if (self.canonicalMeshesMut_) {
+            bool palChanged = false;
             for (const auto& [mi, pal] : beforeMeshPalettes) {
                 if (mi < self.canonicalMeshesMut_->size()) {
                     (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                     restoredMeshes.insert(mi);
+                    palChanged = true;
                 }
             }
-            ++self.meshPaletteRevision_;
+            // Also remap meshes allocated AFTER cleanup (e.g. COW/Plant rebuild) by material UID (C59-01).
+            for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
+                if (restoredMeshes.contains(mi)) continue;
+                auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
+                if (pal.empty()) continue;
+                for (u32& pm : pal) {
+                    if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                        const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
+                        const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                        if (nextM != pm) { pm = nextM; palChanged = true; }
+                    } else if (pm >= self.materials_.size()) {
+                        pm = 0u; palChanged = true;
+                    }
+                }
+                restoredMeshes.insert(mi);
+            }
+            if (palChanged) ++self.meshPaletteRevision_;
         }
         if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
@@ -2070,11 +2112,18 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     };
     cop.sceneRedoFn = [newMats = std::move(newMats), finalRemap = std::move(finalRemap),
                        afterMeshPalettes = std::move(afterMeshPalettes)](SceneStore& self) {
+        std::vector<Guid128> prevMatUids;
+        prevMatUids.reserve(self.materials_.size());
+        for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
         const auto extRemap = self.replaceMaterialsPreservingExternal(newMats);
         auto mapIdx = [&](u32 oldM) -> u32 {
             if (auto it = extRemap.find(oldM); it != extRemap.end()) return it->second;
             if (oldM < finalRemap.size()) return finalRemap[oldM];
-            return oldM;
+            if (oldM < prevMatUids.size() && prevMatUids[oldM].isValid()) {
+                const u32 resolved = self.findMaterialByGuid(prevMatUids[oldM]);
+                if (resolved != kInvalidU32) return resolved;
+            }
+            return oldM < self.materials_.size() ? oldM : 0u;
         };
         for (u32 i = 0; i < self.count(); ++i) {
             const u32 nm = mapIdx(self.materialIds_[i]);
@@ -2099,14 +2148,28 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
             }
         }
         std::unordered_set<u32> restoredMeshes;
-        if (self.canonicalMeshesMut_ && !afterMeshPalettes.empty()) {
+        if (self.canonicalMeshesMut_) {
+            bool palChanged = false;
             for (const auto& [mi, pal] : afterMeshPalettes) {
                 if (mi < self.canonicalMeshesMut_->size()) {
                     (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                     restoredMeshes.insert(mi);
+                    palChanged = true;
                 }
             }
-            ++self.meshPaletteRevision_;
+            // Remap ALL remaining meshes (including those re-allocated after Undo) so no palette goes OOB (C59-01/seed-28).
+            for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
+                if (restoredMeshes.contains(mi)) continue;
+                auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
+                if (pal.empty()) continue;
+                for (u32& pm : pal) {
+                    const u32 nm = mapIdx(pm);
+                    const u32 safeM = (nm != kInvalidU32 && nm < self.materials_.size()) ? nm : 0u;
+                    if (safeM != pm) { pm = safeM; palChanged = true; }
+                }
+                restoredMeshes.insert(mi);
+            }
+            if (palChanged) ++self.meshPaletteRevision_;
         }
         if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;

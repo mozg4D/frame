@@ -2207,6 +2207,9 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             pruneOp.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
                                    beforeTags = std::move(beforeTags), beforePlantBinds = std::move(beforePlantBinds),
                                    beforePals = std::move(beforePals), newlyHiddenTex](SceneStore& self) {
+                std::vector<Guid128> prevMatUids;
+                prevMatUids.reserve(self.materials_.size());
+                for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
                 const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
                 std::unordered_set<u32> touchedSlots;
                 for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.erase(tg);
@@ -2245,14 +2248,31 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                     if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
                 }
                 std::unordered_set<u32> restoredMeshes;
-                if (self.canonicalMeshesMut_ && !beforePals.empty()) {
+                if (self.canonicalMeshesMut_) {
+                    bool palChanged = false;
                     for (const auto& [mi, pal] : beforePals) {
                         if (mi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                             restoredMeshes.insert(mi);
+                            palChanged = true;
                         }
                     }
-                    ++self.meshPaletteRevision_;
+                    for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
+                        if (restoredMeshes.contains(mi)) continue;
+                        auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
+                        if (pal.empty()) continue;
+                        for (u32& pm : pal) {
+                            if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                                const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
+                                const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                                if (nextM != pm) { pm = nextM; palChanged = true; }
+                            } else if (pm >= self.materials_.size()) {
+                                pm = 0u; palChanged = true;
+                            }
+                        }
+                        restoredMeshes.insert(mi);
+                    }
+                    if (palChanged) ++self.meshPaletteRevision_;
                 }
                 if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
                 ++self.materialRevision_;
@@ -2261,6 +2281,9 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             pruneOp.sceneRedoFn = [newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
                                    afterTags = std::move(afterTags), afterPlantBinds = std::move(afterPlantBinds),
                                    afterPals = std::move(afterPals), newlyHiddenTex](SceneStore& self) {
+                std::vector<Guid128> prevMatUids;
+                prevMatUids.reserve(self.materials_.size());
+                for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
                 const auto extRemap = self.replaceMaterialsPreservingExternal(newMats);
                 std::unordered_set<u32> touchedSlots;
                 for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.insert(tg);
@@ -2299,14 +2322,31 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                     if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
                 }
                 std::unordered_set<u32> restoredMeshes;
-                if (self.canonicalMeshesMut_ && !afterPals.empty()) {
+                if (self.canonicalMeshesMut_) {
+                    bool palChanged = false;
                     for (const auto& [mi, pal] : afterPals) {
                         if (mi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                             restoredMeshes.insert(mi);
+                            palChanged = true;
                         }
                     }
-                    ++self.meshPaletteRevision_;
+                    for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
+                        if (restoredMeshes.contains(mi)) continue;
+                        auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
+                        if (pal.empty()) continue;
+                        for (u32& pm : pal) {
+                            if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                                const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
+                                const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                                if (nextM != pm) { pm = nextM; palChanged = true; }
+                            } else if (pm >= self.materials_.size()) {
+                                pm = 0u; palChanged = true;
+                            }
+                        }
+                        restoredMeshes.insert(mi);
+                    }
+                    if (palChanged) ++self.meshPaletteRevision_;
                 }
                 if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
                 ++self.materialRevision_;
@@ -2340,6 +2380,8 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
     TransformDeltaEntry delta{};
     delta.items.reserve(targets.size());
 
+    // Preflight every rescaled SceneFrame BEFORE mutating any entity or history so
+    // overflow to Inf/NaN leaves live transforms and pending Redo untouched (C-118 / C56-04).
     for (EntityId id : targets) {
         const u32 slot = handles_.toDense(id);
         const auto beforeLocal = localTransforms_[slot];
@@ -2370,8 +2412,13 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
         }
 
         const auto frame = SceneFrame::fromMm(afterLocal);
-        setLocalTransform(id, frame);
+        if (!frame.finite()) return false;
         delta.items.push_back({id, beforeLocal, frame, localPivots_[slot], localPivots_[slot], false, guids_[slot]});
+    }
+
+    for (const auto& item : delta.items) {
+        freezeGroupPivots(item.id, delta.frozenGroupPivots);
+        setLocalTransform(item.id, item.afterLocal);
     }
 
     if (recordUndo && !delta.items.empty()) {

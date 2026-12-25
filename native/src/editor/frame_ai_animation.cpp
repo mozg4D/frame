@@ -646,6 +646,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             CanonicalMesh before = (*meshes)[origMi];
             CanonicalMesh working = before;
             const std::string meth = CommandBus::getArg<std::string>(args, "method") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "method")) : "smart";
+            if (meth != "smart" && meth != "box" && meth != "cubic" &&
+                meth != "planar" && meth != "cylindrical" && meth != "spherical") {
+                return {false, "Unknown UV unwrap method: " + meth, {}, "INVALID_ARGUMENT"};
+            }
             bool ok = false;
             if (meth == "box" || meth == "cubic") {
                 ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Box);

@@ -3520,6 +3520,122 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     }
                     CHECK(qRefOk, "C-117 AuthorRecord escaped quote/backslash refs survive HASH -> Duplicate -> HASH");
                 }
+
+                // C-118..C-122 (C56..C58): Rescale overflow guard, material palette Undo + rev bump, Tube preflight, uv.unwrap/tag.set UID
+                {
+                    // C-118: rescaleSelectedOrScene rejects overflow without mutating or clearing Redo
+                    SceneStore scR; std::vector<CanonicalMesh> msR; scR.setCanonicalMeshesRef(&msR);
+                    EntityCreateDesc gRD{}; gRD.name = "FarR"; gRD.kind = EntityKind::Group;
+                    gRD.local = SceneFrame::fromMm(Mat4d::translation({1e305, 0.0, 0.0}));
+                    const EntityId rId = scR.createEntity(gRD);
+                    const auto beforeR = scR.localFrames()[scR.toDense(rId)];
+                    const bool ovfRej = !scR.rescaleSelectedOrScene(1e10, true);
+                    const auto afterR = scR.localFrames()[scR.toDense(rId)];
+                    CHECK(ovfRej && afterR.finite() && afterR == beforeR,
+                          "C-118 rescaleSelectedOrScene rejects Inf/NaN overflow before mutation");
+
+                    // C-119 & C-120: material.assign({faces}) & material.remove preserve direct palette on Undo & bump meshPaletteRevision
+                    SceneStore scM; std::vector<CanonicalMesh> msM; scM.setCanonicalMeshesRef(&msM);
+                    scM.ensureDefaultMaterial();
+                    MaterialRecord mA{}; mA.uid = scM.allocateFreshGuid(); mA.name = "PalA";
+                    MaterialRecord mB{}; mB.uid = scM.allocateFreshGuid(); mB.name = "PalB";
+                    MaterialRecord mC{}; mC.uid = scM.allocateFreshGuid(); mC.name = "PalC";
+                    const u32 palIdA = scM.addMaterial(std::move(mA));
+                    const u32 palIdB = scM.addMaterial(std::move(mB));
+                    const u32 palIdC = scM.addMaterial(std::move(mC));
+                    CanonicalMesh palMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                    palMesh.materialPalette = {palIdA, palIdB};
+                    palMesh.triMaterialIds.assign(palMesh.indices.size() / 3u, 1u);
+                    palMesh.triMaterialIds[0] = 2u;
+                    msM.push_back(std::move(palMesh));
+                    EntityCreateDesc mMD{}; mMD.name = "PalObj"; mMD.kind = EntityKind::Mesh; mMD.meshIndex = 0; mMD.materialId = palIdA;
+                    const EntityId eM = scM.createEntity(mMD);
+                    const std::string eMH = scM.guids()[scM.toDense(eM)].toHex();
+                    editor::CommandBus busM;
+                    editor::registerCoreSceneCommands(busM, scM, nullptr, &msM);
+                    const u64 rev0 = scM.meshPaletteRevision();
+                    const std::string rAsg = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"material.assign\",\"args\":{\"id\":\"" + eMH +
+                        "\",\"material\":\"" + scM.materials()[palIdC].uid.toHex() + "\",\"faces\":[0,1]}}", busM, scM);
+                    const u64 rev1 = scM.meshPaletteRevision();
+                    const bool uM1 = scM.undo();
+                    const u64 rev2 = scM.meshPaletteRevision();
+                    const bool palAfterAsgUndo = (msM[0].materialPalette.size() == 2u && msM[0].triMaterialIds.size() == 12u);
+                    const std::string rRem = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"material.remove\",\"args\":{\"id\":\"" + eMH + "\"}}", busM, scM);
+                    const bool uM2 = scM.undo();
+                    const bool palAfterRemUndo = (msM[0].materialPalette.size() == 2u && msM[0].triMaterialIds.size() == 12u);
+                    CHECK(rAsg.find("\"ok\":true") != std::string::npos && rRem.find("\"ok\":true") != std::string::npos &&
+                          uM1 && uM2 && palAfterAsgUndo && palAfterRemUndo && rev1 > rev0 && rev2 > rev1,
+                          "C-119/C-120 material.assign/remove restore direct mesh palette on Undo and bump meshPaletteRevision");
+
+                    // C-121: scene.create & scene.update reject inverted Tube inner >= outer diameter
+                    const std::string badTubeCr = editor::executeFrameAiJson(
+                        R"({"op":"call","tool":"scene.create","args":{"type":"tube","params":{"outer diameter":50,"inner diameter":80}}})",
+                        busM, scM);
+                    const std::string goodTubeCr = editor::executeFrameAiJson(
+                        R"({"op":"call","tool":"scene.create","args":{"type":"tube","name":"GoodTube","params":{"outer diameter":100,"inner diameter":40}}})",
+                        busM, scM);
+                    EntityId tubeId = EntityId::invalid();
+                    for (u32 i = 0; i < scM.count(); ++i) if (scM.names()[i] == "GoodTube") tubeId = scM.entityIds()[i];
+                    const std::string badTubeUpd = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" +
+                        scM.guids()[scM.toDense(tubeId)].toHex() + "\",\"params\":{\"inner diameter\":120}}}", busM, scM);
+                    const auto* tubeDesc = scM.paramSolidDesc(tubeId);
+                    CHECK(badTubeCr.find("\"ok\":false") != std::string::npos &&
+                          goodTubeCr.find("\"ok\":true") != std::string::npos &&
+                          badTubeUpd.find("\"ok\":false") != std::string::npos &&
+                          tubeDesc && tubeDesc->innerDiameter < tubeDesc->outerDiameter,
+                          "C-121 scene.create/update reject inverted Tube innerDiameter >= outerDiameter");
+
+                    // C-122: uv.unwrap rejects unknown method & tag.set({kind:"morph"}) allocates non-empty 32-hex uid
+                    const std::string badUv = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"uv.unwrap\",\"args\":{\"id\":\"" + eMH + "\",\"method\":\"bogus_proj\"}}",
+                        busM, scM);
+                    const std::string tagM = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"tag.set\",\"args\":{\"ids\":[\"" + eMH + "\"],\"kind\":\"morph\",\"enabled\":true}}",
+                        busM, scM);
+                    const MorphTag* mtNew = scM.morphTag(eM);
+                    CHECK(badUv.find("\"ok\":false") != std::string::npos &&
+                          tagM.find("\"ok\":true") != std::string::npos &&
+                          mtNew && mtNew->uid.size() == 32u,
+                          "C-122 uv.unwrap rejects unknown method and tag.set morph allocates 32-hex UID");
+
+                    // C59-01/C59-03: Cleanup/Delete Materials Undo/Redo remaps meshes allocated after Cleanup/Delete
+                    {
+                        SceneStore scC59; std::vector<CanonicalMesh> msC59; scC59.setCanonicalMeshesRef(&msC59);
+                        scC59.ensureDefaultMaterial();
+                        MaterialRecord unM{}; unM.uid = scC59.allocateFreshGuid(); unM.name = "Unused59";
+                        scC59.addMaterialWithUndo(std::move(unM));
+                        EntityCreateDesc okD{}; okD.name = "Oak59"; okD.kind = EntityKind::Plant;
+                        okD.plantParams.preset = plants::PlantPreset::Oak; okD.plantParams.growth = 0.4; okD.plantParams.density = 0.25;
+                        const EntityId okE = scC59.createEntityWithUndo(okD, "CreateOak59");
+                        const Guid128 okG = scC59.guids()[scC59.toDense(okE)];
+                        std::vector<u32> reb59;
+                        scC59.evaluateHierarchy(jobsK); scC59.evaluateCadGenerators(msC59, reb59); scC59.evaluateHierarchy(jobsK);
+                        const u32 clRem = scC59.cleanupAndDeduplicateMaterialsWithUndo(msC59);
+                        const EntityId dupOk[1] = {okE};
+                        const auto dups59 = scC59.duplicateEntities(dupOk, true);
+                        auto pp59 = *scC59.plantParams(okE); pp59.growth = 0.5;
+                        scC59.setPlantParams(okE, pp59, true);
+                        scC59.evaluateHierarchy(jobsK); scC59.evaluateCadGenerators(msC59, reb59); scC59.evaluateHierarchy(jobsK);
+                        const bool u59 = !dups59.empty() && scC59.undo() && scC59.undo() && scC59.undo();
+                        const EntityId okAfter = scC59.findByGuid(okG);
+                        const u32 mi59 = okAfter.isValid() ? scC59.meshIndices()[scC59.toDense(okAfter)] : kInvalidU32;
+                        const bool palRestored = (mi59 < msC59.size() && msC59[mi59].materialPalette.size() >= 2u &&
+                                                  msC59[mi59].materialPalette[0] == 2u && msC59[mi59].materialPalette[1] == 3u);
+                        const bool r59 = u59 && scC59.undo() && scC59.redo() && scC59.redo();
+                        bool palInBounds = r59;
+                        for (u32 i = 0; i < scC59.count() && palInBounds; ++i) {
+                            const u32 m = scC59.meshIndices()[i];
+                            if (m < msC59.size()) {
+                                for (u32 pm : msC59[m].materialPalette) if (pm >= scC59.materials().size()) palInBounds = false;
+                            }
+                        }
+                        CHECK(clRem >= 1u && u59 && palRestored && palInBounds,
+                              "C59-01/C59-03 Cleanup/Delete Materials Undo/Redo remaps COW/rebuilt Plant mesh palettes");
+                    }
+                }
             }
         }
     }
