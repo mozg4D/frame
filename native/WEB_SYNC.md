@@ -2,6 +2,12 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## 2026-12-25 | Wood TX flange
+
+The shared hardware catalogue adds 136 washer-head wood screw sizes across D3, D4, D4.5, D5, D6, D8 and D10. Web and desktop use the same cage generator and length lists. Length is measured from the bearing face to the point. The smooth nominal shank represents the thread envelope.
+
+[Length sources](../tests/hardware-length-reference.json) combine [Art. 9250](https://www.schrauben-seimatec.de/media/pdf/55/a0/e9/9250-Tellerkopfschrauben-schrauben-seimatec.pdf#page=1), [KREP-KOMP](https://krep-komp.ru/catalog/krepezh/samorezy/konstruktsionnye/s-pressshayboy-sam/) and [Rusconnect](https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20). [Dimensions](../tests/hardware-reference.json) use the 9250 head envelopes and [hexalobular drive geometry](https://www.nedcad.eu/en/docs/ys-tables/iso-10664/). D4.5 takes TX25 and D6 takes TX30 for the selected commercial series, including [6 × 30](https://krepgrad.ru/catalog/konstruktsionnye_s_pressshayboy/samorezy_s_pressshayboy_torx_po_derevu_zheltyy_tsink_6_0kh_30_mm_krep_komp_200_sht_/). Point length, shoulder shape and socket depth are modelling conventions. Check the purchased part before tooling.
+
 ## U3d Target evaluation order
 
 [Measured pair](https://github.com/mozg4D/frame/tree/f56ad5e79884658172be3d4b4d17d77ab93f9b1a) · [Evidence](evidence/U3d.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous 33 states per host](evidence/U3c.json#nextCase)

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-s90kIy/P/ITeC1PETDQYvt6MscH9EnEeQaUo82ea1po=">
-<meta name="frame-version" content="2026 25 dec 04:10">
+<meta name="frame-wasm" content="sha256-t/WfLMm8NDqcnt6DzqWlBIH9kFz3WoIrrxSOdn5UQGU=">
+<meta name="frame-version" content="2026 25 dec 04:50">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1572,7 +1572,7 @@ function Et(e, t) {
       size: n.size,
       lengths: ve(n),
       length: n.length,
-      dimensions: Object.fromEntries(["d", "head", "h", "drive", "depth", "pitch"].map(
+      dimensions: Object.fromEntries(["d", "head", "h", "drive", "depth", "pitch"].filter(k => k !== "pitch" || n.standard !== "WoodTX").map(
           (k, i) => [k, hwCat().bolts[n.standard].rows[n.size][i]]
         ))
     }) : null
@@ -9170,7 +9170,7 @@ const textureFiles = [
   "tex-31.b84a8751fadab866847d.webp", "tex-32.725f23f3c52726b32d01.webp"
 ];
 
-const boltLabels = {"ISO7380": "ISO 7380-1", "DIN7985": "DIN 7985 H", "DIN6921": "DIN 6921", "DIN933": "DIN 933", "DIN965": "DIN 965 H", "DIN7991": "DIN 7991", "DIN912": "DIN 912", "DIN7982": "DIN 7982 C-H"};
+const boltLabels = {"ISO7380": "ISO 7380-1", "DIN7985": "DIN 7985 H", "DIN6921": "DIN 6921", "DIN933": "DIN 933", "DIN965": "DIN 965 H", "DIN7991": "DIN 7991", "DIN912": "DIN 912", "DIN7982": "DIN 7982 C-H", "WoodTX": "Wood TX flange"};
 // Adapters for the original canvas curve editor over the UI-only scene records.
 const FRAME_TRANSFORM_FIELDS=['position','rotation','scale'];
 let frameChannels=new Map(),frameChannelSelection=[],frameAnimationRevision=0,lastAttrKey=null,frameAnimationMenu=null;
