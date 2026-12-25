@@ -2322,7 +2322,7 @@ bool SceneControlHost::isCompiledWithWebView2() const {
 }
 
 bool SceneControlHost::hasReadySceneControlProgram(const SceneStore& scene) {
-    for (const [ownerGuid, env] : scene.authorData().all()) {
+    for (const auto& [ownerGuid, env] : scene.authorData().all()) {
         if (ownerGuid.isValid()) {
             const EntityId eid = scene.findByGuid(ownerGuid);
             if (!eid.isValid() || !scene.isAlive(eid) ||
