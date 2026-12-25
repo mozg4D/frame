@@ -23686,6 +23686,240 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                       !io::exportSceneToDxfBytes(hidSc, hMs, dxfB, 1000.0),
                                   "C-192 SVG and DXF exporters skip splines under hidden ancestor Groups");
                         }
+
+                        // Batch 3D unit tests: C-166/C-167/C-170/C-184/C-207/C-208/C-209/C-211/C-216/C-217/C-218
+                        {
+                            const f32 kNanF3d = std::numeric_limits<f32>::quiet_NaN();
+                            const f64 kNanD3d = std::numeric_limits<f64>::quiet_NaN();
+
+                            // C-166/C-167: UV NaN guards, 400-tile margin=0.05 pack, welded cubic box
+                            CanonicalMesh uvNanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                            uv_tools::UvUnwrapParams uvBadA{}; uvBadA.angleLimitDeg = kNanF3d;
+                            uv_tools::UvUnwrapParams uvBadM{}; uvBadM.islandMargin = kNanF3d;
+                            CHECK(!uv_tools::unwrapUvSmart(uvNanM, uvBadA) && !uv_tools::unwrapUvSmart(uvNanM, uvBadM) &&
+                                  !uv_tools::projectUvBox(uvNanM, kNanF3d),
+                                  "C-166 unwrapUvSmart and projectUvBox reject NaN parameters");
+                            CHECK(uv_tools::unwrapUvSmart(uvNanM) && !uv_tools::packUvIslands(uvNanM, kNanF3d),
+                                  "C-166 packUvIslands rejects NaN margin");
+                            uv_tools::UvTransformParams uvBadTp{}; uvBadTp.offset = {kNanF3d, 0.0f};
+                            const u32 uvSelArr[] = {0u, 1u, 2u};
+                            CHECK(!uv_tools::transformUvSelection(uvNanM, uvSelArr, uvBadTp),
+                                  "C-166 transformUvSelection rejects NaN offset");
+                            CanonicalMesh tile400{};
+                            for (u32 ti = 0; ti < 400u; ++ti) {
+                                const f32 ox = static_cast<f32>(ti % 20u) * 2.0f;
+                                const f32 oy = static_cast<f32>(ti / 20u) * 2.0f;
+                                const u32 bv = static_cast<u32>(tile400.positions.size());
+                                tile400.positions.push_back({ox, oy, 0.0f});
+                                tile400.positions.push_back({ox + 1.0f, oy, 0.0f});
+                                tile400.positions.push_back({ox + 1.0f, oy + 1.0f, 0.0f});
+                                tile400.positions.push_back({ox, oy + 1.0f, 0.0f});
+                                tile400.indices.insert(tile400.indices.end(), {bv, bv + 1u, bv + 2u, bv, bv + 2u, bv + 3u});
+                            }
+                            tile400.computeCreaseNormals();
+                            tile400.recomputeBounds();
+                            uv_tools::UvUnwrapParams tileP{}; tileP.angleLimitDeg = 45.0f; tileP.islandMargin = 0.05f;
+                            CHECK(uv_tools::unwrapUvSmart(tile400, tileP) &&
+                                      uv_tools::computeUvIslands(tile400).size() == 400u,
+                                  "C-167 shelf packer handles 400 islands at margin=0.05");
+                            CanonicalMesh weldCube{};
+                            weldCube.positions = {
+                                {0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}
+                            };
+                            weldCube.indices = {
+                                0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4,
+                                2,3,7,2,7,6, 0,4,7,0,7,3, 1,2,6,1,6,5
+                            };
+                            weldCube.computeCreaseNormals();
+                            weldCube.recomputeBounds();
+                            const bool cbOk = uv_tools::applyCubicBoxProjection(weldCube, Mat4d::identity());
+                            const auto cbDiag = uv_tools::computeUvDiagnostics(weldCube);
+                            CHECK(cbOk && cbDiag.degenerateTris == 0u && cbDiag.uvCoverage > 5.5f,
+                                  "C-167 applyCubicBoxProjection splits welded cube corners cleanly");
+
+                            // C-170: bevelCage rejects negative and NaN size
+                            SplineCageData bevSq = spline_edit::makeSquareSpline(0.1, 0.1);
+                            spline_bevel::BevelArgs bevNeg{}; bevNeg.curve = true; bevNeg.size = -0.01;
+                            spline_bevel::BevelArgs bevNan{}; bevNan.curve = true; bevNan.size = kNanD3d;
+                            spline_bevel::BevelResult bevOut{};
+                            CHECK(!spline_bevel::bevelCage(bevSq, bevNeg, bevOut) &&
+                                      !spline_bevel::bevelCage(bevSq, bevNan, bevOut),
+                                  "C-170 bevelCage rejects negative and NaN size");
+
+                            // C-184: ViewportCamera NaN guards
+                            ViewportCamera nc(ViewKind::Perspective);
+                            nc.orbit(kNanD3d, 0.0);
+                            nc.pan(kNanD3d, 0.0, 600.0f);
+                            nc.pan(10.0, 0.0, kNanF3d);
+                            nc.zoom(kNanD3d);
+                            nc.zoomAtCursor(kNanD3d, 400.0f, 300.0f, 800u, 600u);
+                            nc.frameBounds({0.0, 0.0, 0.0}, kNanD3d);
+                            nc.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, kNanD3d);
+                            CHECK(std::isfinite(nc.positionWorld().x) && std::isfinite(nc.distance()) &&
+                                      std::isfinite(nc.yawRad()) && std::isfinite(nc.pitchRad()),
+                                  "C-184 ViewportCamera guards navigation and framing against NaN");
+
+                            // C-216/C-217: Floating-origin spline & UV-projection drag + snap visibility
+                            {
+                                JobSystem gzJobs(1);
+                                SceneStore gzSc{};
+                                std::vector<CanonicalMesh> gzMs;
+                                gzSc.setCanonicalMeshesRef(&gzMs);
+                                EntityCreateDesc sqFar{};
+                                sqFar.name = "SqFar"; sqFar.kind = EntityKind::Spline;
+                                sqFar.local = Mat4d::translation({200000.0, 0.0, 0.0});
+                                sqFar.splineData.cage = spline_edit::makeSquareSpline(0.10, 0.10);
+                                sqFar.localSphere = spline_edit::computeCageSphere(sqFar.splineData.cage);
+                                const EntityId sqFarId = gzSc.createEntity(sqFar);
+                                gzSc.evaluateHierarchy(gzJobs);
+                                spline_edit::SplineSelection farSel;
+                                for (u32 vi = 0; vi < static_cast<u32>(sqFar.splineData.cage.vertices.size()); ++vi) {
+                                    farSel.selectVertex(vi, true, false);
+                                }
+                                ViewportCamera farCam(ViewKind::Perspective);
+                                farCam.setTargetAndAngles({200000.0, 0.0, 0.0}, 0.0, 0.45, 0.9);
+                                Vec2f ps0{}, ps1{};
+                                farCam.projectWorldToScreen({200000.10, 0.0, 0.0}, 1280u, 720u, ps0);
+                                farCam.projectWorldToScreen({200000.075, 0.0, 0.0}, 1280u, 720u, ps1);
+                                editor::TransformGizmo farGz;
+                                const bool spBegan = farGz.beginSplineDrag(gzSc, sqFarId, farSel, farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
+                                if (spBegan) {
+                                    farGz.updateSplineDrag(gzSc, farSel, farCam, 1280u, 720u, ps1.x, ps1.y, false, {}, false, -1.0f, false);
+                                    farGz.endSplineDrag(gzSc, farSel);
+                                }
+                                f64 mnX = 1e300, mxX = -1e300;
+                                if (const auto* sd = gzSc.splineData(sqFarId)) {
+                                    for (const auto& v : sd->cage.vertices) { mnX = std::min(mnX, v.pos.x); mxX = std::max(mxX, v.pos.x); }
+                                }
+                                CHECK(spBegan && (mxX - mnX) < 0.08,
+                                      "C-216 beginSplineDrag scales relative to pivot at 200 km");
+
+                                Mat4d farProj = Mat4d::identity();
+                                const Mat4d farOwnerW = Mat4d::translation({200000.0, 0.0, 0.0});
+                                const bool uvBegan = farGz.beginUvProjectionDrag(farOwnerW, Mat4d::scale({0.1, 0.1, 0.1}), farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
+                                Mat4d uvOutLocal = Mat4d::identity();
+                                if (uvBegan) {
+                                    farGz.updateUvProjectionDrag(farCam, 1280u, 720u, ps1.x, ps1.y, false, uvOutLocal);
+                                    Mat4d bfr{};
+                                    farGz.endUvProjectionDrag(bfr, farProj);
+                                }
+                                CHECK(uvBegan && farProj.m[0] < 0.09,
+                                      "C-216 beginUvProjectionDrag scales relative to pivot at 200 km");
+                            }
+                            {
+                                JobSystem snJobs(1);
+                                SceneStore snSc{};
+                                std::vector<CanonicalMesh> snMs;
+                                snMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+                                snSc.setCanonicalMeshesRef(&snMs);
+                                EntityCreateDesc mvD{}; mvD.name = "Mv"; mvD.kind = EntityKind::Mesh; mvD.meshIndex = 0u; mvD.localSphere = snMs[0].sphere;
+                                const EntityId mvId = snSc.createEntity(mvD);
+                                snSc.selectSingle(mvId);
+                                EntityCreateDesc exD3d{}; exD3d.name = "Ex0"; exD3d.kind = EntityKind::Extrude; exD3d.extrudeParams.depth = 0.0;
+                                const EntityId exId3d = snSc.createEntity(exD3d);
+                                EntityCreateDesc chSp{}; chSp.name = "ExpSp"; chSp.kind = EntityKind::Spline; chSp.parent = exId3d;
+                                const u32 spLv0 = spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 0.0, 0.0}, kInvalidU32);
+                                spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 1.0, 0.0}, spLv0);
+                                chSp.localSphere = spline_edit::computeCageSphere(chSp.splineData.cage);
+                                snSc.createEntity(chSp);
+                                snSc.evaluateHierarchy(snJobs);
+                                ViewportCamera snCam(ViewKind::Perspective);
+                                snCam.setTargetAndAngles({2.5, 0.0, 0.0}, 0.0, 0.2, 10.0);
+                                Vec2f po{}, pt{};
+                                snCam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280u, 720u, po);
+                                snCam.projectWorldToScreen({5.0, 0.0, 0.0}, 1280u, 720u, pt);
+                                editor::TransformGizmo snGz;
+                                snGz.setSnapEnabled(true);
+                                const bool snBegan = snGz.beginDrag(snSc, snCam, 1280u, 720u, 1.0f, po.x, po.y, false, snMs, editor::GizmoPart::MoveScreen);
+                                if (snBegan) {
+                                    snGz.updateDrag(snSc, snCam, 1280u, 720u, pt.x, pt.y, false, snMs, -1.0f, false);
+                                }
+                                CHECK(snBegan && snGz.hasActiveSnapTarget() && std::abs(snGz.activeSnapWorld().x - 5.0) < 1e-4,
+                                      "C-217 findSnapVertexWorld snaps to direct child of empty Extrude");
+                                if (snBegan) snGz.cancelDrag(snSc);
+                            }
+
+                            // C-207/C-208/C-209/C-211/C-218: FrameAI contracts
+                            {
+                                JobSystem aiJobs(1);
+                                SceneStore aiSc{};
+                                std::vector<CanonicalMesh> aiMs;
+                                aiSc.setCanonicalMeshesRef(&aiMs);
+                                aiSc.ensureDefaultMaterial();
+                                editor::CommandBus aiBus;
+                                editor::registerCanonicalFrameAiCommands(aiBus, aiSc, &aiMs);
+                                aiMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+                                EntityCreateDesc abD{}; abD.name = "AiBox"; abD.kind = EntityKind::Mesh; abD.meshIndex = 0u; abD.localSphere = aiMs[0].sphere;
+                                const EntityId abId = aiSc.createEntity(abD);
+                                const std::string abHex = aiSc.guids()[aiSc.toDense(abId)].toHex();
+                                aiSc.evaluateHierarchy(aiJobs);
+                                const u32 tcAb = static_cast<u32>(aiMs[0].indices.size() / 3u);
+                                std::ostringstream uvBuf; uvBuf << "[";
+                                for (u32 ti = 0; ti < tcAb; ++ti) { if (ti) uvBuf << ","; uvBuf << "2,0,4,0,4,2"; }
+                                uvBuf << "]";
+                                const auto rSetOk = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"triangles\":" + uvBuf.str() + "}}",
+                                    aiBus, aiSc);
+                                const auto rCellsBad = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"cells\":[0]}}",
+                                    aiBus, aiSc);
+                                const auto rRotOk = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"rotate\":90,\"pivot\":[0,0]}}",
+                                    aiBus, aiSc);
+                                const u32 miRotAb = aiSc.meshIndices()[aiSc.toDense(abId)];
+                                CHECK(rSetOk.find("\"ok\":true") != std::string::npos &&
+                                          rCellsBad.find("\"ok\":false") != std::string::npos &&
+                                          rRotOk.find("\"ok\":true") != std::string::npos &&
+                                          std::abs(aiMs[miRotAb].uvs[0].y - 2.0f) < 1e-3f,
+                                      "C-207 uv.set rejects cells on mesh and uv.transform honors pivot");
+                                aiSc.undo();
+                                const auto rNormOk = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"normalize\":true}}",
+                                    aiBus, aiSc);
+                                const u32 miNormAb = aiSc.meshIndices()[aiSc.toDense(abId)];
+                                CHECK(rNormOk.find("\"ok\":true") != std::string::npos && aiMs[miNormAb].uvs[0].x <= 1.001f,
+                                      "C-207 uv.transform honors normalize");
+                                aiSc.undo();
+                                const auto rCompInf = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"vertex\",\"components\":[0,1]}}",
+                                    aiBus, aiSc);
+                                const auto rCompSetInf = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"axis\":0,\"value\":1e45}}",
+                                    aiBus, aiSc);
+                                CHECK(rCompInf.find("\"ok\":true") != std::string::npos &&
+                                          rCompSetInf.find("\"ok\":false") != std::string::npos,
+                                      "C-208 transform.set rejects Float32 overflow in component mode");
+                                editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"object\"}}",
+                                    aiBus, aiSc);
+                                editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"view.set\",\"args\":{\"focus\":\"" + abHex + "\"}}",
+                                    aiBus, aiSc);
+                                aiSc.clearSelection();
+                                const auto rRectOk = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"replace\"}}",
+                                    aiBus, aiSc);
+                                const auto rRectBad = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"bad\"}}",
+                                    aiBus, aiSc);
+                                CHECK(rRectOk.find("\"ok\":true") != std::string::npos && aiSc.selectedCount() >= 1u &&
+                                          rRectBad.find("\"ok\":false") != std::string::npos,
+                                      "C-209 selection.rectangle selects visible entities and rejects invalid op");
+                                EntityCreateDesc clD3d{}; clD3d.kind = EntityKind::Cloner; clD3d.name = "Cl3d";
+                                const EntityId clId3d = aiSc.createEntity(clD3d);
+                                aiSc.reparentEntity(abId, clId3d);
+                                aiSc.evaluateHierarchy(aiJobs);
+                                const std::string clHex3d = aiSc.guids()[aiSc.toDense(clId3d)].toHex();
+                                const auto rClSet = editor::executeFrameAiJson(
+                                    "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"ids\":[\"" + clHex3d + "\",\"" + abHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":500}}",
+                                    aiBus, aiSc);
+                                aiSc.evaluateHierarchy(aiJobs);
+                                CHECK(rClSet.find("\"ok\":true") != std::string::npos &&
+                                          std::abs(aiSc.worldTransforms()[aiSc.toDense(clId3d)].translationVec().x - 0.5) < 1e-6 &&
+                                          std::abs(aiSc.worldTransforms()[aiSc.toDense(abId)].translationVec().x - 0.5) < 1e-6,
+                                      "C-211 transform.set explicitIds moves both Cloner and child");
+                            }
+                        }
                     }
                 }
             }

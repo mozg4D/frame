@@ -976,15 +976,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                 pName == "outer diameter" || pName == "inner diameter" || pName == "height" ||
                                 pName == "cylinder height" || pName == "total height" || pName == "length") {
                                 if (vl->nVal <= 0.0) return {false, "Dimension parameter must be > 0"};
-                                if (pName == "size x") { ns.sizeX = vl->nVal * 0.001; ns.exactSizeX.record(vl->nVal, ns.sizeX); }
-                                else if (pName == "size y") { ns.sizeY = vl->nVal * 0.001; ns.exactSizeY.record(vl->nVal, ns.sizeY); }
-                                else if (pName == "size z") { ns.sizeZ = vl->nVal * 0.001; ns.exactSizeZ.record(vl->nVal, ns.sizeZ); }
-                                else if (pName == "diameter") { ns.diameter = vl->nVal * 0.001; ns.exactDiameter.record(vl->nVal, ns.diameter); }
-                                else if (pName == "outer diameter") { ns.outerDiameter = vl->nVal * 0.001; ns.exactOuterDiameter.record(vl->nVal, ns.outerDiameter); }
-                                else if (pName == "inner diameter") { ns.innerDiameter = vl->nVal * 0.001; ns.exactInnerDiameter.record(vl->nVal, ns.innerDiameter); }
-                                else if (pName == "height" || pName == "cylinder height") { ns.height = vl->nVal * 0.001; ns.exactHeight.record(vl->nVal, ns.height); }
-                                else if (pName == "total height") { ns.totalHeight = vl->nVal * 0.001; ns.exactTotalHeight.record(vl->nVal, ns.totalHeight); }
-                                else if (pName == "length") { ns.boltLength = vl->nVal * 0.001; ns.exactBoltLength.record(vl->nVal, ns.boltLength); }
+                                const f64 metersVal = vl->nVal * 0.001;
+                                if (!std::isfinite(metersVal) || !std::isfinite(static_cast<f32>(metersVal)) || std::abs(metersVal) > 1e15) {
+                                    return {false, "INVALID_ARGUMENT: Dimension parameter exceeds Float32 geometry range"};
+                                }
+                                if (pName == "size x") { ns.sizeX = metersVal; ns.exactSizeX.record(vl->nVal, ns.sizeX); }
+                                else if (pName == "size y") { ns.sizeY = metersVal; ns.exactSizeY.record(vl->nVal, ns.sizeY); }
+                                else if (pName == "size z") { ns.sizeZ = metersVal; ns.exactSizeZ.record(vl->nVal, ns.sizeZ); }
+                                else if (pName == "diameter") { ns.diameter = metersVal; ns.exactDiameter.record(vl->nVal, ns.diameter); }
+                                else if (pName == "outer diameter") { ns.outerDiameter = metersVal; ns.exactOuterDiameter.record(vl->nVal, ns.outerDiameter); }
+                                else if (pName == "inner diameter") { ns.innerDiameter = metersVal; ns.exactInnerDiameter.record(vl->nVal, ns.innerDiameter); }
+                                else if (pName == "height" || pName == "cylinder height") { ns.height = metersVal; ns.exactHeight.record(vl->nVal, ns.height); }
+                                else if (pName == "total height") { ns.totalHeight = metersVal; ns.exactTotalHeight.record(vl->nVal, ns.totalHeight); }
+                                else if (pName == "length") { ns.boltLength = metersVal; ns.exactBoltLength.record(vl->nVal, ns.boltLength); }
                             } else if (pName == "angle approximation") {
                                 if (vl->nVal < 3.0 || vl->nVal > 60.0) return {false, "angle approximation must be in 3..60"};
                                 ns.approxAngleDeg = vl->nVal;
@@ -999,12 +1003,22 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                 ns = *plan[it->second].afterSpline;
                             }
                             if (vl->nVal <= 0.0) return {false, "Spline dimension must be > 0"};
-                            if (pName == "side 1") { ns.side1 = vl->nVal * 0.001; ns.exactSide1.record(vl->nVal, ns.side1); }
-                            else if (pName == "side 2") { ns.side2 = vl->nVal * 0.001; ns.exactSide2.record(vl->nVal, ns.side2); }
-                            else if (pName == "diameter") { ns.diameter = vl->nVal * 0.001; ns.exactDiameter.record(vl->nVal, ns.diameter); }
-                            else if (pName == "turns") ns.turns = vl->nVal;
-                            else if (pName == "pitch") { ns.pitch = vl->nVal * 0.001; ns.exactPitch.record(vl->nVal, ns.pitch); }
-                            else return {false, "Unknown spline parameter: " + pName};
+                            if (pName == "turns") {
+                                if (!std::isfinite(vl->nVal) || vl->nVal > 1e6) {
+                                    return {false, "INVALID_ARGUMENT: turns exceeds safe geometry range"};
+                                }
+                                ns.turns = vl->nVal;
+                            } else {
+                                const f64 metersVal = vl->nVal * 0.001;
+                                if (!std::isfinite(metersVal) || !std::isfinite(static_cast<f32>(metersVal)) || std::abs(metersVal) > 1e15) {
+                                    return {false, "INVALID_ARGUMENT: Dimension parameter exceeds Float32 geometry range"};
+                                }
+                                if (pName == "side 1") { ns.side1 = metersVal; ns.exactSide1.record(vl->nVal, ns.side1); }
+                                else if (pName == "side 2") { ns.side2 = metersVal; ns.exactSide2.record(vl->nVal, ns.side2); }
+                                else if (pName == "diameter") { ns.diameter = metersVal; ns.exactDiameter.record(vl->nVal, ns.diameter); }
+                                else if (pName == "pitch") { ns.pitch = metersVal; ns.exactPitch.record(vl->nVal, ns.pitch); }
+                                else return {false, "Unknown spline parameter: " + pName};
+                            }
                             pw.afterSpline = ns;
                         } else if (const auto* exP = scene.extrudeParams(eid)) {
                             pw.beforeExtrude = *exP;
@@ -1012,8 +1026,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                             if (const auto it = parameterPlans.find(guid); it != parameterPlans.end() && plan[it->second].afterExtrude) {
                                 ne = *plan[it->second].afterExtrude;
                             }
-                            if (pName == "offset") ne.depth = vl->nVal * 0.001;
-                            else return {false, "Unknown extrude parameter: " + pName};
+                            if (pName == "offset") {
+                                const f64 metersVal = vl->nVal * 0.001;
+                                if (!std::isfinite(metersVal) || !std::isfinite(static_cast<f32>(metersVal)) || std::abs(metersVal) > 1e15) {
+                                    return {false, "INVALID_ARGUMENT: Dimension parameter exceeds Float32 geometry range"};
+                                }
+                                ne.depth = metersVal;
+                            } else return {false, "Unknown extrude parameter: " + pName};
                             pw.afterExtrude = ne;
                         } else {
                             return {false, "Owner does not support parameter: " + pName};

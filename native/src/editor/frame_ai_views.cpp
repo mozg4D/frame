@@ -546,9 +546,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, false);
 
+            struct TaggedPt {
+                Vec3d pos{};
+                std::string ownerHex;
+            };
             auto gatherSet = [&](const std::vector<EntityId>& roots,
                                  std::vector<clearance::ClearanceMesh>& outMeshes,
-                                 std::vector<Vec3d>& outPtsMeters,
+                                 std::vector<TaggedPt>& outPtsMeters,
                                  bool& conservative) {
                 conservative = false;
                 u32 occCounter = 0u;
@@ -562,7 +566,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         const std::string occId = hex + "#" + std::to_string(occCounter++);
                         outPtsMeters.reserve(outPtsMeters.size() + cm.positions.size());
                         for (const Vec3f& p : cm.positions) {
-                            outPtsMeters.push_back(w.transformPoint({p.x, p.y, p.z}));
+                            outPtsMeters.push_back({w.transformPoint({p.x, p.y, p.z}), hex});
                         }
                         if (cm.indices.size() >= 3u) {
                             outMeshes.push_back(clearance::buildClearanceMesh(
@@ -604,8 +608,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             appendMesh(nid, mi, w);
                         } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
                                    (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
+                            const std::string hex = scene.guids()[sl].toHex();
                             outPtsMeters.reserve(outPtsMeters.size() + sd->cage.vertices.size());
-                            for (const auto& v : sd->cage.vertices) outPtsMeters.push_back(w.transformPoint(v.pos));
+                            for (const auto& v : sd->cage.vertices) outPtsMeters.push_back({w.transformPoint(v.pos), hex});
                             conservative = true;
                         }
                         if (k == EntityKind::Group || (!foundOcc && mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
@@ -618,22 +623,23 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     };
                     if (!foundOcc) appendFallback(appendFallback, rootId, 0u);
                     if (outPtsMeters.empty() && rootId.isValid() && scene.isAlive(rootId)) {
-                        outPtsMeters.push_back(scene.worldTransforms()[scene.toDense(rootId)].translationVec());
+                        const std::string hex = scene.guids()[scene.toDense(rootId)].toHex();
+                        outPtsMeters.push_back({scene.worldTransforms()[scene.toDense(rootId)].translationVec(), hex});
                         conservative = true;
                     }
                 }
             };
 
             std::vector<clearance::ClearanceMesh> meshesA, meshesB;
-            std::vector<Vec3d> ptsA, ptsB;
+            std::vector<TaggedPt> ptsA, ptsB;
             bool consA = false, consB = false;
             gatherSet(fromIds, meshesA, ptsA, consA);
             gatherSet(toIds, meshesB, ptsB, consB);
 
             f64 minA = 1e30, maxA = -1e30, minB = 1e30, maxB = -1e30;
             if (hasDir) {
-                for (const Vec3d& p : ptsA) { const f64 d = dot(p, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
-                for (const Vec3d& p : ptsB) { const f64 d = dot(p, axisDir); minB = std::min(minB, d); maxB = std::max(maxB, d); }
+                for (const TaggedPt& p : ptsA) { const f64 d = dot(p.pos, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
+                for (const TaggedPt& p : ptsB) { const f64 d = dot(p.pos, axisDir); minB = std::min(minB, d); maxB = std::max(maxB, d); }
             }
 
             clearance::ClosestPointsResult closest{};
@@ -646,23 +652,39 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         excludedPairs.empty() ? nullptr : &excludedPairs,
                         &closestChecked, &closestExcluded);
                 }
-                if (!closest.valid && !ptsA.empty() && !ptsB.empty()) {
+                if (!closest.valid && closestChecked == 0u && closestExcluded == 0u &&
+                    (meshesA.empty() || meshesB.empty()) && !ptsA.empty() && !ptsB.empty()) {
                     f64 bestD2 = std::numeric_limits<f64>::max();
-                    Vec3d ba = ptsA[0] * 1000.0, bb = ptsB[0] * 1000.0;
-                    for (const Vec3d& pa : ptsA) {
-                        for (const Vec3d& pb : ptsB) {
-                            const Vec3d d = (pb - pa) * 1000.0;
+                    Vec3d ba{}, bb{};
+                    std::string bestIdA, bestIdB;
+                    bool foundPair = false;
+                    for (const TaggedPt& pa : ptsA) {
+                        if (excludedIds.contains(pa.ownerHex)) continue;
+                        for (const TaggedPt& pb : ptsB) {
+                            if (excludedIds.contains(pb.ownerHex)) continue;
+                            if (excludedPairs.contains(pa.ownerHex + "|" + pb.ownerHex) ||
+                                excludedPairs.contains(pb.ownerHex + "|" + pa.ownerHex)) continue;
+                            const Vec3d d = (pb.pos - pa.pos) * 1000.0;
                             const f64 d2 = dot(d, d);
-                            if (d2 < bestD2) { bestD2 = d2; ba = pa * 1000.0; bb = pb * 1000.0; }
+                            if (!foundPair || d2 < bestD2) {
+                                bestD2 = d2;
+                                ba = pa.pos * 1000.0;
+                                bb = pb.pos * 1000.0;
+                                bestIdA = pa.ownerHex;
+                                bestIdB = pb.ownerHex;
+                                foundPair = true;
+                            }
                         }
                     }
-                    closest.valid = true;
-                    closest.distance = std::sqrt(std::max(0.0, bestD2));
-                    closest.intersecting = (closest.distance <= 1e-9);
-                    closest.pointA = ba;
-                    closest.pointB = bb;
-                    closest.idA = scene.guids()[scene.toDense(fromIds[0])].toHex();
-                    closest.idB = scene.guids()[scene.toDense(toIds[0])].toHex();
+                    if (foundPair) {
+                        closest.valid = true;
+                        closest.distance = std::sqrt(std::max(0.0, bestD2));
+                        closest.intersecting = (closest.distance <= 1e-9);
+                        closest.pointA = ba;
+                        closest.pointB = bb;
+                        closest.idA = std::move(bestIdA);
+                        closest.idB = std::move(bestIdB);
+                    }
                 }
             }
 
