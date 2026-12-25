@@ -484,6 +484,15 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         if (const auto* ctags = tmpScene.curvatureTags(tid)) {
             for (const auto& ct : *ctags) dstScene.addCurvatureTag(newEid, ct);
         }
+        if (const QuadPatchTag* qpt = tmpScene.quadPatchTag(tid)) {
+            QuadPatchTag qCopy = *qpt;
+            qCopy.hasSourceBackup = false;
+            qCopy.sourceBackup.reset();
+            qCopy.cachedBvh.reset();
+            qCopy.liveCage.reset();
+            qCopy.appliedCells = 0u;
+            dstScene.ensureQuadPatchTag(newEid) = std::move(qCopy);
+        }
         if (const auto* nsurfs = tmpScene.namedSurfaces(tid); nsurfs && !nsurfs->empty()) {
             dstScene.setNamedSurfaces(newEid, *nsurfs);
         }

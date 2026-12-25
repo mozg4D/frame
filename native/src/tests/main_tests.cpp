@@ -3117,6 +3117,54 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                       scCow.undo() &&
                       std::abs(scCow.splineData(spJ)->cage.vertices[0].pos.x - beforeV0x) < 1e-6,
                       "C-93 transform.set spline component Undo is copy-isolated");
+
+                // C50-02: HASH import breaks cyclic Instance/Target links
+                {
+                    SceneStore scCyc; std::vector<CanonicalMesh> msCyc; scCyc.setCanonicalMeshesRef(&msCyc);
+                    EntityCreateDesc gaCyc{}; gaCyc.name = "GA"; gaCyc.kind = EntityKind::Group;
+                    EntityCreateDesc gbCyc{}; gbCyc.name = "GB"; gbCyc.kind = EntityKind::Group;
+                    const EntityId ega = scCyc.createEntity(gaCyc);
+                    const EntityId egb = scCyc.createEntity(gbCyc);
+                    const Guid128 gga = scCyc.guids()[scCyc.toDense(ega)];
+                    const Guid128 ggb = scCyc.guids()[scCyc.toDense(egb)];
+                    EntityCreateDesc taCyc{}; taCyc.name = "TA"; taCyc.kind = EntityKind::Target; taCyc.parent = ega; taCyc.targetParams.targetGuid = ggb;
+                    EntityCreateDesc tbCyc{}; tbCyc.name = "TB"; tbCyc.kind = EntityKind::Target; tbCyc.parent = egb;
+                    scCyc.createEntity(taCyc); scCyc.createEntity(tbCyc);
+                    std::vector<u8> bytesCyc;
+                    CHECK(hash::exportSceneToHash(scCyc, msCyc, bytesCyc), "C50-02 export");
+                    hash::HashDocument docCyc{};
+                    CHECK(hash::decodeHashBytes(bytesCyc, docCyc), "C50-02 decode");
+                    for (auto& obj : docCyc.objects) if (obj.name == "TB" && obj.spline) obj.spline->params.push_back({"object", gga.toHex()});
+                    SceneStore dstCyc; std::vector<CanonicalMesh> dmsCyc; dstCyc.setCanonicalMeshesRef(&dmsCyc);
+                    hash::HashImportResult hir{};
+                    CHECK(hash::importHashToScene(docCyc, dstCyc, dmsCyc, jobsCow, hir), "C50-02 import");
+                    bool noTgtCycle = true;
+                    for (u32 i = 0; i < dstCyc.count(); ++i) {
+                        const EntityId e = dstCyc.entityIds()[i];
+                        if (dstCyc.kinds()[i] == EntityKind::Target) {
+                            if (const auto* tp = dstCyc.targetParams(e); tp && tp->targetGuid.isValid()) {
+                                if (!dstCyc.validTargetGraph(e, dstCyc.parentOf(e), tp->targetGuid)) noTgtCycle = false;
+                            }
+                        }
+                    }
+                    CHECK(noTgtCycle, "C50-02 HASH import breaks circular Target cycles");
+                }
+
+                // C51-06: uv.unwrap on ParamSolid survives ParamSolid param update + evaluateCadGenerators
+                const std::string psUv = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"uv.unwrap\",\"args\":{\"id\":\"" +
+                    scCow.guids()[scCow.toDense(psJ)].toHex() + "\"}}",
+                    busJ, scCow);
+                const std::string psUpd = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" +
+                    scCow.guids()[scCow.toDense(psJ)].toHex() + "\",\"params\":{\"sizeX\":120}}}",
+                    busJ, scCow);
+                scCow.evaluateCadGenerators(msCow, rebCow);
+                const u32 psMi = scCow.meshIndices()[scCow.toDense(psJ)];
+                CHECK(psUv.find("\"ok\":true") != std::string::npos &&
+                      psUpd.find("\"ok\":true") != std::string::npos &&
+                      psMi < msCow.size() && msCow[psMi].hasAuthoredUv && !msCow[psMi].uvs.empty(),
+                      "C51-06 uv.unwrap on ParamSolid persists across evaluateCadGenerators rebuild");
             }
         }
     }
