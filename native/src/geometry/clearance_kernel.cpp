@@ -13,7 +13,6 @@ namespace frame::clearance {
 namespace {
 
 constexpr f64 kInf = std::numeric_limits<f64>::infinity();
-constexpr f64 kEps = 1e-12;
 
 struct Box3d {
     Vec3d mn{kInf, kInf, kInf};
