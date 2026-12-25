@@ -1213,9 +1213,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::Light) {
             if (const auto* cur = scene.lightParams(id)) {
                 auto lp = *cur;
-                if (extractJsonNumberField(pj, "intensity", nv))    setFlt(lp.intensity, static_cast<f32>(std::max(0.0, nv / 100.0)));
+                if (extractJsonNumberField(pj, "intensity", nv))    setFlt(lp.intensity, static_cast<f32>(std::clamp(nv / 100.0, 0.0, 1e12)));
                 if (extractJsonNumberField(pj, "angular size", nv) || extractJsonNumberField(pj, "radius", nv)) {
-                    setFlt(lp.radius, static_cast<f32>(std::max(0.0, nv)));
+                    setFlt(lp.radius, static_cast<f32>(std::clamp(nv, 0.0, 1e9)));
                 }
                 if (extractJsonNumberField(pj, "temperature K", nv) || extractJsonNumberField(pj, "temperature k", nv) ||
                     extractJsonNumberField(pj, "temperature", nv)) {
@@ -1343,23 +1343,31 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
             if (meshes) {
-                std::vector<u32> creaseTargets;
+                std::vector<EntityId> creaseOwners;
                 const u32 directMi = scene.meshIndices()[scene.toDense(id)];
-                if (directMi < meshes->size()) creaseTargets.push_back(directMi);
+                if (directMi < meshes->size()) creaseOwners.push_back(id);
                 if (scene.kinds()[scene.toDense(id)] == EntityKind::StockAsset) {
                     for (EntityId subId : scene.subtreeOf(id)) {
                         if (!scene.isAlive(subId)) continue;
                         const u32 subMi = scene.meshIndices()[scene.toDense(subId)];
                         if (subMi < meshes->size() &&
-                            std::find(creaseTargets.begin(), creaseTargets.end(), subMi) == creaseTargets.end()) {
-                            creaseTargets.push_back(subMi);
+                            std::find(creaseOwners.begin(), creaseOwners.end(), subId) == creaseOwners.end()) {
+                            creaseOwners.push_back(subId);
                         }
                     }
                 }
-                for (u32 tMi : creaseTargets) {
-                    if (std::abs((*meshes)[tMi].creaseAngleDeg - angle) > 1e-4f) {
-                        (*meshes)[tMi].creaseAngleDeg = angle;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[tMi]);
+                for (EntityId ownerId : creaseOwners) {
+                    const u32 origMi = scene.meshIndices()[scene.toDense(ownerId)];
+                    if (origMi >= meshes->size()) continue;
+                    if (std::abs((*meshes)[origMi].creaseAngleDeg - angle) > 1e-4f) {
+                        u32 targetMi = origMi;
+                        if (isMeshSlotShared(scene, ownerId, origMi)) {
+                            targetMi = static_cast<u32>(meshes->size());
+                            meshes->push_back((*meshes)[origMi]);
+                            scene.setMeshIndex(ownerId, targetMi, (*meshes)[targetMi].sphere);
+                        }
+                        (*meshes)[targetMi].creaseAngleDeg = angle;
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[targetMi]);
                         changed = true;
                     }
                 }
@@ -1651,7 +1659,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<CanonicalMesh>               stockMesh;
                 std::optional<std::vector<MaterialFaceTag>> stockMaterialTags;
                 std::optional<u32>                         stockMaterialId;
-                std::vector<std::pair<u32, f32>>           meshCreases;
+                struct MeshCreaseSnap {
+                    Guid128 ownerGuid{};
+                    u32     meshIndex      = kInvalidU32;
+                    f32     creaseAngleDeg = 44.0f;
+                };
+                std::vector<MeshCreaseSnap>                meshCreases;
             };
             auto captureParams = [&](EntityId eid) -> ParamStateBag {
                 ParamStateBag b{};
@@ -1682,61 +1695,70 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const u32 slot = scene.toDense(eid);
                     const u32 mIdx = scene.meshIndices()[slot];
                     if (mIdx < meshes->size()) {
-                        b.meshCreases.push_back({mIdx, (*meshes)[mIdx].creaseAngleDeg});
+                        b.meshCreases.push_back({scene.guids()[slot], mIdx, (*meshes)[mIdx].creaseAngleDeg});
                         if (scene.kinds()[slot] == EntityKind::StockAsset) b.stockMesh = (*meshes)[mIdx];
                     }
                     if (scene.kinds()[slot] == EntityKind::StockAsset) {
                         for (EntityId subId : scene.subtreeOf(eid)) {
                             if (!scene.isAlive(subId)) continue;
-                            const u32 sm = scene.meshIndices()[scene.toDense(subId)];
-                            if (sm < meshes->size()) b.meshCreases.push_back({sm, (*meshes)[sm].creaseAngleDeg});
+                            const u32 subSlot = scene.toDense(subId);
+                            const u32 sm = scene.meshIndices()[subSlot];
+                            if (sm < meshes->size()) b.meshCreases.push_back({scene.guids()[subSlot], sm, (*meshes)[sm].creaseAngleDeg});
                         }
                     }
                 }
                 return b;
             };
-            auto restoreParams = [&scene, meshes](EntityId eid, const ParamStateBag& b) {
+            auto restoreParams = [meshes](SceneStore& self, EntityId eid, const ParamStateBag& b) {
                 bool needCad = false;
-                if (b.paramSolid)  { scene.setParamSolidDesc(eid, *b.paramSolid, false); needCad = true; }
-                if (b.paramSpline) { scene.setParamSplineDesc(eid, *b.paramSpline, false); needCad = true; }
-                if (b.splineData)  { scene.setSplineData(eid, *b.splineData, false); needCad = true; }
-                if (b.splinePatch) { scene.setSplinePatchParams(eid, *b.splinePatch, false); needCad = true; }
-                if (b.extrude)     { scene.setExtrudeParams(eid, *b.extrude, false); needCad = true; }
-                if (b.lathe)       { scene.setLatheParams(eid, *b.lathe, false); needCad = true; }
-                if (b.sweep)       { scene.setSweepParams(eid, *b.sweep, false); needCad = true; }
-                if (b.boolean)     { scene.setBooleanParams(eid, *b.boolean, false); needCad = true; }
-                if (b.unite)       { scene.setUniteParams(eid, *b.unite, false); needCad = true; }
-                if (b.symmetry)    { scene.setSymmetryParams(eid, *b.symmetry, false); }
-                if (b.cloner)      { scene.setClonerParams(eid, *b.cloner, false); }
-                if (b.instance)    { scene.setInstanceParams(eid, *b.instance, false); }
-                if (b.camera)      { scene.setCameraParams(eid, *b.camera, false); }
-                if (b.light)       { scene.setLightParams(eid, *b.light, false); }
-                if (b.plant)       { scene.setPlantParams(eid, *b.plant, false); needCad = true; }
-                if (b.stockMaterialTags) { scene.setMaterialTags(eid, *b.stockMaterialTags); }
-                if (b.stockMaterialId)   { scene.setEntityMaterial(eid, *b.stockMaterialId); }
+                if (b.paramSolid)  { self.setParamSolidDesc(eid, *b.paramSolid, false); needCad = true; }
+                if (b.paramSpline) { self.setParamSplineDesc(eid, *b.paramSpline, false); needCad = true; }
+                if (b.splineData)  { self.setSplineData(eid, *b.splineData, false); needCad = true; }
+                if (b.splinePatch) { self.setSplinePatchParams(eid, *b.splinePatch, false); needCad = true; }
+                if (b.extrude)     { self.setExtrudeParams(eid, *b.extrude, false); needCad = true; }
+                if (b.lathe)       { self.setLatheParams(eid, *b.lathe, false); needCad = true; }
+                if (b.sweep)       { self.setSweepParams(eid, *b.sweep, false); needCad = true; }
+                if (b.boolean)     { self.setBooleanParams(eid, *b.boolean, false); needCad = true; }
+                if (b.unite)       { self.setUniteParams(eid, *b.unite, false); needCad = true; }
+                if (b.symmetry)    { self.setSymmetryParams(eid, *b.symmetry, false); }
+                if (b.cloner)      { self.setClonerParams(eid, *b.cloner, false); }
+                if (b.instance)    { self.setInstanceParams(eid, *b.instance, false); }
+                if (b.camera)      { self.setCameraParams(eid, *b.camera, false); }
+                if (b.light)       { self.setLightParams(eid, *b.light, false); }
+                if (b.plant)       { self.setPlantParams(eid, *b.plant, false); needCad = true; }
+                if (b.stockMaterialTags) { self.setMaterialTags(eid, *b.stockMaterialTags); }
+                if (b.stockMaterialId)   { self.setEntityMaterial(eid, *b.stockMaterialId); }
                 if (b.stockAsset) {
-                    scene.setStockAssetParams(eid, *b.stockAsset, false);
-                    if (b.stockAsset->kind == "car") scene.applyStockCarColorPreset(eid, b.stockAsset->preset, false);
+                    self.setStockAssetParams(eid, *b.stockAsset, false);
+                    if (b.stockAsset->kind == "car") self.applyStockCarColorPreset(eid, b.stockAsset->preset, false);
                 }
                 if (b.stockMesh && meshes) {
-                    const u32 mIdx = scene.meshIndices()[scene.toDense(eid)];
+                    const u32 mIdx = self.meshIndices()[self.toDense(eid)];
                     if (mIdx < meshes->size()) {
                         (*meshes)[mIdx] = *b.stockMesh;
-                        scene.setMeshIndex(eid, mIdx, (*meshes)[mIdx].sphere);
+                        self.setMeshIndex(eid, mIdx, (*meshes)[mIdx].sphere);
                     }
                 }
                 if (needCad) {
-                    scene.markCadDirty();
-                    if (meshes && scene.hasCadGenerators()) {
+                    self.markCadDirty();
+                    if (meshes && self.hasCadGenerators()) {
                         std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
+                        self.evaluateCadGenerators(*meshes, reb);
                     }
                 }
                 if (meshes) {
-                    for (const auto& [mIdx, ang] : b.meshCreases) {
-                        if (mIdx < meshes->size() && std::abs((*meshes)[mIdx].creaseAngleDeg - ang) > 1e-4f) {
-                            (*meshes)[mIdx].creaseAngleDeg = ang;
-                            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mIdx]);
+                    for (const auto& mc : b.meshCreases) {
+                        if (mc.meshIndex >= meshes->size()) continue;
+                        const EntityId ownerEid = self.findByGuid(mc.ownerGuid);
+                        if (ownerEid.isValid() && self.isAlive(ownerEid)) {
+                            const u32 curMi = self.meshIndices()[self.toDense(ownerEid)];
+                            if (curMi != mc.meshIndex) {
+                                self.setMeshIndex(ownerEid, mc.meshIndex, (*meshes)[mc.meshIndex].sphere);
+                            }
+                        }
+                        if (std::abs((*meshes)[mc.meshIndex].creaseAngleDeg - mc.creaseAngleDeg) > 1e-4f) {
+                            (*meshes)[mc.meshIndex].creaseAngleDeg = mc.creaseAngleDeg;
+                            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mc.meshIndex]);
                         }
                     }
                 }
@@ -1848,6 +1870,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 HistoryCustomOp op{};
                 op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity() +
                                  disabledPeerCams.size() * 32u;
+                for (const auto& mc : beforeBag.meshCreases) {
+                    if (mc.meshIndex != kInvalidU32 &&
+                        std::find(op.meshLeases.begin(), op.meshLeases.end(), mc.meshIndex) == op.meshLeases.end()) {
+                        op.meshLeases.push_back(mc.meshIndex);
+                    }
+                }
+                for (const auto& mc : afterBag.meshCreases) {
+                    if (mc.meshIndex != kInvalidU32 &&
+                        std::find(op.meshLeases.begin(), op.meshLeases.end(), mc.meshIndex) == op.meshLeases.end()) {
+                        op.meshLeases.push_back(mc.meshIndex);
+                    }
+                }
                 op.sceneUndoFn = [restoreParams, g, beforeName, beforeVis, beforeEn, beforeLocal, beforeBag,
                                   paramsChanged, disabledPeerCams](SceneStore& self) {
                     const EntityId eid = self.findByGuid(g);
@@ -1861,7 +1895,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                     if (paramsChanged) {
                         self.setLocalTransform(eid, beforeLocal);
-                        restoreParams(eid, beforeBag);
+                        restoreParams(self, eid, beforeBag);
                     }
                 };
                 op.sceneRedoFn = [restoreParams, g, afterName, afterVis, afterEn, afterLocal, afterBag,
@@ -1873,7 +1907,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     self.setEnabled(eid, afterEn);
                     if (paramsChanged) {
                         self.setLocalTransform(eid, afterLocal);
-                        restoreParams(eid, afterBag);
+                        restoreParams(self, eid, afterBag);
                     }
                 };
                 he.ops.push_back(std::move(op));

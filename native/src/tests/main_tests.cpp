@@ -2732,6 +2732,75 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(connRes.ok && connId.isValid() && uV8.size() == 4u && uE8.size() == 2u &&
               std::abs(s8.worldFrames()[s8.toDense(connId)].millimetres().m[12] - 20.0) < 1e-6,
               "C-82 scene.connect allocates unique spline vertex/segment IDs and preserves Cloner child world pose");
+
+        // Slice 9 regressions (C43-01..04): direct UI material COW, non-Undo SceneControl Redo preservation,
+        // SceneControl light f32 clamp / morph name validation / reflection preservation / parser depth cap,
+        // and scene.update crease angle COW isolation.
+        {
+            SceneStore s9; std::vector<CanonicalMesh> m9; s9.setCanonicalMeshesRef(&m9);
+            s9.ensureDefaultMaterial();
+            editor::CommandBus bus9;
+            editor::registerCoreSceneCommands(bus9, s9, nullptr, &m9);
+            MaterialRecord mr9{}; mr9.uid = s9.allocateFreshGuid(); mr9.name = "UiMat9";
+            const u32 mid9 = s9.addMaterial(mr9);
+            m9.push_back(primitives::makeCube(0.2f));
+            EntityCreateDesc d9a{}; d9a.name = "Sh9A"; d9a.kind = EntityKind::Mesh; d9a.meshIndex = 0u;
+            EntityCreateDesc d9b{}; d9b.name = "Sh9B"; d9b.kind = EntityKind::Mesh; d9b.meshIndex = 0u;
+            const EntityId e9a = s9.createEntity(d9a);
+            const EntityId e9b = s9.createEntity(d9b);
+            const std::vector<u32> f9 = {0u, 1u};
+            CHECK(s9.assignMaskedMaterialWithUndo(e9a, mid9, f9, {}) &&
+                  s9.meshIndices()[s9.toDense(e9a)] != s9.meshIndices()[s9.toDense(e9b)] &&
+                  m9[s9.meshIndices()[s9.toDense(e9b)]].triMaterialIds.empty(),
+                  "C43-01 direct UI assignMaskedMaterialWithUndo COW-clones shared meshIndex");
+
+            // C43-02: non-Undo applySceneControlProperty visible/enabled preserves pending Redo
+            s9.setNameWithUndo(e9b, "Sh9B_Tmp");
+            CHECK(s9.undo() && s9.redoDepth() == 1u, "C43-02 Redo seed ready");
+            CHECK(s9.applySceneControlProperty("Sh9B", "visible", 0.0, false) &&
+                  s9.applySceneControlProperty("Sh9B", "enabled", 0.0, false) &&
+                  s9.redoDepth() == 1u,
+                  "C43-02 non-Undo SceneControl visible/enabled preserves pending Redo");
+
+            // C43-03: light f32 finite clamp, bogus morph reject, reflection preservation, formula depth cap
+            EntityCreateDesc l9d{}; l9d.name = "Lgt9"; l9d.kind = EntityKind::Light;
+            const EntityId l9 = s9.createEntity(l9d);
+            SceneControlProgram p9{}; p9.id = "p9"; p9.enabled = true;
+            p9.formulas.push_back({"Lgt9", "light.intensity", "10^50"});
+            p9.formulas.push_back({"Lgt9", "light.radius", "10^50"});
+            s9.evaluateSceneControlProgram(p9);
+            MorphTag mt9{}; mt9.uid = s9.allocateFreshGuid().toHex(); mt9.capturePolygonRest(m9[0]);
+            CanonicalMesh pose9 = m9[0]; pose9.positions[0].x += 0.1f;
+            mt9.addPoseFromPolygon(pose9, "P0", MorphInterp::Linear);
+            mt9.setPoseWeight(0, 25.0);
+            s9.ensureMorphTag(e9b) = mt9;
+            EntityCreateDesc ref9d{}; ref9d.name = "Refl9"; ref9d.kind = EntityKind::Group;
+            ref9d.local = SceneFrame::fromMm(Mat4d::trs({}, {}, {-1.0, 1.0, 1.0}));
+            const EntityId ref9 = s9.createEntity(ref9d);
+            s9.applySceneControlProperty("Refl9", "rot.z", 30.0, false);
+            SceneControlProgram pDepth9{}; pDepth9.id = "pd9"; pDepth9.enabled = true;
+            pDepth9.formulas.push_back({"Refl9", "pos.x", std::string(64u, '-') + "1"});
+            CHECK(std::isfinite(s9.lightParams(l9)->intensity) && std::isfinite(s9.lightParams(l9)->radius) &&
+                  !s9.applySceneControlProperty("Sh9B", "morph.bogus", 90.0, false) &&
+                  std::abs(s9.morphTag(e9b)->poses[0].weight - 25.0) < 1e-6 &&
+                  s9.localFrames()[s9.toDense(ref9)].millimetres().determinant3x3() < 0.0 &&
+                  s9.evaluateSceneControlProgram(pDepth9) == 0u,
+                  "C43-03 SceneControl guards light f32 overflow, bogus morph, reflection sign, and formula depth");
+
+            // C43-04: scene.update crease angle COW-clones shared meshIndex and restores on Undo/Redo
+            EntityCreateDesc d9c{}; d9c.name = "Cr9C"; d9c.kind = EntityKind::Mesh; d9c.meshIndex = 0u;
+            const EntityId e9c = s9.createEntity(d9c);
+            const std::string crResp = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(e9c)].toHex() + "\",\"params\":{\"crease angle\":10}}}", bus9, s9);
+            const u32 cMi = s9.meshIndices()[s9.toDense(e9c)];
+            CHECK(crResp.find("\"ok\":true") != std::string::npos && cMi != 0u &&
+                  std::abs(m9[cMi].creaseAngleDeg - 10.0f) < 1e-3f &&
+                  std::abs(m9[0].creaseAngleDeg - 44.0f) < 1e-3f &&
+                  s9.undo() && s9.meshIndices()[s9.toDense(e9c)] == 0u &&
+                  s9.redo() && s9.meshIndices()[s9.toDense(e9c)] == cMi,
+                  "C43-04 scene.update crease angle COW-clones shared mesh and Undo/Redo restores cleanly");
+        }
     }
 }
 

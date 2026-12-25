@@ -31,6 +31,7 @@ struct FormulaParser {
         return v;
     }
     f64 parseTerm(int depth) {
+        if (depth > 32) { ok = false; return 0.0; }
         f64 v = parsePow(depth + 1);
         while (ok) {
             if (match('*')) v *= parsePow(depth + 1);
@@ -43,6 +44,7 @@ struct FormulaParser {
         return v;
     }
     f64 parsePow(int depth) {
+        if (depth > 32) { ok = false; return 0.0; }
         f64 v = parseUnary(depth + 1);
         if (ok && match('^')) {
             const f64 e = parsePow(depth + 1);
@@ -51,11 +53,13 @@ struct FormulaParser {
         return v;
     }
     f64 parseUnary(int depth) {
+        if (depth > 32) { ok = false; return 0.0; }
         if (match('+')) return parseUnary(depth + 1);
         if (match('-')) return -parseUnary(depth + 1);
         return parsePrimary(depth + 1);
     }
     f64 parsePrimary(int depth) {
+        if (depth > 32) { ok = false; return 0.0; }
         skipWs();
         if (pos >= src.size()) { ok = false; return 0.0; }
         if (match('(')) {
@@ -255,34 +259,26 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
 
     if (p == "visible") {
         const bool before = (self.flags()[sl] & kEntityVisible) != 0;
-        if (log) {
-            self.setVisible(target, boolVal);
-            if (before != boolVal) {
-                log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Visible, before, boolVal));
-            }
-        } else {
-            self.setVisibleWithUndo(target, boolVal);
+        self.setVisible(target, boolVal);
+        if (log && before != boolVal) {
+            log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Visible, before, boolVal));
         }
         return true;
     }
     if (p == "enabled") {
         const bool before = (self.flags()[sl] & kEntityEnabled) != 0;
-        if (log) {
-            if (boolVal && !before && self.kinds()[sl] == EntityKind::Camera) {
-                for (u32 ci = 0; ci < self.count(); ++ci) {
-                    if (ci != sl && self.kinds()[ci] == EntityKind::Camera &&
-                        (self.flags()[ci] & kEntityEnabled) != 0) {
-                        log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(
-                            self.guids()[ci], EntityMetaField::Enabled, true, false));
-                    }
+        if (log && boolVal && !before && self.kinds()[sl] == EntityKind::Camera) {
+            for (u32 ci = 0; ci < self.count(); ++ci) {
+                if (ci != sl && self.kinds()[ci] == EntityKind::Camera &&
+                    (self.flags()[ci] & kEntityEnabled) != 0) {
+                    log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(
+                        self.guids()[ci], EntityMetaField::Enabled, true, false));
                 }
             }
-            self.setEnabled(target, boolVal);
-            if (before != boolVal) {
-                log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Enabled, before, boolVal));
-            }
-        } else {
-            self.setEnabledWithUndo(target, boolVal);
+        }
+        self.setEnabled(target, boolVal);
+        if (log && before != boolVal) {
+            log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Enabled, before, boolVal));
         }
         return true;
     }
@@ -320,10 +316,12 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         const auto mm = before.millimetres();
         Vec3d r = Mat4d::extractEulerXYZ(mm);
         Vec3d s = mm.columnLengths();
+        const bool reflected = (mm.determinant3x3() < 0.0);
+        if (reflected) s.x = -s.x;
         if (p == "rot.x") r.x = v * (kPiD / 180.0);
         else if (p == "rot.y") r.y = v * (kPiD / 180.0);
         else if (p == "rot.z") r.z = v * (kPiD / 180.0);
-        else if (p == "scl.x") s.x = std::max(v, 1e-4);
+        else if (p == "scl.x") s.x = (reflected ? -1.0 : 1.0) * std::max(v, 1e-4);
         else if (p == "scl.y") s.y = std::max(v, 1e-4);
         else s.z = std::max(v, 1e-4);
         const auto after = before.withComponents(Mat4d::trs({}, r, s), 0, true);
@@ -333,11 +331,24 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     }
     if (p.starts_with("morph.")) {
         if (auto* mt = self.morphTag(target)) {
+            const char* suffix = p.c_str() + 6;
+            if (*suffix == '\0') return false;
+            u32 pi = kInvalidU32;
+            if (std::isdigit(static_cast<unsigned char>(*suffix))) {
+                char* ep = nullptr;
+                const unsigned long parsed = std::strtoul(suffix, &ep, 10);
+                if (ep && *ep == '\0' && parsed < mt->poses.size()) pi = static_cast<u32>(parsed);
+            }
+            if (pi == kInvalidU32) {
+                for (u32 i = 0; i < static_cast<u32>(mt->poses.size()); ++i) {
+                    if (mt->poses[i].name == suffix) { pi = i; break; }
+                }
+            }
+            if (pi == kInvalidU32) return false;
             const MorphTag before = *mt;
-            const u32 pi = static_cast<u32>(std::strtoul(p.c_str() + 6, nullptr, 10));
-            const f64 prevW = (pi < mt->poses.size()) ? mt->poses[pi].weight : std::numeric_limits<f64>::quiet_NaN();
+            const f64 prevW = mt->poses[pi].weight;
             if (mt->setPoseWeight(pi, v)) {
-                if (pi < mt->poses.size() && mt->poses[pi].weight == prevW) return true;
+                if (mt->poses[pi].weight == prevW) return true;
                 self.markCadDirty();
                 if (log) log->tagOps.push_back({tGuid, true, before, *mt, {}, {}});
                 return true;
@@ -387,8 +398,8 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (const auto* lp = self.lightParams(target)) {
             const LightParams before = *lp;
             LightParams n = before;
-            if (p == "light.intensity") n.intensity = static_cast<f32>(std::max(0.0, v));
-            else n.radius = static_cast<f32>(std::max(0.01, v));
+            if (p == "light.intensity") n.intensity = static_cast<f32>(std::clamp(v, 0.0, 1e12));
+            else n.radius = static_cast<f32>(std::clamp(v, 0.01, 1e9));
             if (n.intensity == before.intensity && n.radius == before.radius) return true;
             self.setLightParams(target, n, false);
             if (log) {

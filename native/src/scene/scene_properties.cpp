@@ -194,6 +194,89 @@ std::vector<SceneStore::EntityMaterialChip> SceneStore::collectEntityMaterialChi
     return out;
 }
 
+namespace {
+
+struct PropTagMatBinding {
+    MaterialFaceTag tag;
+    Guid128         matGuid{};
+};
+
+bool isMeshSlotSharedInStore(const SceneStore& self, EntityId owner, u32 mi) {
+    if (mi == kInvalidU32) return false;
+    const auto& ids = self.entityIds();
+    const auto& mis = self.meshIndices();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != owner && mis[i] == mi) return true;
+    }
+    return false;
+}
+
+std::vector<PropTagMatBinding> capturePropTagBindings(const SceneStore& self,
+                                                      const std::vector<MaterialFaceTag>& tags) {
+    std::vector<PropTagMatBinding> out;
+    out.reserve(tags.size());
+    const auto& mats = self.materials();
+    for (const auto& t : tags) {
+        Guid128 mg{};
+        if (t.materialId < mats.size()) mg = mats[t.materialId].uid;
+        out.push_back({t, mg});
+    }
+    return out;
+}
+
+std::vector<MaterialFaceTag> resolvePropTagBindings(const SceneStore& self,
+                                                    const std::vector<PropTagMatBinding>& bindings) {
+    std::vector<MaterialFaceTag> out;
+    out.reserve(bindings.size());
+    const auto& mats = self.materials();
+    for (const auto& b : bindings) {
+        MaterialFaceTag t = b.tag;
+        if (b.matGuid.isValid()) {
+            const u32 resolved = self.findMaterialByGuid(b.matGuid);
+            if (resolved != kInvalidU32 && resolved < mats.size()) {
+                t.materialId = resolved;
+            } else {
+                continue;
+            }
+        } else if (t.materialId != kInvalidU32 && t.materialId >= mats.size()) {
+            continue;
+        }
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+std::vector<Guid128> capturePaletteGuids(const SceneStore& self, const std::vector<u32>& pal) {
+    std::vector<Guid128> out;
+    out.reserve(pal.size());
+    const auto& mats = self.materials();
+    for (u32 mid : pal) {
+        out.push_back((mid < mats.size()) ? mats[mid].uid : Guid128{});
+    }
+    return out;
+}
+
+std::vector<u32> resolvePaletteGuids(const SceneStore& self,
+                                     const std::vector<Guid128>& palGuids,
+                                     const std::vector<u32>& fallbackPal) {
+    std::vector<u32> out;
+    out.reserve(palGuids.size());
+    const auto& mats = self.materials();
+    for (size_t i = 0; i < palGuids.size(); ++i) {
+        if (palGuids[i].isValid()) {
+            const u32 resolved = self.findMaterialByGuid(palGuids[i]);
+            out.push_back((resolved != kInvalidU32 && resolved < mats.size()) ? resolved : 0u);
+        } else if (i < fallbackPal.size() && fallbackPal[i] < mats.size()) {
+            out.push_back(fallbackPal[i]);
+        } else {
+            out.push_back(0u);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
@@ -201,25 +284,37 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     if (chipIndex >= chips.size()) return false;
     const EntityMaterialChip chip = chips[chipIndex];
     const u32 baseMat = materialIds_[slot];
+    const Guid128 g = guids_[slot];
 
     if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
-        auto op = HistoryEntityMetaOp::make<u32>(guids_[slot], EntityMetaField::MaterialId, baseMat, kInvalidU32);
+        const Guid128 beforeBaseGuid = (baseMat < materials_.size()) ? materials_[baseMat].uid : Guid128{};
         setEntityMaterial(id, kInvalidU32);
-        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(op)}});
+        HistoryCustomOp cop{};
+        cop.approxBytes = 128u;
+        cop.sceneUndoFn = [g, baseMat, beforeBaseGuid](SceneStore& self) {
+            const EntityId eid = self.findByGuid(g);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            const u32 resolved = beforeBaseGuid.isValid() ? self.findMaterialByGuid(beforeBaseGuid) : baseMat;
+            self.setEntityMaterial(eid, (resolved < self.materials().size()) ? resolved : kInvalidU32);
+        };
+        cop.sceneRedoFn = [g](SceneStore& self) {
+            const EntityId eid = self.findByGuid(g);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            self.setEntityMaterial(eid, kInvalidU32);
+        };
+        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
         return true;
     }
     if (chip.tagIndex != kInvalidU32) {
         auto it = materialTags_.find(id.raw);
         if (it == materialTags_.end() || chip.tagIndex >= it->second.size()) return false;
-        const Guid128 g = guids_[slot];
         auto beforeTags = it->second;
         auto afterTags  = beforeTags;
         afterTags.erase(afterTags.begin() + chip.tagIndex);
 
-        HistoryEntry h{};
-        h.label = "Remove Material Tag";
+        u32 nextBase = baseMat;
         if (chip.representsBaseMat) {
-            u32 nextBase = kInvalidU32;
+            nextBase = kInvalidU32;
             for (size_t t = afterTags.size(); t > 0; --t) {
                 const auto& tg = afterTags[t - 1u];
                 if (tg.materialId < materials_.size() && isUnmaskedMaterialTag(tg)) {
@@ -227,63 +322,77 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
                     break;
                 }
             }
-            if (nextBase != baseMat) {
-                auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, baseMat, nextBase);
-                setEntityMaterial(id, nextBase);
-                h.ops.push_back(std::move(mop));
-            }
+        }
+        const Guid128 beforeBaseGuid = (baseMat < materials_.size()) ? materials_[baseMat].uid : Guid128{};
+        const Guid128 afterBaseGuid  = (nextBase < materials_.size()) ? materials_[nextBase].uid : Guid128{};
+        auto beforeBindings = capturePropTagBindings(*this, beforeTags);
+        auto afterBindings  = capturePropTagBindings(*this, afterTags);
+
+        const u32 origMi = meshIndices_[slot];
+        const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
+        u32 targetMi = origMi;
+        const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+        if (didCow) {
+            targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
         }
 
-        const u32 mIdx = meshIndices_[slot];
-        std::vector<u32> beforePal, afterPal;
-        std::vector<u16> beforeTriMats, afterTriMats;
-        const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
-        if (hasMesh) {
-            beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
-            beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
-        }
-        setMaterialTags(id, afterTags);
-        if (hasMesh) {
-            auto& cm = (*canonicalMeshesMut_)[mIdx];
-            cm.materialPalette.clear();
-            cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
-            applyMaterialTagsToMesh(id, cm);
-            afterPal     = cm.materialPalette;
-            afterTriMats = cm.triMaterialIds;
-            ++meshPaletteRevision_;
-        }
+        auto applyState = [g, origMi, targetMi, hasMesh, didCow](
+            SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
+            const std::vector<PropTagMatBinding>& bindings, bool isUndoStep) {
+            const EntityId eid = self.findByGuid(g);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            const u32 baseResolved = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
+            self.setEntityMaterial(eid, (baseResolved < self.materials().size()) ? baseResolved : kInvalidU32);
+            self.setMaterialTags(eid, resolvePropTagBindings(self, bindings));
+            if (hasMesh && self.canonicalMeshesMut_) {
+                const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                if (didCow && desiredMi < self.canonicalMeshesMut_->size()) {
+                    self.setMeshIndex(eid, desiredMi, (*self.canonicalMeshesMut_)[desiredMi].sphere);
+                }
+                if (!(didCow && isUndoStep)) {
+                    const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                    if (mIdx < self.canonicalMeshesMut_->size()) {
+                        auto& cm = (*self.canonicalMeshesMut_)[mIdx];
+                        cm.materialPalette.clear();
+                        cm.triMaterialIds.assign(cm.indices.size() / 3u, 0u);
+                        self.applyMaterialTagsToMesh(eid, cm);
+                        ++self.meshPaletteRevision_;
+                    }
+                }
+            }
+            self.fullGpuUploadPending_ = true;
+            ++self.materialRevision_;
+        };
+
+        applyState(*this, nextBase, afterBaseGuid, afterBindings, false);
         HistoryCustomOp cop{};
-        cop.sceneUndoFn = [g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, beforeTags);
-            if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-                ++self.meshPaletteRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-            ++self.materialRevision_;
+        if (hasMesh) cop.meshLeases.push_back(origMi);
+        if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
+        cop.approxBytes = 256u + sizeof(PropTagMatBinding) * (beforeBindings.size() + afterBindings.size());
+        cop.sceneUndoFn = [applyState, baseMat, beforeBaseGuid, b = std::move(beforeBindings)](SceneStore& self) {
+            applyState(self, baseMat, beforeBaseGuid, b, true);
         };
-        cop.sceneRedoFn = [g, afterTags, hasMesh, mIdx, afterPal, afterTriMats](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, afterTags);
-            if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
-                ++self.meshPaletteRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-            ++self.materialRevision_;
+        cop.sceneRedoFn = [applyState, nextBase, afterBaseGuid, a = std::move(afterBindings)](SceneStore& self) {
+            applyState(self, nextBase, afterBaseGuid, a, false);
         };
-        cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-        h.ops.push_back(std::move(cop));
-        commitHistory(std::move(h));
+        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
         return true;
     }
-    const u32 mIdx = meshIndices_[slot];
-    if (chip.isPaletteFallback && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
-        auto& cm = (*canonicalMeshesMut_)[mIdx];
+    const u32 origMi = meshIndices_[slot];
+    if (chip.isPaletteFallback && canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size()) {
+        u32 targetMi = origMi;
+        const bool didCow = isMeshSlotSharedInStore(*this, id, origMi);
+        if (didCow) {
+            targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
+            setMeshIndex(id, targetMi, (*canonicalMeshesMut_)[targetMi].sphere);
+        }
+        auto& cm = (*canonicalMeshesMut_)[targetMi];
         const u32 targetMat = chip.materialId;
-        auto beforePal     = cm.materialPalette;
-        auto beforeTriMats = cm.triMaterialIds;
+        auto beforePal      = cm.materialPalette;
+        auto beforePalGuids = capturePaletteGuids(*this, beforePal);
+        auto beforeTriMats  = cm.triMaterialIds;
         for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
             if (cm.materialPalette[pi] == targetMat) {
                 const u16 slotNum = static_cast<u16>(pi + 1u);
@@ -293,25 +402,39 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
                 cm.materialPalette[pi] = 0u;
             }
         }
-        auto afterPal     = cm.materialPalette;
-        auto afterTriMats = cm.triMaterialIds;
+        auto afterPal      = cm.materialPalette;
+        auto afterPalGuids = capturePaletteGuids(*this, afterPal);
+        auto afterTriMats  = cm.triMaterialIds;
         ++meshPaletteRevision_;
         ++materialRevision_;
         fullGpuUploadPending_ = true;
         HistoryCustomOp cop{};
-        cop.sceneUndoFn = [mIdx, beforePal, beforeTriMats](SceneStore& self) {
-            if (self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-                ++self.meshPaletteRevision_;
+        cop.meshLeases.push_back(origMi);
+        if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
+        cop.sceneUndoFn = [g, origMi, targetMi, didCow, beforePal, beforePalGuids, beforeTriMats](SceneStore& self) {
+            if (self.canonicalMeshesMut_) {
+                if (didCow) {
+                    if (EntityId eid = self.findByGuid(g); eid.isValid() && origMi < self.canonicalMeshesMut_->size()) {
+                        self.setMeshIndex(eid, origMi, (*self.canonicalMeshesMut_)[origMi].sphere);
+                    }
+                } else if (origMi < self.canonicalMeshesMut_->size()) {
+                    (*self.canonicalMeshesMut_)[origMi].materialPalette = resolvePaletteGuids(self, beforePalGuids, beforePal);
+                    (*self.canonicalMeshesMut_)[origMi].triMaterialIds  = beforeTriMats;
+                    ++self.meshPaletteRevision_;
+                }
             }
             ++self.materialRevision_;
             self.fullGpuUploadPending_ = true;
         };
-        cop.sceneRedoFn = [mIdx, afterPal, afterTriMats](SceneStore& self) {
-            if (self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
+        cop.sceneRedoFn = [g, origMi, targetMi, didCow, afterPal, afterPalGuids, afterTriMats](SceneStore& self) {
+            if (self.canonicalMeshesMut_ && targetMi < self.canonicalMeshesMut_->size()) {
+                if (didCow) {
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) {
+                        self.setMeshIndex(eid, targetMi, (*self.canonicalMeshesMut_)[targetMi].sphere);
+                    }
+                }
+                (*self.canonicalMeshesMut_)[targetMi].materialPalette = resolvePaletteGuids(self, afterPalGuids, afterPal);
+                (*self.canonicalMeshesMut_)[targetMi].triMaterialIds  = afterTriMats;
                 ++self.meshPaletteRevision_;
             }
             ++self.materialRevision_;
@@ -345,56 +468,61 @@ bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u3
         auto afterTags  = beforeTags;
         afterTags[chip.tagIndex].materialId = newMaterialId;
 
-        HistoryEntry h{};
-        h.label = "Replace Material Tag";
-        if (chip.representsBaseMat && baseMat != newMaterialId) {
-            auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, baseMat, newMaterialId);
-            setEntityMaterial(id, newMaterialId);
-            h.ops.push_back(std::move(mop));
+        const u32 nextBase = chip.representsBaseMat ? newMaterialId : baseMat;
+        const Guid128 beforeBaseGuid = (baseMat < materials_.size()) ? materials_[baseMat].uid : Guid128{};
+        const Guid128 afterBaseGuid  = (nextBase < materials_.size()) ? materials_[nextBase].uid : Guid128{};
+        auto beforeBindings = capturePropTagBindings(*this, beforeTags);
+        auto afterBindings  = capturePropTagBindings(*this, afterTags);
+
+        const u32 origMi = meshIndices_[slot];
+        const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
+        u32 targetMi = origMi;
+        const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+        if (didCow) {
+            targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
         }
 
-        const u32 mIdx = meshIndices_[slot];
-        std::vector<u32> beforePal, afterPal;
-        std::vector<u16> beforeTriMats, afterTriMats;
-        const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
-        if (hasMesh) {
-            beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
-            beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
-        }
-        setMaterialTags(id, afterTags);
-        if (hasMesh) {
-            auto& cm = (*canonicalMeshesMut_)[mIdx];
-            cm.materialPalette.clear();
-            cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
-            applyMaterialTagsToMesh(id, cm);
-            afterPal     = cm.materialPalette;
-            afterTriMats = cm.triMaterialIds;
-            ++meshPaletteRevision_;
-        }
+        auto applyState = [g, origMi, targetMi, hasMesh, didCow](
+            SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
+            const std::vector<PropTagMatBinding>& bindings, bool isUndoStep) {
+            const EntityId eid = self.findByGuid(g);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            const u32 baseResolved = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
+            self.setEntityMaterial(eid, (baseResolved < self.materials().size()) ? baseResolved : kInvalidU32);
+            self.setMaterialTags(eid, resolvePropTagBindings(self, bindings));
+            if (hasMesh && self.canonicalMeshesMut_) {
+                const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                if (didCow && desiredMi < self.canonicalMeshesMut_->size()) {
+                    self.setMeshIndex(eid, desiredMi, (*self.canonicalMeshesMut_)[desiredMi].sphere);
+                }
+                if (!(didCow && isUndoStep)) {
+                    const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                    if (mIdx < self.canonicalMeshesMut_->size()) {
+                        auto& cm = (*self.canonicalMeshesMut_)[mIdx];
+                        cm.materialPalette.clear();
+                        cm.triMaterialIds.assign(cm.indices.size() / 3u, 0u);
+                        self.applyMaterialTagsToMesh(eid, cm);
+                        ++self.meshPaletteRevision_;
+                    }
+                }
+            }
+            self.fullGpuUploadPending_ = true;
+            ++self.materialRevision_;
+        };
+
+        applyState(*this, nextBase, afterBaseGuid, afterBindings, false);
         HistoryCustomOp cop{};
-        cop.sceneUndoFn = [g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, beforeTags);
-            if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-                ++self.meshPaletteRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-            ++self.materialRevision_;
+        if (hasMesh) cop.meshLeases.push_back(origMi);
+        if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
+        cop.approxBytes = 256u + sizeof(PropTagMatBinding) * (beforeBindings.size() + afterBindings.size());
+        cop.sceneUndoFn = [applyState, baseMat, beforeBaseGuid, b = std::move(beforeBindings)](SceneStore& self) {
+            applyState(self, baseMat, beforeBaseGuid, b, true);
         };
-        cop.sceneRedoFn = [g, afterTags, hasMesh, mIdx, afterPal, afterTriMats](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, afterTags);
-            if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                (*self.canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-                (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
-                ++self.meshPaletteRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-            ++self.materialRevision_;
+        cop.sceneRedoFn = [applyState, nextBase, afterBaseGuid, a = std::move(afterBindings)](SceneStore& self) {
+            applyState(self, nextBase, afterBaseGuid, a, false);
         };
-        cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-        h.ops.push_back(std::move(cop));
-        commitHistory(std::move(h));
+        commitHistory(HistoryEntry{"Replace Material Tag", {std::move(cop)}});
         return true;
     }
     return false;
@@ -430,47 +558,67 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id,
     }
     afterTags.push_back(std::move(newTag));
 
-    const u32 mIdx = meshIndices_[slot];
-    const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
-    std::vector<u32> beforePal, afterPal;
-    std::vector<u16> beforeTriMats, afterTriMats;
+    auto beforeBindings = capturePropTagBindings(*this, beforeTags);
+    auto afterBindings  = capturePropTagBindings(*this, afterTags);
+
+    const u32 origMi = meshIndices_[slot];
+    const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
+    u32 targetMi = origMi;
+    const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+    std::vector<u32> beforePal;
+    std::vector<Guid128> beforePalGuids;
+    std::vector<u16> beforeTriMats;
     if (hasMesh) {
-        beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
-        beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
-    }
-    setMaterialTags(id, afterTags);
-    if (hasMesh) {
-        auto& cm = (*canonicalMeshesMut_)[mIdx];
-        cm.materialPalette.clear();
-        cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
-        applyMaterialTagsToMesh(id, cm);
-        afterPal     = cm.materialPalette;
-        afterTriMats = cm.triMaterialIds;
-        ++meshPaletteRevision_;
+        if (didCow) {
+            targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
+        } else {
+            beforePal      = (*canonicalMeshesMut_)[origMi].materialPalette;
+            beforePalGuids = capturePaletteGuids(*this, beforePal);
+            beforeTriMats  = (*canonicalMeshesMut_)[origMi].triMaterialIds;
+        }
     }
 
+    auto applyTags = [g, origMi, targetMi, hasMesh, didCow, beforePal, beforePalGuids, beforeTriMats](
+        SceneStore& self, const std::vector<PropTagMatBinding>& bindings, bool isUndoStep) {
+        const EntityId eid = self.findByGuid(g);
+        if (!eid.isValid() || !self.isAlive(eid)) return;
+        auto resolved = resolvePropTagBindings(self, bindings);
+        const bool resolvedEmpty = resolved.empty();
+        self.setMaterialTags(eid, std::move(resolved));
+        if (hasMesh && self.canonicalMeshesMut_) {
+            const u32 desiredMi = isUndoStep ? origMi : targetMi;
+            if (didCow && desiredMi < self.canonicalMeshesMut_->size()) {
+                self.setMeshIndex(eid, desiredMi, (*self.canonicalMeshesMut_)[desiredMi].sphere);
+            }
+            if (!(didCow && isUndoStep)) {
+                const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                if (mIdx < self.canonicalMeshesMut_->size()) {
+                    auto& cm = (*self.canonicalMeshesMut_)[mIdx];
+                    if (isUndoStep && !didCow && resolvedEmpty && !beforePalGuids.empty()) {
+                        cm.materialPalette = resolvePaletteGuids(self, beforePalGuids, beforePal);
+                        cm.triMaterialIds  = beforeTriMats;
+                    } else {
+                        cm.materialPalette.clear();
+                        cm.triMaterialIds.assign(cm.indices.size() / 3u, 0u);
+                        self.applyMaterialTagsToMesh(eid, cm);
+                    }
+                    ++self.meshPaletteRevision_;
+                }
+            }
+        }
+        self.fullGpuUploadPending_ = true;
+        ++self.materialRevision_;
+    };
+
+    applyTags(*this, afterBindings, false);
     HistoryCustomOp cop{};
-    cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-    cop.sceneUndoFn = [g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats](SceneStore& self) {
-        if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, beforeTags);
-        if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-            (*self.canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-            (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-            ++self.meshPaletteRevision_;
-        }
-        self.fullGpuUploadPending_ = true;
-        ++self.materialRevision_;
-    };
-    cop.sceneRedoFn = [g, afterTags, hasMesh, mIdx, afterPal, afterTriMats](SceneStore& self) {
-        if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, afterTags);
-        if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-            (*self.canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-            (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
-            ++self.meshPaletteRevision_;
-        }
-        self.fullGpuUploadPending_ = true;
-        ++self.materialRevision_;
-    };
+    if (hasMesh) cop.meshLeases.push_back(origMi);
+    if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
+    cop.approxBytes = 256u + sizeof(PropTagMatBinding) * (beforeBindings.size() + afterBindings.size()) +
+                      vectorHeapBytes(beforeTriMats);
+    cop.sceneUndoFn = [applyTags, b = std::move(beforeBindings)](SceneStore& self) { applyTags(self, b, true); };
+    cop.sceneRedoFn = [applyTags, a = std::move(afterBindings)](SceneStore& self) { applyTags(self, a, false); };
     commitHistory(HistoryEntry{"Assign Material Mask", {std::move(cop)}});
     return true;
 }
@@ -490,25 +638,55 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
     h.label = copyMode ? "Copy Material Tag" : "Move Material Tag";
     const u32 dstBeforeMat = materialIds_[dstSlot];
     if (dstBeforeMat != matId) {
-        auto dstOp = HistoryEntityMetaOp::make<u32>(guids_[dstSlot], EntityMetaField::MaterialId, dstBeforeMat, matId);
+        const Guid128 dstG = guids_[dstSlot];
+        const Guid128 dstBeforeGuid = (dstBeforeMat < materials_.size()) ? materials_[dstBeforeMat].uid : Guid128{};
+        const Guid128 dstAfterGuid  = materials_[matId].uid;
         setEntityMaterial(dstId, matId);
+        HistoryCustomOp dstOp{};
+        dstOp.approxBytes = 128u;
+        dstOp.sceneUndoFn = [dstG, dstBeforeMat, dstBeforeGuid](SceneStore& self) {
+            const EntityId eid = self.findByGuid(dstG);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            const u32 r = dstBeforeGuid.isValid() ? self.findMaterialByGuid(dstBeforeGuid) : dstBeforeMat;
+            self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
+        };
+        dstOp.sceneRedoFn = [dstG, matId, dstAfterGuid](SceneStore& self) {
+            const EntityId eid = self.findByGuid(dstG);
+            if (!eid.isValid() || !self.isAlive(eid)) return;
+            const u32 r = dstAfterGuid.isValid() ? self.findMaterialByGuid(dstAfterGuid) : matId;
+            self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
+        };
         h.ops.push_back(std::move(dstOp));
     }
     if (!copyMode) {
         const u32 srcBaseMat = materialIds_[srcSlot];
+        const Guid128 srcG = guids_[srcSlot];
         if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
-            auto srcOp = HistoryEntityMetaOp::make<u32>(guids_[srcSlot], EntityMetaField::MaterialId, srcBaseMat, kInvalidU32);
+            const Guid128 srcBeforeGuid = (srcBaseMat < materials_.size()) ? materials_[srcBaseMat].uid : Guid128{};
             setEntityMaterial(srcId, kInvalidU32);
+            HistoryCustomOp srcOp{};
+            srcOp.approxBytes = 128u;
+            srcOp.sceneUndoFn = [srcG, srcBaseMat, srcBeforeGuid](SceneStore& self) {
+                const EntityId eid = self.findByGuid(srcG);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                const u32 r = srcBeforeGuid.isValid() ? self.findMaterialByGuid(srcBeforeGuid) : srcBaseMat;
+                self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
+            };
+            srcOp.sceneRedoFn = [srcG](SceneStore& self) {
+                const EntityId eid = self.findByGuid(srcG);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                self.setEntityMaterial(eid, kInvalidU32);
+            };
             h.ops.push_back(std::move(srcOp));
         } else if (chip.tagIndex != kInvalidU32) {
             auto it = materialTags_.find(srcId.raw);
             if (it != materialTags_.end() && chip.tagIndex < it->second.size()) {
-                const Guid128 g = guids_[srcSlot];
                 auto beforeTags = it->second;
                 auto afterTags  = beforeTags;
                 afterTags.erase(afterTags.begin() + chip.tagIndex);
+                u32 nextBase = srcBaseMat;
                 if (chip.representsBaseMat) {
-                    u32 nextBase = kInvalidU32;
+                    nextBase = kInvalidU32;
                     for (size_t t = afterTags.size(); t > 0; --t) {
                         const auto& tg = afterTags[t - 1u];
                         if (tg.materialId < materials_.size() && isUnmaskedMaterialTag(tg)) {
@@ -516,52 +694,60 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
                             break;
                         }
                     }
-                    if (nextBase != srcBaseMat) {
-                        auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, srcBaseMat, nextBase);
-                        setEntityMaterial(srcId, nextBase);
-                        h.ops.push_back(std::move(mop));
+                }
+                const Guid128 beforeBaseGuid = (srcBaseMat < materials_.size()) ? materials_[srcBaseMat].uid : Guid128{};
+                const Guid128 afterBaseGuid  = (nextBase < materials_.size()) ? materials_[nextBase].uid : Guid128{};
+                auto beforeBindings = capturePropTagBindings(*this, beforeTags);
+                auto afterBindings  = capturePropTagBindings(*this, afterTags);
+
+                const u32 origMi = meshIndices_[srcSlot];
+                const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
+                u32 targetMi = origMi;
+                const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, srcId, origMi));
+                if (didCow) {
+                    targetMi = static_cast<u32>(canonicalMeshesMut_->size());
+                    canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
+                }
+
+                auto applySrcState = [srcG, origMi, targetMi, hasMesh, didCow](
+                    SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
+                    const std::vector<PropTagMatBinding>& bindings, bool isUndoStep) {
+                    const EntityId eid = self.findByGuid(srcG);
+                    if (!eid.isValid() || !self.isAlive(eid)) return;
+                    const u32 baseResolved = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
+                    self.setEntityMaterial(eid, (baseResolved < self.materials().size()) ? baseResolved : kInvalidU32);
+                    self.setMaterialTags(eid, resolvePropTagBindings(self, bindings));
+                    if (hasMesh && self.canonicalMeshesMut_) {
+                        const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                        if (didCow && desiredMi < self.canonicalMeshesMut_->size()) {
+                            self.setMeshIndex(eid, desiredMi, (*self.canonicalMeshesMut_)[desiredMi].sphere);
+                        }
+                        if (!(didCow && isUndoStep)) {
+                            const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                            if (mIdx < self.canonicalMeshesMut_->size()) {
+                                auto& cm = (*self.canonicalMeshesMut_)[mIdx];
+                                cm.materialPalette.clear();
+                                cm.triMaterialIds.assign(cm.indices.size() / 3u, 0u);
+                                self.applyMaterialTagsToMesh(eid, cm);
+                                ++self.meshPaletteRevision_;
+                            }
+                        }
                     }
-                }
-                const u32 mIdx = meshIndices_[srcSlot];
-                const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
-                std::vector<u32> beforePal, afterPal;
-                std::vector<u16> beforeTriMats, afterTriMats;
-                if (hasMesh) {
-                    beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
-                    beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
-                }
-                setMaterialTags(srcId, afterTags);
-                if (hasMesh) {
-                    auto& cm = (*canonicalMeshesMut_)[mIdx];
-                    cm.materialPalette.clear();
-                    cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
-                    applyMaterialTagsToMesh(srcId, cm);
-                    afterPal     = cm.materialPalette;
-                    afterTriMats = cm.triMaterialIds;
-                    ++meshPaletteRevision_;
-                }
+                    ++self.materialRevision_;
+                    self.fullGpuUploadPending_ = true;
+                };
+
+                applySrcState(*this, nextBase, afterBaseGuid, afterBindings, false);
                 HistoryCustomOp cop{};
-                cop.sceneUndoFn = [g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats](SceneStore& self) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, beforeTags);
-                    if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                        (*self.canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-                        (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-                        ++self.meshPaletteRevision_;
-                    }
-                    ++self.materialRevision_;
-                    self.fullGpuUploadPending_ = true;
+                if (hasMesh) cop.meshLeases.push_back(origMi);
+                if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
+                cop.approxBytes = 256u + sizeof(PropTagMatBinding) * (beforeBindings.size() + afterBindings.size());
+                cop.sceneUndoFn = [applySrcState, srcBaseMat, beforeBaseGuid, b = std::move(beforeBindings)](SceneStore& self) {
+                    applySrcState(self, srcBaseMat, beforeBaseGuid, b, true);
                 };
-                cop.sceneRedoFn = [g, afterTags, hasMesh, mIdx, afterPal, afterTriMats](SceneStore& self) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.setMaterialTags(eid, afterTags);
-                    if (hasMesh && self.canonicalMeshesMut_ && mIdx < self.canonicalMeshesMut_->size()) {
-                        (*self.canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-                        (*self.canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
-                        ++self.meshPaletteRevision_;
-                    }
-                    ++self.materialRevision_;
-                    self.fullGpuUploadPending_ = true;
+                cop.sceneRedoFn = [applySrcState, nextBase, afterBaseGuid, a = std::move(afterBindings)](SceneStore& self) {
+                    applySrcState(self, nextBase, afterBaseGuid, a, false);
                 };
-                cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
                 h.ops.push_back(std::move(cop));
             }
         }
