@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/fields_contract.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
@@ -2113,7 +2114,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             bool afterEn  = beforeEn;
             EntityId afterPar = beforePar;
 
-            if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) afterName = *nm;
+            if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) {
+                if (!fields::validateNativeNameUtf8(*nm)) {
+                    return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
+                }
+                afterName = *nm;
+            }
             if (const auto* v = CommandBus::getArg<bool>(args, "visible")) afterVis = *v;
             if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) afterEn = *e;
             if (const auto* p = CommandBus::getArg<EntityId>(args, "parent")) {

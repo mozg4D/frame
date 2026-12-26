@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-mytLCUsTNnqiT0qHVb7r1U48x0QHcMXcWar071nsozs=">
-<meta name="frame-version" content="2026 26 dec 08:05">
+<meta name="frame-wasm" content="sha256-Ma2dER7+q/8S3KRDxf1EMIpgqESVA5lx6HzAw8WuunE=">
+<meta name="frame-version" content="2026 26 dec 13:42">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13962,10 +13962,21 @@ const FrameAuthorData=(()=>{
  function owners(){const index=new Map();for(const n of nodes){const prior=index.get(n.nativeHash);if(prior)prior.push(n);else index.set(n.nativeHash,[n]);}return index;}
  function resolveOwner(value, index = null) {
    if (!id(value)) error('Canonical native owner hash required');
-   const matches = index ? index.get(value) || [] : nodes.filter(n => n.nativeHash === value);
-   if (matches.length !== 1)
-     error(matches.length ? 'Ambiguous native owner' : 'Native owner is missing', 'NOT_FOUND');
-   return matches[0];
+   if (index) {
+     const matches = index.get(value) || [];
+     if (matches.length !== 1)
+       error(matches.length ? 'Ambiguous native owner' : 'Native owner is missing', 'NOT_FOUND');
+     return matches[0];
+   }
+   let hit = null;
+   for (const n of nodes) {
+     if (n.nativeHash === value) {
+       if (hit) error('Ambiguous native owner', 'NOT_FOUND');
+       hit = n;
+     }
+   }
+   if (!hit) error('Native owner is missing', 'NOT_FOUND');
+   return hit;
  }
  function get(value){if(!owner(value))error('Invalid author owner');return {epoch,owner:value,data:(value==='scene'?root():envelope(resolveOwner(value).authorData))||empty(),runtime:'managed'};}
  function expect(value,expected){keys(expected,['epoch','revision']);if(expected.epoch!==epoch||expected.revision!==get(value).data.revision)error('Author data changed; read current revision','CONFLICT');}
@@ -14236,14 +14247,14 @@ const FrameFields=(()=>{
  function validate(field, value) {
    if (!Object.hasOwn(specs, field))
      FrameAuthorData.error('Unsupported native field', 'UNSUPPORTED');
-   if (typeof value !== specs[field].type || field === 'name' && (value.length > 4096 ||
-         value.includes('\0') || !value.isWellFormed()))
+   if (typeof value !== specs[field].type || field === 'name' &&
+         !globalThis.frameWasm.validateFieldText(0, value))
      FrameAuthorData.error('Invalid native ' + field);
    return value;
  }
  const limits=Object.freeze({requests:128,fields:512,enum:128,string:16384,bytes:262144,values:8192});
  const own=(o,k)=>o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):undefined,data=(o,k)=>{const d=own(o,k);return d&&Object.hasOwn(d,'value')&&d.enumerable?d.value:undefined;};
- const scalar=v=>typeof v==='boolean'||typeof v==='number'&&Number.isFinite(v)||typeof v==='string'&&v.length<=limits.string&&v.isWellFormed();
+ const scalar=v=>typeof v==='boolean'||typeof v==='number'&&Number.isFinite(v)||typeof v==='string'&&globalThis.frameWasm.validateFieldText(2,v);
  function context(){return {epoch:FrameAuthorData.epoch,observedFrame:timelineFrame};}
  function schema(n) {
    const type = data(n, 'type');
@@ -14256,8 +14267,8 @@ const FrameFields=(()=>{
  function descriptor(n,field,observation=context()){
   if(Object.hasOwn(specs,field))return {...specs[field],value:n[field],epoch:observation.epoch,revision:FrameAuthorData.generation,availability:'available'};
   const unavailable={epoch:observation.epoch,observedFrame:observation.observedFrame,revision:null,availability:'unsupported-field',schemaAvailable:false};
-  if(typeof field!=='string'||!field.startsWith('param:')||field.length>128)return unavailable;
-  const key=field.slice(6),source=schema(n);if(!key||!key.isWellFormed()||key==='object'||!source)return unavailable;
+  if(typeof field!=='string'||!field.startsWith('param:')||!globalThis.frameWasm.validateFieldText(1,field))return unavailable;
+  const key=field.slice(6),source=schema(n);if(!key||key==='object'||!source)return unavailable;
   const definition=data(source.fields,key);let type,choices;
   if (Array.isArray(definition)) {
     if (!definition.length || definition.length > limits.enum)
@@ -14323,9 +14334,19 @@ const FrameFields=(()=>{
      FrameAuthorData.error('Unsupported native field', 'UNSUPPORTED');
    return bounded({ owner, field, ...state });
  }
+ function ownersFor(requested) {
+   if (requested.size > 16) return FrameAuthorData.owners();
+   const index = new Map();
+   for (const n of nodes) {
+     if (!requested.has(n.nativeHash)) continue;
+     const prior = index.get(n.nativeHash);
+     if (prior) prior.push(n);
+     else index.set(n.nativeHash, [n]);
+   }
+   return index;
+ }
  function list(owner) {
-   const index = FrameAuthorData.owners(),
-     n = FrameAuthorData.resolveOwner(owner, index), observation = context(),
+   const n = FrameAuthorData.resolveOwner(owner), observation = context(),
      fields = Object.keys(specs).map(field => ({ owner, field, ...descriptor(n, field, observation) })),
      source = schema(n);
    if (source)
@@ -14346,12 +14367,12 @@ const FrameFields=(()=>{
    for (const r of reads)
      if (!r || Object.keys(r).some(k => !['owner', 'field'].includes(k)) ||
        typeof r.owner !== 'string' || !globalThis.frameWasm.authorValidateText(1, r.owner) ||
-       typeof r.field !== 'string' || !r.field.isWellFormed() || !globalThis.frameWasm.authorValidateText(5, r.field))
+       typeof r.field !== 'string' || !globalThis.frameWasm.validateFieldText(1, r.field))
      FrameAuthorData.error('Invalid field batch item');
    const observation = context();
    if (epoch !== undefined && epoch !== observation.epoch)
      FrameAuthorData.error('Field observation epoch changed', 'CONFLICT');
-   const index = FrameAuthorData.owners(),
+   const index = ownersFor(new Set(reads.map(r => r.owner))),
      items = reads.map(({ owner, field }) => {
        const matches = index.get(owner) || [];
        return {
@@ -14369,52 +14390,135 @@ const FrameFields=(()=>{
  function write(writes) {
    if (!Array.isArray(writes) || !writes.length || writes.length > limits.requests)
      FrameAuthorData.error('Invalid field write batch');
-   const index = FrameAuthorData.owners(), unique = new Set(), plans = new Map();
-  for (const w of writes) {
-    const key = w.owner + ':' + w.field;
-    if (unique.has(key)) FrameAuthorData.error('Duplicate field target');
-    unique.add(key);
-    const n = FrameAuthorData.resolveOwner(w.owner, index), state = read(w.owner, w.field, index);
-    if (state.access !== 'read-write')
-      FrameAuthorData.error('Field is read-only' + (state.writeUnavailable ? ': ' +
-            state.writeUnavailable : ''), 'UNSUPPORTED');
-    if (w.epoch !== state.epoch || w.revision !== state.revision)
-      FrameAuthorData.error('Native field changed; read current revision', 'CONFLICT');
-    let plan = plans.get(n);
-    if (!plan) plans.set(n, plan = { n, metadata: {}, params: {} });
-    if (Object.hasOwn(specs, w.field)) {
-      validate(w.field, w.value);
-      plan.metadata[w.field] = w.value;
-    } else {
-      if (state.availability !== 'available')
-        FrameAuthorData.error('Parameter value is unavailable', 'NOT_READY');
-      plan.params[w.field.slice(6)] = w.value;
-    }
-  }
-  for (const plan of plans.values()) {
-    FrameParameters.validate(plan.n.type, plan.params);
-    if (Object.entries(plan.params).some(([k, v]) => plan.n.params[k] !== v)) {
-      plan.params = FramePlugins.parameterPatch(plan.n, plan.params);
-      FrameParameters.validate(plan.n.type, plan.params);
-    }
-  }
-  const wrote = [...plans.values()].some(p => Object.entries(p.metadata).some(([k, v]) => p.n[k] !== v) ||
-        Object.entries(p.params).some(([k, v]) => p.n.params[k] !== v));
-  if (wrote)
-    commit(() => {
-      for (const p of plans.values()) {
-        Object.assign(p.n, p.metadata);
-        if (Object.keys(p.params).length) Object.assign(p.n.params, p.params);
-      }
-    });
-  const out = writes.map(w => read(w.owner, w.field, index));
-  if (wrote) globalThis.frameProgramNotifyChange?.({
-    type: 'fields',
-    reason: 'fields.write',
-    objects: [...new Set(writes.map(w => w.owner).filter(o => o && o !== 'scene'))],
-    fields: out.map(f => ({ owner: f.owner, name: f.field, revision: f.revision, value: f.value }))
-  });
-  return out;
+   const reqOwners = new Set();
+   for (const w of writes) if (w && typeof w === 'object' && !Array.isArray(w) && typeof w.owner === 'string') reqOwners.add(w.owner);
+   const index = ownersFor(reqOwners), unique = new Set(), plans = new Map(), rows = [];
+   const W_DUP=1,W_MISS=2,W_AMB=4,W_UNSUP=8,W_RW=16,W_ANIM=32,W_EPOCH=64,W_REV=128,W_AVAIL=256,
+         W_META=512,W_NAME=1024,W_VAL=2048,W_TYPE=4096,W_MIN=8192,W_MAX=16384,W_INT=32768,
+         W_ENUM=65536,W_PSTR=131072,W_BADOWN=262144,W_BADFLD=524288;
+   const observation = context();
+   for (const w of writes) {
+     let flags = 0, valueKind = 0, numValue = 0, minVal = 0, maxVal = 0;
+     if (!w || typeof w !== 'object' || Array.isArray(w)) {
+       rows.push({ flags: W_BADOWN, valueKind: 0, numValue: 0, minVal: 0, maxVal: 0 });
+       continue;
+     }
+     const ownerOk = typeof w.owner === 'string' && globalThis.frameWasm.authorValidateText(1, w.owner);
+     const fieldOk = typeof w.field === 'string' && globalThis.frameWasm.validateFieldText(1, w.field);
+     if (!ownerOk) flags |= W_BADOWN;
+     if (!fieldOk) flags |= W_BADFLD;
+     const key = ownerOk && fieldOk ? w.owner + ':' + w.field : '';
+     if (key && unique.has(key)) flags |= W_DUP;
+     else if (key) unique.add(key);
+     const matches = ownerOk ? (index.get(w.owner) || []) : [];
+     if (ownerOk && matches.length === 0) flags |= W_MISS;
+     else if (ownerOk && matches.length > 1) flags |= W_AMB;
+     if (ownerOk && fieldOk && matches.length === 1) {
+       const n = matches[0], state = descriptor(n, w.field, observation);
+       if (state.availability === 'unsupported-field') flags |= W_UNSUP;
+       else {
+         if (state.access === 'read-write') flags |= W_RW;
+         if (state.writeUnavailable === 'animated-field') flags |= W_ANIM;
+         if (w.epoch === state.epoch) flags |= W_EPOCH;
+         if (w.revision === state.revision) flags |= W_REV;
+         if (Object.hasOwn(specs, w.field)) {
+           flags |= W_META;
+           if (w.field === 'name') {
+             flags |= W_NAME;
+             valueKind = 2;
+             if (typeof w.value === 'string') {
+               flags |= W_TYPE;
+               if (globalThis.frameWasm.validateFieldText(0, w.value)) flags |= W_VAL;
+             }
+           } else {
+             valueKind = 1;
+             if (typeof w.value === 'boolean') flags |= W_TYPE | W_VAL;
+           }
+         } else {
+           if (state.availability === 'available') flags |= W_AVAIL;
+           if (state.enum) {
+             valueKind = 3;
+             if (typeof w.value === 'string' || (typeof w.value === 'number' && Number.isFinite(w.value))) {
+               flags |= W_TYPE;
+               if (state.enum.includes(w.value)) flags |= W_ENUM;
+             }
+           } else if (state.type === 'number') {
+             valueKind = 0;
+             if (typeof w.value === 'number' && Number.isFinite(w.value)) {
+               flags |= W_TYPE;
+               numValue = w.value;
+             }
+             if (state.minimum !== undefined) { flags |= W_MIN; minVal = state.minimum; }
+             if (state.maximum !== undefined) { flags |= W_MAX; maxVal = state.maximum; }
+             if (state.integer) flags |= W_INT;
+           } else if (state.type === 'boolean') {
+             valueKind = 1;
+             if (typeof w.value === 'boolean') flags |= W_TYPE | W_VAL;
+           } else if (state.type === 'string') {
+             valueKind = 2;
+             if (typeof w.value === 'string') {
+               flags |= W_TYPE;
+               if (globalThis.frameWasm.validateFieldText(2, w.value)) flags |= W_PSTR;
+             }
+           }
+         }
+         if ((flags & (W_DUP | W_UNSUP)) === 0 && (flags & W_RW) && (flags & W_EPOCH) && (flags & W_REV)) {
+           let plan = plans.get(n);
+           if (!plan) plans.set(n, plan = { n, metadata: {}, params: {} });
+           if (Object.hasOwn(specs, w.field)) plan.metadata[w.field] = w.value;
+           else plan.params[w.field.slice(6)] = w.value;
+         }
+       }
+     }
+     rows.push({ flags, valueKind, numValue, minVal, maxVal });
+   }
+   const verdict = globalThis.frameWasm.preflightFieldWrites(rows);
+   if (verdict.status !== 0) {
+     const fw = writes[verdict.failedIndex];
+     const fName = typeof fw?.field === 'string' ? fw.field : '';
+     const pKey = fName.startsWith('param:') ? fName.slice(6) : fName;
+     let msg = 'Invalid field write item', code = 'INVALID_ARGUMENT';
+     if (verdict.status === 1) {
+       msg = typeof fw?.owner === 'string' && !globalThis.frameWasm.authorValidateText(1, fw.owner)
+         ? 'Invalid canonical owner hash' : 'Invalid field write item';
+     } else if (verdict.status === 2) msg = 'Invalid native name';
+     else if (verdict.status === 3) msg = 'Duplicate field target';
+     else if (verdict.status === 4) { msg = 'Native owner is missing'; code = 'NOT_FOUND'; }
+     else if (verdict.status === 5) { msg = 'Ambiguous native owner'; code = 'NOT_FOUND'; }
+     else if (verdict.status === 6) { msg = 'Unsupported native field'; code = 'UNSUPPORTED'; }
+     else if (verdict.status === 7) { msg = 'Field is read-only'; code = 'UNSUPPORTED'; }
+     else if (verdict.status === 8) { msg = 'Field is read-only: animated-field'; code = 'UNSUPPORTED'; }
+     else if (verdict.status === 9 || verdict.status === 10) { msg = 'Native field changed; read current revision'; code = 'CONFLICT'; }
+     else if (verdict.status === 11) { msg = 'Parameter value is unavailable'; code = 'NOT_READY'; }
+     else if (verdict.status === 12) msg = Object.hasOwn(specs, fName) ? 'Invalid native ' + fName : 'Invalid parameter ' + pKey;
+     else if (verdict.status === 13 || verdict.status === 14) msg = 'Parameter outside declared range: ' + pKey;
+     else if (verdict.status === 15 || verdict.status === 16) msg = 'Invalid parameter ' + pKey;
+     else if (verdict.status === 17) msg = 'Invalid field write batch';
+     FrameAuthorData.error(msg, code);
+   }
+   for (const plan of plans.values()) {
+     if (Object.entries(plan.params).some(([k, v]) => plan.n.params[k] !== v)) {
+       plan.params = FramePlugins.parameterPatch(plan.n, plan.params);
+       FrameParameters.validate(plan.n.type, plan.params);
+     }
+   }
+   const wrote = [...plans.values()].some(p => Object.entries(p.metadata).some(([k, v]) => p.n[k] !== v) ||
+         Object.entries(p.params).some(([k, v]) => p.n.params[k] !== v));
+   if (wrote)
+     commit(() => {
+       for (const p of plans.values()) {
+         Object.assign(p.n, p.metadata);
+         if (Object.keys(p.params).length) Object.assign(p.n.params, p.params);
+       }
+     });
+   const out = writes.map(w => read(w.owner, w.field, index));
+   if (wrote) globalThis.frameProgramNotifyChange?.({
+     type: 'fields',
+     reason: 'fields.write',
+     objects: [...new Set(writes.map(w => w.owner).filter(o => o && o !== 'scene'))],
+     fields: out.map(f => ({ owner: f.owner, name: f.field, revision: f.revision, value: f.value }))
+   });
+   return out;
  }
  return Object.freeze({specs,limits,validate,descriptor,read,list,readBatch,write});
 })();
@@ -38228,6 +38332,12 @@ const FrameWasmCore=(()=>{
       }
       const nmPresets=spHelpers.normalMapPresets(ex,mem,lastErr,takeBytes);
       if(typeof FrameNormalMaps==='object'&&FrameNormalMaps?.setPresets)FrameNormalMaps.setPresets(nmPresets);
+      if(typeof definitions==='object'&&definitions){
+        const fieldOpts=api.nativeFieldOptions();
+        for(const [type,opts] of Object.entries(fieldOpts)){
+          if(definitions[type]&&!FramePlugins?.owner?.({type}))definitions[type][3]=opts;
+        }
+      }
       return true;
     }catch(err){
       loadError=err?.message||String(err);
@@ -40121,6 +40231,43 @@ const FrameWasmCore=(()=>{
       requireReady();stats.pureAnimOps++;
       const flags=(isNew?1:0)|(isRetired?2:0)|(sameContent?4:0);
       return ex.frame_wasm_author_validate_cas(1,+prevRev,+nextRev,0,0,flags>>>0,0)>>>0;
+    },
+    validateFieldText(kind,text){
+      requireReady();stats.pureAnimOps++;
+      if(typeof text!=='string')return false;
+      const km={name:0,field:1,paramString:2};
+      const kCode=typeof kind==='number'?kind:(km[kind]??-1);
+      if(kCode<0)return false;
+      const limit=kCode===0?4096:kCode===1?128:16384;
+      if(text.length>limit)return false;
+      if(text.length===0)return ex.frame_wasm_field_validate_text_v1(kCode>>>0,0,0)===1;
+      ensurePureAnimScratch(text.length*2+4,0,0);
+      const u16=new Uint16Array(mem.buffer,paTextPtr,text.length);
+      for(let i=0;i<text.length;i++)u16[i]=text.charCodeAt(i);
+      return ex.frame_wasm_field_validate_text_v1(kCode>>>0,paTextPtr,text.length>>>0)===1;
+    },
+    preflightFieldWrites(rows){
+      requireReady();stats.pureAnimOps++;
+      const n=Array.isArray(rows)?rows.length:0;
+      if(!n||n>128)return {status:17,failedIndex:0};
+      ensurePureAnimScratch(n*32+16,0,0);
+      const dv=new DataView(mem.buffer),base=paTextPtr,failPtr=paOutValPtr;
+      for(let i=0;i<n;i++){
+        const r=rows[i],o=base+i*32;
+        dv.setFloat64(o,+(r.numValue??0),true);
+        dv.setFloat64(o+8,+(r.minVal??0),true);
+        dv.setFloat64(o+16,+(r.maxVal??0),true);
+        dv.setUint32(o+24,r.flags>>>0,true);
+        dv.setUint32(o+28,r.valueKind>>>0,true);
+      }
+      const status=ex.frame_wasm_field_write_preflight_v1(base,n>>>0,failPtr)>>>0;
+      return {status,failedIndex:dv.getUint32(failPtr,true)>>>0};
+    },
+    nativeFieldOptions(){
+      requireReady();stats.pureAnimOps++;
+      const h=ex.frame_wasm_field_native_options_v1()>>>0;
+      if(!h)throw Error('nativeFieldOptions failed');
+      return JSON.parse(td.decode(takeBytes(h)));
     }
   });
   globalThis.frameWasm=api;

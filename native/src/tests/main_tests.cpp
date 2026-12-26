@@ -13,6 +13,7 @@
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/fields_contract.hpp"
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
@@ -22533,6 +22534,426 @@ __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
+static void testU3uSharedFieldsContract() {
+    std::printf("[Test] U3u Shared FrameFields Contract & UTF-16 Boundaries ...\n");
+    using namespace frame::editor::fields;
+
+    CHECK(validateNativeNameUtf8(std::string(4095, 'a')), "UTF-16 name accepts 4095 ASCII");
+    CHECK(validateNativeNameUtf8(std::string(4096, 'a')), "UTF-16 name accepts 4096 ASCII");
+    CHECK(!validateNativeNameUtf8(std::string(4097, 'a')), "UTF-16 name rejects 4097 ASCII");
+    auto repeatUtf8 = [](std::string_view unit, size_t n) {
+        std::string s; s.reserve(unit.size() * n);
+        for (size_t i = 0; i < n; ++i) s.append(unit);
+        return s;
+    };
+    const std::string cyr2049 = repeatUtf8("\xD0\x96", 2049);
+    const std::string cyr4096 = repeatUtf8("\xD0\x96", 4096);
+    const std::string cyr4097 = repeatUtf8("\xD0\x96", 4097);
+    const std::string astral1025 = repeatUtf8("\xF0\x9F\x98\x80", 1025);
+    const std::string astral2048 = repeatUtf8("\xF0\x9F\x98\x80", 2048);
+    const std::string astral2049 = repeatUtf8("\xF0\x9F\x98\x80", 2049);
+    const std::string combining = "e\xCC\x81";
+    CHECK(validateNativeNameUtf8(cyr2049) && validateNativeNameUtf8(cyr4096) && !validateNativeNameUtf8(cyr4097),
+          "UTF-16 name Cyrillic 2049/4096/4097 boundaries");
+    CHECK(validateNativeNameUtf8(astral1025) && validateNativeNameUtf8(astral2048) && !validateNativeNameUtf8(astral2049),
+          "UTF-16 name astral 1025/2048/2049 boundaries");
+    CHECK(!validateNativeNameUtf8(std::string(4095, 'a') + "\xF0\x9F\x98\x80"),
+          "UTF-16 name rejects 4095 ASCII + astral (4097 UTF-16 units)");
+    CHECK(validateNativeNameUtf8(combining) && combining.size() == 3u, "UTF-16 name accepts NFD combining");
+    CHECK(!validateNativeNameUtf8(std::string("a\0b", 3)), "UTF-16 name rejects embedded NUL");
+    CHECK(!validateNativeNameUtf8("\xC0\xAF"), "UTF-16 name rejects overlong malformed UTF-8");
+    CHECK(!validateNativeNameUtf8("\xED\xA0\x80"), "UTF-16 name rejects encoded lone surrogate");
+    CHECK(validateNativeNameUtf8("") && validateNativeNameUtf8("   "), "UTF-16 name accepts empty/whitespace");
+    const u16 loneHi[] = {0xD800u};
+    const u16 pairOk[] = {0xD83Du, 0xDE00u};
+    CHECK(!validateNativeNameUtf16(loneHi) && validateNativeNameUtf16(pairOk), "UTF-16 span surrogate checks");
+    const std::string cyrField = "param:" + repeatUtf8("\xD0\x96", 70);
+    CHECK(validateFieldIdUtf8(cyrField) && author_rules::isValidFieldName(cyrField),
+          "W-05 field ID checks UTF-16 code units, not UTF-8 bytes");
+    CHECK(!validateFieldIdUtf8("param:" + std::string(123, 'k')) && validateFieldIdUtf8("param:" + std::string(122, 'k')),
+          "Field ID exact 128 UTF-16 boundary");
+
+    CHECK(classifyField("cube", "name").isReadWrite && classifyField("cube", "visible").isReadWrite, "metadata RW");
+    CHECK(!classifyField("cube", "enabled").supported, "enabled is NOT a FrameFields field");
+    CHECK(!classifyField("cube", "param:diameter").supported, "cube rejects param:diameter");
+    CHECK(!classifyField("cube", "param:angle approximation").supported, "cube rejects angle approximation");
+    CHECK(classifyField("cube", "param:size x").isReadWrite, "cube size x is RW");
+    CHECK(!classifyField("cylinder", "param:size x").supported, "cylinder rejects param:size x");
+    const auto cylDiam = classifyField("cylinder", "param:diameter");
+    CHECK(cylDiam.supported && !cylDiam.isReadWrite && cylDiam.phase == FieldPhase::Current, "cylinder diameter is RO");
+    CHECK(!classifyField("target", "param:object").supported && !classifyField("cloner", "param:object").supported &&
+          !classifyField("instance", "param:object").supported, "param:object excluded");
+    CHECK(!classifyField("extrude", "param:offset").isReadWrite && classifyField("extrude", "param:offset").supported,
+          "extrude offset is RO");
+    CHECK(classifyField("cube", "param:size x", false, true).access == FieldAccess::ReadOnly &&
+          classifyField("cube", "param:size x", false, true).unavailableReason == "animated-field",
+          "animated cube size x is RO with animated-field reason");
+    CHECK(!classifyField("cube", "param:size x", true).supported, "ignored unknown plugin borrows no native schema");
+    CHECK(nativeFieldOptionsJson().find("\"cube\"") != std::string::npos &&
+          nativeFieldOptionsJson().find("\"spline_patch\"") != std::string::npos &&
+          nativeFieldOptionsJson().find("\"unite\"") != std::string::npos &&
+          nativeFieldOptionsJson().find("\"tree\"") != std::string::npos,
+          "nativeFieldOptionsJson covers built-in RW types");
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes;
+    sc.setCanonicalMeshesRef(&meshes);
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+    auto run = [&](const std::string& json) { return editor::executeFrameAiJson(json, bus, sc); };
+    auto createObj = [&](const std::string& type, const std::string& name) -> std::string {
+        const std::string resp = run("{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"" + type + "\",\"name\":\"" + name + "\"}}");
+        const size_t p = resp.find("\"guid\":\"");
+        if (p == std::string::npos) return {};
+        return resp.substr(p + 8, 32);
+    };
+    const std::string cubeId = createObj("cube", "probe");
+    const std::string cylId  = createObj("cylinder", "cyl");
+    const std::string extId  = createObj("extrude", "ext");
+    const std::string grpId  = createObj("group", "grp");
+    CHECK(!cubeId.empty() && !cylId.empty() && !extId.empty() && !grpId.empty(), "Created matrix fixture owners");
+
+    CHECK(run("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" + grpId + "\",\"name\":\"RedoSentinel\"}}").find("\"ok\":true") != std::string::npos,
+          "Seed Redo mutation");
+    CHECK(sc.undo() && sc.redoDepth() == 1u, "Seeded redoDepth == 1");
+
+    auto readFieldMsg = [&](const std::string& owner, const std::string& field) -> std::string {
+        return run("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + owner + "\",\"field\":\"" + field + "\"}}");
+    };
+    auto parseEpochRev = [&](const std::string& resp) -> std::pair<std::string, std::string> {
+        const std::string epKey = "\\\"epoch\\\":\\\"";
+        const size_t ep = resp.find(epKey);
+        std::string epoch;
+        if (ep != std::string::npos) {
+            const size_t s = ep + epKey.size();
+            epoch = resp.substr(s, resp.find("\\\"", s) - s);
+        }
+        const std::string rvKey = "\\\"revision\\\":";
+        const size_t rv = resp.find(rvKey);
+        std::string rev;
+        if (rv != std::string::npos) {
+            const size_t s = rv + rvKey.size();
+            rev = resp.substr(s, resp.find_first_of(",}", s) - s);
+        }
+        return {epoch, rev};
+    };
+
+    const auto cubeList = run("{\"op\":\"call\",\"tool\":\"fields.list\",\"args\":{\"owner\":\"" + cubeId + "\"}}");
+    CHECK(cubeList.find("param:size x") != std::string::npos &&
+          cubeList.find("param:diameter") == std::string::npos &&
+          cubeList.find("\\\"enabled\\\"") == std::string::npos,
+          "Cube fields.list matches exact contract");
+    const auto cylList = run("{\"op\":\"call\",\"tool\":\"fields.list\",\"args\":{\"owner\":\"" + cylId + "\"}}");
+    CHECK(cylList.find("param:diameter") != std::string::npos &&
+          cylList.find("param:size x") == std::string::npos &&
+          cylList.find("read-only") != std::string::npos,
+          "Cylinder fields.list exposes read-only diameter and hides size x");
+
+    const auto [ep0, rv0] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    const u32 undoBefore = static_cast<u32>(sc.undoDepth());
+    const u32 redoBefore = static_cast<u32>(sc.redoDepth());
+    auto mixedWrite = [&](const std::string& owner, const std::string& field, const std::string& val) {
+        return run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":["
+                   "{\"owner\":\"" + owner + "\",\"field\":\"name\",\"epoch\":\"" + ep0 + "\",\"revision\":" + rv0 + ",\"value\":\"changed\"},"
+                   "{\"owner\":\"" + owner + "\",\"field\":\"" + field + "\",\"epoch\":\"" + ep0 + "\",\"revision\":" + rv0 + ",\"value\":" + val + "}]}}");
+    };
+    const auto r1 = mixedWrite(cubeId, "param:diameter", "42");
+    const auto r2 = mixedWrite(cylId, "param:size x", "42");
+    const auto r3 = mixedWrite(cylId, "param:diameter", "42");
+    const auto r4 = mixedWrite(extId, "param:offset", "55");
+    const auto rBadExtra = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + ep0 + "\",\"revision\":" + rv0 + ",\"value\":\"x\",\"extra\":1}]}}");
+    CHECK(r1.find("\"ok\":false") != std::string::npos && r1.find("UNSUPPORTED") != std::string::npos &&
+          r2.find("\"ok\":false") != std::string::npos && r2.find("UNSUPPORTED") != std::string::npos &&
+          r3.find("\"ok\":false") != std::string::npos && r3.find("UNSUPPORTED") != std::string::npos &&
+          r4.find("\"ok\":false") != std::string::npos && r4.find("UNSUPPORTED") != std::string::npos &&
+          rBadExtra.find("\"ok\":false") != std::string::npos &&
+          sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cubeId)))] == "probe" &&
+          sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cylId)))] == "cyl" &&
+          sc.undoDepth() == undoBefore && sc.redoDepth() == redoBefore,
+          "Rejected mixed writes preserve all names, values, Undo, and pre-existing Redo");
+
+    const auto badRawUtf8 = bus.dispatch("fields.write", {{"writes", std::string("[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + ep0 + "\",\"revision\":" + rv0 + ",\"value\":\"\xC0\xAF\"}]")}});
+    CHECK(!badRawUtf8.ok && sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cubeId)))] == "probe",
+          "Direct CommandBus rejects raw invalid UTF-8 name");
+    const auto badSceneUpdate = bus.dispatch("scene.update", {{"id", sc.findByGuid(*Guid128::fromHex(cubeId))}, {"name", std::string("\xC0\xAF")}});
+    CHECK(!badSceneUpdate.ok, "scene.update rejects raw invalid UTF-8 name");
+
+    const auto emptyEpBatch = run("{\"op\":\"call\",\"tool\":\"fields.readBatch\",\"args\":{\"reads\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\"}],\"epoch\":\"\"}}");
+    CHECK(emptyEpBatch.find("\"ok\":false") != std::string::npos && emptyEpBatch.find("CONFLICT") != std::string::npos,
+          "fields.readBatch rejects empty epoch string");
+    const auto mixedBatch = run("{\"op\":\"call\",\"tool\":\"fields.readBatch\",\"args\":{\"reads\":[{\"owner\":\"" + cubeId + "\",\"field\":\"param:size x\"},{\"owner\":\"ffffffffffffffffffffffffffffffff\",\"field\":\"name\"},{\"owner\":\"" + cubeId + "\",\"field\":\"param:diameter\"}]}}");
+    CHECK(mixedBatch.find("\"ok\":true") != std::string::npos &&
+          mixedBatch.find("missing-owner") != std::string::npos &&
+          mixedBatch.find("unsupported-field") != std::string::npos,
+          "fields.readBatch returns per-item missing-owner and unsupported-field without failing");
+
+    const auto okMix = mixedWrite(cubeId, "param:size x", "42");
+    CHECK(okMix.find("\"ok\":true") != std::string::npos &&
+          sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cubeId)))] == "changed" &&
+          std::abs(sc.paramSolidDesc(sc.findByGuid(*Guid128::fromHex(cubeId)))->exactSizeX.resolve(0.042, 1000.0) - 42.0) < 1e-9,
+          "Valid cube mixed write commits name and size x");
+    const auto [epPost, rvPost] = parseEpochRev(readFieldMsg(cubeId, "param:size x"));
+    const auto okZero = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"param:size x\",\"epoch\":\"" + epPost + "\",\"revision\":" + rvPost + ",\"value\":0}]}}");
+    CHECK(okZero.find("\"ok\":true") != std::string::npos &&
+          sc.paramSolidDesc(sc.findByGuid(*Guid128::fromHex(cubeId)))->sizeX == 0.0,
+          "Cube param:size x accepts lower bound 0");
+    CHECK(sc.undo() && sc.undo(), "Undid zero and mixed cube writes");
+    const auto [epUndone, rvUndone] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    CHECK(epUndone != epPost && !epUndone.empty(), "Undo rotates collabDocEpoch to fence pre-Undo CAS tokens");
+    const auto staleAfterUndo = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + epPost + "\",\"revision\":" + rvPost + ",\"value\":\"stale\"}]}}");
+    CHECK(staleAfterUndo.find("\"ok\":false") != std::string::npos && staleAfterUndo.find("CONFLICT") != std::string::npos,
+          "Pre-Undo token rejected after Undo");
+
+    const auto [epN1, rvN1] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    CHECK(run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + epN1 + "\",\"revision\":" + rvN1 + ",\"value\":\"" + cyr2049 + "\"}]}}").find("\"ok\":true") != std::string::npos,
+          "fields.write accepts 2049 Cyrillic name");
+    CHECK(sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cubeId)))] == cyr2049, "2049 Cyrillic stored verbatim");
+    const auto [epN2, rvN2] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    CHECK(run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + epN2 + "\",\"revision\":" + rvN2 + ",\"value\":\"" + astral1025 + "\"}]}}").find("\"ok\":true") != std::string::npos,
+          "fields.write accepts 1025 astral name");
+    CHECK(sc.names()[sc.toDense(sc.findByGuid(*Guid128::fromHex(cubeId)))] == astral1025, "1025 astral stored verbatim");
+    std::vector<u8> hBytes; std::vector<CanonicalMesh> hMeshes;
+    CHECK(hash::exportSceneToHash(sc, meshes, hBytes, 1000.0, true), "Export HASH with astral name");
+    SceneStore sc2;
+    JobSystem jobs(1);
+    hash::HashDocument hDoc{};
+    hash::HashImportResult hIr{};
+    CHECK(hash::decodeHashBytes(hBytes, hDoc) &&
+          hash::importHashToScene(hDoc, sc2, hMeshes, jobs, hIr, 0.001) &&
+          sc2.names()[sc2.toDense(sc2.findByGuid(*Guid128::fromHex(cubeId)))] == astral1025,
+          "HASH round-trip preserves 1025 astral name verbatim");
+
+    CHECK(run("{\"op\":\"call\",\"tool\":\"animation.key\",\"args\":{\"id\":\"" + cubeId + "\",\"path\":\"param:size x\",\"frame\":0,\"value\":125,\"interpolation\":\"hard\"}}").find("\"ok\":true") != std::string::npos &&
+          run("{\"op\":\"call\",\"tool\":\"animation.key\",\"args\":{\"id\":\"" + cubeId + "\",\"path\":\"param:size x\",\"frame\":10,\"value\":150,\"interpolation\":\"hard\"}}").find("\"ok\":true") != std::string::npos &&
+          run("{\"op\":\"call\",\"tool\":\"animation.seek\",\"args\":{\"frame\":10}}").find("\"ok\":true") != std::string::npos,
+          "Keyed and sought animated cube param:size x");
+    const auto animObs = readFieldMsg(cubeId, "param:size x");
+    CHECK(animObs.find("animated-field") != std::string::npos &&
+          animObs.find("\\\"value\\\":150") != std::string::npos &&
+          animObs.find("\\\"revision\\\":null") != std::string::npos,
+          "Animated cube param:size x reports evaluated 150 and read-only animated-field");
+    const auto [epAnim, rvAnim] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    const auto badAnimWrite = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"param:size x\",\"epoch\":\"" + epAnim + "\",\"revision\":0,\"value\":200}]}}");
+    CHECK(badAnimWrite.find("\"ok\":false") != std::string::npos && badAnimWrite.find("UNSUPPORTED") != std::string::npos,
+          "Animated cube param:size x rejects fields.write with UNSUPPORTED");
+
+    // Verify single revision bump on Cube rename (not double-bumped by meshCrease guard)
+    const auto preRename = readFieldMsg(cubeId, "name");
+    const auto [epRen, rvRen] = parseEpochRev(preRename);
+    const auto okRen = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\",\"epoch\":\"" + epRen + "\",\"revision\":" + rvRen + ",\"value\":\"renamed\"}]}}");
+    CHECK(okRen.find("\"ok\":true") != std::string::npos, "Cube rename succeeded");
+    const auto postRename = readFieldMsg(cubeId, "name");
+    const auto [epRen2, rvRen2] = parseEpochRev(postRename);
+    CHECK(std::stoull(rvRen2) == std::stoull(rvRen) + 1ull, "Cube rename bumps revision by exactly 1");
+
+    // Verify tree batch applies param:type before sibling fields (height preserved)
+    const std::string treeId = createObj("tree", "oak");
+    CHECK(!treeId.empty(), "Created tree fixture owner");
+    const auto [epTr, rvTr] = parseEpochRev(readFieldMsg(treeId, "param:height"));
+    const auto okTree = run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":["
+                            "{\"owner\":\"" + treeId + "\",\"field\":\"param:height\",\"epoch\":\"" + epTr + "\",\"revision\":" + rvTr + ",\"value\":5000},"
+                            "{\"owner\":\"" + treeId + "\",\"field\":\"param:type\",\"epoch\":\"" + epTr + "\",\"revision\":" + rvTr + ",\"value\":\"birch\"}]}}");
+    CHECK(okTree.find("\"ok\":true") != std::string::npos &&
+          readFieldMsg(treeId, "param:height").find("\\\"value\\\":5000") != std::string::npos &&
+          readFieldMsg(treeId, "param:type").find("birch") != std::string::npos,
+          "Tree batch preserves sibling param:height when param:type changes later in the batch");
+
+    // Verify C4-DELTA AD-01, AD-02, AD-04, AD-05, AD-06 and HS-01
+    auto getAdEpochRev = [&](const std::string& owner) -> std::pair<std::string, std::string> {
+        const auto resp = run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + owner + "\"}}");
+        const std::string epK = "\\\"epoch\\\":\\\"";
+        const size_t epP = resp.find(epK);
+        std::string ep = (epP != std::string::npos) ? resp.substr(epP + epK.size(), resp.find("\\\"", epP + epK.size()) - (epP + epK.size())) : "";
+        const std::string rvK = "\\\"revision\\\":";
+        const size_t rvP = resp.find(rvK);
+        std::string rv = (rvP != std::string::npos) ? resp.substr(rvP + rvK.size(), resp.find_first_of(",}", rvP + rvK.size()) - (rvP + rvK.size())) : "0";
+        return {ep, rv};
+    };
+    const auto [adEp0, adRv0] = getAdEpochRev("scene");
+    const std::string rSrc = "a0000000000000000000000000000001";
+    const std::string rSch = "a0000000000000000000000000000002";
+    const std::string rBnd = "a0000000000000000000000000000003";
+    const std::string adExtraExp = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp0 + "\",\"revision\":" + adRv0 + ",\"extra\":1},\"records\":[]}}");
+    CHECK(adExtraExp.find("\"ok\":false") != std::string::npos, "AD-02 rejects extra keys in expected");
+    const std::string adNoRev = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp0 + "\",\"revision\":" + adRv0 + "},\"records\":[{\"id\":\"" + rSrc + "\",\"name\":\"\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"hi\"}}]}}");
+    CHECK(adNoRev.find("\"ok\":false") != std::string::npos, "AD-01 rejects missing record revision");
+    const std::string adNewRev1 = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp0 + "\",\"revision\":" + adRv0 + "},\"records\":[{\"id\":\"" + rSrc + "\",\"revision\":1,\"name\":\"\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"hi\"}}]}}");
+    CHECK(adNewRev1.find("\"ok\":false") != std::string::npos && adNewRev1.find("INVALID_ARGUMENT") != std::string::npos,
+          "AD-01 rejects new record with revision=1");
+    const std::string recSet =
+        "{\"id\":\"" + rSrc + "\",\"revision\":0,\"name\":\"\",\"kind\":\"source\",\"refs\":[{\"kind\":\"object\",\"owner\":\"" + cubeId + "\"},{\"kind\":\"object\",\"owner\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"},{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"dddddddddddddddddddddddddddddddd\"},{\"kind\":\"field\",\"owner\":\"" + cubeId + "\",\"field\":\"param:diameter\"},{\"kind\":\"object\",\"owner\":\"" + cubeId + "\",\"unresolved\":true}],\"payload\":{\"language\":\"text\",\"text\":\"hi\"}},"
+        "{\"id\":\"" + rSch + "\",\"revision\":0,\"name\":\"Sch\",\"kind\":\"schema\",\"refs\":[],\"payload\":{\"format\":\"json-schema\",\"definition\":{\"type\":\"object\"}}},"
+        "{\"id\":\"" + rBnd + "\",\"revision\":0,\"name\":\"Bnd\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + cubeId + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}}";
+    const auto adOk1 = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp0 + "\",\"revision\":" + adRv0 + "},\"records\":[" + recSet + "]}}");
+    CHECK(adOk1.find("\"ok\":true") != std::string::npos, "AD-01/05 installs source(empty name) + schema + binding");
+    const auto [adEp1, adRv1] = getAdEpochRev("scene");
+    const auto adStale = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp1 + "\",\"revision\":" + adRv1 + "},\"records\":[{\"id\":\"" + rSrc + "\",\"revision\":0,\"name\":\"changed\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"hi\"}}]}}");
+    const auto adSkip = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp1 + "\",\"revision\":" + adRv1 + "},\"records\":[{\"id\":\"" + rSrc + "\",\"revision\":2,\"name\":\"changed\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"hi\"}}]}}");
+    const auto adBumpSame = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + adEp1 + "\",\"revision\":" + adRv1 + "},\"records\":[{\"id\":\"" + rSch + "\",\"revision\":1,\"name\":\"Sch\",\"kind\":\"schema\",\"refs\":[],\"payload\":{\"format\":\"json-schema\",\"definition\":{\"type\":\"object\"}}}]}}");
+    CHECK(adStale.find("\"ok\":false") != std::string::npos && adStale.find("CONFLICT") != std::string::npos &&
+          adSkip.find("\"ok\":false") != std::string::npos && adSkip.find("CONFLICT") != std::string::npos &&
+          adBumpSame.find("\"ok\":false") != std::string::npos && adBumpSame.find("CONFLICT") != std::string::npos,
+          "AD-01 rejects stale edit rev, skipped rev, and bumped rev on unchanged content");
+
+    // AD-06 inspect references
+    const auto insp = run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"scene\"}}");
+    CHECK(insp.find("\\\"references\\\":[") != std::string::npos &&
+          insp.find("\\\"status\\\":\\\"available\\\"") != std::string::npos &&
+          insp.find("\\\"status\\\":\\\"missing-owner\\\"") != std::string::npos &&
+          insp.find("\\\"status\\\":\\\"missing-record\\\"") != std::string::npos &&
+          insp.find("\\\"status\\\":\\\"unsupported-field\\\"") != std::string::npos &&
+          insp.find("\\\"status\\\":\\\"unresolved-reference\\\"") != std::string::npos,
+          "AD-06 authorData.inspect reports typed reference availability");
+
+    // AD-05 canonical HASH export/import preserves empty name and schema/binding payloads without wrapper
+    std::vector<u8> adHash; std::vector<CanonicalMesh> adMeshes;
+    CHECK(hash::exportSceneToHash(sc, meshes, adHash, 1000.0, true), "AD-05 export HASH with authorData");
+    hash::HashDocument decDoc{};
+    CHECK(hash::decodeHashBytes(adHash, decDoc), "AD-05 decode exported HASH");
+    const auto* gpAd = decDoc.globalParameters ? decDoc.globalParameters->findKey("authorData") : nullptr;
+    const auto* adVal = gpAd ? gpAd->findKey("records") : nullptr;
+    CHECK(adVal && adVal->kind == hash::FrameValue::Kind::Array && adVal->arrayVal.size() == 3u, "AD-05 3 exported records");
+    bool sawEmptySrc = false, sawCanonicalSch = false, sawCanonicalBnd = false;
+    if (adVal && adVal->kind == hash::FrameValue::Kind::Array) {
+        for (const auto& rv : adVal->arrayVal) {
+            const auto* idv = rv.findKey("id");
+            const auto* nmv = rv.findKey("name");
+            const auto* pv  = rv.findKey("payload");
+            if (!idv || !nmv || !pv) continue;
+            if (idv->strVal == rSrc) sawEmptySrc = nmv->strVal.empty();
+            if (idv->strVal == rSch) sawCanonicalSch = (pv->findKey("definition") != nullptr && pv->findKey("data") == nullptr);
+            if (idv->strVal == rBnd) sawCanonicalBnd = (pv->findKey("target") != nullptr && pv->findKey("data") == nullptr);
+        }
+    }
+    CHECK(sawEmptySrc && sawCanonicalSch && sawCanonicalBnd,
+          "AD-05 HASH export preserves empty source name and canonical schema/binding payloads");
+    SceneStore scAd;
+    hash::HashImportResult adIr{};
+    CHECK(hash::importHashToScene(decDoc, scAd, adMeshes, jobs, adIr, 0.001), "AD-05 re-import HASH");
+    const auto* adEnvImp = scAd.authorData().find(Guid128{});
+    CHECK(adEnvImp && adEnvImp->records.contains(rSrc) && adEnvImp->records.at(rSrc).name.empty() &&
+          adEnvImp->records.contains(rSch) && !adEnvImp->records.at(rSch).rawDataValue.empty() &&
+          adEnvImp->records.contains(rBnd) && !adEnvImp->records.at(rBnd).rawDataValue.empty(),
+          "AD-05 HASH import preserves empty name and schema/binding rawDataValue");
+
+    // AD-04 Undo persists retired tombstones across HASH export/reopen
+    CHECK(sc.undo(), "AD-04 Undo authorData.replace");
+    std::vector<u8> retHash; std::vector<CanonicalMesh> retMeshes;
+    CHECK(hash::exportSceneToHash(sc, meshes, retHash, 1000.0, true), "AD-04 export HASH after Undo");
+    hash::HashDocument retDoc{};
+    hash::HashImportResult retIr{};
+    SceneStore scRet;
+    CHECK(hash::decodeHashBytes(retHash, retDoc) && hash::importHashToScene(retDoc, scRet, retMeshes, jobs, retIr, 0.001),
+          "AD-04 re-import HASH after Undo");
+    const auto* retEnv = scRet.authorData().find(Guid128{});
+    CHECK(retEnv && retEnv->retired.contains(rSrc) && retEnv->retired.contains(rSch) && retEnv->retired.contains(rBnd),
+          "AD-04 retired IDs survive Undo -> HASH export -> reopen");
+
+    // HS-01 scene.delete + edit.history(undo) rotates epoch for both authorData and fields.readBatch
+    const auto [hsEp, hsRv] = getAdEpochRev("scene");
+    const auto [hsFieldEp, hsFieldRv] = parseEpochRev(readFieldMsg(cubeId, "name"));
+    CHECK(run("{\"op\":\"call\",\"tool\":\"scene.delete\",\"args\":{\"ids\":[\"" + grpId + "\"]}}").find("\"ok\":true") != std::string::npos,
+          "HS-01 delete group");
+    CHECK(run("{\"op\":\"call\",\"tool\":\"edit.history\",\"args\":{\"action\":\"undo\"}}").find("\"ok\":true") != std::string::npos,
+          "HS-01 undo delete");
+    const auto hsStaleAd = run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + hsEp + "\",\"revision\":" + hsRv + "},\"records\":[]}}");
+    const auto hsStaleRb = run("{\"op\":\"call\",\"tool\":\"fields.readBatch\",\"args\":{\"reads\":[{\"owner\":\"" + cubeId + "\",\"field\":\"name\"}],\"epoch\":\"" + hsFieldEp + "\"}}");
+    CHECK(hsStaleAd.find("\"ok\":false") != std::string::npos && hsStaleAd.find("CONFLICT") != std::string::npos &&
+          hsStaleRb.find("\"ok\":false") != std::string::npos && hsStaleRb.find("CONFLICT") != std::string::npos,
+          "HS-01 Undo after scene.delete rotates epoch and fences stale authorData.replace and fields.readBatch");
+
+    // XH-04 Int wire tag (from Web FrameValue.encode) matches JSON Double on authorData.replace no-op & add-sibling
+    {
+        SceneStore scXh;
+        std::vector<CanonicalMesh> xhMeshes;
+        scXh.setCanonicalMeshesRef(&xhMeshes);
+        editor::CommandBus xhBus;
+        editor::registerCoreSceneCommands(xhBus, scXh, nullptr, &xhMeshes);
+        auto runXh = [&](const std::string& json) { return editor::executeFrameAiJson(json, xhBus, scXh); };
+        const std::string xhCubeResp = runXh("{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"cube\",\"name\":\"XhCube\"}}");
+        const size_t xhGp = xhCubeResp.find("\"guid\":\"");
+        const std::string xhCube = (xhGp != std::string::npos) ? xhCubeResp.substr(xhGp + 8, 32) : "";
+        AuthorEnvelope intEnv{};
+        intEnv.version = 1u;
+        intEnv.revision = 1u;
+        AuthorRecord bndInt{};
+        bndInt.id = "f0000000000000000000000000000001";
+        bndInt.name = "IntBnd";
+        bndInt.kind = "binding";
+        bndInt.revision = 0u;
+        hash::FrameValue rvArr{}; rvArr.kind = hash::FrameValue::Kind::Array;
+        hash::FrameValue rfObj{}; rfObj.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue sK{}; sK.kind = hash::FrameValue::Kind::String; sK.strVal = "field";
+        hash::FrameValue sO{}; sO.kind = hash::FrameValue::Kind::String; sO.strVal = xhCube;
+        hash::FrameValue sF{}; sF.kind = hash::FrameValue::Kind::String; sF.strVal = "param:size x";
+        rfObj.objectVal.emplace_back("kind", sK);
+        rfObj.objectVal.emplace_back("owner", sO);
+        rfObj.objectVal.emplace_back("field", sF);
+        rvArr.arrayVal.push_back(rfObj);
+        hash::encodeFrameValue(rvArr, bndInt.rawRefsValue);
+        hash::FrameValue pvInt{}; pvInt.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue iv{}; iv.kind = hash::FrameValue::Kind::Int; iv.intVal = 0;
+        pvInt.objectVal.emplace_back("target", iv);
+        hash::encodeFrameValue(pvInt, bndInt.rawDataValue);
+        intEnv.records[bndInt.id] = std::move(bndInt);
+        scXh.authorData().restoreEnvelope(Guid128{}, intEnv);
+
+        const auto xhGet = runXh("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}");
+        const std::string epK = "\\\"epoch\\\":\\\"";
+        const size_t epP = xhGet.find(epK);
+        const std::string xhEp = (epP != std::string::npos) ? xhGet.substr(epP + epK.size(), xhGet.find("\\\"", epP + epK.size()) - (epP + epK.size())) : "";
+        const std::string bndJson = "{\"id\":\"f0000000000000000000000000000001\",\"revision\":0,\"name\":\"IntBnd\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + xhCube + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}}";
+        const auto xhNoop = runXh("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + xhEp + "\",\"revision\":1},\"records\":[" + bndJson + "]}}");
+        CHECK(xhNoop.find("\"ok\":true") != std::string::npos && xhNoop.find("\\\"revision\\\":1") != std::string::npos,
+              "XH-04 Int wire tag binding record no-op succeeds without revision bump");
+        const std::string sibJson = "{\"id\":\"f0000000000000000000000000000002\",\"revision\":0,\"name\":\"Sib\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"ok\"}}";
+        const auto xhAdd = runXh("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + xhEp + "\",\"revision\":1},\"records\":[" + bndJson + "," + sibJson + "]}}");
+        CHECK(xhAdd.find("\"ok\":true") != std::string::npos && xhAdd.find("\\\"revision\\\":2") != std::string::npos,
+              "XH-04 Int wire tag sibling kept at revision 0 when adding new record");
+
+        // Verify mixed name + crease angle bumps revision by exactly +1, and pure crease bumps by +1
+        CanonicalMesh rawMesh{};
+        rawMesh.name = "RawMesh";
+        rawMesh.creaseAngleDeg = 44.0f;
+        rawMesh.positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        rawMesh.indices = {0u, 1u, 2u};
+        rawMesh.computeCreaseNormals();
+        rawMesh.sphere = {0.5f, 0.5f, 0.0f, 1.0f};
+        const u32 rawMi = static_cast<u32>(xhMeshes.size());
+        xhMeshes.push_back(std::move(rawMesh));
+        EntityCreateDesc md{};
+        md.name = "RawMesh";
+        md.kind = EntityKind::Mesh;
+        md.meshIndex = rawMi;
+        md.localSphere = xhMeshes[rawMi].sphere;
+        const EntityId rawEid = scXh.createEntity(md);
+        const std::string rawGuid = scXh.guids()[scXh.toDense(rawEid)].toHex();
+        const auto rdMesh = runXh("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\"}}");
+        const size_t mepP = rdMesh.find(epK);
+        const std::string mEp = (mepP != std::string::npos) ? rdMesh.substr(mepP + epK.size(), rdMesh.find("\\\"", mepP + epK.size()) - (mepP + epK.size())) : "";
+        const std::string rvK = "\\\"revision\\\":";
+        const size_t mrvP = rdMesh.find(rvK);
+        const u64 mRv0 = (mrvP != std::string::npos) ? std::stoull(rdMesh.substr(mrvP + rvK.size(), rdMesh.find_first_of(",}", mrvP + rvK.size()) - (mrvP + rvK.size()))) : 0ull;
+        CHECK(mrvP != std::string::npos && !mEp.empty(), "Read crease angle on raw mesh entity");
+        const auto mixCr = runXh("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":["
+                                 "{\"owner\":\"" + rawGuid + "\",\"field\":\"name\",\"epoch\":\"" + mEp + "\",\"revision\":" + std::to_string(mRv0) + ",\"value\":\"MeshMix\"},"
+                                 "{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\",\"epoch\":\"" + mEp + "\",\"revision\":" + std::to_string(mRv0) + ",\"value\":60}]}}");
+        const auto rdAfterMix = runXh("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\"}}");
+        const size_t mrv1P = rdAfterMix.find(rvK);
+        const u64 mRv1 = (mrv1P != std::string::npos) ? std::stoull(rdAfterMix.substr(mrv1P + rvK.size(), rdAfterMix.find_first_of(",}", mrv1P + rvK.size()) - (mrv1P + rvK.size()))) : 0ull;
+        CHECK(mixCr.find("\"ok\":true") != std::string::npos && mRv1 == mRv0 + 1ull,
+              "Mixed name + crease angle write bumps revision by exactly 1");
+        const auto pureCr = runXh("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":["
+                                  "{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\",\"epoch\":\"" + mEp + "\",\"revision\":" + std::to_string(mRv1) + ",\"value\":30}]}}");
+        const auto rdAfterPure = runXh("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\"}}");
+        const size_t mrv2P = rdAfterPure.find(rvK);
+        const u64 mRv2 = (mrv2P != std::string::npos) ? std::stoull(rdAfterPure.substr(mrv2P + rvK.size(), rdAfterPure.find_first_of(",}", mrv2P + rvK.size()) - (mrv2P + rvK.size()))) : 0ull;
+        CHECK(pureCr.find("\"ok\":true") != std::string::npos && mRv2 == mRv1 + 1ull,
+              "Pure crease angle write bumps revision by exactly 1");
+    }
+}
+
 static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
     // 1. RT-02: subdivideMesh preserves split UV seams and localOrigin across Flat lv=1/2 & Loop lv=1
     {
@@ -25952,6 +26373,7 @@ int main(int argc, char** argv) {
         {"PortableUngroup", "cpu", [&]{ testPortableUngroup(jobs); }},
         {"AxisTravelBeltStockAndSurfaces", "cpu", [&]{ testAxisTravelBeltStockAndSurfaces(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
+        {"U3uSharedFieldsContract", "cpu", [&]{ testU3uSharedFieldsContract(); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},
         {"Dx12UniteParity", "hardware", {}},

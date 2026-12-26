@@ -227,6 +227,15 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         return captureParameterFields(scene, target, &SceneStore::symmetryParams, &SceneStore::setSymmetryParams, &SymmetryParams::axisY);
     if (path == "symmetry.z" || path == "param:Z")
         return captureParameterFields(scene, target, &SceneStore::symmetryParams, &SceneStore::setSymmetryParams, &SymmetryParams::axisZ);
+    if (path == "param:size x")
+        return captureParameterFields(scene, target, &SceneStore::paramSolidDesc, &SceneStore::setParamSolidDesc,
+                                      &parametric::ParamSolidDesc::sizeX, &parametric::ParamSolidDesc::exactSizeX);
+    if (path == "param:size y")
+        return captureParameterFields(scene, target, &SceneStore::paramSolidDesc, &SceneStore::setParamSolidDesc,
+                                      &parametric::ParamSolidDesc::sizeY, &parametric::ParamSolidDesc::exactSizeY);
+    if (path == "param:size z")
+        return captureParameterFields(scene, target, &SceneStore::paramSolidDesc, &SceneStore::setParamSolidDesc,
+                                      &parametric::ParamSolidDesc::sizeZ, &parametric::ParamSolidDesc::exactSizeZ);
     if (path.starts_with("mat.")) {
         const u32 material = scene.findMaterialByGuid(target);
         if (material >= scene.materials().size()) return {};
@@ -986,6 +995,18 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                     else if (p == "cloner.splineStep")   next.splineStep = std::max(kClonerMinStep, val);
                     else                                 next.splineOffset = val;
                     scene.setClonerParams(eid, next, false);
+                    anyMutated = true;
+                }
+            } else if (p == "param:size x" || p == "param:size y" || p == "param:size z") {
+                if (const parametric::ParamSolidDesc* ps = scene.paramSolidDesc(eid); ps && ps->shape == SplineShapeType::Cube) {
+                    const f64 mm = std::max(0.0, val);
+                    const f64 mVal = mm * 0.001;
+                    parametric::ParamSolidDesc next = *ps;
+                    if (p == "param:size x") { next.sizeX = mVal; next.exactSizeX.record(mm, mVal); }
+                    else if (p == "param:size y") { next.sizeY = mVal; next.exactSizeY.record(mm, mVal); }
+                    else { next.sizeZ = mVal; next.exactSizeZ.record(mm, mVal); }
+                    scene.setParamSolidDesc(eid, next, false);
+                    scene.markCadDirty();
                     anyMutated = true;
                 }
             } else if (p == "light.intensity" || p == "light.radius" || p == "light.temperatureK") {

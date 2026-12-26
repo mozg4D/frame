@@ -648,12 +648,34 @@ bool isValidOwnerRef(std::string_view owner) {
 }
 
 bool isValidFieldName(std::string_view field) {
-    if (field.empty() || field.size() > kMaxFieldNameLength) return false;
-    if (isForbiddenPropertyKey(field)) return false;
-    for (char c : field) {
-        if (static_cast<u8>(c) < 0x20u) return false;
+    if (field.empty() || isForbiddenPropertyKey(field)) return false;
+    size_t units = 0u;
+    for (size_t i = 0u; i < field.size();) {
+        const u8 first = static_cast<u8>(field[i++]);
+        if (first < 0x20u) return false;
+        if (first < 0x80u) {
+            ++units;
+            if (units > kMaxFieldNameLength) return false;
+            continue;
+        }
+        size_t count = 0u;
+        u32 cp = 0u;
+        u32 minimum = 0u;
+        if (first >= 0xC2u && first <= 0xDFu) { count = 1u; cp = first & 0x1Fu; minimum = 0x80u; }
+        else if (first >= 0xE0u && first <= 0xEFu) { count = 2u; cp = first & 0x0Fu; minimum = 0x800u; }
+        else if (first >= 0xF0u && first <= 0xF4u) { count = 3u; cp = first & 0x07u; minimum = 0x10000u; }
+        else return false;
+        if (count > field.size() - i) return false;
+        for (size_t j = 0u; j < count; ++j) {
+            const u8 next = static_cast<u8>(field[i++]);
+            if ((next & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6u) | (next & 0x3Fu);
+        }
+        if (cp < minimum || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        units += (cp >= 0x10000u) ? 2u : 1u;
+        if (units > kMaxFieldNameLength) return false;
     }
-    return true;
+    return units >= 1u;
 }
 
 bool isValidObjectName(std::string_view name) {

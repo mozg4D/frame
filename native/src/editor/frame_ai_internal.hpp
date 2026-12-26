@@ -321,6 +321,7 @@ struct FrameAiSessionState {
     std::vector<std::string>                        collabClaimOrder;
     std::vector<CollabEvent>                        collabEvents;
     u64                                             fieldCasGeneration = 0;
+    u64                                             fieldObservedReplayRev = 0;
     std::array<u64, 12>                             fieldObservedRevisions{};
     // The legacy numeric-only CAS form has no epoch. Its global runtime token
     // therefore survives document replacement and never rewinds or wraps.

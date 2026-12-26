@@ -8,6 +8,7 @@
 #include "editor/position.hpp"
 #include "editor/rescale.hpp"
 #include "editor/numeric_scrub.hpp"
+#include "editor/fields_contract.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -334,6 +335,61 @@ FRAME_WASM_EXPORT int32_t frame_wasm_numeric_scrub_step_v1(void* abiPtr) {
         std::memcpy(abiPtr, &abi, sizeof(Abi));
     }
     return rc;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_field_validate_text_v1(uint32_t kind, const uint16_t* ptr, uint32_t utf16Len) {
+    size_t maxLen = 0u;
+    switch (kind) {
+        case 0u: maxLen = editor::fields::kMaxNativeNameUtf16; break;
+        case 1u: maxLen = editor::fields::kMaxFieldNameUtf16; break;
+        case 2u: maxLen = editor::fields::kMaxParamStringUtf16; break;
+        default: return 0;
+    }
+    if (utf16Len > maxLen) return 0;
+    if (utf16Len > 0u) {
+        if (!ptr || (reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) != 0u ||
+            !validInputBytes(ptr, static_cast<size_t>(utf16Len) * sizeof(uint16_t))) {
+            return 0;
+        }
+    }
+    const std::span<const uint16_t> span(ptr ? ptr : nullptr, utf16Len);
+    switch (kind) {
+        case 0u: return editor::fields::validateNativeNameUtf16(span) ? 1 : 0;
+        case 1u: return editor::fields::validateFieldIdUtf16(span) ? 1 : 0;
+        case 2u: return editor::fields::validateParamStringUtf16(span) ? 1 : 0;
+        default: return 0;
+    }
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsPtr,
+                                                               uint32_t count,
+                                                               uint32_t* outFailedIndex) {
+    using Row = editor::fields::FieldWriteCheckRow;
+    static_assert(sizeof(Row) == 32u && alignof(Row) == 8u);
+    if (outFailedIndex && ((reinterpret_cast<uintptr_t>(outFailedIndex) % alignof(uint32_t)) != 0u ||
+                           !validInputBytes(outFailedIndex, sizeof(uint32_t)))) {
+        return static_cast<uint32_t>(editor::fields::FieldStatus::InvalidArgument);
+    }
+    if (count == 0u || count > editor::fields::kMaxBatchRequests) {
+        if (outFailedIndex) *outFailedIndex = 0u;
+        return static_cast<uint32_t>(editor::fields::FieldStatus::BatchLimitExceeded);
+    }
+    if (!rowsPtr || (reinterpret_cast<uintptr_t>(rowsPtr) % alignof(Row)) != 0u ||
+        !validInputBytes(rowsPtr, static_cast<size_t>(count) * sizeof(Row))) {
+        if (outFailedIndex) *outFailedIndex = 0u;
+        return static_cast<uint32_t>(editor::fields::FieldStatus::InvalidArgument);
+    }
+    const auto* rows = reinterpret_cast<const Row*>(rowsPtr);
+    uint32_t failedIdx = 0u;
+    const auto status = editor::fields::validateWriteBatch({rows, count}, failedIdx);
+    if (outFailedIndex) *outFailedIndex = failedIdx;
+    return static_cast<uint32_t>(status);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_field_native_options_v1() {
+    const std::string json = editor::fields::nativeFieldOptionsJson();
+    std::vector<uint8_t> bytes(json.begin(), json.end());
+    return storeBytesResult(std::move(bytes));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {

@@ -216,6 +216,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_numeric_scrub_step_v1(', 'FrameWasmCore.numericScrubStep('),
         'Advance 6-DIP numeric scrub notches with shared precision-12 rounding, step floors, zero-crossing memory and non-finite break across both editors.',
         'U3', 'shared')
+    add('fields.write', 'portable fields contract',
+        locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(', 'classifyField(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'fields::validateWriteBatch(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(', 'frame_wasm_field_write_preflight_v1(', 'frame_wasm_field_native_options_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_field_validate_text_v1(', 'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v1('),
+        'Share native field eligibility, read-only/animated classification, UTF-16 name/field/param limits and batched write preflight across both hosts.',
+        'U9', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

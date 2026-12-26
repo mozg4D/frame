@@ -85,6 +85,7 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/position.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/rescale.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/numeric_scrub.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/fields_contract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/inspection.cpp"
 )
 

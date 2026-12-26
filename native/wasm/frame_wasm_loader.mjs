@@ -3636,6 +3636,47 @@ export async function loadFrameWasm(wasmSource) {
             const flags = (isNew ? 1 : 0) | (isRetired ? 2 : 0) | (sameContent ? 4 : 0);
             return ex.frame_wasm_author_validate_cas(1, +prevRev, +nextRev, 0, 0, flags >>> 0, 0) >>> 0;
         },
+
+        validateFieldText(kind, text) {
+            if (typeof text !== 'string') return false;
+            const kindMap = { name: 0, field: 1, paramString: 2 };
+            const kCode = typeof kind === 'number' ? kind : (kindMap[kind] ?? -1);
+            if (kCode < 0) return false;
+            const limit = kCode === 0 ? 4096 : kCode === 1 ? 128 : 16384;
+            if (text.length > limit) return false;
+            if (text.length === 0) return ex.frame_wasm_field_validate_text_v1(kCode >>> 0, 0, 0) === 1;
+            const byteLen = text.length * 2 + 4;
+            ensurePureAnimScratch(byteLen, 0, 0);
+            const u16 = new Uint16Array(mem.buffer, paTextPtr, text.length);
+            for (let i = 0; i < text.length; i++) u16[i] = text.charCodeAt(i);
+            return ex.frame_wasm_field_validate_text_v1(kCode >>> 0, paTextPtr, text.length >>> 0) === 1;
+        },
+
+        preflightFieldWrites(rows) {
+            const n = Array.isArray(rows) ? rows.length : 0;
+            if (!n || n > 128) return { status: 17, failedIndex: 0 };
+            ensurePureAnimScratch(n * 32 + 16, 0, 0);
+            const dv = new DataView(mem.buffer);
+            const base = paTextPtr;
+            const failPtr = paOutValPtr;
+            for (let i = 0; i < n; i++) {
+                const r = rows[i], o = base + i * 32;
+                dv.setFloat64(o, +(r.numValue ?? 0), true);
+                dv.setFloat64(o + 8, +(r.minVal ?? 0), true);
+                dv.setFloat64(o + 16, +(r.maxVal ?? 0), true);
+                dv.setUint32(o + 24, r.flags >>> 0, true);
+                dv.setUint32(o + 28, r.valueKind >>> 0, true);
+            }
+            const status = ex.frame_wasm_field_write_preflight_v1(base, n >>> 0, failPtr) >>> 0;
+            const failedIndex = dv.getUint32(failPtr, true) >>> 0;
+            return { status, failedIndex };
+        },
+
+        nativeFieldOptions() {
+            const h = ex.frame_wasm_field_native_options_v1() >>> 0;
+            if (!h) throw new Error('nativeFieldOptions failed');
+            return JSON.parse(textDecoder.decode(takeBytesHandle(h)));
+        },
     };
 
     function unpackSvgo(bytes) {
