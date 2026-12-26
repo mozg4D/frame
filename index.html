@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-5W9K+nhp98IjcmJphRXPHMGa8/PYoy8wCUaBLnPxuk8=">
-<meta name="frame-version" content="2026 26 dec 03:42">
+<meta name="frame-wasm" content="sha256-pVyqajkPSfUksbqfIBngSrueuUyqK9MS122A8gH9hiU=">
+<meta name="frame-version" content="2026 26 dec 04:40">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18167,15 +18167,22 @@ function bindNumber(input,o){
     if(!drag.moved){if(Math.abs(dx)+Math.abs(dy)<2)return;drag.moved=true;input.blur();document.body.classList.add('number-dragging');}
     e.preventDefault();frameEdgePointer(e,input);input.style.userSelect='none';
     if(o.scrubRange){const [lo,hi]=o.scrubRange();if(hi>lo){drag.range=Math.max(lo,Math.min(hi,drag.range+(dx-dy)*(hi-lo)/1500));apply(drag.range,false,true);}input.value=format(read());return;}
-    drag.accum+=o.diagonal?(dx-dy)/Math.SQRT2:dx-dy;const q=Math.trunc(drag.accum/6);if(!q)return;drag.accum-=q*6;let value=read();
-    for (let i = 0; i < Math.abs(q); i++) {
-      const step = o.diagonal || value === 0 ? drag.crossing : stepFor(value);
-      drag.crossing = step;
-      const next = clamp(value + Math.sign(q) * step);
-      if (!Number.isFinite(next)) break;
-      value = o.int || o.prec != null ? rounded(next) : Number(next.toPrecision(12));
-    }
-    apply(value,false,true);input.value=format(read());getSelection()?.removeAllRanges();
+    const range=input._numericRange||o;
+    const scrubFlags=(o.int?1:0)|(o.diagonal?2:0)|(o.stepFixed!=null?4:0)|(o.prec!=null?8:0);
+    const res=FrameWasmCore.numericScrubStep({
+      minVal:range.min??-Infinity,
+      maxVal:range.max??Infinity,
+      stepFixed:o.stepFixed??0,
+      minStep:o.minStep??1e-6,
+      unit,
+      prec:o.prec??0,
+      flags:scrubFlags
+    },{value:read(),accum:drag.accum,crossing:drag.crossing},dx,dy);
+    if(res.rc<0)return;
+    drag.accum=res.accum;
+    if(res.rc===0)return;
+    drag.crossing=res.crossing;
+    apply(res.value,false,true);input.value=format(read());getSelection()?.removeAllRanges();
   };
   const endScrub = (accept, e = {}) => {
     if (!drag || e.pointerId !== undefined && e.pointerId !== drag.id)
@@ -18193,7 +18200,7 @@ function bindNumber(input,o){
   };
   input._scrubEnd = e => endScrub(true, e);
   input._scrubCancel = e => endScrub(false, e);
-  input.addEventListener('lostpointercapture',e=>{if(numericDragInput===input&&framePointerLock?.element!==input)finishNumericDrag(e);});
+  input.addEventListener('lostpointercapture',e=>{if(numericDragInput===input&&framePointerLock?.element!==input)cancelNumericDrag(e);});
   input.addEventListener('dblclick',e=>{e.preventDefault();input.focus();input.select();});
   input.addEventListener('input',e=>{begin();textEdited=true;if(e.isComposing)return;writing=true;try{typed();}finally{writing=false;}});
   input.addEventListener('blur',
@@ -38621,6 +38628,31 @@ const FrameWasmCore=(()=>{
           if(fl&256)locals[i]=outF64.slice(i*16+1,i*16+13);
         }
         return {status,flags,locals};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    numericScrubStep(spec,state,dxDip,dyDip){
+      requireReady();
+      const ptr=ex.frame_wasm_alloc(88)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const f64=new Float64Array(mem.buffer,ptr,11);
+        const i32=new Int32Array(mem.buffer,ptr,22);
+        const u32=new Uint32Array(mem.buffer,ptr,22);
+        f64[0]=spec.minVal??-Infinity;
+        f64[1]=spec.maxVal??Infinity;
+        f64[2]=spec.stepFixed??0;
+        f64[3]=spec.minStep??1e-6;
+        f64[4]=spec.unit??1;
+        f64[5]=dxDip;
+        f64[6]=dyDip;
+        f64[7]=state.value;
+        f64[8]=state.accum;
+        f64[9]=state.crossing;
+        i32[20]=spec.prec??0;
+        u32[21]=spec.flags>>>0;
+        const rc=ex.frame_wasm_numeric_scrub_step_v1(ptr)|0;
+        const outF64=new Float64Array(mem.buffer,ptr,11);
+        return {rc,value:outF64[7],accum:outF64[8],crossing:outF64[9]};
       }finally{ex.frame_wasm_free(ptr);}
     },
     changeParent(source,destination){

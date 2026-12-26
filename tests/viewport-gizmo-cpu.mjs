@@ -18,21 +18,24 @@ const numberAPI=Function(numbers+';return {compactNumberText,numericRoundoffTole
 const bindSource=section('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown'");
 const hudSource=extractStatement(html,"for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).ariaLabel=");
 const units=[1e-6,1e-3,1,10,100,1000,1e6];
-function binding(initial,options={},unit=2,source=bindSource){
+function binding(initial,options={},unit=2,source=bindSource,FrameWasmCore=null){
  let value=initial,sets=0,commits=0,restores=0;
  const events=new Map(),captures=new Set(),document={activeElement:null,body:{classList:{remove(){},add(){}}}};
  const input={value:'',placeholder:'',dataset:{},style:{},closest:()=>null,addEventListener:(name,fn)=>events.set(name,fn),setPointerCapture:id=>captures.add(id),hasPointerCapture:id=>captures.has(id),releasePointerCapture:id=>captures.delete(id),select(){}};
  const fire=(name,event={})=>events.get(name)?.({preventDefault(){},stopPropagation(){},...event});
  input.focus=()=>{if(document.activeElement===input)return;document.activeElement?.blur();document.activeElement=input;fire('focus');};input.blur=()=>{if(document.activeElement!==input)return;document.activeElement=null;fire('blur');};
- const runtime=Function('document','snapshot','restore','checkpoint','unitMillimeters','displayUnitIndex','getSelection',numbers+";let numericSession=null,framePointerLock=null,numericDragInput=null;const frameUnlockPointer=()=>{},frameEdgePointer=()=>{},resumeAttributesAfterNumber=()=>{};"+source+';return {bindNumber,finish:accept=>numericSession?.finish(accept),session:()=>numericSession?.input};');
+ const runtime=Function('document','snapshot','restore','checkpoint','unitMillimeters','displayUnitIndex','getSelection','FrameWasmCore',numbers+";let numericSession=null,framePointerLock=null,numericDragInput=null;const frameUnlockPointer=()=>{},frameEdgePointer=()=>{},resumeAttributesAfterNumber=()=>{};"+source+';return {bindNumber,finish:accept=>numericSession?.finish(accept),session:()=>numericSession?.input};');
  const o={get:()=>value,set:v=>{value=v;sets++;},...options};
- const model=runtime(document,()=>value,v=>{value=v;restores++;},v=>{if(v!==value)commits++;},units,unit,()=>null);model.bindNumber(input,o);
+ const model=runtime(document,()=>value,v=>{value=v;restores++;},v=>{if(v!==value)commits++;},units,unit,()=>null,FrameWasmCore);model.bindNumber(input,o);
  return {input,fire,finish:model.finish,session:model.session,captures,value:()=>value,counts:()=>({sets,commits,restores}),type:text=>{input.value=text;fire('input');},state:()=>document};
 }
 function hud(state,unit=2){
  const fields={};Function('window','bindNumber','$','current','selected','node','unitMillimeters','displayUnitIndex','numericRoundoffTolerance',hudSource)({frameEngine:{transformState:state}},(input,o)=>fields[input.id]=o,id=>({id}),()=>null,[],()=>null,units,unit,numberAPI.numericRoundoffTolerance);return fields;
 }
 async function numericDisplayChecks(){
+ const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+ const core=await loadActualBrowserFrameWasmCore();
+ const bind=(initial,options={},unit=2,source=bindSource)=>binding(initial,options,unit,source,core);
  const checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  const {compactNumberText:format,numericRoundoffTolerance:tolerance,numericExpressionValue:parse}=numberAPI;
  try{
@@ -83,7 +86,7 @@ async function numericDisplayChecks(){
    for(const focused of [false,true]){const x=binding(2e-13,{zeroTolerance:()=>1e-12});if(focused)x.input.focus();x.input._scrubStart({pointerId:1,clientX:0,clientY:0});x.input._scrubEnd({pointerId:1});assert.equal(x.value(),2e-13);assert.equal(x.counts().sets,0);}
   });
   check('Scrubbing commits an explicit deferred edit before movement',()=>{
-   const x=binding(2e-13,{deferText:true,zeroTolerance:()=>1e-12});x.input.focus();x.type('4');x.input._scrubStart({pointerId:1,clientX:0,clientY:0});x.input._scrubMove({pointerId:1,clientX:12,clientY:0,preventDefault(){}});x.input._scrubEnd({pointerId:1});assert.equal(x.value(),4.2);assert.equal(x.counts().commits,1);
+   const x=bind(2e-13,{deferText:true,zeroTolerance:()=>1e-12});x.input.focus();x.type('4');x.input._scrubStart({pointerId:1,clientX:0,clientY:0});x.input._scrubMove({pointerId:1,clientX:12,clientY:0,preventDefault(){}});x.input._scrubEnd({pointerId:1});assert.equal(x.value(),4.2);assert.equal(x.counts().commits,1);
   });
   check('Wheel stepping, normal precision and range clamps retain native behavior',()=>{
    const x=binding(5,{prec:1,min:0,max:6,stepFixed:.1});x.input._stepWheel({deltaY:-1});assert.equal(x.value(),5.1);x.input.focus();x.type('999');x.input.blur();assert.equal(x.value(),6);x.input.focus();x.type('-1');x.input.blur();assert.equal(x.value(),0);
@@ -116,10 +119,10 @@ async function numericDisplayChecks(){
    const initial=1.234567891234567,x=binding(initial);x.input.focus();x.input._scrubStart({pointerId:3,clientX:100,clientY:100});x.input._scrubMove({pointerId:9,clientX:200,clientY:100,preventDefault(){}});assert.equal(x.input._scrubEnd({pointerId:9}),false);assert.equal(x.captures.has(3),true);x.input._scrubMove({pointerId:3,clientX:101,clientY:100,preventDefault(){}});assert.equal(x.input._scrubEnd({pointerId:3}),false);assert.equal(x.value(),initial);assert.equal(x.counts().sets,0);assert.equal(x.captures.size,0);x.input.blur();assert.equal(x.counts().sets,0);
   });
   check('Untouched scrub starts from precise data, then retained scrub rounding applies',()=>{
-   const initial=1.234567891234567,x=binding(initial);x.input.focus();x.input._scrubStart({pointerId:4,clientX:100,clientY:100});assert.equal(x.counts().sets,0);x.input._scrubMove({pointerId:4,clientX:112,clientY:100,preventDefault(){}});x.input._scrubEnd({pointerId:4});assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);assert.equal(x.counts().commits,1);assert.equal(x.captures.size,0);x.input.focus();x.input.blur();assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);
+   const initial=1.234567891234567,x=bind(initial);x.input.focus();x.input._scrubStart({pointerId:4,clientX:100,clientY:100});assert.equal(x.counts().sets,0);x.input._scrubMove({pointerId:4,clientX:112,clientY:100,preventDefault(){}});x.input._scrubEnd({pointerId:4});assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);assert.equal(x.counts().commits,1);assert.equal(x.captures.size,0);x.input.focus();x.input.blur();assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);
   });
   check('Interrupted scrub completion is idempotent and permits a new edit',()=>{
-   const x=binding(5,{stepFixed:.1});x.input.focus();x.input._scrubStart({pointerId:5,clientX:0,clientY:0});x.input._scrubMove({pointerId:5,clientX:12,clientY:0,preventDefault(){}});assert.equal(x.input._scrubEnd({}),true);assert.equal(x.input._scrubEnd({pointerId:5}),false);assert.equal(x.counts().commits,1);assert.equal(x.session(),undefined);assert.equal(x.captures.size,0);x.input.focus();x.type('6');x.fire('keydown',{key:'Enter'});assert.equal(x.value(),6);assert.equal(x.counts().commits,2);
+   const x=bind(5,{stepFixed:.1});x.input.focus();x.input._scrubStart({pointerId:5,clientX:0,clientY:0});x.input._scrubMove({pointerId:5,clientX:12,clientY:0,preventDefault(){}});assert.equal(x.input._scrubEnd({}),true);assert.equal(x.input._scrubEnd({pointerId:5}),false);assert.equal(x.counts().commits,1);assert.equal(x.session(),undefined);assert.equal(x.captures.size,0);x.input.focus();x.type('6');x.fire('keydown',{key:'Enter'});assert.equal(x.value(),6);assert.equal(x.counts().commits,2);
   });
   check('Custom snapshot, update, finish, commit and revert callbacks keep lifecycle order',()=>{
    const calls=[];let x;const opts={deferText:true,snap:()=>{calls.push('snap');return x.value();},update:()=>calls.push('update'),finish:()=>calls.push('finish'),commit:before=>calls.push(['commit',before]),revert:before=>calls.push(['revert',before])};x=binding(1.234567891234567,opts);x.input.focus();x.input.focus();x.input.blur();assert.deepEqual(calls,['snap','finish',['commit',1.234567891234567]]);assert.equal(x.counts().sets,0);

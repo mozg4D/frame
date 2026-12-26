@@ -7,6 +7,7 @@
 #include <cstddef>
 #include "editor/position.hpp"
 #include "editor/rescale.hpp"
+#include "editor/numeric_scrub.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -305,6 +306,34 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plan_rescale_v1(editor::RescaleRow* rows, 
         return 0;
     }
     return static_cast<uint32_t>(editor::planRescale({rows, count}, factor));
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_numeric_scrub_step_v1(void* abiPtr) {
+    using Abi = editor::NumericScrubAbi;
+    static_assert(sizeof(Abi) == 88 && alignof(Abi) == 8);
+    if (!abiPtr || (reinterpret_cast<uintptr_t>(abiPtr) % alignof(Abi)) != 0u ||
+        !validInputBytes(abiPtr, sizeof(Abi))) {
+        return -1;
+    }
+    Abi abi{};
+    std::memcpy(&abi, abiPtr, sizeof(Abi));
+    editor::NumericScrubSpec spec{};
+    spec.minVal    = abi.minVal;
+    spec.maxVal    = abi.maxVal;
+    spec.stepFixed = abi.stepFixed;
+    spec.minStep   = abi.minStep;
+    spec.unit      = abi.unit;
+    spec.prec      = abi.prec;
+    spec.flags     = abi.flags;
+    editor::NumericScrubState state{abi.value, abi.accum, abi.crossing};
+    const int32_t rc = editor::advanceNumericScrub(spec, state, abi.dxDip, abi.dyDip);
+    if (rc >= 0) {
+        abi.value    = state.value;
+        abi.accum    = state.accum;
+        abi.crossing = state.crossing;
+        std::memcpy(abiPtr, &abi, sizeof(Abi));
+    }
+    return rc;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {

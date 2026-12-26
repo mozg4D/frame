@@ -270,6 +270,18 @@ def require_rescale_links(pc, web, objects, functions, exports, refs):
                 rescaleStandalone=impl in pc, wasmRescaleStandalone=impl in web)
 
 
+def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
+    """Verify shared portable C++23 numeric scrub linkage across Desktop and WASM."""
+    impl = 'frame::editor::advanceNumericScrub'
+    abi = 'frame_wasm_numeric_scrub_step_v1'
+    if ({'numeric_scrub.cpp', 'editor_ui_frame.cpp'} - objects
+            or impl not in pc
+            or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable numeric scrub link evidence')
+    return dict(desktop=impl, implementation=impl, wasmExport=abi,
+                scrubStandalone=impl in pc, wasmScrubStandalone=impl in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -278,6 +290,18 @@ def has_lto_parent_helper(native_text):
         and '??changeParent@editor@frame@@' in line
         and ' f ' in line
         and line.endswith(':ungroup.cpp.obj')
+        for line in native_text.splitlines()
+    )
+
+
+def has_lto_position_helper(native_text):
+    # MSVC LTO may inline frame::editor::placePosition into its desktop caller
+    # and emit only its lambda helper from position.cpp.obj.
+    return any(
+        ('UPositionChange@23@@' in line or 'UPositionChange@editor@frame@@' in line)
+        and '??placePosition@editor@frame@@' in line
+        and ' f ' in line
+        and line.endswith(':position.cpp.obj')
         for line in native_text.splitlines()
     )
 
@@ -375,6 +399,7 @@ def link_report(registry, sources, desktop, wasm_dir):
     orient_links = require_orient_links(pc, web, objects, functions, exports, refs)
     project_links = require_project_links(pc, web, objects, functions, exports, refs)
     rescale_links = require_rescale_links(pc, web, objects, functions, exports, refs)
+    scrub_links = require_numeric_scrub_links(pc, web, objects, functions, exports, refs)
     if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -391,8 +416,9 @@ def link_report(registry, sources, desktop, wasm_dir):
             inspect_abi not in functions or inspect_abi not in exports or inspect_abi not in refs):
         raise ValueError('Missing group inspection link evidence')
     position = ['frame::editor::placePosition', 'frame::editor::writePosition']
+    position_helper = has_lto_position_helper(native)
     position_abi = ['frame_wasm_position_v1', 'frame_wasm_replay_position_v1']
-    if ('position.cpp' not in objects or position[0] not in pc
+    if ('position.cpp' not in objects or (position[0] not in pc and not position_helper)
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
     command_abi = ['frame_wasm_' + name + '_v1' for name in
@@ -418,8 +444,10 @@ def link_report(registry, sources, desktop, wasm_dir):
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
-                   position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
+                   position=dict(desktop=position[0], positionStandalone=position[0] in pc,
+                                 positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
                    rescale=rescale_links,
+                   numericScrub=scrub_links,
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),

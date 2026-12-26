@@ -6,8 +6,10 @@ import tempfile
 import unittest
 
 from contracts import command_union, differences
-from links import (has_lto_parent_helper, pe_text, require_orient_links, require_project_links,
-                   require_rescale_links, verify_exe_image, verify_wasm_symbols)
+from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
+                   require_numeric_scrub_links, require_orient_links,
+                   require_project_links, require_rescale_links,
+                   verify_exe_image, verify_wasm_symbols)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -233,6 +235,36 @@ class InventoryTests(unittest.TestCase):
             require_rescale_links(pc, set(), {'scene_hierarchy.cpp'}, functions, exports, refs)
         with self.assertRaises(ValueError):
             require_rescale_links(pc, set(), objects, set(), exports, refs)
+
+    def test_numeric_scrub_link_proof_requires_objects_symbol_and_wasm_export(self):
+        pc = {'frame::editor::advanceNumericScrub'}
+        objects = {'numeric_scrub.cpp', 'editor_ui_frame.cpp'}
+        functions = {'frame_wasm_numeric_scrub_step_v1'}
+        exports = ['frame_wasm_numeric_scrub_step_v1']
+        refs = {'frame_wasm_numeric_scrub_step_v1'}
+        proof = require_numeric_scrub_links(pc, set(), objects, functions, exports, refs)
+        self.assertEqual(proof['implementation'], 'frame::editor::advanceNumericScrub')
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_numeric_scrub_step_v1')
+        with self.assertRaises(ValueError):
+            require_numeric_scrub_links(set(), set(), objects, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_numeric_scrub_links(pc, set(), {'editor_ui_frame.cpp'}, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_numeric_scrub_links(pc, set(), objects, set(), exports, refs)
+
+    def test_lto_place_position_helper_requires_code_symbol_and_position_obj(self):
+        good = (
+            ' 0001:006298a0       '
+            '??R<lambda_1>@?1??placePosition@editor@frame@@YA?AW4PositionResult@23@'
+            'AEBUMat4d@3@0UVec3d@3@IN_NAEAUPositionChange@23@@Z@QEBA@I@Z '
+            '000000014062a8a0 f   frame_scene:position.cpp.obj'
+        )
+        self.assertTrue(has_lto_position_helper(good))
+        self.assertTrue(has_lto_position_helper(good.replace('UPositionChange@23@@', 'UPositionChange@editor@frame@@')))
+        self.assertFalse(has_lto_position_helper(good.replace(' f   ', '     ').replace('0001:', '0002:').replace('??R', '$unwind$??R')))
+        self.assertFalse(has_lto_position_helper(good.replace(':position.cpp.obj', ':other.cpp.obj')))
+        self.assertFalse(has_lto_position_helper(good.replace('UPositionChange@23@@', 'UOther@23@@')))
+        self.assertFalse(has_lto_position_helper(good.replace('??placePosition@editor@frame@@', '??other@editor@frame@@')))
 
 
 if __name__ == '__main__':

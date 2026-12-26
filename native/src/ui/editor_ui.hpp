@@ -740,8 +740,9 @@ public:
         f64  maxVal    = 1e9;
         f64  stepFixed = 0.0;
         f64  minStep   = 1e-6;
-        int  prec      = 4;
-        bool diagonal  = false;
+        int  prec              = 4;
+        bool scrubQuantizePrec = true;
+        bool diagonal          = false;
     };
     static NumericFieldSpec numericFieldSpec(u32 fid, const SceneStore& scene, f64 unitScale);
     static std::string      formatCompactNumber(f64 v, int maxDecimals = 4);

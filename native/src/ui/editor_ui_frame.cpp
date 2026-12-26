@@ -139,9 +139,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
         editSessionIsCompCoord_  = (!editSessionIsUvProj_ && !gizmo.pivotEdit() && fid >= kPosX && fid <= kSclZ && compSel &&
                                     (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()) &&
-                                    scene.selectedRootsCached().size() == 1u);
+                                    scene.selectedTransformRootsCached().size() == 1u);
         editSessionBeforeRoots_.clear();
-        for (EntityId rid : scene.selectedRootsCached()) {
+        for (EntityId rid : scene.selectedTransformRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
             editSessionBeforeRoots_.push_back({rid, scene.localFrames()[sl], scene.pivotFrames()[sl]});
@@ -280,6 +280,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (editor::parseFiniteExpression(editBuffer_, parsed)) {
                 const auto spec = numericFieldSpec(editFieldId_, scene, displayUnitScale(displayUnit_));
                 parsed = clampToNumericSpec(spec, parsed);
+                if (!std::isfinite(parsed)) {
+                    if (editSessionMutated_) revertActiveNumericField();
+                    else clearNumericEditState();
+                    return;
+                }
                 if (spec.isInt) parsed = clampToNumericSpec(spec, std::round(parsed));
                 if (editSessionMutated_) {
                     if (isCoordEd) {
@@ -351,9 +356,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
         scrubIsCompCoord_  = (!scrubIsUvProj_ && !gizmo.pivotEdit() && fid >= kPosX && fid <= kSclZ && compSel &&
                               (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()) &&
-                              scene.selectedRootsCached().size() == 1u);
+                              scene.selectedTransformRootsCached().size() == 1u);
         scrubBeforeRoots_.clear();
-        for (EntityId rid : scene.selectedRootsCached()) {
+        for (EntityId rid : scene.selectedTransformRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
             scrubBeforeRoots_.push_back({rid, scene.localFrames()[sl], scene.pivotFrames()[sl]});
@@ -804,6 +809,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const f64 mult = input.shiftDown ? 10.0 : ((input.ctrlDown || input.altDown) ? 0.1 : 1.0);
             const f64 step = numericWheelArrowStep(editFieldId_, scene, baseVal, displayUnitScale(displayUnit_)) * mult;
             f64 nextVal = clampToNumericSpec(spec, baseVal + (input.keyPressed == VK_UP ? step : -step));
+            if (!std::isfinite(nextVal)) { editSelectAll_ = false; }
+            else {
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
                 applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
@@ -820,6 +827,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             editDirty_           = false;
             editFieldMixedBlank_ = false;
             editSessionMutated_  = true;
+            }
         } else if (numCtrl && input.keyPressed == 'C') {
             gpu::Win32Window::copyTextToClipboard(nullptr, editBuffer_);
         } else if (numCtrl && input.keyPressed == 'V') {
@@ -1184,22 +1192,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             scrubPrevMouseY_ = input.mouseY;
 
             const auto spec = numericFieldSpec(scrubFieldId_, scene, displayUnitScale(displayUnit_));
-            const f64 accumGain = static_cast<f64>(rawDx - rawDy) / static_cast<f64>(sc);
-            scrubAccumDip_ += spec.diagonal ? (accumGain * 0.7071067811865475) : accumGain;
-            const i32 q = static_cast<i32>(std::trunc(scrubAccumDip_ / 6.0));
-            if (q != 0) {
-                scrubAccumDip_ -= static_cast<f64>(q) * 6.0;
-                const f64 sign = (q > 0) ? 1.0 : -1.0;
-                f64 curVal = scrubLastValue_;
-                for (i32 stepIdx = 0; stepIdx < std::abs(q); ++stepIdx) {
-                    const f64 step = (spec.diagonal || std::abs(curVal) < 1e-12)
-                                         ? scrubCrossingStep_
-                                         : stepForNumericSpec(spec, curVal);
-                    scrubCrossingStep_ = step;
-                    f64 next = clampToNumericSpec(spec, curVal + sign * step);
-                    if (spec.isInt) next = clampToNumericSpec(spec, std::round(next));
-                    curVal = next;
-                }
+            editor::NumericScrubState scrubState{scrubLastValue_, scrubAccumDip_, scrubCrossingStep_};
+            const i32 scrubRc = editor::advanceNumericScrub(
+                toNumericScrubSpec(spec), scrubState,
+                static_cast<f64>(rawDx) / static_cast<f64>(sc),
+                static_cast<f64>(rawDy) / static_cast<f64>(sc));
+            if (scrubRc >= 0) scrubAccumDip_ = scrubState.accum;
+            if (scrubRc > 0) {
+                scrubCrossingStep_ = scrubState.crossing;
+                const f64 curVal = scrubState.value;
                 scrubLastValue_ = curVal;
                 if (isCoordScrub) {
                     applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, curVal, false, meshes, compSel);
@@ -1250,42 +1251,72 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     pendingCompIsRevert_      = false;
                     pendingCompIsLive_        = false;
                     hostEvent                 = EditorHostEvent::ApplyComponentCoordDelta;
-                } else if (isCoordScrub && !scrubBeforeRoots_.empty()) {
-                    TransformDeltaEntry entry{};
-                    for (const auto& rs : scrubBeforeRoots_) {
-                        if (!scene.isAlive(rs.id)) continue;
-                        const u32 slot = scene.toDense(rs.id);
-                        TransformDeltaEntry::Item item{};
-                        item.id           = rs.id;
-                        item.guid         = scene.guids()[slot];
-                        item.affectsPivot = scrubAffectsPivot_;
-                        item.beforeLocal  = rs.beforeLocal;
-                        item.afterLocal   = scene.localFrames()[slot];
-                        item.beforePivot  = rs.beforePivot;
-                        item.afterPivot   = scene.pivotFrames()[slot];
-                        entry.items.push_back(item);
+                } else if (isCoordScrub && !scrubIsUvProj_ && !scrubIsCompCoord_) {
+                    if (!bus.finishGesture(editor::Operation::Transform, [&] {
+                        if (!scrubAffectsPivot_ && scrubBeforeRoots_.size() == 1u &&
+                            scrubFieldId_ >= kPosX && scrubFieldId_ <= kPosZ &&
+                            !scene.activeSymmetryOccurrence().active &&
+                            scene.isAlive(scrubBeforeRoots_[0].id) &&
+                            scene.kinds()[scene.toDense(scrubBeforeRoots_[0].id)] != EntityKind::Camera) {
+                            const auto& rs = scrubBeforeRoots_[0];
+                            scene.setLocalTransform(rs.id, rs.beforeLocal);
+                            scene.setObjectPositionMm(rs.id, scrubFieldId_ - kPosX,
+                                                      scrubLastValue_ * (1000.0 / displayUnitScale(displayUnit_)),
+                                                      gizmo.coordSpace() != editor::CoordSpace::World, true);
+                        } else if (!scrubBeforeRoots_.empty()) {
+                            TransformDeltaEntry entry{};
+                            bool anyChanged = false;
+                            for (const auto& rs : scrubBeforeRoots_) {
+                                if (!scene.isAlive(rs.id)) continue;
+                                const u32 slot = scene.toDense(rs.id);
+                                TransformDeltaEntry::Item item{};
+                                item.id           = rs.id;
+                                item.guid         = scene.guids()[slot];
+                                item.affectsPivot = scrubAffectsPivot_;
+                                item.beforeLocal  = rs.beforeLocal;
+                                item.afterLocal   = scene.localFrames()[slot];
+                                item.beforePivot  = rs.beforePivot;
+                                item.afterPivot   = scene.pivotFrames()[slot];
+                                if (item.affectsPivot ? (item.beforePivot != item.afterPivot) : (item.beforeLocal != item.afterLocal)) {
+                                    anyChanged = true;
+                                }
+                                entry.items.push_back(item);
+                            }
+                            if (anyChanged && !entry.items.empty()) scene.commitTransformDelta(std::move(entry));
+                        } else if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+                            const u32 slot = scene.toDense(scrubEntity_);
+                            TransformDeltaEntry entry{};
+                            TransformDeltaEntry::Item item{};
+                            item.id           = scrubEntity_;
+                            item.guid         = scene.guids()[slot];
+                            item.affectsPivot = scrubAffectsPivot_;
+                            item.beforeLocal  = scrubBeforeLocal_;
+                            item.afterLocal   = scene.localFrames()[slot];
+                            item.beforePivot  = scrubBeforePivot_;
+                            item.afterPivot   = scene.pivotFrames()[slot];
+                            const bool changed = item.affectsPivot ? (item.beforePivot != item.afterPivot) : (item.beforeLocal != item.afterLocal);
+                            entry.items.push_back(item);
+                            if (changed) scene.commitTransformDelta(std::move(entry));
+                        }
+                        return true;
+                    })) {
+                        for (const auto& rs : scrubBeforeRoots_) {
+                            if (!scene.isAlive(rs.id)) continue;
+                            if (scrubAffectsPivot_) scene.setLocalPivot(rs.id, rs.beforePivot);
+                            else                    scene.setLocalTransform(rs.id, rs.beforeLocal);
+                        }
+                        if (scrubBeforeRoots_.empty() && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+                            if (scrubAffectsPivot_) scene.setLocalPivot(scrubEntity_, scrubBeforePivot_);
+                            else                    scene.setLocalTransform(scrubEntity_, scrubBeforeLocal_);
+                        }
                     }
-                    if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
-                } else if (isCoordScrub && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
-                    const u32 slot = scene.toDense(scrubEntity_);
-                    TransformDeltaEntry entry{};
-                    TransformDeltaEntry::Item item{};
-                    item.id           = scrubEntity_;
-                    item.guid         = scene.guids()[slot];
-                    item.affectsPivot = scrubAffectsPivot_;
-                    item.beforeLocal  = scrubBeforeLocal_;
-                    item.afterLocal   = scene.localFrames()[slot];
-                    item.beforePivot  = scrubBeforePivot_;
-                    item.afterPivot   = scene.pivotFrames()[slot];
-                    entry.items.push_back(item);
-                    scene.commitTransformDelta(std::move(entry));
                 } else if (!scrubBeforeAttr_.empty()) {
                     std::vector<EntityId> ids;
                     ids.reserve(scrubBeforeAttr_.size());
                     for (const auto& s : scrubBeforeAttr_) ids.push_back(s.id);
                     const auto afterSnaps = captureAttrSnaps(scene, ids);
                     commitAttrSnapsUndo(scene, "Edit Attributes", scrubBeforeAttr_, afterSnaps);
-                } else if (std::abs(scrubLastValue_ - scrubStartValue_) > 1e-9) {
+                } else if (scrubLastValue_ != scrubStartValue_) {
                     if (scrubFieldId_ == kMeshCreaseDeg) {
                         const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
                         pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
@@ -5625,6 +5656,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const f64 mult = input.shiftDown ? 10.0 : (input.altDown ? 0.1 : 1.0);
             const f64 step = numericWheelArrowStep(fid, scene, cur, displayUnitScale(displayUnit_)) * mult;
             f64 nextVal = clampToNumericSpec(spec, cur + (input.wheelDelta > 0.0f ? step : -step));
+            if (std::isfinite(nextVal)) {
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (fid >= kPosX && fid <= kSclZ) {
                 applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, nextVal, true, meshes, compSel);
@@ -5644,6 +5676,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 editSelectAll_       = false;
                 editFieldMixedBlank_ = false;
                 snapshotNumericEditSession(fid, nextVal);
+            }
             }
         } else if (wheelEnumAct != 0u) {
             const EntityId selE = scene.selectedEntity();

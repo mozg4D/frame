@@ -110,6 +110,9 @@ function numericChecks() {
     const context = load(numbers + '\n' + bindings, {
       document, unitMillimeters: units, displayUnitIndex: unit,
       numericSession: null, framePointerLock: null, input,
+      FrameWasmCore: frameWasm,
+      cancelNumericDrag: e => context.input._scrubCancel(e),
+      finishNumericDrag: e => context.input._scrubEnd(e),
       FrameViewWindows: {onDocument: (name, fn) => on('document', name, fn),
         onWindow: (name, fn) => on('window', name, fn)},
       frameUnlockPointer: noop, frameEdgePointer: noop,
@@ -316,6 +319,22 @@ function numericChecks() {
       x.input._scrubMove({pointerId: 7, clientX: 120, clientY: 0});
       assert.equal(x.value(), 5, 'Cancelled scrub cannot replay a queued move');
     }
+    // Unexpected lostpointercapture mid-drag must revert (cancelNumericDrag), not commit!
+    const lc = binding(5, {stepFixed: .1}); lc.drag(7, 12, 0);
+    assert.equal(lc.value(), 5.2);
+    lc.fire('lostpointercapture', {pointerId: 7});
+    assert.equal(lc.value(), 5, 'lostpointercapture mid-scrub must revert value');
+    assert.equal(lc.counts().commits, 0, 'lostpointercapture mid-scrub must not commit or clear Redo');
+    assert.equal(lc.counts().restores, 1);
+    assert.equal(lc.captures.size, 0);
+    // Normal pointerup followed by lostpointercapture commits exactly once
+    const ok = binding(5, {stepFixed: .1}); ok.drag(7, 12, 0);
+    ok.input._scrubEnd({pointerId: 7});
+    run(ok.context, 'numericDragInput=null;');
+    ok.fire('lostpointercapture', {pointerId: 7});
+    assert.equal(ok.value(), 5.2);
+    assert.equal(ok.counts().commits, 1);
+    assert.equal(ok.counts().restores, 0);
   });
   bug('W3C-N4', 'Finite typed length cannot overflow canonical value during unit conversion', () => {
     // Include the actual primitive descriptor and parameter mutation gate: some

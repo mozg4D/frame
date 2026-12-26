@@ -1396,6 +1396,71 @@ const std::vector<EntityId>& SceneStore::selectedRootsCached() const {
     return selectedRootsCache_;
 }
 
+std::vector<EntityId> SceneStore::selectedTransformRoots() const {
+    std::vector<EntityId> out;
+    if (selectedCount_ == 0) return out;
+    const u32 n = count();
+    if (selectedList_.size() == 1u) {
+        const u32 s = handles_.toDense(selectedList_[0]);
+        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
+            out.push_back(selectedList_[0]);
+            return out;
+        }
+    }
+    if (!selectedList_.empty() && selectedList_.size() <= (n / 16u) + 16u) {
+        std::vector<u32> slots;
+        slots.reserve(selectedList_.size());
+        for (EntityId sid : selectedList_) {
+            const u32 s = handles_.toDense(sid);
+            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) slots.push_back(s);
+        }
+        if (slots.size() > 1u) std::sort(slots.begin(), slots.end());
+        out.reserve(slots.size());
+        for (u32 i : slots) {
+            bool ancestorSelected = false;
+            u32 p = parentSlots_[i];
+            u32 guard = 0;
+            while (p != kInvalidU32 && p < n && guard++ < n) {
+                if (kinds_[p] == EntityKind::Cloner) break;
+                if (flags_[p] & kEntitySelected) {
+                    ancestorSelected = true;
+                    break;
+                }
+                p = parentSlots_[p];
+            }
+            if (!ancestorSelected) out.push_back(entityIds_[i]);
+        }
+        return out;
+    }
+    out.reserve(selectedCount_);
+    for (u32 i = 0; i < n; ++i) {
+        if (!(flags_[i] & kEntitySelected)) continue;
+        bool ancestorSelected = false;
+        u32 p = parentSlots_[i];
+        u32 guard = 0;
+        while (p != kInvalidU32 && p < n && guard++ < n) {
+            if (kinds_[p] == EntityKind::Cloner) break;
+            if (flags_[p] & kEntitySelected) {
+                ancestorSelected = true;
+                break;
+            }
+            p = parentSlots_[p];
+        }
+        if (!ancestorSelected) out.push_back(entityIds_[i]);
+    }
+    return out;
+}
+
+const std::vector<EntityId>& SceneStore::selectedTransformRootsCached() const {
+    if (selectedTransformRootsCacheSelRev_ != selectionRevision_ ||
+        selectedTransformRootsCacheStructRev_ != structureRevision_) {
+        selectedTransformRootsCache_          = selectedTransformRoots();
+        selectedTransformRootsCacheSelRev_    = selectionRevision_;
+        selectedTransformRootsCacheStructRev_ = structureRevision_;
+    }
+    return selectedTransformRootsCache_;
+}
+
 EntityId SceneStore::firstEnabledCamera() const {
     if (cameraParams_.empty()) return EntityId::invalid();
     u32 bestSlot = kInvalidU32;

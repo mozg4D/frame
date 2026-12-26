@@ -472,7 +472,7 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
         outPivotWorld = primaryPivotWorld.translationVec();
     } else {
         // Frame contract (index.html selectionFrame): multi-selection gizmo anchors at union world AABB center!
-        const auto& roots   = scene.selectedRootsCached();
+        const auto& roots   = scene.selectedTransformRootsCached();
         const auto& worlds  = scene.worldTransforms();
         const auto& pivots  = scene.localPivots();
         const auto& spheres = scene.localSpheres();
@@ -487,8 +487,13 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
             anyBound = true;
         };
         if (roots.size() <= 64u) {
+            std::vector<EntityId> stack;
             for (EntityId id : roots) {
-                for (EntityId desc : scene.subtreeOf(id)) {
+                stack.clear();
+                stack.push_back(id);
+                while (!stack.empty()) {
+                    const EntityId desc = stack.back();
+                    stack.pop_back();
                     if (!scene.isAlive(desc)) continue;
                     const u32 ds = scene.toDense(desc);
                     const Mat4d& w = worlds[ds];
@@ -507,12 +512,17 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
                         for (const auto& v : sd->cage.vertices) pushPt(w.transformPoint(v.pos));
                     } else {
                         const BoundingSphere4f& ls = spheres[ds];
-                        if (ls.r > 1e-6f) {
-                            const Mat4d mw = (mi != kInvalidU32) ? scene.placedEntityWorld(desc, w) : w;
+                        if (mi != kInvalidU32 && ls.r > 1e-6f) {
+                            const Mat4d mw = scene.placedEntityWorld(desc, w);
                             const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
                             const f64 wr = static_cast<f64>(ls.r) * mw.maxAxisScale();
                             pushPt({wc.x - wr, wc.y - wr, wc.z - wr});
                             pushPt({wc.x + wr, wc.y + wr, wc.z + wr});
+                        }
+                    }
+                    if (scene.kinds()[ds] != EntityKind::Cloner) {
+                        for (EntityId child : scene.childrenOf(desc)) {
+                            stack.push_back(child);
                         }
                     }
                 }
@@ -523,7 +533,7 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
                 const u32 s = scene.toDense(id);
                 const Mat4d& w = worlds[s];
                 const BoundingSphere4f& ls = spheres[s];
-                if (ls.r > 1e-6f) {
+                if (mIdxs[s] != kInvalidU32 && ls.r > 1e-6f) {
                     const Mat4d mw = scene.placedEntityWorld(id, w);
                     const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
                     const f64 wr = static_cast<f64>(ls.r) * mw.maxAxisScale();
@@ -1467,7 +1477,7 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     }
 
     snapshots_.clear();
-    const auto roots = scene.selectedRoots();
+    const auto roots = scene.selectedTransformRoots();
     snapshots_.reserve(roots.size());
     startScaleSpan_ = {0.0, 0.0, 0.0};
     startScaleSize_ = {0.0, 0.0, 0.0};

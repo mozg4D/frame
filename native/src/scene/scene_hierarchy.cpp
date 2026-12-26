@@ -2524,7 +2524,7 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
 bool SceneStore::autoPivotSelected(bool recordUndo,
                                    const Vec3d* cameraEyeWorld,
                                    std::span<const CanonicalMesh> meshes) {
-    const auto roots = selectedRoots();
+    const auto roots = selectedTransformRoots();
     if (roots.empty()) return false;
     if (meshes.empty() && canonicalMeshesMut_) meshes = *canonicalMeshesMut_;
 
@@ -2603,7 +2603,7 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
 
     for (EntityId root : roots) {
         for (EntityId nid : subtreeOf(root)) {
-            if (!isAlive(nid) || ownersWithOcc.contains(nid.raw) || consumedBySelectedGen(nid)) continue;
+            if (!isAlive(nid) || ownersWithOcc.contains(nid.raw) || (nid != root && consumedBySelectedGen(nid))) continue;
             const u32 ns = handles_.toDense(nid);
             Mat4d dispMm = worldTransforms_[ns].millimetres();
             if (applySym) {
@@ -2626,7 +2626,7 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
                 }
             } else if (const auto* sd = splineData(nid); sd && !sd->cage.vertices.empty()) {
                 for (const auto& v : sd->cage.vertices) pushPt(relW.transformPoint(v.pos * 1000.0));
-            } else {
+            } else if (mi != kInvalidU32) {
                 const auto& ls = localSpheres_[ns];
                 const Vec3d wc = relW.transformPoint({static_cast<f64>(ls.x) * 1000.0,
                                                       static_cast<f64>(ls.y) * 1000.0,
@@ -2644,6 +2644,18 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
                     pushPt(relW.translationVec());
                 }
             }
+        }
+    }
+    if (!anyPt) {
+        for (EntityId root : roots) {
+            const u32 rs = handles_.toDense(root);
+            Mat4d dispMm = worldTransforms_[rs].millimetres();
+            if (applySym) {
+                Mat4d symMm = activeSymOcc_.sourceToOcc;
+                symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
+                dispMm = Mat4d::mulAffine(symMm, dispMm);
+            }
+            pushPt(toRelMm(dispMm).translationVec());
         }
     }
     if (!anyPt) return false;
@@ -3140,7 +3152,28 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 md.kind        = EntityKind::Mesh;
                 md.parent      = containerParent;
                 md.local       = Mat4d::mulAffine(invContainerW, occ.world);
+                const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
+                                     occ.meshIndex < canonicalMeshesMut_->size())
+                                        ? (*canonicalMeshesMut_)[occ.meshIndex].localOrigin
+                                        : Vec3d{0.0, 0.0, 0.0};
+                const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
+                if (hasOrig) {
+                    const Vec3d origMm = origM * 1000.0;
+                    md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
+                }
                 md.meshIndex   = cloneMeshIndex(occ.meshIndex);
+                if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
+                    if (md.meshIndex == occ.meshIndex) {
+                        // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
+                        CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
+                        copy.localOrigin = {0.0, 0.0, 0.0};
+                        copy.provenanceId = nextCanonicalMeshProvenanceId();
+                        md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
+                        canonicalMeshesMut_->push_back(std::move(copy));
+                    } else {
+                        (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+                    }
+                }
                 md.materialId  = occ.materialId;
                 md.localSphere = occ.localSphere;
                 md.colorRgba8  = occ.colorRgba8;
@@ -3509,7 +3542,28 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.parent      = genId;
         md.local       = Mat4d::mulAffine(invGenW, occ.world);
         md.pivot       = sm.pivot;
+        const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
+                             occ.meshIndex < canonicalMeshesMut_->size())
+                                ? (*canonicalMeshesMut_)[occ.meshIndex].localOrigin
+                                : Vec3d{0.0, 0.0, 0.0};
+        const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
+        if (hasOrig) {
+            const Vec3d origMm = origM * 1000.0;
+            md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
+        }
         md.meshIndex   = cloneMeshIndex(occ.meshIndex);
+        if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
+            if (md.meshIndex == occ.meshIndex) {
+                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
+                CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
+                copy.localOrigin = {0.0, 0.0, 0.0};
+                copy.provenanceId = nextCanonicalMeshProvenanceId();
+                md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
+                canonicalMeshesMut_->push_back(std::move(copy));
+            } else {
+                (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+            }
+        }
         md.materialId  = occ.materialId;
         md.localSphere = occ.localSphere;
         md.colorRgba8  = occ.colorRgba8;
