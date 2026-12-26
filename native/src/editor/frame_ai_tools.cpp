@@ -3,6 +3,13 @@
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#endif
+
 namespace frame::editor {
 
 using namespace ai_detail;
@@ -179,11 +186,19 @@ bool writeBytesToFile(const std::filesystem::path& outPath,
             return false;
         }
 #ifdef _WIN32
-        FILE* f = nullptr;
-        const errno_t err = _wfopen_s(&f, outPath.c_str(), L"wbx");
-        if (err != 0 || !f) {
+        int fd = -1;
+        const errno_t err = _wsopen_s(&fd, outPath.c_str(),
+                                      _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                                      _SH_DENYNO, _S_IREAD | _S_IWRITE);
+        if (err != 0 || fd < 0) {
             outErr = (err == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
                                      : "Failed to write file";
+            return false;
+        }
+        FILE* f = _fdopen(fd, "wb");
+        if (!f) {
+            _close(fd);
+            outErr = "Failed to write file";
             return false;
         }
 #else

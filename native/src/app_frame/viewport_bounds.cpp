@@ -493,17 +493,22 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
     }
 }
 
-bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
-    outBox = {};
+bool computeSelectionOrSceneBoundsD(const SceneStore& scene, Vec3d& outMin, Vec3d& outMax) {
+    outMin = {1e30, 1e30, 1e30};
+    outMax = {-1e30, -1e30, -1e30};
     bool any = false;
     auto expandSlot = [&](u32 slot) {
         if (scene.meshIndices()[slot] == kInvalidU32) return;
         const auto& ls = scene.localSpheres()[slot];
         const Mat4d w = scene.placedEntityWorld(scene.entityIds()[slot], scene.worldTransforms()[slot]);
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-        const f32 r = static_cast<f32>(std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4));
-        outBox.expand({static_cast<f32>(wc.x) - r, static_cast<f32>(wc.y) - r, static_cast<f32>(wc.z) - r});
-        outBox.expand({static_cast<f32>(wc.x) + r, static_cast<f32>(wc.y) + r, static_cast<f32>(wc.z) + r});
+        const f64 r = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4);
+        outMin.x = std::min(outMin.x, wc.x - r);
+        outMin.y = std::min(outMin.y, wc.y - r);
+        outMin.z = std::min(outMin.z, wc.z - r);
+        outMax.x = std::max(outMax.x, wc.x + r);
+        outMax.y = std::max(outMax.y, wc.y + r);
+        outMax.z = std::max(outMax.z, wc.z + r);
         any = true;
     };
 
@@ -524,11 +529,21 @@ bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
     return any;
 }
 
+bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
+    outBox = {};
+    Vec3d lo{}, hi{};
+    if (!computeSelectionOrSceneBoundsD(scene, lo, hi)) return false;
+    outBox.expand(lo.toFloat());
+    outBox.expand(hi.toFloat());
+    return true;
+}
+
 void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam) {
-    Aabb3f box{};
-    if (computeSelectionOrSceneBounds(scene, box)) {
-        const Vec3f c = box.center();
-        cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 1e-4f));
+    Vec3d lo{}, hi{};
+    if (computeSelectionOrSceneBoundsD(scene, lo, hi)) {
+        const Vec3d c = (lo + hi) * 0.5;
+        const f64 rad = length(hi - lo) * 0.5;
+        cam.frameBounds(c, std::max(rad * 1.45, 1e-4));
     } else if (cam.isOrtho()) {
         cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
     } else {
@@ -537,12 +552,13 @@ void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam) {
 }
 
 void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes) {
-    Aabb3f box{};
-    const bool any = computeSelectionOrSceneBounds(scene, box);
+    Vec3d lo{}, hi{};
+    const bool any = computeSelectionOrSceneBoundsD(scene, lo, hi);
     for (auto& p : panes) {
         if (any) {
-            const Vec3f c = box.center();
-            p.cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 1e-4f));
+            const Vec3d c = (lo + hi) * 0.5;
+            const f64 rad = length(hi - lo) * 0.5;
+            p.cam.frameBounds(c, std::max(rad * 1.45, 1e-4));
         } else if (p.cam.isOrtho()) {
             p.cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
         } else {

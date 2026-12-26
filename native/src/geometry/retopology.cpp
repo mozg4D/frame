@@ -678,6 +678,7 @@ bool retopologizeQem(const CanonicalMesh& input,
     outMesh.name           = input.name.empty() ? "Retopo" : (input.name + "_Retopo");
     outMesh.creaseAngleDeg = input.creaseAngleDeg;
     outMesh.hasAuthoredUv  = input.hasAuthoredUv;
+    outMesh.localOrigin    = input.localOrigin;
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<u32> remap(nv, kInvalidU32);
@@ -817,6 +818,7 @@ bool retopologizeSelectedFaces(const CanonicalMesh& input,
     sub.name           = input.name + "_Sel";
     sub.creaseAngleDeg = input.creaseAngleDeg;
     sub.hasAuthoredUv  = hasUv;
+    sub.localOrigin    = input.localOrigin;
     sub.materialPalette = input.materialPalette;
     std::unordered_map<u32, u32> vRemap;
     auto addSubV = [&](u32 srcV) -> u32 {
@@ -851,6 +853,7 @@ bool retopologizeSelectedFaces(const CanonicalMesh& input,
     outMesh.name            = input.name;
     outMesh.creaseAngleDeg  = input.creaseAngleDeg;
     outMesh.hasAuthoredUv   = hasUv;
+    outMesh.localOrigin     = input.localOrigin;
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<Vec2f> cornerUvs;
@@ -1024,6 +1027,7 @@ bool isotropicRemesh(const CanonicalMesh& input,
     outMesh = CanonicalMesh{};
     outMesh.name           = input.name.empty() ? "Remesh" : (input.name + "_Remesh");
     outMesh.creaseAngleDeg = input.creaseAngleDeg;
+    outMesh.localOrigin    = input.localOrigin;
     outMesh.positions      = std::move(pos);
     outMesh.indices.reserve(tris.size() * 3);
     for (const auto& t : tris) {
@@ -1058,12 +1062,6 @@ bool subdivideMesh(const CanonicalMesh& input,
         const bool hasUvs = (cur.uvs.size() == cur.positions.size());
 
         std::vector<Vec3f> newPos = topo.logicalPositions;
-        std::vector<Vec2f> newUv(nv, {0.0f, 0.0f});
-        if (hasUvs) {
-            for (u32 v = 0; v < nv; ++v) {
-                if (!topo.logicalToAliases[v].empty()) newUv[v] = cur.uvs[topo.logicalToAliases[v][0]];
-            }
-        }
 
         // Edge adjacency for Loop rules (opposite vertices)
         struct EdgeAdj {
@@ -1128,13 +1126,13 @@ bool subdivideMesh(const CanonicalMesh& input,
             }
             ea.midVert = static_cast<u32>(newPos.size());
             newPos.push_back(mp);
-            newUv.push_back((newUv[ek.a] + newUv[ek.b]) * 0.5f);
         }
 
         CanonicalMesh next{};
         next.name            = cur.name;
         next.creaseAngleDeg  = cur.creaseAngleDeg;
         next.hasAuthoredUv   = cur.hasAuthoredUv;
+        next.localOrigin     = cur.localOrigin;
         next.materialPalette = cur.materialPalette;
         next.positions       = std::move(newPos);
         next.indices.reserve(tc * 12);
@@ -1143,13 +1141,29 @@ bool subdivideMesh(const CanonicalMesh& input,
         if (!cur.triMaterialIds.empty()) next.triMaterialIds.reserve(tc * 4);
 
         for (size_t t = 0; t < tc; ++t) {
-            const u32 a = topo.vertToLogical[cur.indices[t * 3 + 0]];
-            const u32 b = topo.vertToLogical[cur.indices[t * 3 + 1]];
-            const u32 c = topo.vertToLogical[cur.indices[t * 3 + 2]];
+            const u32 ia = cur.indices[t * 3 + 0];
+            const u32 ib = cur.indices[t * 3 + 1];
+            const u32 ic = cur.indices[t * 3 + 2];
+            const u32 a = topo.vertToLogical[ia];
+            const u32 b = topo.vertToLogical[ib];
+            const u32 c = topo.vertToLogical[ic];
             const u32 mab = edgeMap[mesh_edit::EdgeKey::make(a, b)].midVert;
             const u32 mbc = edgeMap[mesh_edit::EdgeKey::make(b, c)].midVert;
             const u32 mca = edgeMap[mesh_edit::EdgeKey::make(c, a)].midVert;
             const u16 mSlot = (t < cur.triMaterialIds.size()) ? cur.triMaterialIds[t] : 0u;
+
+            const Vec2f uvA  = hasUvs ? cur.uvs[ia] : Vec2f{0.0f, 0.0f};
+            const Vec2f uvB  = hasUvs ? cur.uvs[ib] : Vec2f{0.0f, 0.0f};
+            const Vec2f uvC  = hasUvs ? cur.uvs[ic] : Vec2f{0.0f, 0.0f};
+            const Vec2f uvAB = (uvA + uvB) * 0.5f;
+            const Vec2f uvBC = (uvB + uvC) * 0.5f;
+            const Vec2f uvCA = (uvC + uvA) * 0.5f;
+            const Vec2f subUv[4][3] = {
+                {uvA,  uvAB, uvCA},
+                {uvAB, uvB,  uvBC},
+                {uvCA, uvBC, uvC},
+                {uvAB, uvBC, uvCA}
+            };
 
             const u32 sub[4][3] = {{a, mab, mca}, {mab, b, mbc}, {mca, mbc, c}, {mab, mbc, mca}};
             for (int k = 0; k < 4; ++k) {
@@ -1157,9 +1171,9 @@ bool subdivideMesh(const CanonicalMesh& input,
                 next.indices.push_back(sub[k][1]);
                 next.indices.push_back(sub[k][2]);
                 if (hasUvs) {
-                    cornerUvs.push_back(newUv[sub[k][0]]);
-                    cornerUvs.push_back(newUv[sub[k][1]]);
-                    cornerUvs.push_back(newUv[sub[k][2]]);
+                    cornerUvs.push_back(subUv[k][0]);
+                    cornerUvs.push_back(subUv[k][1]);
+                    cornerUvs.push_back(subUv[k][2]);
                 }
                 if (!cur.triMaterialIds.empty()) next.triMaterialIds.push_back(mSlot);
             }
@@ -1268,6 +1282,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
     outMesh.name            = input.name.empty() ? "Sliced" : (input.name + "_Cut");
     outMesh.creaseAngleDeg  = input.creaseAngleDeg;
     outMesh.hasAuthoredUv   = input.hasAuthoredUv;
+    outMesh.localOrigin     = input.localOrigin;
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<Vec2f> cornerUvs;
