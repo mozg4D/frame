@@ -4,6 +4,7 @@
 #include "editor/plugin_host.hpp"
 
 #include "editor/selection_tools.hpp"
+#include "editor/numeric_scrub.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -259,6 +260,8 @@ std::string withCaretMarker(const std::string& s, size_t caret);
 
 // Display-only zero tolerance (16 machine epsilons at vector scale; never mutates underlying authored value!)
 f64 clampDisplayZero(f64 v, f64 scaleRef);
+
+editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec);
 
 f64 niceLogStep(f64 v);
 

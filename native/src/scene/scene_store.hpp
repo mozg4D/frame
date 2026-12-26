@@ -1269,6 +1269,8 @@ public:
     std::vector<EntityId>        selectedEntities() const;
     std::vector<EntityId>        selectedRoots() const; // Excludes entities whose ancestor is also selected
     const std::vector<EntityId>& selectedRootsCached() const;
+    std::vector<EntityId>        selectedTransformRoots() const; // Stops at Cloner boundaries
+    const std::vector<EntityId>& selectedTransformRootsCached() const;
     u32                          selectedCount() const { return selectedCount_; }
     u64                          selectionRevision() const { return selectionRevision_; }
 
@@ -1620,6 +1622,9 @@ private:
     mutable std::vector<EntityId> selectedRootsCache_;
     mutable u64                   selectedRootsCacheSelRev_    = 0;
     mutable u64                   selectedRootsCacheStructRev_ = 0;
+    mutable std::vector<EntityId> selectedTransformRootsCache_;
+    mutable u64                   selectedTransformRootsCacheSelRev_    = 0;
+    mutable u64                   selectedTransformRootsCacheStructRev_ = 0;
 
     ActiveSymmetryOccurrence         activeSymOcc_{};
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;

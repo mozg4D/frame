@@ -209,6 +209,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_plan_rescale_v1(', 'FrameWasmCore.planRescale(', 'async function rescaleScene('),
         'Select transform roots stopping at Cloner boundaries, stage local mm frames and validate all affected root and descendant world frames before mutating.',
         'U3', 'shared')
+    add('transform.set', 'portable numeric scrub',
+        locate(sources, 'editor/numeric_scrub.cpp', 'i32 advanceNumericScrub(') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'editor::advanceNumericScrub(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_numeric_scrub_step_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_numeric_scrub_step_v1(', 'FrameWasmCore.numericScrubStep('),
+        'Advance 6-DIP numeric scrub notches with shared precision-12 rounding, step floors, zero-crossing memory and non-finite break across both editors.',
+        'U3', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

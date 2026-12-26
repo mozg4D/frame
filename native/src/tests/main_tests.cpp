@@ -9,6 +9,7 @@
 #include "editor/command_bus.hpp"
 #include "editor/command_service.hpp"
 #include "editor/ungroup.hpp"
+#include "editor/numeric_scrub.hpp"
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
@@ -3692,6 +3693,171 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                             CHECK(!cs.rescaleSelectedOrScene(10.0, true) && cs.redoDepth() == 1u &&
                                   cs.localFrames()[cs.toDense(a)].millimetres().m[0] == 1e155,
                                   "R15c unselected sibling Y beneath intermediate X rejects and preserves Redo");
+                        }
+                        // U3q Cloner transform-root parity: G -> C(Cloner) -> D, [G, D] selected
+                        {
+                            SceneStore trs; std::vector<CanonicalMesh> trm;
+                            trs.setCanonicalMeshesRef(&trm); trs.ensureDefaultMaterial();
+                            trm.push_back(primitives::makeCube(0.1f, 0.1f, 0.1f));
+                            EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G";
+                            const EntityId g = trs.createEntity(gd);
+                            EntityCreateDesc cd{}; cd.kind = EntityKind::Cloner; cd.name = "C"; cd.parent = g;
+                            const EntityId c = trs.createEntity(cd);
+                            EntityCreateDesc dd{}; dd.kind = EntityKind::Mesh; dd.name = "D"; dd.parent = c;
+                            dd.meshIndex = 0u; dd.localSphere = trm[0].sphere;
+                            dd.local = SceneFrame::fromMm(Mat4d::translation({500.0, 0.0, 0.0}));
+                            const EntityId d = trs.createEntity(dd);
+                            trs.evaluateHierarchy(jobs);
+                            const EntityId selGD[2] = {g, d};
+                            trs.setSelection(selGD);
+                            const auto sr = trs.selectedRoots();
+                            const auto str = trs.selectedTransformRoots();
+                            CHECK(sr.size() == 1u && sr[0] == g, "U3q selectedRoots remains structural ({G})");
+                            CHECK(str.size() == 2u && ((str[0] == g && str[1] == d) || (str[0] == d && str[1] == g)),
+                                  "U3q selectedTransformRoots stops at Cloner ({G, D})");
+                            // transform.apply & transform.set implicit selection match explicit ids:[G, D]
+                            editor::CommandBus trBus;
+                            editor::registerCoreSceneCommands(trBus, trs, nullptr, &trm);
+                            const auto apRes = trBus.dispatch("transform.apply", {{"position", Vec3d{350.0, 0.0, 0.0}}});
+                            trs.evaluateHierarchy(jobs);
+                            CHECK(apRes.ok &&
+                                  std::abs(trs.worldFrames()[trs.toDense(g)].millimetres().m[12] - 350.0) < 1e-6 &&
+                                  std::abs(trs.worldFrames()[trs.toDense(d)].millimetres().m[12] - 850.0) < 1e-6,
+                                  "U3q implicit transform.apply moves both G and Cloner-child D");
+                            trs.undo();
+                            trs.evaluateHierarchy(jobs);
+                            const auto setRes = trBus.dispatch("transform.set", {{"channel", std::string("position")}, {"axis", i64{0}}, {"value", 250.0}});
+                            trs.evaluateHierarchy(jobs);
+                            CHECK(setRes.ok &&
+                                  std::abs(trs.worldFrames()[trs.toDense(g)].millimetres().m[12] - 250.0) < 1e-6 &&
+                                  std::abs(trs.worldFrames()[trs.toDense(d)].millimetres().m[12] - 750.0) < 1e-6,
+                                  "U3q implicit transform.set moves both G and Cloner-child D");
+                            trs.undo();
+                            trs.evaluateHierarchy(jobs);
+                            // TransformGizmo::computeFrame includes Cloner-child D bounds (centered cube at 500mm -> [450, 550]mm => 500mm)
+                            editor::TransformGizmo trGiz{};
+                            Vec3d trPiv{}; Mat4d trBas{};
+                            CHECK(trGiz.computeFrame(trs, trPiv, trBas) && std::abs(trPiv.x * 1000.0 - 500.0) < 1.0,
+                                  "U3q TransformGizmo::computeFrame empty G + Cloner-child D (500mm)");
+                            // Add cube S at (0,0,0) under G: [-50, +50]mm
+                            EntityCreateDesc sdCube{}; sdCube.kind = EntityKind::Mesh; sdCube.name = "S"; sdCube.parent = g;
+                            sdCube.meshIndex = 0u; sdCube.localSphere = trm[0].sphere;
+                            const EntityId sCube = trs.createEntity(sdCube);
+                            trs.evaluateHierarchy(jobs);
+                            const EntityId selGS[2] = {g, sCube};
+                            trs.setSelection(selGS);
+                            CHECK(trGiz.computeFrame(trs, trPiv, trBas) && std::abs(trPiv.x * 1000.0 - 0.0) < 1.0,
+                                  "U3q TransformGizmo::computeFrame {G, S} excludes unselected Cloner-child D (0mm)");
+                            trs.setSelection(selGD);
+                            CHECK(trGiz.computeFrame(trs, trPiv, trBas) && std::abs(trPiv.x * 1000.0 - 250.0) < 1.0,
+                                  "U3q TransformGizmo::computeFrame {G, D} union of S and D (250mm)");
+                            // TransformGizmo MoveX drag moves both G and D
+                            ViewportCamera trCam;
+                            trCam.setTargetAndAngles({0.25, 0.0, 0.0}, 0.0, 0.0, 2.0);
+                            trCam.updateMatrices(800.0f / 600.0f, {0.0, 0.0, 0.0});
+                            Vec2f p0{}, p1{};
+                            trCam.projectWorldToScreen({0.25, 0.0, 0.0}, 800, 600, p0, nullptr);
+                            trCam.projectWorldToScreen({0.35, 0.0, 0.0}, 800, 600, p1, nullptr);
+                            const bool drOk = trGiz.beginDrag(trs, trCam, 800, 600, 1.0f, p0.x, p0.y, false, trm, editor::GizmoPart::MoveX);
+                            if (drOk) {
+                                trGiz.updateDrag(trs, trCam, 800, 600, p1.x, p1.y, false, trm);
+                                trGiz.endDrag(trs);
+                            }
+                            trs.evaluateHierarchy(jobs);
+                            CHECK(drOk &&
+                                  trs.worldFrames()[trs.toDense(g)].millimetres().m[12] > 1.0 &&
+                                  trs.worldFrames()[trs.toDense(d)].millimetres().m[12] > 501.0,
+                                  "U3q TransformGizmo MoveX drag moves both G and Cloner-child D");
+                            if (drOk) { trs.undo(); trs.evaluateHierarchy(jobs); }
+                            // autoPivotSelected updates both G and D pivots to exact corner:
+                            // 1) Default 3x3x3 (100mm spacing) Cloner spans Z in [-150, +150]mm -> eye at +Z yields -150mm (matches PWA autoPivot).
+                            const Vec3d farEye{0.0, 0.0, 2.0};
+                            CHECK(trs.autoPivotSelected(true, &farEye, trm), "U3q autoPivotSelected (3x3x3) ok");
+                            CHECK(std::abs(trs.pivotFrames()[trs.toDense(d)].millimetres().m[14] - (-150.0)) < 1.0,
+                                  "U3q autoPivotSelected updates Cloner-child D pivot to -150mm (3x3x3)");
+                            trs.undo();
+                            // 2) Single-copy 1x1x1 Cloner spans Z in [-50, +50]mm -> eye at +Z yields -50mm (no dummy-sphere distortion).
+                            ClonerParams cp1{};
+                            cp1.countX = 1; cp1.countY = 1; cp1.countZ = 1;
+                            trs.setClonerParams(c, cp1, false);
+                            trs.evaluateHierarchy(jobs);
+                            CHECK(trs.autoPivotSelected(true, &farEye, trm), "U3q autoPivotSelected (1x1x1) ok");
+                            CHECK(std::abs(trs.pivotFrames()[trs.toDense(d)].millimetres().m[14] - (-50.0)) < 1.0,
+                                  "U3q autoPivotSelected updates Cloner-child D pivot to -50mm (1x1x1)");
+                        }
+                        // U3q portable numeric_scrub unit tests
+                        {
+                            editor::NumericScrubSpec fs{};
+                            fs.stepFixed = 0.1; fs.flags = editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState st{0.0, 0.0, 0.1};
+                            CHECK(editor::advanceNumericScrub(fs, st, 18.0, 0.0) == 1 && st.value == 0.3,
+                                  "U3q numeric_scrub 0.1+0.1+0.1 === 0.3 exact");
+                            editor::NumericScrubSpec ps{};
+                            ps.prec = 4; ps.flags = editor::kNumericScrubFlagHasPrec;
+                            CHECK(std::abs(editor::numericStepFor(ps, 1e-5) - 1e-4) < 1e-15,
+                                  "U3q numeric_scrub honors 10^-prec step floor near 1e-5");
+                            editor::NumericScrubSpec zs{};
+                            editor::NumericScrubState zst{0.0, 0.0, 0.05};
+                            CHECK(editor::advanceNumericScrub(zs, zst, 6.0, 0.0) == 1 && zst.value == 0.05,
+                                  "U3q numeric_scrub zero crossing retains crossing step");
+                            editor::NumericScrubSpec ds{};
+                            ds.stepFixed = 1.0;
+                            ds.flags = editor::kNumericScrubFlagDiagonal | editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState dst{0.0, 0.0, 1.0};
+                            CHECK(editor::advanceNumericScrub(ds, dst, 6.0, 0.0) == 0 && dst.value == 0.0,
+                                  "U3q numeric_scrub diagonal gain uses 1/sqrt(2)");
+                            editor::NumericScrubSpec is{};
+                            is.minVal = 0.0; is.maxVal = 5.0; is.stepFixed = 1.0;
+                            is.flags = editor::kNumericScrubFlagInt | editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState ist{4.0, 0.0, 1.0};
+                            CHECK(editor::advanceNumericScrub(is, ist, 60.0, 0.0) == 1 && ist.value == 5.0,
+                                  "U3q numeric_scrub integer clamp works");
+                            editor::NumericScrubSpec ov{};
+                            ov.minVal = -1e308; ov.maxVal = 1e308; ov.stepFixed = 1e308;
+                            ov.flags = editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState ovst{1e308, 0.0, 1e308};
+                            CHECK(editor::advanceNumericScrub(ov, ovst, 6.0, 0.0) == 1 && ovst.value == 1e308,
+                                  "U3q numeric_scrub overflow breaks without clamping to minVal");
+                            CHECK(!std::isfinite(editor::numericClamp(ov, std::numeric_limits<f64>::infinity())),
+                                  "U3q numericClamp returns NaN on non-finite input");
+                            editor::NumericScrubSpec us{};
+                            us.unit = 10.0; us.stepFixed = 1.0; us.flags = editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState ust{0.0, 0.0, 0.1};
+                            CHECK(editor::advanceNumericScrub(us, ust, 6.0, 0.0) == 1 && std::abs(ust.value - 0.1) < 1e-15,
+                                  "U3q numeric_scrub honors unit scale");
+                            // Huge dx DoS clamp (100000 max steps) finishes quickly and stays finite
+                            editor::NumericScrubState dos{0.0, 0.0, 1.0};
+                            CHECK(editor::advanceNumericScrub(fs, dos, 1e9, 0.0) == 1 && std::isfinite(dos.value),
+                                  "U3q numeric_scrub caps huge dx DoS cleanly");
+                            // Invalid inputs return -1
+                            editor::NumericScrubSpec badUnit{}; badUnit.unit = 0.0;
+                            editor::NumericScrubSpec badRange{}; badRange.minVal = 5.0; badRange.maxVal = 1.0;
+                            editor::NumericScrubState bst{};
+                            CHECK(editor::advanceNumericScrub(badUnit, bst, 6.0, 0.0) == -1 &&
+                                  editor::advanceNumericScrub(badRange, bst, 6.0, 0.0) == -1 &&
+                                  editor::advanceNumericScrub(fs, bst, std::numeric_limits<f64>::quiet_NaN(), 0.0) == -1,
+                                  "U3q numeric_scrub rejects invalid unit/range/NaN");
+                            // C3-DELTA 6c regressions: post-round clamp, Sterbenz jsRound, -0.0 norm, crossing <= 0
+                            editor::NumericScrubSpec minP{};
+                            minP.minVal = 1e-6; minP.maxVal = 1e7; minP.prec = 4;
+                            minP.flags = editor::kNumericScrubFlagHasPrec;
+                            editor::NumericScrubState minPSt{1e-5, 0.0, 1e-4};
+                            CHECK(editor::advanceNumericScrub(minP, minPSt, -6.0, 0.0) == 1 && minPSt.value == 1e-6,
+                                  "U3q numeric_scrub re-clamps post-round value >= minVal (never 0.0)");
+                            editor::NumericScrubSpec fracMax{};
+                            fracMax.minVal = 1.0; fracMax.maxVal = 10.5; fracMax.stepFixed = 1.0;
+                            fracMax.flags = editor::kNumericScrubFlagInt | editor::kNumericScrubFlagHasFixedStep;
+                            editor::NumericScrubState fracSt{10.0, 0.0, 1.0};
+                            CHECK(editor::advanceNumericScrub(fracMax, fracSt, 6.0, 0.0) == 1 && fracSt.value == 10.0,
+                                  "U3q numeric_scrub re-clamps fractional int maxVal (10, never 11)");
+                            editor::NumericScrubSpec intOnly{}; intOnly.flags = editor::kNumericScrubFlagInt;
+                            CHECK(editor::numericRound(intOnly, 0.49999999999999994) == 0.0 &&
+                                  !std::signbit(editor::numericPrecision12(-0.0)),
+                                  "U3q numeric_scrub Sterbenz jsRound and -0.0 normalization");
+                            editor::NumericScrubState zeroCross{1.0, 0.0, 0.0}, negCross{1.0, 0.0, -1.0};
+                            CHECK(editor::advanceNumericScrub(fs, zeroCross, 6.0, 0.0) == -1 &&
+                                  editor::advanceNumericScrub(fs, negCross, 6.0, 0.0) == -1,
+                                  "U3q numeric_scrub rejects crossing <= 0");
                         }
                     }
 
@@ -24854,6 +25020,79 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                             uSc.evaluateHierarchy(jobs);
                                             uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
                                             uSc.evaluateHierarchy(jobs);
+                                            // U3q / C3 Sec 8b: Bake Symmetry & Cloner wrapping distant Unite keeps +10km/-10km (no +20km double-origin)
+                                            {
+                                                auto checkBakedCenter = [](const SceneStore& sc, const std::vector<CanonicalMesh>& ms,
+                                                                           EntityId e, f64 wantXm) -> bool {
+                                                    if (!sc.isAlive(e)) return false;
+                                                    const u32 sl = sc.toDense(e);
+                                                    const u32 mi = sc.meshIndices()[sl];
+                                                    if (mi >= ms.size() || ms[mi].positions.empty()) return false;
+                                                    const Mat4d pw = sc.placedEntityWorld(e, sc.worldTransforms()[sl]);
+                                                    f64 loX = 1e30, hiX = -1e30;
+                                                    for (const auto& p : ms[mi].positions) {
+                                                        const f64 wx = pw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                                                        loX = std::min(loX, wx); hiX = std::max(hiX, wx);
+                                                    }
+                                                    return !ms[mi].hasLocalOrigin() && std::abs((loX + hiX) * 0.5 - wantXm * 1000.0) < 1.0;
+                                                };
+                                                // Symmetry around YZ plane (default axis=X -> +10km and -10km)
+                                                {
+                                                    SceneStore bSc; std::vector<CanonicalMesh> bMs;
+                                                    bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
+                                                    bMs.push_back(cube04);
+                                                    EntityCreateDesc symD{}; symD.kind = EntityKind::Symmetry; symD.name = "SymU";
+                                                    const EntityId symId = bSc.createEntity(symD);
+                                                    EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = symId; buD.uniteParams = up;
+                                                    const EntityId buId = bSc.createEntity(buD);
+                                                    EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
+                                                    bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
+                                                    (void)bSc.createEntity(bdD);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    std::vector<u32> bReb;
+                                                    bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    (void)bSc.bakeGeneratorToEntities(symId, true);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    int hitsPos = 0, hitsNeg = 0;
+                                                    for (EntityId be : bSc.childrenOf(symId)) {
+                                                        if (checkBakedCenter(bSc, bMs, be, 10000.0)) ++hitsPos;
+                                                        if (checkBakedCenter(bSc, bMs, be, -10000.0)) ++hitsNeg;
+                                                    }
+                                                    CHECK(hitsPos == 1 && hitsNeg == 1,
+                                                          "U3q bake Symmetry of distant Unite keeps +10km/-10km with cleared localOrigin");
+                                                    CHECK(bSc.undo(), "U3q undo Symmetry distant Unite bake");
+                                                }
+                                                // Cloner (2x1x1 spacing 2mm -> 9999.999m and 10000.001m)
+                                                {
+                                                    SceneStore bSc; std::vector<CanonicalMesh> bMs;
+                                                    bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
+                                                    bMs.push_back(cube04);
+                                                    EntityCreateDesc bakeClD{}; bakeClD.kind = EntityKind::Cloner; bakeClD.name = "ClnU";
+                                                    bakeClD.clonerParams.countX = 2; bakeClD.clonerParams.countY = 1; bakeClD.clonerParams.countZ = 1;
+                                                    bakeClD.clonerParams.spacing = {0.002, 0.0, 0.0};
+                                                    const EntityId clId = bSc.createEntity(bakeClD);
+                                                    EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = clId; buD.uniteParams = up;
+                                                    const EntityId buId = bSc.createEntity(buD);
+                                                    EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
+                                                    bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
+                                                    (void)bSc.createEntity(bdD);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    std::vector<u32> bReb;
+                                                    bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    (void)bSc.bakeGeneratorToEntities(clId, true);
+                                                    bSc.evaluateHierarchy(jobs);
+                                                    int clHits0 = 0, clHits1 = 0;
+                                                    for (EntityId be : bSc.childrenOf(clId)) {
+                                                        if (checkBakedCenter(bSc, bMs, be, 9999.999)) ++clHits0;
+                                                        if (checkBakedCenter(bSc, bMs, be, 10000.001)) ++clHits1;
+                                                    }
+                                                    CHECK(clHits0 == 1 && clHits1 == 1,
+                                                          "U3q bake Cloner of distant Unite keeps +10km+/-1mm with cleared localOrigin");
+                                                    CHECK(bSc.undo(), "U3q undo Cloner distant Unite bake");
+                                                }
+                                            }
                                             // GLB export + re-import round trip
                                             std::vector<u8> glbBytes;
                                             CHECK(io::exportSceneToGlbBytes(uSc, uMs, glbBytes), "C-260 GLB export ok");

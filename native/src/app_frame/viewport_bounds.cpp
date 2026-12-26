@@ -442,7 +442,7 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
                                        editor::GizmoDrawList& out) {
     if (alphaByte == 0u || scene.selectedCount() == 0u) return;
     const u32 paneH = static_cast<u32>(std::max(1.0f, paneRectPx.w - paneRectPx.y));
-    const auto& roots = scene.selectedRootsCached();
+    const auto& roots = scene.selectedTransformRootsCached();
     if (roots.empty()) return;
     constexpr size_t kMaxIndividualBoxes = 64u;
     if (roots.size() <= kMaxIndividualBoxes) {
@@ -473,10 +473,11 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
             for (EntityId rid : roots) {
                 const u32 slot = scene.toDense(rid);
                 if (slot >= worlds.size()) continue;
+                const u32 mi = scene.meshIndices()[slot];
                 const Mat4d w  = scene.placedEntityWorld(rid, worlds[slot]);
                 const auto&  ls = spheres[slot];
-                const Vec3d  wc = w.transformPoint({ls.x, ls.y, ls.z});
-                const f64    r  = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4);
+                const Vec3d  wc = (mi != kInvalidU32) ? w.transformPoint({ls.x, ls.y, ls.z}) : w.translationVec();
+                const f64    r  = (mi != kInvalidU32) ? std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4) : 1e-4;
                 uLo.x = std::min(uLo.x, wc.x - r); uLo.y = std::min(uLo.y, wc.y - r); uLo.z = std::min(uLo.z, wc.z - r);
                 uHi.x = std::max(uHi.x, wc.x + r); uHi.y = std::max(uHi.y, wc.y + r); uHi.z = std::max(uHi.z, wc.z + r);
                 any = true;

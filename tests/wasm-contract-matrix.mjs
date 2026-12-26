@@ -702,6 +702,56 @@ export async function wasmContractMatrix() {
         assert.equal(rf[1],1e155);
       }finally{api.exports.frame_wasm_free(rp);}
     }
+    // Portable numeric scrub ABI matrix (88B align 8)
+    {
+      const scrub=api.exports.frame_wasm_numeric_scrub_step_v1;
+      assert.equal(typeof scrub,'function');
+      assert.equal(scrub(0),-1);
+      assert.equal(scrub(end-87),-1);
+      assert.equal(scrub(end-84),-1); // unaligned (8-byte alignment required)
+      const sp=api.exports.frame_wasm_alloc(88);
+      assert.ok(sp);
+      try{
+        const sf=new Float64Array(api.memory.buffer,sp,11);
+        const si=new Int32Array(api.memory.buffer,sp,22);
+        const su=new Uint32Array(api.memory.buffer,sp,22);
+        const setScrub=(opts={})=>{
+          sf[0]=opts.minVal??-Infinity;sf[1]=opts.maxVal??Infinity;
+          sf[2]=opts.stepFixed??0;sf[3]=opts.minStep??1e-6;sf[4]=opts.unit??1;
+          sf[5]=opts.dx??0;sf[6]=opts.dy??0;
+          sf[7]=opts.value??0;sf[8]=opts.accum??0;sf[9]=opts.crossing??1;
+          si[20]=opts.prec??0;su[21]=opts.flags??0;
+        };
+        // Invalid unit / NaN / min>max
+        setScrub({unit:0});assert.equal(scrub(sp),-1);
+        setScrub({minVal:5,maxVal:1});assert.equal(scrub(sp),-1);
+        setScrub({dx:NaN});assert.equal(scrub(sp),-1);
+        // Sub-6-DIP accumulation returns 0 without stepping
+        setScrub({value:1,dx:4,crossing:0.1});
+        assert.equal(scrub(sp),0);assert.equal(sf[7],1);assert.equal(sf[8],4);
+        // 0.1 + 0.1 + 0.1 === 0.3 exact (precision-12)
+        setScrub({value:0,dx:18,stepFixed:0.1,crossing:0.1,flags:4});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],0.3);
+        // Zero-crossing retains crossing step
+        setScrub({value:0,dx:6,crossing:0.05});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],0.05);
+        // Overflow stops cleanly without clamping to minVal (-1.797e308)
+        setScrub({minVal:-1e308,maxVal:1e308,value:1e308,dx:6,stepFixed:1e308,crossing:1e308,flags:4});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],1e308);
+        // Precision floor near 1e-5
+        setScrub({value:1e-5,dx:6,prec:4,flags:8,crossing:1e-4});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],0.0001);
+        // C3-DELTA 6c: crossing <= 0 rejected; post-round clamp; Sterbenz 0.49999999999999994
+        setScrub({value:1,dx:6,crossing:0});assert.equal(scrub(sp),-1);
+        setScrub({value:1,dx:6,crossing:-1});assert.equal(scrub(sp),-1);
+        setScrub({minVal:1e-6,maxVal:1e7,value:1e-5,dx:-6,prec:4,flags:8,crossing:1e-4});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],1e-6);
+        setScrub({minVal:1,maxVal:10.5,value:10,dx:6,stepFixed:1,flags:5,crossing:1});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],10);
+        setScrub({value:0.49999999999999994,dx:6,stepFixed:0,flags:5,crossing:1});
+        assert.equal(scrub(sp),1);assert.equal(sf[7],0);
+      }finally{api.exports.frame_wasm_free(sp);}
+    }
     const change=api.exports.frame_wasm_change_parent_v1,order=api.exports.frame_wasm_order_selection_v1;
     for(const [ptr,m,n] of [[0,1,0],[end-208,0,1],[end-209,1,0],[end-200,1,0],
       [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])

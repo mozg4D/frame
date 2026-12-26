@@ -858,7 +858,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (!hasSelectedAnc) roots.push_back(id);
                 }
             } else {
-                roots = scene.selectedRoots();
+                roots = scene.selectedTransformRoots();
             }
             if (roots.empty()) return {false, "No entities selected"};
 
@@ -1144,7 +1144,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (!parent.isValid()) roots.push_back(id);
                 }
             } else {
-                roots = scene.selectedRoots();
+                roots = scene.selectedTransformRoots();
             }
             if (roots.empty()) return {false, "No entities selected"};
             const std::string ch = toLowerCopy(*CommandBus::getArg<std::string>(args, "channel"));

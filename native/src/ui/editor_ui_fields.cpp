@@ -1510,15 +1510,15 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     if (fid >= kPosX && fid <= kPosZ) {
         spec.minVal = std::numeric_limits<f64>::lowest();
         spec.maxVal = std::numeric_limits<f64>::max();
-        spec.minStep = 1e-6; spec.prec = 4;
+        spec.minStep = 1e-6; spec.prec = 4; spec.scrubQuantizePrec = false;
         return spec;
     }
     if (fid >= kRotX && fid <= kRotZ) {
-        spec.minVal = -1e6; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 2;
+        spec.minVal = -1e6; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 2; spec.scrubQuantizePrec = false;
         return spec;
     }
     if (fid >= kSclX && fid <= kSclZ) {
-        spec.minVal = 1e-6 * us; spec.maxVal = 1e7 * us; spec.minStep = 1e-6; spec.prec = 4;
+        spec.minVal = 1e-6 * us; spec.maxVal = 1e7 * us; spec.minStep = 1e-6; spec.prec = 4; spec.scrubQuantizePrec = false;
         return spec;
     }
     if (fid == kMatHue)    { spec.minVal = 0.0;   spec.maxVal = 360.0; spec.stepFixed = 1.0;  spec.prec = 1; spec.diagonal = true; return spec; }

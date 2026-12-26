@@ -6808,7 +6808,7 @@ int main(int argc, char** argv) {
                 if (isMainWindow && editorUi.isHoveringBrowserOrCurves(kin.mouseX, kin.mouseY)) break;
                 if (viewportHovered && editMode == mesh_edit::EditMode::Object &&
                     scene.selectedCount() > 0 && !gizmo.isDragging()) {
-                    const auto roots = scene.selectedRoots();
+                    const auto roots = scene.selectedTransformRoots();
                     if (roots.empty()) break;
                     Vec3d pivW{}; Mat4d gizBasis{};
                     if (!gizmo.computeFrame(scene, pivW, gizBasis)) {
@@ -6818,7 +6818,7 @@ int main(int argc, char** argv) {
                     for (EntityId rid : roots) {
                         for (EntityId id : scene.subtreeOf(rid)) {
                             const u32 sl = scene.toDense(id);
-                            const Mat4d& wm = scene.worldTransforms()[sl];
+                            const Mat4d wm = scene.placedEntityWorld(id, scene.worldTransforms()[sl]);
                             const u32 mi = scene.meshIndices()[sl];
                             if (mi < assets.canonical.size() && !assets.canonical[mi].positions.empty()) {
                                 const auto& b = assets.canonical[mi].bounds;

@@ -131,22 +131,31 @@ f64 clampDisplayZero(f64 v, f64 scaleRef) {
     return (std::abs(v) <= tol) ? 0.0 : v;
 }
 
+editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec) {
+    editor::NumericScrubSpec out{};
+    out.minVal    = spec.minVal;
+    out.maxVal    = spec.maxVal;
+    out.stepFixed = spec.stepFixed;
+    out.minStep   = spec.minStep;
+    out.unit      = 1.0;
+    out.prec      = spec.prec;
+    out.flags     = (spec.isInt ? editor::kNumericScrubFlagInt : 0u) |
+                    (spec.diagonal ? editor::kNumericScrubFlagDiagonal : 0u) |
+                    (spec.stepFixed > 0.0 ? editor::kNumericScrubFlagHasFixedStep : 0u) |
+                    ((spec.scrubQuantizePrec && spec.prec >= 0) ? editor::kNumericScrubFlagHasPrec : 0u);
+    return out;
+}
+
 f64 niceLogStep(f64 v) {
-    const f64 av = std::abs(v);
-    if (av < 1e-9) return 1.0;
-    return std::pow(10.0, std::floor(std::log10(av)) - 1.0);
+    return editor::niceNumericStep(v);
 }
 
 f64 stepForNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 curVal) {
-    if (spec.stepFixed > 0.0) return spec.stepFixed;
-    const f64 n = niceLogStep(curVal);
-    if (spec.isInt) return std::max(1.0, std::round(n));
-    return std::max(spec.minStep, n);
+    return editor::numericStepFor(toNumericScrubSpec(spec), curVal);
 }
 
 f64 clampToNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 v) {
-    if (!std::isfinite(v)) return spec.minVal;
-    return std::clamp(v, spec.minVal, spec.maxVal);
+    return editor::numericClamp(toNumericScrubSpec(spec), v);
 }
 
 f64 numericWheelArrowStep(u32 fieldId, const SceneStore& scene, f64 curVal, f64 unitScale) {
@@ -463,7 +472,7 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
             const u32 mIdx = mIdxs[slot];
             if (mIdx < meshes.size() && meshes[mIdx].bounds.min.x <= meshes[mIdx].bounds.max.x) {
                 pushMeshAabb(mw, meshes[mIdx].bounds);
-            } else if (spheres[slot].r > 0.0f) {
+            } else if (mIdx != kInvalidU32 && spheres[slot].r > 0.0f) {
                 const auto& ls = spheres[slot];
                 const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
                 const f64 r = static_cast<f64>(ls.r) * mw.maxAxisScale();
@@ -619,7 +628,7 @@ bool buildSelectionCoordContext(const SceneStore& scene,
                                 std::span<const CanonicalMesh> meshes,
                                 const mesh_edit::ComponentSelection* compSel,
                                 SelectionCoordContext& out) {
-    const auto& cachedRoots = scene.selectedRootsCached();
+    const auto& cachedRoots = scene.selectedTransformRootsCached();
     if (!cachedRoots.empty()) {
         out.rootsPtr = &cachedRoots;
     } else {
