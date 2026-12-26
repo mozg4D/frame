@@ -2616,7 +2616,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     vh = std::max(vh, 1u);
                     cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
                     mesh_edit::LineCutCameraDesc desc{};
-                    desc.worldMatrix     = scene.worldTransforms()[scene.toDense(id)];
+                    desc.worldMatrix     = cm.placedFrame(scene.worldTransforms()[scene.toDense(id)]);
                     desc.camPosWorld     = cam.positionWorld();
                     const Vec3f rv = cam.right(), uv = cam.up(), fv = cam.forward();
                     desc.rightWorld      = {rv.x, rv.y, rv.z};

@@ -3455,15 +3455,37 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
     if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) return false;
     const bool reverse = offset < 0.0;
     outSurface.vertices.resize(count * 6u);
+    Vec3d minMm{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+    Vec3d maxMm{-minMm.x, -minMm.y, -minMm.z};
+    const f64 d[3] = {delta.x, delta.y, delta.z};
+    for (size_t at = 0; at < plan.positions.size(); at += 3u) {
+        const f64 x0 = plan.positions[at + 0], y0 = plan.positions[at + 1], z0 = plan.positions[at + 2];
+        const f64 x1 = x0 + d[0], y1 = y0 + d[1], z1 = z0 + d[2];
+        if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(z0) ||
+            !std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(z1)) {
+            outSurface = {};
+            return false;
+        }
+        minMm.x = std::min({minMm.x, x0, x1}); maxMm.x = std::max({maxMm.x, x0, x1});
+        minMm.y = std::min({minMm.y, y0, y1}); maxMm.y = std::max({maxMm.y, y0, y1});
+        minMm.z = std::min({minMm.z, z0, z1}); maxMm.z = std::max({maxMm.z, z0, z1});
+    }
+    const f64 maxAbsMm = std::max({std::abs(minMm.x), std::abs(minMm.y), std::abs(minMm.z),
+                                   std::abs(maxMm.x), std::abs(maxMm.y), std::abs(maxMm.z)});
+    const f64 extMm = std::max({maxMm.x - minMm.x, maxMm.y - minMm.y, maxMm.z - minMm.z});
+    const bool rebase = (maxAbsMm * 1.1920928955078125e-7 > std::max(extMm, 1e-3) * 1e-4);
+    const Vec3d originMm = rebase ? ((minMm + maxMm) * 0.5) : Vec3d{0.0, 0.0, 0.0};
+    const f64 oArr[3] = {originMm.x, originMm.y, originMm.z};
+    outSurface.hasLocalOrigin = rebase;
+    outSurface.localOriginMm = originMm;
     Vec3f bmin{std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity()};
     Vec3f bmax{-bmin.x, -bmin.y, -bmin.z};
-    const f64 d[3] = {delta.x, delta.y, delta.z};
     for (size_t at = 0; at < plan.positions.size(); at += 3u) {
         for (int k = 0; k < 3; ++k) {
             const f64 x = plan.positions[at + k];
             const f64 y = x + d[k];
-            const f32 fx = static_cast<f32>(x);
-            const f32 fy = static_cast<f32>(y);
+            const f32 fx = static_cast<f32>(x - oArr[k]);
+            const f32 fy = static_cast<f32>(y - oArr[k]);
             if (!std::isfinite(fx) || !std::isfinite(fy)) {
                 outSurface = {};
                 return false;
@@ -4020,29 +4042,62 @@ bool generateSplineCage(const GeneratorParams& params,
             }
             Vec3f bmin{std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity()};
             Vec3f bmax{-bmin.x, -bmin.y, -bmin.z};
+            Vec3d wMin{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+            Vec3d wMax{-wMin.x, -wMin.y, -wMin.z};
+            bool anyHasLo = false;
             size_t totalV = 0, totalI = 0;
             u32 cells = 0;
             bool allReused = true;
             for (const auto& p : parts) {
-                bmin.x = std::min(bmin.x, p.surface.boundsMin.x);
-                bmin.y = std::min(bmin.y, p.surface.boundsMin.y);
-                bmin.z = std::min(bmin.z, p.surface.boundsMin.z);
-                bmax.x = std::max(bmax.x, p.surface.boundsMax.x);
-                bmax.y = std::max(bmax.y, p.surface.boundsMax.y);
-                bmax.z = std::max(bmax.z, p.surface.boundsMax.z);
+                if (p.surface.hasLocalOrigin) anyHasLo = true;
+                wMin.x = std::min(wMin.x, static_cast<f64>(p.surface.boundsMin.x) + p.surface.localOriginMm.x);
+                wMin.y = std::min(wMin.y, static_cast<f64>(p.surface.boundsMin.y) + p.surface.localOriginMm.y);
+                wMin.z = std::min(wMin.z, static_cast<f64>(p.surface.boundsMin.z) + p.surface.localOriginMm.z);
+                wMax.x = std::max(wMax.x, static_cast<f64>(p.surface.boundsMax.x) + p.surface.localOriginMm.x);
+                wMax.y = std::max(wMax.y, static_cast<f64>(p.surface.boundsMax.y) + p.surface.localOriginMm.y);
+                wMax.z = std::max(wMax.z, static_cast<f64>(p.surface.boundsMax.z) + p.surface.localOriginMm.z);
                 totalV += p.surface.vertices.size();
                 totalI += p.surface.indices.size();
                 cells += p.surface.cells;
                 if (!p.surface.profileReused) allReused = false;
             }
+            const f64 mMaxAbs = std::max({std::abs(wMin.x), std::abs(wMin.y), std::abs(wMin.z),
+                                          std::abs(wMax.x), std::abs(wMax.y), std::abs(wMax.z)});
+            const f64 mExt = std::max({wMax.x - wMin.x, wMax.y - wMin.y, wMax.z - wMin.z});
+            const bool mergedHasLo = (mMaxAbs * 1.1920928955078125e-7 > std::max(mExt, 1e-3) * 1e-4);
+            const Vec3d mergedLo = mergedHasLo ? ((wMin + wMax) * 0.5) : Vec3d{0.0, 0.0, 0.0};
+            out.directSurface.hasLocalOrigin = mergedHasLo;
+            out.directSurface.localOriginMm = mergedLo;
             out.directSurface.vertices.reserve(totalV);
             out.directSurface.indices.reserve(totalI);
             out.directSurface.triEdgeFlags.reserve(totalI / 3u);
             std::vector<std::pair<u32, u32>> mergedHard;
             for (const auto& p : parts) {
                 const u32 baseV = static_cast<u32>(out.directSurface.vertices.size() / 3u);
-                out.directSurface.vertices.insert(out.directSurface.vertices.end(),
-                                                  p.surface.vertices.begin(), p.surface.vertices.end());
+                if (mergedHasLo || anyHasLo) {
+                    const f64 sx = p.surface.localOriginMm.x - mergedLo.x;
+                    const f64 sy = p.surface.localOriginMm.y - mergedLo.y;
+                    const f64 sz = p.surface.localOriginMm.z - mergedLo.z;
+                    for (size_t vi = 0; vi + 2u < p.surface.vertices.size(); vi += 3u) {
+                        const f32 nx = static_cast<f32>(static_cast<f64>(p.surface.vertices[vi + 0]) + sx);
+                        const f32 ny = static_cast<f32>(static_cast<f64>(p.surface.vertices[vi + 1]) + sy);
+                        const f32 nz = static_cast<f32>(static_cast<f64>(p.surface.vertices[vi + 2]) + sz);
+                        out.directSurface.vertices.push_back(nx);
+                        out.directSurface.vertices.push_back(ny);
+                        out.directSurface.vertices.push_back(nz);
+                        bmin.x = std::min(bmin.x, nx); bmin.y = std::min(bmin.y, ny); bmin.z = std::min(bmin.z, nz);
+                        bmax.x = std::max(bmax.x, nx); bmax.y = std::max(bmax.y, ny); bmax.z = std::max(bmax.z, nz);
+                    }
+                } else {
+                    out.directSurface.vertices.insert(out.directSurface.vertices.end(),
+                                                      p.surface.vertices.begin(), p.surface.vertices.end());
+                    bmin.x = std::min(bmin.x, p.surface.boundsMin.x);
+                    bmin.y = std::min(bmin.y, p.surface.boundsMin.y);
+                    bmin.z = std::min(bmin.z, p.surface.boundsMin.z);
+                    bmax.x = std::max(bmax.x, p.surface.boundsMax.x);
+                    bmax.y = std::max(bmax.y, p.surface.boundsMax.y);
+                    bmax.z = std::max(bmax.z, p.surface.boundsMax.z);
+                }
                 for (u32 idx : p.surface.indices) out.directSurface.indices.push_back(idx + baseV);
                 out.directSurface.triEdgeFlags.insert(out.directSurface.triEdgeFlags.end(),
                                                       p.surface.triEdgeFlags.begin(), p.surface.triEdgeFlags.end());
@@ -4220,6 +4275,9 @@ bool buildGeneratorCageMeters(const CageGenerator& gen,
             if (idx >= mesh.positions.size()) return false;
         }
         mesh.computePatchHardNormals(genOut.directSurface.patchHardEdges);
+        if (genOut.directSurface.hasLocalOrigin) {
+            mesh.localOrigin = genOut.directSurface.localOriginMm * 0.001;
+        }
         mesh.recomputeBounds();
         *outPlanarMeters = std::move(mesh);
         return true;

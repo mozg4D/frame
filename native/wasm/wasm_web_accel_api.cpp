@@ -4548,7 +4548,7 @@ void writeDirectSurface(WireBufWriter& w, const frame::spline_generators::Direct
     w.u32v(s.triCount);
     w.u32v(s.cells);
     w.u32v(s.independentSources);
-    w.u8v(s.profileReused ? 1u : 0u);
+    w.u8v(static_cast<uint8_t>((s.profileReused ? 1u : 0u) | (s.hasLocalOrigin ? 2u : 0u)));
     writeF32(w, s.boundsMin.x); writeF32(w, s.boundsMin.y); writeF32(w, s.boundsMin.z);
     writeF32(w, s.boundsMax.x); writeF32(w, s.boundsMax.y); writeF32(w, s.boundsMax.z);
     w.u32v(static_cast<uint32_t>(s.vertices.size()));
@@ -4558,6 +4558,11 @@ void writeDirectSurface(WireBufWriter& w, const frame::spline_generators::Direct
     w.u32v(static_cast<uint32_t>(s.patchHardEdges.size()));
     if (!s.patchHardEdges.empty()) {
         writeRawBytes(w, s.patchHardEdges.data(), s.patchHardEdges.size() * sizeof(uint32_t));
+    }
+    if (s.hasLocalOrigin) {
+        writeRawBytes(w, &s.localOriginMm.x, 8u);
+        writeRawBytes(w, &s.localOriginMm.y, 8u);
+        writeRawBytes(w, &s.localOriginMm.z, 8u);
     }
 }
 

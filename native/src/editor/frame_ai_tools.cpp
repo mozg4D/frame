@@ -703,8 +703,9 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         Vec3d bmax{-1e30, -1e30, -1e30};
         bool hasBounds = false;
         if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+            const Mat4d placedM = (*meshes)[mi].placedFrame(worldM);
             for (const Vec3f& p : (*meshes)[mi].positions) {
-                const Vec3d q = worldM.transformPoint({p.x, p.y, p.z}) * 1000.0;
+                const Vec3d q = placedM.transformPoint({p.x, p.y, p.z}) * 1000.0;
                 bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
                 bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
                 hasBounds = true;
