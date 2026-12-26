@@ -188,7 +188,7 @@ export async function clonerCopyRollbackCPUChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
-const scope=extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(')+'\n'+extractFunction(html,'syncReplicas');
+const scope=extractFunction(html,'retainBorrowed')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(')+'\n'+extractFunction(html,'syncReplicas');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const harness=new Function('env','FrameWasmCore',`
  const {scene,nodes,track,FM}=env, noop=()=>{},renderer={device:{queue:{writeBuffer:noop}}},gpuLeases=new WeakMap(),
