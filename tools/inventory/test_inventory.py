@@ -7,7 +7,7 @@ import unittest
 
 from contracts import command_union, differences
 from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
-                   require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_project_links, require_rescale_links,
                    verify_exe_image, verify_wasm_symbols)
 from report import census, lexical_rows, review_recoveries
@@ -282,6 +282,23 @@ class InventoryTests(unittest.TestCase):
             require_fields_links(pc, web, {'frame_ai_collaboration.cpp'}, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_fields_links(pc, web, objects, set(abis[:2]), abis, set(abis))
+
+    def test_author_link_proof_requires_objects_consumer_and_wasm_exports(self):
+        pc = {'frame::editor::ai_detail::registerCollaborationAndData'}
+        web = {'frame::editor::author::planAuthorReplace'}
+        objects = {'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'}
+        abis = ['frame_wasm_author_validate_v1',
+                'frame_wasm_author_transform_v1',
+                'frame_wasm_author_plan_replace_v1']
+        proof = require_author_links(pc, web, objects, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmPlanStandalone'])
+        with self.assertRaises(ValueError):
+            require_author_links(set(), web, objects, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_author_links(pc, web, {'frame_ai_collaboration.cpp'}, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_author_links(pc, web, objects, set(abis[:2]), abis, set(abis))
 
 
 if __name__ == '__main__':

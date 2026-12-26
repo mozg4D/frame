@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
 
 namespace frame::editor::ai_detail {
@@ -21,7 +22,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     auto liveDocRev = [&scene, state]() -> u64 {
         return scene.structureRevision() + scene.transformRevision() + scene.materialRevision() +
                scene.visibilityRevision() + scene.lightRevision() + scene.cadGeneratorRevision() +
-               scene.documentation().revision() + state->collabWriteBump;
+               scene.fields().revision() + scene.authorData().globalCasGeneration() +
+               scene.documentation().revision() + scene.programs().revision() +
+               scene.animation().revision() + state->fieldCasGeneration + state->collabWriteBump;
     };
     auto emitCollabEvent = [state, nowMs](const std::string& type, const std::string& sess,
                                           const std::string& toSess, const std::string& extraJson) {
@@ -974,16 +977,24 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return false;
     };
 
-    auto serializeMiniJsonValue = [](const MiniJson& v, std::string& out) {
-        if (v.kind == MiniJson::Kind::String) { out = jsonEscapeStr(v.sVal); return; }
+    auto appendF64 = [](std::string& out, f64 v) {
+        char buf[64]{};
+        const f64 n = (v == 0.0) ? 0.0 : v;
+        const int len = std::snprintf(buf, sizeof(buf), "%.17g", n);
+        if (len > 0) out.append(buf, static_cast<size_t>(len));
+        else out.push_back('0');
+    };
+    auto appendU64 = [](std::string& out, u64 v) {
+        char buf[32]{};
+        const int len = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v));
+        if (len > 0) out.append(buf, static_cast<size_t>(len));
+        else out.push_back('0');
+    };
+    auto serializeMiniJsonValue = [appendF64](const MiniJson& v, std::string& out) {
+        out.clear();
+        if (v.kind == MiniJson::Kind::String) { author::appendJsonEscaped(out, v.sVal); return; }
         if (v.kind == MiniJson::Kind::Bool) { out = v.bVal ? "true" : "false"; return; }
-        if (v.kind == MiniJson::Kind::Number) {
-            std::ostringstream nv;
-            nv.precision(std::numeric_limits<f64>::max_digits10);
-            nv << (v.nVal == 0.0 ? 0.0 : v.nVal);
-            out = nv.str();
-            return;
-        }
+        if (v.kind == MiniJson::Kind::Number) { appendF64(out, v.nVal); return; }
         out = "null";
     };
 
@@ -1017,7 +1028,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     };
 
     auto buildFieldDescriptor = [&scene, state, fieldGeneration, isFieldAnimated, readTypedParamValue,
-                                 serializeMiniJsonValue, valueMatchesEnum](
+                                 serializeMiniJsonValue, valueMatchesEnum, appendF64, appendU64](
                                     const std::string& ownerTok,
                                     EntityId eid,
                                     std::string_view fieldId,
@@ -1036,16 +1047,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const auto cls = fields::classifyField(typeName, fieldId, isIgnoredPlugin, isAnim, false);
         out.cls = cls;
 
-        std::ostringstream oss;
-        oss.precision(std::numeric_limits<f64>::max_digits10);
-        oss << "{\"owner\":" << jsonEscapeStr(ownerTok)
-            << ",\"field\":" << jsonEscapeStr(fieldId);
+        std::string& oss = out.descriptorJson;
+        oss.reserve(320u);
+        oss += "{\"owner\":";
+        author::appendJsonEscaped(oss, ownerTok);
+        oss += ",\"field\":";
+        author::appendJsonEscaped(oss, fieldId);
         if (!cls.supported) {
             out.availability = "unsupported-field";
-            oss << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-                << ",\"observedFrame\":" << (observedFrame == 0.0 ? 0.0 : observedFrame)
-                << ",\"revision\":null,\"availability\":\"unsupported-field\",\"schemaAvailable\":false}";
-            out.descriptorJson = oss.str();
+            oss += ",\"epoch\":";
+            author::appendJsonEscaped(oss, state->collabDocEpoch);
+            oss += ",\"observedFrame\":";
+            appendF64(oss, observedFrame);
+            oss += ",\"revision\":null,\"availability\":\"unsupported-field\",\"schemaAvailable\":false}";
             return;
         }
 
@@ -1062,21 +1076,23 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (isName) {
                 out.rawValue.kind = MiniJson::Kind::String;
                 out.rawValue.sVal = scene.names()[sl];
-                out.valueJson = jsonEscapeStr(out.rawValue.sVal);
-                oss << ",\"id\":\"name\",\"label\":\"Name\",\"type\":\"string\",\"unit\":null"
-                    << ",\"access\":\"read-write\",\"phase\":\"authoring\",\"maxLength\":4096";
+                author::appendJsonEscaped(out.valueJson, out.rawValue.sVal);
+                oss += ",\"id\":\"name\",\"label\":\"Name\",\"type\":\"string\",\"unit\":null"
+                       ",\"access\":\"read-write\",\"phase\":\"authoring\",\"maxLength\":4096";
             } else {
                 out.rawValue.kind = MiniJson::Kind::Bool;
                 out.rawValue.bVal = (scene.flags()[sl] & kEntityVisible) != 0u;
                 out.valueJson = out.rawValue.bVal ? "true" : "false";
-                oss << ",\"id\":\"visible\",\"label\":\"Visible\",\"type\":\"boolean\",\"unit\":null"
-                    << ",\"access\":\"read-write\",\"phase\":\"authoring\"";
+                oss += ",\"id\":\"visible\",\"label\":\"Visible\",\"type\":\"boolean\",\"unit\":null"
+                       ",\"access\":\"read-write\",\"phase\":\"authoring\"";
             }
-            oss << ",\"value\":" << out.valueJson
-                << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-                << ",\"revision\":" << curRev
-                << ",\"availability\":\"available\"}";
-            out.descriptorJson = oss.str();
+            oss += ",\"value\":";
+            oss += out.valueJson;
+            oss += ",\"epoch\":";
+            author::appendJsonEscaped(oss, state->collabDocEpoch);
+            oss += ",\"revision\":";
+            appendU64(oss, curRev);
+            oss += ",\"availability\":\"available\"}";
             return;
         }
 
@@ -1084,40 +1100,49 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         std::string hwType;
         const bool gotVal = readTypedParamValue(eid, typeName, spec, out.rawValue, hwType);
         const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, out.choices);
-        const char* jType = (spec.kind == fields::ValueKind::Boolean) ? "boolean" :
-                            (spec.kind == fields::ValueKind::Number)  ? "number" : "string";
-        oss << ",\"id\":" << jsonEscapeStr(fieldId)
-            << ",\"label\":" << jsonEscapeStr(spec.key)
-            << ",\"type\":" << jsonEscapeStr(jType);
+        const std::string_view jType = (spec.kind == fields::ValueKind::Boolean) ? "boolean" :
+                                       (spec.kind == fields::ValueKind::Number)  ? "number" : "string";
+        oss += ",\"id\":";
+        author::appendJsonEscaped(oss, fieldId);
+        oss += ",\"label\":";
+        author::appendJsonEscaped(oss, spec.key);
+        oss += ",\"type\":\"";
+        oss += jType;
+        oss.push_back('"');
         if (hasChoices) {
-            oss << ",\"enum\":[";
+            oss += ",\"enum\":[";
             for (size_t ci = 0u; ci < out.choices.size(); ++ci) {
-                if (ci) oss << ',';
-                oss << jsonEscapeStr(out.choices[ci]);
+                if (ci) oss.push_back(',');
+                author::appendJsonEscaped(oss, out.choices[ci]);
             }
-            oss << ']';
+            oss.push_back(']');
         }
         const bool unitKnown = (spec.flags & fields::kFieldHasUnit) != 0u;
-        oss << ",\"unit\":";
-        if (unitKnown) oss << jsonEscapeStr(spec.unit);
-        else oss << "null";
-        oss << ",\"unitKnown\":" << (unitKnown ? "true" : "false")
-            << ",\"access\":" << (cls.isReadWrite ? "\"read-write\"" : "\"read-only\"")
-            << ",\"phase\":" << (cls.isReadWrite ? "\"authoring\"" : "\"current\"")
-            << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-            << ",\"observedFrame\":" << (observedFrame == 0.0 ? 0.0 : observedFrame)
-            << ",\"revision\":";
-        if (cls.isReadWrite) oss << curRev;
-        else oss << "null";
-        oss << ",\"schemaAvailable\":true,\"runtimeLoaded\":true";
-        if ((spec.flags & fields::kFieldHasMin) != 0u) oss << ",\"minimum\":" << spec.minVal;
-        if ((spec.flags & fields::kFieldHasMax) != 0u) oss << ",\"maximum\":" << spec.maxVal;
-        if ((spec.flags & fields::kFieldIsInteger) != 0u) oss << ",\"integer\":true";
-        if (!cls.unavailableReason.empty()) oss << ",\"writeUnavailable\":" << jsonEscapeStr(cls.unavailableReason);
+        oss += ",\"unit\":";
+        if (unitKnown) author::appendJsonEscaped(oss, spec.unit);
+        else oss += "null";
+        oss += unitKnown ? ",\"unitKnown\":true" : ",\"unitKnown\":false";
+        oss += cls.isReadWrite ? ",\"access\":\"read-write\",\"phase\":\"authoring\""
+                               : ",\"access\":\"read-only\",\"phase\":\"current\"";
+        oss += ",\"epoch\":";
+        author::appendJsonEscaped(oss, state->collabDocEpoch);
+        oss += ",\"observedFrame\":";
+        appendF64(oss, observedFrame);
+        oss += ",\"revision\":";
+        if (cls.isReadWrite) appendU64(oss, curRev);
+        else oss += "null";
+        oss += ",\"schemaAvailable\":true,\"runtimeLoaded\":true";
+        if ((spec.flags & fields::kFieldHasMin) != 0u) { oss += ",\"minimum\":"; appendF64(oss, spec.minVal); }
+        if ((spec.flags & fields::kFieldHasMax) != 0u) { oss += ",\"maximum\":"; appendF64(oss, spec.maxVal); }
+        if ((spec.flags & fields::kFieldIsInteger) != 0u) oss += ",\"integer\":true";
+        if (!cls.unavailableReason.empty()) {
+            oss += ",\"writeUnavailable\":";
+            author::appendJsonEscaped(oss, cls.unavailableReason);
+        }
 
         if (!gotVal) {
             out.availability = "missing-value";
-            oss << ",\"availability\":\"missing-value\"}";
+            oss += ",\"availability\":\"missing-value\"}";
         } else {
             const bool validType = hasChoices ? valueMatchesEnum(out.rawValue, out.choices) :
                                    (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == MiniJson::Kind::Bool :
@@ -1125,24 +1150,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                     out.rawValue.kind == MiniJson::Kind::String);
             if (!validType) {
                 out.availability = "invalid-value";
-                oss << ",\"availability\":\"invalid-value\"}";
+                oss += ",\"availability\":\"invalid-value\"}";
             } else {
                 out.hasValue = true;
                 out.availability = "available";
                 serializeMiniJsonValue(out.rawValue, out.valueJson);
-                oss << ",\"value\":" << out.valueJson << ",\"availability\":\"available\"}";
+                oss += ",\"value\":";
+                oss += out.valueJson;
+                oss += ",\"availability\":\"available\"}";
             }
         }
-        out.descriptorJson = oss.str();
         (void)fieldGeneration;
     };
 
     bus.registerCommand(
         {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
          {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget, appendU64](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            std::ostringstream out;
+            std::string out;
             if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
                 if (!author_rules::isValidHex32(*owner)) {
                     return {false, "Invalid canonical owner hash", {}, "INVALID_ARGUMENT"};
@@ -1157,15 +1183,18 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const std::string typeName = canonicalObjectType(scene, id);
                 const bool isIgnoredPlugin = pluginAuthoring(scene, id).has_value();
 
-                out << "{\"owner\":" << jsonEscapeStr(*owner) << ",\"fields\":[";
+                out.reserve(1024u);
+                out += "{\"owner\":";
+                author::appendJsonEscaped(out, *owner);
+                out += ",\"fields\":[";
                 size_t count = 0u;
+                FieldObservation obs{};
                 auto appendField = [&](std::string_view fid) -> bool {
                     if (count >= fields::kMaxFieldsPerOwner) return false;
-                    FieldObservation obs{};
                     buildFieldDescriptor(*owner, id, fid, curRev, obsFrame, obs);
                     if (!obs.cls.supported) return true;
-                    if (count > 0u) out << ',';
-                    out << obs.descriptorJson;
+                    if (count > 0u) out.push_back(',');
+                    out += obs.descriptorJson;
                     ++count;
                     return true;
                 };
@@ -1178,10 +1207,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         if (!appendField(fid)) return {false, "Field list exceeds field budget", {}, "LIMIT_EXCEEDED"};
                     }
                 }
-                out << "]}";
-                const std::string body = out.str();
-                if (!checkFieldResponseBudget(body)) return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
-                return {true, body};
+                out += "]}";
+                if (!checkFieldResponseBudget(out)) return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
+                return {true, std::move(out)};
             } else {
                 Guid128 ownerGuid{};
                 if (const auto* id = CommandBus::getArg<EntityId>(args, "entity")) {
@@ -1192,14 +1220,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::sort(fList.begin(), fList.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
                 const auto revision = typedFieldRevision();
                 if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-                out << '[';
+                out.push_back('[');
                 for (size_t i = 0; i < fList.size(); ++i) {
-                    if (i) out << ',';
-                    out << "{\"name\":" << jsonEscapeStr(fList[i].name) << ",\"kind\":" << jsonEscapeStr(fList[i].kind)
-                        << ",\"rev\":" << *revision << '}';
+                    if (i) out.push_back(',');
+                    out += "{\"name\":";
+                    author::appendJsonEscaped(out, fList[i].name);
+                    out += ",\"kind\":";
+                    author::appendJsonEscaped(out, fList[i].kind);
+                    out += ",\"rev\":";
+                    appendU64(out, *revision);
+                    out.push_back('}');
                 }
-                out << ']';
-                return {true, out.str()};
+                out.push_back(']');
+                return {true, std::move(out)};
             }
         });
 
@@ -1207,7 +1240,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
          {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
           {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget, appendF64, appendU64](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -1232,7 +1265,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (!checkFieldResponseBudget(obs.descriptorJson)) {
                     return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
                 }
-                return {true, obs.descriptorJson};
+                return {true, std::move(obs.descriptorJson)};
             }
             const auto* nm = CommandBus::getArg<std::string>(args, "name");
             if (!nm) return {false, "Provide owner+field or name", {}, "INVALID_ARGUMENT"};
@@ -1245,21 +1278,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!fe) return {false, "FrameField not found: " + *nm, {}, "NOT_FOUND"};
             const auto revision = typedFieldRevision();
             if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            std::ostringstream oss;
-            oss.precision(17);
-            oss << "{\"name\":" << jsonEscapeStr(fe->name) << ",\"kind\":" << jsonEscapeStr(fe->kind)
-                << ",\"rev\":" << *revision;
-            if (fe->kind == "number") oss << ",\"value\":" << fe->numVal;
-            else if (fe->kind == "bool" || fe->kind == "boolean") oss << ",\"value\":" << (fe->boolVal ? "true" : "false");
-            else oss << ",\"value\":" << jsonEscapeStr(fe->strVal);
-            oss << "}";
-            return {true, oss.str()};
+            std::string out;
+            out.reserve(128u);
+            out += "{\"name\":";
+            author::appendJsonEscaped(out, fe->name);
+            out += ",\"kind\":";
+            author::appendJsonEscaped(out, fe->kind);
+            out += ",\"rev\":";
+            appendU64(out, *revision);
+            if (fe->kind == "number") { out += ",\"value\":"; appendF64(out, fe->numVal); }
+            else if (fe->kind == "bool" || fe->kind == "boolean") out += fe->boolVal ? ",\"value\":true" : ",\"value\":false";
+            else { out += ",\"value\":"; author::appendJsonEscaped(out, fe->strVal); }
+            out.push_back('}');
+            return {true, std::move(out)};
         });
 
     bus.registerCommand(
         {"fields.readBatch", "Read up to 128 ordered native fields in one synchronous epoch observation",
          {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
-        [&scene, state, syncCollab, parseMiniJson, fieldGeneration, buildFieldDescriptor, checkFieldResponseBudget](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, parseMiniJson, fieldGeneration, buildFieldDescriptor, checkFieldResponseBudget, appendF64](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* readsStr = CommandBus::getArg<std::string>(args, "reads");
             if (!readsStr) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
@@ -1284,35 +1321,40 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             }
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            oss << "{\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-                << ",\"observedFrame\":" << (obsFrame == 0.0 ? 0.0 : obsFrame)
-                << ",\"items\":[";
+            std::string body;
+            body.reserve(arr.arr.size() * 256u + 128u);
+            body += "{\"epoch\":";
+            author::appendJsonEscaped(body, state->collabDocEpoch);
+            body += ",\"observedFrame\":";
+            appendF64(body, obsFrame);
+            body += ",\"items\":[";
+            FieldObservation obs{};
             for (size_t i = 0; i < arr.arr.size(); ++i) {
                 const std::string& ow = arr.arr[i].get("owner")->sVal;
                 const std::string& fl = arr.arr[i].get("field")->sVal;
-                if (i > 0) oss << ',';
+                if (i > 0) body.push_back(',');
                 const auto guid = Guid128::fromHex(ow);
                 const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
                 if (!eid.isValid() || !scene.isAlive(eid)) {
-                    oss << "{\"owner\":" << jsonEscapeStr(ow)
-                        << ",\"field\":" << jsonEscapeStr(fl)
-                        << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-                        << ",\"observedFrame\":" << (obsFrame == 0.0 ? 0.0 : obsFrame)
-                        << ",\"availability\":\"missing-owner\"}";
+                    body += "{\"owner\":";
+                    author::appendJsonEscaped(body, ow);
+                    body += ",\"field\":";
+                    author::appendJsonEscaped(body, fl);
+                    body += ",\"epoch\":";
+                    author::appendJsonEscaped(body, state->collabDocEpoch);
+                    body += ",\"observedFrame\":";
+                    appendF64(body, obsFrame);
+                    body += ",\"availability\":\"missing-owner\"}";
                     continue;
                 }
-                FieldObservation obs{};
                 buildFieldDescriptor(ow, eid, fl, curRev, obsFrame, obs);
-                oss << obs.descriptorJson;
+                body += obs.descriptorJson;
             }
-            oss << "]}";
-            const std::string body = oss.str();
+            body += "]}";
             if (!checkFieldResponseBudget(body)) {
                 return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
             }
-            return {true, body};
+            return {true, std::move(body)};
         });
 
     bus.registerCommand(
@@ -1781,18 +1823,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
                 const u64 postRev = fieldGeneration();
                 const f64 postFrame = scene.animation().timeline().currentFrame;
-                std::ostringstream out;
-                out << '[';
+                std::string out;
+                out.reserve(refs.size() * 256u + 16u);
+                out.push_back('[');
+                FieldObservation obs{};
                 for (size_t i = 0u; i < refs.size(); ++i) {
-                    if (i > 0u) out << ',';
+                    if (i > 0u) out.push_back(',');
                     const auto guid = Guid128::fromHex(refs[i].owner);
                     const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
-                    FieldObservation obs{};
                     buildFieldDescriptor(refs[i].owner, eid, refs[i].field, postRev, postFrame, obs);
-                    out << obs.descriptorJson;
+                    out += obs.descriptorJson;
                 }
-                out << ']';
-                return {true, out.str()};
+                out.push_back(']');
+                return {true, std::move(out)};
             }
 
             // Legacy native FrameFieldsStore path (used by native-specific/field-CAS/*)
@@ -1991,41 +2034,160 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             for (size_t i = 0; i < retired.size(); ++i) { if (i) oss << ','; oss << jsonEscapeStr(retired[i]); }
             oss << ']';
         }
-        oss << "}}";
+        oss << "},\"runtime\":\"managed\"}";
         return {true, oss.str()};
+    };
+
+    auto authorEnvelopeToFrameValue = [](const AuthorEnvelope& env) -> hash::FrameValue {
+        using FV = hash::FrameValue;
+        using K  = FV::Kind;
+        auto mkInt = [](u64 v) { FV x{}; x.kind = K::Int; x.intVal = static_cast<i64>(v); return x; };
+        auto mkStr = [](std::string s) { FV x{}; x.kind = K::String; x.strVal = std::move(s); return x; };
+        FV out{}; out.kind = K::Object;
+        out.objectVal.emplace_back("version", mkInt(env.version > 0u ? env.version : 1u));
+        out.objectVal.emplace_back("revision", mkInt(env.revision));
+        FV recs{}; recs.kind = K::Array;
+        std::vector<const AuthorRecord*> ordered;
+        ordered.reserve(env.records.size());
+        for (const auto& [_, r] : env.records) ordered.push_back(&r);
+        std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
+        for (const AuthorRecord* r : ordered) {
+            FV rv{}; rv.kind = K::Object;
+            rv.objectVal.emplace_back("id", mkStr(r->id));
+            rv.objectVal.emplace_back("revision", mkInt(r->revision));
+            rv.objectVal.emplace_back("name", mkStr(r->name));
+            rv.objectVal.emplace_back("kind", mkStr(r->kind));
+            FV refs{}; refs.kind = K::Array;
+            if (!r->rawRefsValue.empty()) {
+                hash::FrameValue decoded{};
+                if (hash::decodeFrameValue(r->rawRefsValue, decoded) && decoded.kind == K::Array) refs = std::move(decoded);
+            } else {
+                for (const auto& rj : r->refsJson) {
+                    hash::FrameValue elem{};
+                    if (author::parseJsonToFrameValue(rj, elem)) refs.arrayVal.push_back(std::move(elem));
+                }
+            }
+            rv.objectVal.emplace_back("refs", std::move(refs));
+            FV pv{}; pv.kind = K::Object;
+            if (r->kind == "source") {
+                pv.objectVal.emplace_back("language", mkStr(r->format));
+                pv.objectVal.emplace_back("text", mkStr(r->payload));
+            } else if (r->kind == "opaque" && !r->rawDataValue.empty()) {
+                pv.objectVal.emplace_back("format", mkStr(r->format));
+                FV dv{}; dv.kind = K::Double; dv.dblVal = r->payloadVersion;
+                pv.objectVal.emplace_back("version", std::move(dv));
+                FV data{};
+                if (hash::decodeFrameValue(r->rawDataValue, data)) pv.objectVal.emplace_back("data", std::move(data));
+            } else if (!r->rawDataValue.empty()) {
+                hash::FrameValue data{};
+                if (hash::decodeFrameValue(r->rawDataValue, data)) pv = std::move(data);
+            }
+            rv.objectVal.emplace_back("payload", std::move(pv));
+            recs.arrayVal.push_back(std::move(rv));
+        }
+        out.objectVal.emplace_back("records", std::move(recs));
+        if (!env.retired.empty()) {
+            std::vector<std::string> ret(env.retired.begin(), env.retired.end());
+            std::sort(ret.begin(), ret.end());
+            FV retArr{}; retArr.kind = K::Array;
+            for (auto& id : ret) retArr.arrayVal.push_back(mkStr(std::move(id)));
+            out.objectVal.emplace_back("retired", std::move(retArr));
+        }
+        return out;
+    };
+
+    auto frameValueToAuthorEnvelope = [](const hash::FrameValue& envFv) -> AuthorEnvelope {
+        AuthorEnvelope env{};
+        if (const auto* v = envFv.findKey("version")) env.version = static_cast<u32>(std::max<f64>(1.0, v->asNumber(1.0)));
+        if (const auto* rv = envFv.findKey("revision")) env.revision = static_cast<u64>(std::max<f64>(0.0, rv->asNumber(0.0)));
+        if (const auto* recs = envFv.findKey("records"); recs && recs->kind == hash::FrameValue::Kind::Array) {
+            for (const auto& rf : recs->arrayVal) {
+                AuthorRecord rec{};
+                rec.id = rf.findKey("id")->strVal;
+                rec.revision = static_cast<u64>(std::max<f64>(0.0, rf.findKey("revision")->asNumber(0.0)));
+                rec.name = rf.findKey("name")->strVal;
+                rec.kind = rf.findKey("kind")->strVal;
+                const auto* refs = rf.findKey("refs");
+                if (refs && refs->kind == hash::FrameValue::Kind::Array) {
+                    hash::encodeFrameValue(*refs, rec.rawRefsValue);
+                    for (const auto& el : refs->arrayVal) {
+                        std::string s;
+                        if (author::appendFrameValueJson(el, s)) rec.refsJson.push_back(std::move(s));
+                    }
+                }
+                const auto* payload = rf.findKey("payload");
+                if (payload && payload->kind == hash::FrameValue::Kind::Object) {
+                    if (rec.kind == "source") {
+                        rec.format = payload->findKey("language")->strVal;
+                        rec.payload = payload->findKey("text")->strVal;
+                    } else if (rec.kind == "opaque") {
+                        rec.format = payload->findKey("format")->strVal;
+                        rec.payloadVersion = payload->findKey("version")->asNumber(1.0);
+                        const auto* data = payload->findKey("data");
+                        if (data) {
+                            hash::encodeFrameValue(*data, rec.rawDataValue);
+                            if (data->kind == hash::FrameValue::Kind::String) rec.payload = data->strVal;
+                        }
+                    } else if (rec.kind == "schema") {
+                        rec.format = "json-schema";
+                        hash::encodeFrameValue(*payload, rec.rawDataValue);
+                    } else if (rec.kind == "binding") {
+                        hash::encodeFrameValue(*payload, rec.rawDataValue);
+                    }
+                }
+                env.records.emplace(rec.id, std::move(rec));
+            }
+        }
+        if (const auto* ret = envFv.findKey("retired"); ret && ret->kind == hash::FrameValue::Kind::Array) {
+            for (const auto& item : ret->arrayVal) {
+                if (item.kind == hash::FrameValue::Kind::String) env.retired.insert(item.strVal);
+            }
+        }
+        return env;
+    };
+
+    auto resolveAuthorOwnerStrict = [resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
+        if (!author_rules::isValidOwnerRef(ow)) {
+            return {false, "Invalid author owner", {}, "INVALID_ARGUMENT"};
+        }
+        if (!resolveOwnerEntity(ow, outId, outGuid, outIsScene)) {
+            return {false, "Native owner is missing", {}, "NOT_FOUND"};
+        }
+        return {true, ""};
     };
 
     bus.registerCommand(
         {"authorData.get", "Read inert scene/object author records without activating plugins",
          {{"owner", ArgType::String, true}}},
-        [state, syncCollab, resolveOwnerEntity, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+        [state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
             EntityId eid{};
             Guid128 guid{};
             bool isScene = false;
-            if (!resolveOwnerEntity(ow, eid, guid, isScene)) return {false, "Unknown authorData owner: " + ow};
+            if (auto chk = resolveAuthorOwnerStrict(ow, eid, guid, isScene); !chk.ok) return chk;
             return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
         });
 
     bus.registerCommand(
         {"authorData.inspect", "Inspect inert author records and typed reference availability",
          {{"owner", ArgType::String, true}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, resolveOwnerEntity, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
             EntityId eid{};
             Guid128 guid{};
             bool isScene = false;
-            if (!resolveOwnerEntity(ow, eid, guid, isScene)) return {false, "Unknown authorData owner: " + ow};
+            if (auto chk = resolveAuthorOwnerStrict(ow, eid, guid, isScene); !chk.ok) return chk;
             CommandResult base = serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
             const AuthorEnvelope* env = scene.authorData().find(guid);
             const AuthorEnvelope* sceneEnv = isScene ? env : scene.authorData().find(Guid128{});
-            std::ostringstream refsOut;
-            refsOut << ",\"references\":[";
+            std::string refsOut;
+            refsOut.reserve(256u);
+            refsOut += ",\"references\":[";
             bool firstRef = true;
             if (env) {
                 std::vector<const AuthorRecord*> ordered;
@@ -2034,57 +2196,73 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
                 for (const AuthorRecord* r : ordered) {
                     hash::FrameValue refsVal{};
-                    if (r->rawRefsValue.empty() || !hash::decodeFrameValue(r->rawRefsValue, refsVal) ||
-                        refsVal.kind != hash::FrameValue::Kind::Array) continue;
+                    bool okRefs = false;
+                    if (!r->rawRefsValue.empty()) {
+                        okRefs = hash::decodeFrameValue(r->rawRefsValue, refsVal) && refsVal.kind == hash::FrameValue::Kind::Array;
+                    }
+                    if (!okRefs && !r->refsJson.empty()) {
+                        refsVal = hash::FrameValue{};
+                        refsVal.kind = hash::FrameValue::Kind::Array;
+                        for (const auto& rj : r->refsJson) {
+                            hash::FrameValue el{};
+                            if (author::parseJsonToFrameValue(rj, el)) refsVal.arrayVal.push_back(std::move(el));
+                        }
+                        okRefs = true;
+                    }
+                    if (!okRefs) continue;
                     for (size_t ri = 0u; ri < refsVal.arrayVal.size(); ++ri) {
                         const auto& rv = refsVal.arrayVal[ri];
                         if (rv.kind != hash::FrameValue::Kind::Object) continue;
-                        const auto refJson = frameValueJson(rv);
-                        if (!refJson) continue;
+                        std::string refJson;
+                        if (!author::appendFrameValueJson(rv, refJson)) continue;
                         const auto* unres = rv.findKey("unresolved");
                         const auto* rk = rv.findKey("kind");
                         const auto* row = rv.findKey("owner");
                         const auto* rid = rv.findKey("id");
                         const auto* rfl = rv.findKey("field");
-                        std::string status = "invalid-reference";
-                        if (unres && unres->kind == hash::FrameValue::Kind::Bool && unres->boolVal) {
+                        const bool isUnres = (unres && unres->kind == hash::FrameValue::Kind::Bool && unres->boolVal);
+                        std::string fieldAvail;
+                        std::string_view status = "invalid-reference";
+                        if (isUnres) {
                             status = "unresolved-reference";
                         } else if (rk && rk->kind == hash::FrameValue::Kind::String &&
                                    row && row->kind == hash::FrameValue::Kind::String) {
                             if (row->strVal == "scene") {
                                 const bool present = rk->strVal == "record" && rid && rid->kind == hash::FrameValue::Kind::String &&
                                                      sceneEnv && sceneEnv->records.contains(rid->strVal);
-                                status = present ? "available" : "missing-record";
+                                status = author::classifyReferenceStatus(false, true, false, false, rk->strVal, present, "");
                             } else if (const auto og = Guid128::fromHex(row->strVal)) {
                                 const EntityId oe = scene.findByGuid(*og);
-                                if (!oe.isValid() || !scene.isAlive(oe)) {
-                                    status = "missing-owner";
-                                } else if (rk->strVal == "object") {
-                                    status = "available";
-                                } else if (rk->strVal == "record") {
+                                const bool missing = (!oe.isValid() || !scene.isAlive(oe));
+                                bool recPresent = false;
+                                if (!missing && rk->strVal == "record" && rid && rid->kind == hash::FrameValue::Kind::String) {
                                     const AuthorEnvelope* oEnv = scene.authorData().find(*og);
-                                    const bool present = rid && rid->kind == hash::FrameValue::Kind::String &&
-                                                         oEnv && oEnv->records.contains(rid->strVal);
-                                    status = present ? "available" : "missing-record";
-                                } else if (rk->strVal == "field" && rfl && rfl->kind == hash::FrameValue::Kind::String) {
+                                    recPresent = (oEnv && oEnv->records.contains(rid->strVal));
+                                } else if (!missing && rk->strVal == "field" && rfl && rfl->kind == hash::FrameValue::Kind::String) {
                                     FieldObservation fObs{};
                                     buildFieldDescriptor(row->strVal, oe, rfl->strVal, curRev, obsFrame, fObs);
-                                    status = fObs.availability;
+                                    fieldAvail = fObs.availability;
                                 }
+                                status = author::classifyReferenceStatus(false, false, missing, false, rk->strVal, recPresent, fieldAvail);
                             }
                         }
-                        if (!firstRef) refsOut << ',';
+                        if (!firstRef) refsOut.push_back(',');
                         firstRef = false;
-                        refsOut << "{\"record\":" << jsonEscapeStr(r->id)
-                                << ",\"index\":" << ri
-                                << ",\"ref\":" << *refJson
-                                << ",\"status\":" << jsonEscapeStr(status) << '}';
+                        refsOut += "{\"record\":";
+                        author::appendJsonEscaped(refsOut, r->id);
+                        refsOut += ",\"index\":";
+                        refsOut += std::to_string(ri);
+                        refsOut += ",\"ref\":";
+                        refsOut += refJson;
+                        refsOut += ",\"status\":";
+                        author::appendJsonEscaped(refsOut, status);
+                        refsOut.push_back('}');
                     }
                 }
             }
-            refsOut << "]}";
+            refsOut += "]}";
             base.message.pop_back();
-            base.message += refsOut.str();
+            base.message += refsOut;
             return base;
         });
 
@@ -2094,7 +2272,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"id", ArgType::String, false}, {"payload", ArgType::String, false},
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
-        [&scene, state, syncCollab, parseMiniJson, resolveOwnerEntity, serializeAuthorEnvelope,
+        [&scene, state, syncCollab, parseMiniJson, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
+         authorEnvelopeToFrameValue, frameValueToAuthorEnvelope,
          syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             syncAuthorReservations();
@@ -2105,7 +2284,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 EntityId eid{};
                 Guid128 guid{};
                 bool isScene = false;
-                if (!resolveOwnerEntity(*owStr, eid, guid, isScene)) return {false, "Unknown authorData owner: " + *owStr};
+                if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
                 MiniJson expJ{}, recsJ{};
                 if (!parseMiniJson(*expStr, expJ) || expJ.kind != MiniJson::Kind::Object ||
                     !jsonKeys(expJ, {"epoch", "revision"})) {
@@ -2115,100 +2294,33 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const MiniJson* rv = expJ.get("revision");
                 if (!ep || ep->kind != MiniJson::Kind::String || !rv || rv->kind != MiniJson::Kind::Number ||
                     std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
-                    return {false, "expected requires string epoch and integer revision"};
-                }
-                if (ep->sVal != state->collabDocEpoch) return {false, "CONFLICT: authorData epoch mismatch"};
-                const AuthorEnvelope* curPtr = scene.authorData().find(guid);
-                const AuthorEnvelope beforeEnv = curPtr ? *curPtr : AuthorEnvelope{};
-                if (static_cast<u64>(rv->nVal) != beforeEnv.revision) {
-                    return {false, "CONFLICT: authorData revision mismatch"};
+                    return {false, "expected requires string epoch and integer revision", {}, "INVALID_ARGUMENT"};
                 }
                 if (!parseMiniJson(*recsStr, recsJ) || recsJ.kind != MiniJson::Kind::Array || recsJ.arr.size() > AuthorDataStore::kMaxRecordsPerOwner) {
-                    return {false, "records must be an array of at most 512 records"};
+                    return {false, "records must be an array of at most 512 records", {}, "INVALID_ARGUMENT"};
                 }
+                const AuthorEnvelope* curPtr = scene.authorData().find(guid);
+                const AuthorEnvelope beforeEnv = curPtr ? *curPtr : AuthorEnvelope{};
+                const hash::FrameValue prevFv = authorEnvelopeToFrameValue(beforeEnv);
+                std::vector<std::string> allocIds;
+                if (const auto allocIt = state->authorAllocations.find(guid.toHex());
+                    allocIt != state->authorAllocations.end()) {
+                    allocIds.assign(allocIt->second.begin(), allocIt->second.end());
+                }
+                const auto plan = author::planAuthorReplace(
+                    prevFv, allocIds, state->collabDocEpoch, ep->sVal,
+                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ));
+                if (plan.status != author::AuthorStatus::Ok) {
+                    const char* code = author::statusErrorCode(plan.status);
+                    return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
+                }
+                if (!plan.changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
+                AuthorEnvelope afterEnv = frameValueToAuthorEnvelope(plan.nextEnvelope);
                 std::string validationError;
-                if (!validAuthorJson(recsJ, validationError)) return {false, validationError};
-                AuthorEnvelope afterEnv = beforeEnv;
-                afterEnv.records.clear();
-                bool changed = recsJ.arr.size() != beforeEnv.records.size();
-                auto sameFrameValue = [](auto& self, const hash::FrameValue& a, const hash::FrameValue& b) -> bool {
-                    using K = hash::FrameValue::Kind;
-                    auto isNum = [](K k) { return k == K::Int || k == K::Double; };
-                    if (isNum(a.kind) && isNum(b.kind)) {
-                        if (a.kind == K::Int && b.kind == K::Int) return a.intVal == b.intVal;
-                        if (a.kind == K::Double && b.kind == K::Double) return a.dblVal == b.dblVal;
-                        const i64 i = (a.kind == K::Int) ? a.intVal : b.intVal;
-                        const f64 d = (a.kind == K::Double) ? a.dblVal : b.dblVal;
-                        return std::isfinite(d) && std::trunc(d) == d &&
-                               d >= -9007199254740991.0 && d <= 9007199254740991.0 &&
-                               static_cast<i64>(d) == i;
-                    }
-                    if (a.kind != b.kind) return false;
-                    switch (a.kind) {
-                    case K::Null:   return true;
-                    case K::Bool:   return a.boolVal == b.boolVal;
-                    case K::String: return a.strVal == b.strVal;
-                    case K::Array:
-                        if (a.arrayVal.size() != b.arrayVal.size()) return false;
-                        for (size_t i = 0u; i < a.arrayVal.size(); ++i) {
-                            if (!self(self, a.arrayVal[i], b.arrayVal[i])) return false;
-                        }
-                        return true;
-                    case K::Object:
-                        if (a.objectVal.size() != b.objectVal.size()) return false;
-                        for (const auto& [k, av] : a.objectVal) {
-                            const hash::FrameValue* bv = b.findKey(k);
-                            if (!bv || !self(self, av, *bv)) return false;
-                        }
-                        return true;
-                    case K::TypedBytes:
-                        return a.typedVal.arrayKind == b.typedVal.arrayKind && a.typedVal.bytes == b.typedVal.bytes;
-                    default:
-                        return true;
-                    }
-                };
-                auto sameEncodedFrameValue = [&sameFrameValue](const std::vector<u8>& a, const std::vector<u8>& b) -> bool {
-                    if (a == b) return true;
-                    if (a.empty() || b.empty()) return false;
-                    hash::FrameValue va{}, vb{};
-                    if (!hash::decodeFrameValue(a, va) || !hash::decodeFrameValue(b, vb)) return false;
-                    return sameFrameValue(sameFrameValue, va, vb);
-                };
-                for (const auto& item : recsJ.arr) {
-                    AuthorRecord record{};
-                    if (!parseAuthorRecord(item, record, validationError)) return {false, validationError};
-                    if (afterEnv.records.contains(record.id)) return {false, "Duplicate author record identity"};
-                    const auto previous = beforeEnv.records.find(record.id);
-                    const auto reserved = state->authorAllocations.find(guid.toHex());
-                    const bool isNew = (previous == beforeEnv.records.end());
-                    const bool isRetired = beforeEnv.retired.contains(record.id) ||
-                        (isNew && reserved != state->authorAllocations.end() && reserved->second.contains(record.id));
-                    const bool same = !isNew &&
-                        previous->second.name == record.name && previous->second.kind == record.kind &&
-                        previous->second.format == record.format && previous->second.payload == record.payload &&
-                        previous->second.payloadVersion == record.payloadVersion &&
-                        sameEncodedFrameValue(previous->second.rawDataValue, record.rawDataValue) &&
-                        sameEncodedFrameValue(previous->second.rawRefsValue, record.rawRefsValue);
-                    const u64 prevRev = isNew ? 0u : previous->second.revision;
-                    const auto casStep = author_rules::validateCasRecordStep(isNew, isRetired, same, prevRev, record.revision);
-                    if (casStep == author_rules::CasStatus::NewRecordRevNonZero) {
-                        return {false, "New record revision must be zero", {}, "INVALID_ARGUMENT"};
-                    }
-                    if (casStep == author_rules::CasStatus::RetiredIdConflict) {
-                        return {false, "CONFLICT: Author record identity was retired; use a fresh ID", {}, "CONFLICT"};
-                    }
-                    if (casStep != author_rules::CasStatus::Ok) {
-                        return {false, "CONFLICT: Record revision must advance exactly once", {}, "CONFLICT"};
-                    }
-                    changed = changed || !same;
-                    afterEnv.records.emplace(record.id, std::move(record));
-                }
-                if (!changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
-                for (const auto& [id, _] : beforeEnv.records) if (!afterEnv.records.contains(id)) afterEnv.retired.insert(id);
-                if (afterEnv.retired.size() > AuthorDataStore::kMaxRetiredPerOwner) return {false, "Owner retired tombstone cap (4096) reached"};
-                afterEnv.revision = beforeEnv.revision + 1u;
                 AuthorAllocations allocations;
-                if (!authorAllocationPlan(guid, afterEnv, allocations, validationError)) return {false, validationError};
+                if (!authorAllocationPlan(guid, afterEnv, allocations, validationError)) {
+                    return {false, validationError, {}, "LIMIT_EXCEEDED"};
+                }
                 commitAuthorEnvelope(guid, beforeEnv, afterEnv, "Replace AuthorData");
                 state->authorAllocations = std::move(allocations);
                 return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);

@@ -300,6 +300,24 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
                 wasmBatchStandalone='frame::editor::fields::validateWriteBatch' in web)
 
 
+def require_author_links(pc, web, objects, functions, exports, refs):
+    """Verify shared portable C++23 AuthorData contract linkage across Desktop and WASM."""
+    abis = ('frame_wasm_author_validate_v1',
+            'frame_wasm_author_transform_v1',
+            'frame_wasm_author_plan_replace_v1')
+    consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
+    if ({'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'} - objects
+            or consumer not in pc
+            or not set(abis) <= (functions & set(exports) & refs)):
+        raise ValueError('Missing portable authorData contract link evidence')
+    return dict(desktop=consumer,
+                wasmExports=list(abis),
+                planStandalone='frame::editor::author::planAuthorReplace' in pc,
+                remapStandalone='frame::editor::author::remapAuthorRecordRefsInPlace' in pc,
+                validateStandalone='frame::editor::author::validateAuthorEnvelope' in pc,
+                wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -419,6 +437,7 @@ def link_report(registry, sources, desktop, wasm_dir):
     rescale_links = require_rescale_links(pc, web, objects, functions, exports, refs)
     scrub_links = require_numeric_scrub_links(pc, web, objects, functions, exports, refs)
     fields_links = require_fields_links(pc, web, objects, functions, exports, refs)
+    author_links = require_author_links(pc, web, objects, functions, exports, refs)
     if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -468,6 +487,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    fieldsContract=fields_links,
+                   authorContract=author_links,
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),

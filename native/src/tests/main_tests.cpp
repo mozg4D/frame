@@ -22954,6 +22954,379 @@ static void testU3uSharedFieldsContract() {
     }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void testU3vUnifiedAuthorContractAndMerge() {
+    std::printf("[Test] U3v Unified AuthorData Contract, Closure, Merge & Error Codes ...\n");
+    using namespace frame;
+    auto makeBase64 = [](const std::vector<u8>& bytes) -> std::string {
+        static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((bytes.size() + 2u) / 3u) * 4u);
+        for (size_t i = 0; i < bytes.size(); i += 3u) {
+            const u32 b0 = bytes[i];
+            const u32 b1 = (i + 1u < bytes.size()) ? bytes[i + 1u] : 0u;
+            const u32 b2 = (i + 2u < bytes.size()) ? bytes[i + 2u] : 0u;
+            const u32 v = (b0 << 16u) | (b1 << 8u) | b2;
+            out.push_back(tbl[(v >> 18u) & 63u]);
+            out.push_back(tbl[(v >> 12u) & 63u]);
+            out.push_back((i + 1u < bytes.size()) ? tbl[(v >> 6u) & 63u] : '=');
+            out.push_back((i + 2u < bytes.size()) ? tbl[v & 63u] : '=');
+        }
+        return out;
+    };
+    auto extractStrField = [](const std::string& resp, std::string_view key, bool escaped) -> std::string {
+        const std::string pat = escaped ? ("\\\"" + std::string(key) + "\\\":\\\"")
+                                        : ("\"" + std::string(key) + "\":\"");
+        const size_t p = resp.find(pat);
+        if (p == std::string::npos) return {};
+        const size_t s = p + pat.size();
+        const std::string end = escaped ? "\\\"" : "\"";
+        const size_t e = resp.find(end, s);
+        return (e == std::string::npos) ? std::string{} : resp.substr(s, e - s);
+    };
+    auto extractU64Field = [](const std::string& resp, std::string_view key, bool escaped) -> u64 {
+        const std::string pat = escaped ? ("\\\"" + std::string(key) + "\\\":")
+                                        : ("\"" + std::string(key) + "\":");
+        const size_t p = resp.find(pat);
+        if (p == std::string::npos) return 0ull;
+        const size_t s = p + pat.size();
+        const size_t e = resp.find_first_of(",}]", s);
+        if (e == std::string::npos) return 0ull;
+        return std::strtoull(resp.substr(s, e - s).c_str(), nullptr, 10);
+    };
+    auto makeEnv = []() {
+        struct Env {
+            SceneStore sc;
+            std::vector<CanonicalMesh> meshes;
+            SceneClipboard clip;
+            editor::CommandBus bus;
+            JobSystem jobs{1};
+            Env() {
+                sc.setCanonicalMeshesRef(&meshes);
+                editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
+            }
+            std::string run(const std::string& json) { return editor::executeFrameAiJson(json, bus, sc); }
+            std::string createCube(const std::string& name) {
+                const std::string r = run("{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"cube\",\"name\":\"" + name + "\"}}");
+                const size_t p = r.find("\"guid\":\"");
+                return (p != std::string::npos) ? r.substr(p + 8u, 32u) : std::string{};
+            }
+        };
+        return Env{};
+    };
+
+    // 1. G1-01/02/06: duplicate, copy+paste (same-doc & cross-doc after scene.new) preserve rawRefsValue,
+    //    authorData.inspect references, and authorData.replace no-op & add-sibling without phantom CONFLICT.
+    {
+        auto e = makeEnv();
+        const std::string a = e.createCube("A");
+        const std::string r1 = "11111111111111111111111111111101";
+        const std::string r2 = "11111111111111111111111111111102";
+        const std::string missSc = "33333333333333333333333333333399";
+        const std::string getA0 = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + a + "\"}}");
+        const std::string epA0 = extractStrField(getA0, "epoch", true);
+        const std::string bindA = "{\"id\":\"" + r1 + "\",\"revision\":0,\"name\":\"BndA\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + a + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}}";
+        const std::string dngRec = "{\"id\":\"" + r2 + "\",\"revision\":0,\"name\":\"Dng\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + missSc + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"d\"}}";
+        CHECK(getA0.find("\\\"runtime\\\":\\\"managed\\\"") != std::string::npos &&
+              e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"" + epA0 + "\",\"revision\":0},\"records\":[" + bindA + "," + dngRec + "]}}").find("\\\"runtime\\\":\\\"managed\\\"") != std::string::npos,
+              "U3v authorData.get/replace emit runtime:managed");
+
+        // scene.duplicate: keeps rawRefsValue + inspect available, leaves missing owner:scene ref WITHOUT unresolved (rootMapping=null)
+        const std::string dupResp = e.run("{\"op\":\"call\",\"tool\":\"scene.duplicate\",\"args\":{\"ids\":[\"" + a + "\"]}}");
+        const std::string dup = extractStrField(dupResp, "guid", false);
+        const std::string dupInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + dup + "\"}}");
+        const std::string dupEp = extractStrField(dupInsp, "epoch", true);
+        const u64 dupRv = extractU64Field(dupInsp, "revision", true);
+        CHECK(!dup.empty() && dup != a &&
+              dupInsp.find("\\\"runtime\\\":\\\"managed\\\"") != std::string::npos &&
+              dupInsp.find("\\\"status\\\":\\\"available\\\"") != std::string::npos &&
+              dupInsp.find(dup) != std::string::npos &&
+              dupInsp.find("\\\"unresolved\\\":true") == std::string::npos,
+              "U3v scene.duplicate preserves rawRefsValue/inspect and leaves owner:scene refs untouched (Web rootMapping=null parity)");
+        const std::string dupRecs = "{\"id\":\"" + r1 + "\",\"revision\":0,\"name\":\"BndA\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + dup + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}},"
+                                    "{\"id\":\"" + r2 + "\",\"revision\":0,\"name\":\"Dng\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + missSc + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"d\"}}";
+        const std::string dupNoop = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + std::to_string(dupRv) + "},\"records\":[" + dupRecs + "]}}");
+        const std::string r3 = "11111111111111111111111111111103";
+        const std::string dupAdd = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + std::to_string(dupRv) + "},\"records\":[" + dupRecs + ",{\"id\":\"" + r3 + "\",\"revision\":0,\"name\":\"Sib\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"ok\"}}]}}");
+        CHECK(dupNoop.find("\"ok\":true") != std::string::npos &&
+              extractU64Field(dupNoop, "revision", true) == dupRv &&
+              dupAdd.find("\"ok\":true") != std::string::npos,
+              "U3v scene.duplicate allows authorData.replace no-op and add-sibling without phantom CONFLICT");
+
+        // Same-doc copy + paste marks dangling owner:scene ref unresolved:true even with 0 root records!
+        e.run("{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + a + "\"]}}");
+        CHECK(e.run("{\"op\":\"call\",\"tool\":\"edit.copy\",\"args\":{}}").find("\"ok\":true") != std::string::npos, "U3v edit.copy succeeded");
+        const std::string pasteResp = e.run("{\"op\":\"call\",\"tool\":\"edit.paste\",\"args\":{}}");
+        const std::string pGuid = extractStrField(pasteResp, "guid", false);
+        const std::string pInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + pGuid + "\"}}");
+        CHECK(!pGuid.empty() &&
+              pInsp.find("\\\"status\\\":\\\"available\\\"") != std::string::npos &&
+              pInsp.find("\\\"status\\\":\\\"unresolved-reference\\\"") != std::string::npos &&
+              pInsp.find("\\\"unresolved\\\":true") != std::string::npos,
+              "U3v edit.paste preserves inspect refs and marks dangling owner:scene ref unresolved:true with 0 root records");
+
+        // Cross-doc paste after scene.new preserves rawRefsValue/inspect and authorData.replace
+        CHECK(e.run("{\"op\":\"call\",\"tool\":\"scene.new\",\"args\":{}}").find("\"ok\":true") != std::string::npos, "U3v scene.new succeeded");
+        const std::string xpResp = e.run("{\"op\":\"call\",\"tool\":\"edit.paste\",\"args\":{}}");
+        const std::string xpGuid = extractStrField(xpResp, "guid", false);
+        const std::string xpInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + xpGuid + "\"}}");
+        const std::string xpEp = extractStrField(xpInsp, "epoch", true);
+        const std::string xpRecs = "{\"id\":\"" + r1 + "\",\"revision\":0,\"name\":\"BndA\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + xpGuid + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}},"
+                                   "{\"id\":\"" + r2 + "\",\"revision\":0,\"name\":\"Dng\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + missSc + "\",\"unresolved\":true}],\"payload\":{\"language\":\"text\",\"text\":\"d\"}}";
+        const std::string xpNoop = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + xpGuid + "\",\"expected\":{\"epoch\":\"" + xpEp + "\",\"revision\":1},\"records\":[" + xpRecs + "]}}");
+        CHECK(!xpGuid.empty() &&
+              xpInsp.find("\\\"status\\\":\\\"available\\\"") != std::string::npos &&
+              xpInsp.find("\\\"status\\\":\\\"unresolved-reference\\\"") != std::string::npos &&
+              xpNoop.find("\"ok\":true") != std::string::npos,
+              "U3v cross-doc paste after scene.new preserves inspect refs and no-op replace");
+    }
+
+    // 2. G1-03: Outgoing-only clipboard closure, +1 root revision, cloned revision==0, inspect refs & Undo retirement (in-session + HASH)
+    {
+        auto e = makeEnv();
+        const std::string a = e.createCube("Hero");
+        const std::string sc1 = "22222222222222222222222222222201";
+        const std::string sc2 = "22222222222222222222222222222202";
+        const std::string scIn = "22222222222222222222222222222203";
+        const std::string objR = "22222222222222222222222222222204";
+        const std::string sEp = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}"), "epoch", true);
+        const std::string scRecs =
+            "{\"id\":\"" + sc1 + "\",\"revision\":0,\"name\":\"Sc1\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + sc2 + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"s1\"}},"
+            "{\"id\":\"" + sc2 + "\",\"revision\":0,\"name\":\"Sc2\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"s2\"}},"
+            "{\"id\":\"" + scIn + "\",\"revision\":0,\"name\":\"Incoming\",\"kind\":\"source\",\"refs\":[{\"kind\":\"object\",\"owner\":\"" + a + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"in\"}}";
+        CHECK(e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + sEp + "\",\"revision\":0},\"records\":[" + scRecs + "]}}").find("\"ok\":true") != std::string::npos,
+              "U3v seed scene authorData");
+        const std::string aEp = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + a + "\"}}"), "epoch", true);
+        CHECK(e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"" + aEp + "\",\"revision\":0},\"records\":[{\"id\":\"" + objR + "\",\"revision\":0,\"name\":\"ObjR\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + sc1 + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"o\"}}]}}").find("\"ok\":true") != std::string::npos,
+              "U3v seed object authorData");
+        e.run("{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + a + "\"]}}");
+        CHECK(e.run("{\"op\":\"call\",\"tool\":\"edit.copy\",\"args\":{}}").find("\"ok\":true") != std::string::npos &&
+              e.run("{\"op\":\"call\",\"tool\":\"edit.paste\",\"args\":{}}").find("\"ok\":true") != std::string::npos,
+              "U3v copy+paste with outgoing scene closure");
+        const AuthorEnvelope* scAfter = e.sc.authorData().find(Guid128{});
+        std::vector<std::string> newIds;
+        bool clonedRevZero = true;
+        bool sawIncomingClone = false;
+        if (scAfter) {
+            for (const auto& [rid, rec] : scAfter->records) {
+                if (rid != sc1 && rid != sc2 && rid != scIn) {
+                    newIds.push_back(rid);
+                    if (rec.revision != 0u) clonedRevZero = false;
+                    if (rec.name == "Incoming") sawIncomingClone = true;
+                }
+            }
+        }
+        const std::string scInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"scene\"}}");
+        size_t refHits = 0u, pos = 0u;
+        while ((pos = scInsp.find("\\\"status\\\":\\\"available\\\"", pos)) != std::string::npos) { ++refHits; pos += 10u; }
+        CHECK(scAfter && scAfter->records.size() == 5u && !sawIncomingClone &&
+              scAfter->revision == 2u && clonedRevZero && newIds.size() == 2u && refHits >= 3u,
+              "U3v G1-03 copy+paste clones outgoing-only closure, bumps root rev +1, preserves cloned rev=0 and inspect refs");
+
+        CHECK(e.sc.undo(), "U3v G1-03 undo edit.paste");
+        const std::string uEp = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}"), "epoch", true);
+        const std::string reuseResp = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + uEp + "\",\"revision\":1},\"records\":[" + scRecs + ",{\"id\":\"" + newIds[0] + "\",\"revision\":0,\"name\":\"Reuse\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"x\"}}]}}");
+        std::vector<u8> hBytes;
+        CHECK(hash::exportSceneToHash(e.sc, e.meshes, hBytes, 1000.0, true), "U3v export HASH after paste Undo");
+        hash::HashDocument hDoc{};
+        hash::HashImportResult hIr{};
+        auto e2 = makeEnv();
+        CHECK(hash::decodeHashBytes(hBytes, hDoc) && hash::importHashToScene(hDoc, e2.sc, e2.meshes, e2.jobs, hIr, 0.001),
+              "U3v re-import HASH after paste Undo");
+        const AuthorEnvelope* rEnv = e2.sc.authorData().find(Guid128{});
+        CHECK(reuseResp.find("\"ok\":false") != std::string::npos && reuseResp.find("CONFLICT") != std::string::npos &&
+              rEnv && rEnv->retired.contains(newIds[0]) && rEnv->retired.contains(newIds[1]),
+              "U3v G1-03 paste Undo retires fresh root IDs in-session and across HASH reopen");
+        CHECK(e.sc.redo() && e.sc.authorData().find(Guid128{})->records.size() == 5u,
+              "U3v G1-03 paste Redo restores merged root records");
+    }
+
+    // 3. mergeHashToScene preserves destination root authorData + retired, remaps incoming root IDs,
+    //    marks dangling owner:scene refs unresolved:true even with 0 incoming root records, and Undoes/Redoes cleanly.
+    {
+        auto dst = makeEnv();
+        const std::string dCube = dst.createCube("DstCube");
+        const std::string dR1 = "55555555555555555555555555555501";
+        const std::string dRet = "55555555555555555555555555555509";
+        AuthorEnvelope dEnv{}; dEnv.version = 1u; dEnv.revision = 3u;
+        AuthorRecord dRec{}; dRec.id = dR1; dRec.name = "DstKeep"; dRec.kind = "source"; dRec.format = "text"; dRec.payload = "keep";
+        dEnv.records.emplace(dRec.id, dRec);
+        dEnv.retired.insert(dRet);
+        dst.sc.authorData().restoreEnvelope(Guid128{}, dEnv);
+
+        // Merge source with 1 root record + 1 object referencing that root record
+        auto src = makeEnv();
+        const std::string sCube = src.createCube("SrcCube");
+        const std::string sR1 = "55555555555555555555555555555501"; // intentionally collides with dR1!
+        const std::string sEp = extractStrField(src.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}"), "epoch", true);
+        src.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + sEp + "\",\"revision\":0},\"records\":[{\"id\":\"" + sR1 + "\",\"revision\":0,\"name\":\"SrcRec\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"inc\"}}]}}");
+        const std::string scEp = extractStrField(src.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + sCube + "\"}}"), "epoch", true);
+        src.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + sCube + "\",\"expected\":{\"epoch\":\"" + scEp + "\",\"revision\":0},\"records\":[{\"id\":\"66666666666666666666666666666601\",\"revision\":0,\"name\":\"SrcLink\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + sR1 + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"lnk\"}}]}}");
+        std::vector<u8> srcHash;
+        hash::exportSceneToHash(src.sc, src.meshes, srcHash, 1000.0, true);
+        hash::HashDocument srcDoc{};
+        hash::HashImportResult mIr{};
+        CHECK(hash::decodeHashBytes(srcHash, srcDoc) &&
+              hash::mergeHashToScene(srcDoc, dst.sc, dst.meshes, dst.jobs, mIr, 0.001, true),
+              "U3v mergeHashToScene succeeded with colliding root record ID");
+        const AuthorEnvelope* mEnv = dst.sc.authorData().find(Guid128{});
+        std::string mappedRootId;
+        if (mEnv) {
+            for (const auto& [rid, rec] : mEnv->records) {
+                if (rid != dR1 && rec.name == "SrcRec") mappedRootId = rid;
+            }
+        }
+        CHECK(mEnv && mEnv->records.size() == 2u && mEnv->records.contains(dR1) &&
+              mEnv->records.at(dR1).name == "DstKeep" && mEnv->retired.contains(dRet) &&
+              !mappedRootId.empty() && mEnv->revision == 4u,
+              "U3v mergeHashToScene preserves dst root records + retired and allocates fresh ID for incoming root record");
+        CHECK(dst.sc.undo(), "U3v mergeHashToScene Undo");
+        const AuthorEnvelope* uEnv = dst.sc.authorData().find(Guid128{});
+        CHECK(uEnv && uEnv->records.size() == 1u && uEnv->records.contains(dR1) &&
+              uEnv->retired.contains(dRet) && uEnv->retired.contains(mappedRootId),
+              "U3v mergeHashToScene Undo restores dst records and retires merged root ID");
+        CHECK(dst.sc.redo() && dst.sc.authorData().find(Guid128{})->records.size() == 2u,
+              "U3v mergeHashToScene Redo restores merged root records");
+
+        // Merge source with 0 root records and an object holding a dangling owner:scene ref -> MUST mark unresolved:true
+        auto danglingSrc = makeEnv();
+        const std::string dgCube = danglingSrc.createCube("DanglingCube");
+        const std::string dgEp = extractStrField(danglingSrc.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + dgCube + "\"}}"), "epoch", true);
+        danglingSrc.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dgCube + "\",\"expected\":{\"epoch\":\"" + dgEp + "\",\"revision\":0},\"records\":[{\"id\":\"77777777777777777777777777777701\",\"revision\":0,\"name\":\"Dg\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + dR1 + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"dg\"}}]}}");
+        std::vector<u8> dgHash;
+        hash::exportSceneToHash(danglingSrc.sc, danglingSrc.meshes, dgHash, 1000.0, true);
+        hash::HashDocument dgDoc{};
+        hash::HashImportResult dgIr{};
+        CHECK(hash::decodeHashBytes(dgHash, dgDoc) &&
+              hash::mergeHashToScene(dgDoc, dst.sc, dst.meshes, dst.jobs, dgIr, 0.001, true),
+              "U3v mergeHashToScene with 0 incoming root records succeeded");
+        const std::string dgInsp = dst.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + dgCube + "\"}}");
+        CHECK(dgInsp.find("\\\"status\\\":\\\"unresolved-reference\\\"") != std::string::npos &&
+              dgInsp.find("\\\"unresolved\\\":true") != std::string::npos,
+              "U3v mergeHashToScene with 0 incoming root records marks dangling owner:scene ref unresolved:true");
+        (void)dCube;
+    }
+
+    // 4. bakeGeneratorToEntities (internal Instance) preserves rawRefsValue & CAS on baked authorData (G8-01)
+    {
+        auto e = makeEnv();
+        e.meshes.push_back(primitives::makeCube(0.2f));
+        EntityCreateDesc chd{}; chd.name = "Ch"; chd.kind = EntityKind::Mesh; chd.meshIndex = 0u;
+        const EntityId chId = e.sc.createEntity(chd);
+        const std::string chHex = e.sc.guids()[e.sc.toDense(chId)].toHex();
+        const std::string chEp = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + chHex + "\"}}"), "epoch", true);
+        e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + chHex + "\",\"expected\":{\"epoch\":\"" + chEp + "\",\"revision\":0},\"records\":[{\"id\":\"88888888888888888888888888888801\",\"revision\":0,\"name\":\"BakeBnd\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"object\",\"owner\":\"" + chHex + "\"},{\"kind\":\"field\",\"owner\":\"" + chHex + "\",\"field\":\"name\"}],\"payload\":{\"target\":1}}]}}");
+        EntityCreateDesc instd{}; instd.name = "Inst"; instd.kind = EntityKind::Instance;
+        instd.instanceParams.sourceGuid = e.sc.guids()[e.sc.toDense(chId)];
+        const EntityId instId = e.sc.createEntity(instd);
+        e.sc.evaluateHierarchy(e.jobs);
+        const auto baked = e.sc.bakeGeneratorToEntities(instId, true);
+        bool sawBakedAvail = false;
+        bool noopOk = false;
+        for (EntityId eid : baked) {
+            if (!e.sc.isAlive(eid) || e.sc.kinds()[e.sc.toDense(eid)] != EntityKind::Mesh) continue;
+            const std::string bh = e.sc.guids()[e.sc.toDense(eid)].toHex();
+            const std::string bi = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + bh + "\"}}");
+            if (bi.find("\\\"status\\\":\\\"available\\\"") != std::string::npos) {
+                sawBakedAvail = true;
+                const std::string bEp = extractStrField(bi, "epoch", true);
+                const std::string bNoop = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + bh + "\",\"expected\":{\"epoch\":\"" + bEp + "\",\"revision\":1},\"records\":[{\"id\":\"88888888888888888888888888888801\",\"revision\":0,\"name\":\"BakeBnd\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"object\",\"owner\":\"" + bh + "\"},{\"kind\":\"field\",\"owner\":\"" + bh + "\",\"field\":\"name\"}],\"payload\":{\"target\":1}}]}}");
+                noopOk = (bNoop.find("\"ok\":true") != std::string::npos);
+                break;
+            }
+        }
+        CHECK(!baked.empty() && sawBakedAvail && noopOk, "U3v G8-01 bakeGeneratorToEntities preserves rawRefsValue and CAS for authorData.inspect/replace");
+    }
+
+    // 5. G1-10: authorData.{get,inspect,replace} error codes + scene.open resets authorAllocations & fieldObservedReplayRev
+    {
+        auto e = makeEnv();
+        const std::string a = e.createCube("ErrCube");
+        const std::string badGet = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"not-a-hex\"}}");
+        const std::string missGet = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"ffffffffffffffffffffffffffffffff\"}}");
+        const std::string missIns = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"ffffffffffffffffffffffffffffffff\"}}");
+        const std::string ep = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + a + "\"}}"), "epoch", true);
+        const std::string badEp = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"wrong\",\"revision\":0},\"records\":[]}}");
+        const std::string badRev = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"" + ep + "\",\"revision\":9},\"records\":[]}}");
+        const std::string badNew1 = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"" + ep + "\",\"revision\":0},\"records\":[{\"id\":\"99999999999999999999999999999901\",\"revision\":1,\"name\":\"X\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"x\"}}]}}");
+        const std::string dupRec = "{\"id\":\"99999999999999999999999999999902\",\"revision\":0,\"name\":\"D\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"x\"}}";
+        const std::string badDup = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + a + "\",\"expected\":{\"epoch\":\"" + ep + "\",\"revision\":0},\"records\":[" + dupRec + "," + dupRec + "]}}");
+        CHECK(badGet.find("\"code\":\"INVALID_ARGUMENT\"") != std::string::npos &&
+              missGet.find("\"code\":\"NOT_FOUND\"") != std::string::npos &&
+              missIns.find("\"code\":\"NOT_FOUND\"") != std::string::npos &&
+              badEp.find("\"code\":\"CONFLICT\"") != std::string::npos &&
+              badRev.find("\"code\":\"CONFLICT\"") != std::string::npos &&
+              badNew1.find("\"code\":\"INVALID_ARGUMENT\"") != std::string::npos &&
+              badDup.find("\"code\":\"INVALID_ARGUMENT\"") != std::string::npos,
+              "U3v G1-10 authorData.{get,inspect,replace} emit structured error codes");
+
+        // Reserve a record ID in doc 1, Undo so it's in authorAllocations, then scene.open doc 2 (empty scene) -> ID is usable again!
+        const std::string reuseId = "99999999999999999999999999999903";
+        const std::string sEp = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}"), "epoch", true);
+        e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + sEp + "\",\"revision\":0},\"records\":[{\"id\":\"" + reuseId + "\",\"revision\":0,\"name\":\"R\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"r\"}}]}}");
+        CHECK(e.sc.undo(), "U3v undo scene authorData before scene.open");
+        auto fresh = makeEnv();
+        std::vector<u8> emptyHash;
+        CHECK(hash::exportSceneToHash(fresh.sc, fresh.meshes, emptyHash, 1000.0, true), "U3v export empty HASH");
+        const std::string openResp = e.run("{\"op\":\"call\",\"tool\":\"scene.open\",\"args\":{\"name\":\"empty.hash\",\"base64\":\"" + makeBase64(emptyHash) + "\"}}");
+        CHECK(openResp.find("\"ok\":true") != std::string::npos, "U3v scene.open empty HASH succeeded");
+        const std::string sEp2 = extractStrField(e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}"), "epoch", true);
+        const std::string afterOpen = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + sEp2 + "\",\"revision\":0},\"records\":[{\"id\":\"" + reuseId + "\",\"revision\":0,\"name\":\"Fresh\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"f\"}}]}}");
+        CHECK(afterOpen.find("\"ok\":true") != std::string::npos, "U3v scene.open resets authorAllocations and fieldObservedReplayRev");
+
+        // 6. C4 G6-02: collab.run expected.revision fences authorData.replace and sole-owner mesh crease writes.
+        auto parseCollabState = [&](const std::string& resp) -> std::tuple<std::string, std::string, u64> {
+            const size_t pPos = resp.find("\\\"participant\\\"");
+            const size_t dPos = resp.find("\\\"document\\\"");
+            const std::string sid = (pPos != std::string::npos) ? extractStrField(resp.substr(pPos), "id", true) : "";
+            const std::string dep = (dPos != std::string::npos) ? extractStrField(resp.substr(dPos), "epoch", true) : "";
+            const u64 drv = (dPos != std::string::npos) ? extractU64Field(resp.substr(dPos), "revision", true) : 0ull;
+            return {sid, dep, drv};
+        };
+        const std::string j0 = e.run("{\"op\":\"call\",\"tool\":\"collab.join\",\"args\":{\"name\":\"Peer1\"}}");
+        const auto [sess1, dep1, revBeforeAd] = parseCollabState(j0);
+        const std::string gSc = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}");
+        const std::string epSc = extractStrField(gSc, "epoch", true);
+        const u64 scAdRev = extractU64Field(gSc, "revision", true);
+        const std::string adW = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + epSc + "\",\"revision\":" + std::to_string(scAdRev) + "},\"records\":[{\"id\":\"99999999999999999999999999999904\",\"revision\":0,\"name\":\"CollabAd\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"c\"}}]}}");
+        const std::string runStaleAd = e.run("{\"op\":\"call\",\"tool\":\"collab.run\",\"args\":{\"session\":\"" + sess1 + "\",\"requestId\":\"req-g602-ad\",\"name\":\"scene.create\",\"args\":{\"type\":\"cube\"},\"expected\":{\"epoch\":\"" + dep1 + "\",\"revision\":" + std::to_string(revBeforeAd) + "}}}");
+        CHECK(adW.find("\"ok\":true") != std::string::npos && !sess1.empty() &&
+              runStaleAd.find("\"ok\":false") != std::string::npos && runStaleAd.find("CONFLICT") != std::string::npos,
+              "U3v G6-02 collab.run rejects stale documentRevision after authorData.replace");
+
+        CanonicalMesh cmSolo = primitives::makeCube(0.2f);
+        const u32 cmIdx = static_cast<u32>(e.meshes.size());
+        e.meshes.push_back(std::move(cmSolo));
+        EntityCreateDesc smd{}; smd.name = "SoloMesh"; smd.kind = EntityKind::Mesh; smd.meshIndex = cmIdx;
+        const EntityId smEid = e.sc.createEntity(smd);
+        const std::string smHex = e.sc.guids()[e.sc.toDense(smEid)].toHex();
+        const std::string j1 = e.run("{\"op\":\"call\",\"tool\":\"collab.join\",\"args\":{\"name\":\"Peer2\"}}");
+        const auto [sess2, dep2, revBeforeCr] = parseCollabState(j1);
+        const std::string crRd = e.run("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + smHex + "\",\"field\":\"param:crease angle\"}}");
+        const std::string crEp = extractStrField(crRd, "epoch", true);
+        const u64 crRv = extractU64Field(crRd, "revision", true);
+        const std::string crWr = e.run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + smHex + "\",\"field\":\"param:crease angle\",\"epoch\":\"" + crEp + "\",\"revision\":" + std::to_string(crRv) + ",\"value\":60}]}}");
+        const std::string runStaleCr = e.run("{\"op\":\"call\",\"tool\":\"collab.run\",\"args\":{\"session\":\"" + sess2 + "\",\"requestId\":\"req-g602-cr\",\"name\":\"scene.create\",\"args\":{\"type\":\"cube\"},\"expected\":{\"epoch\":\"" + dep2 + "\",\"revision\":" + std::to_string(revBeforeCr) + "}}}");
+        CHECK(crWr.find("\"ok\":true") != std::string::npos && !sess2.empty() &&
+              runStaleCr.find("\"ok\":false") != std::string::npos && runStaleCr.find("CONFLICT") != std::string::npos,
+              "U3v G6-02 collab.run rejects stale documentRevision after sole-owner mesh crease write");
+
+        // 7. C4 G9-01: render.param:samples rejects 4294967296 (no u32 wraparound UB to 0).
+        const std::string renResp = e.run("{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"render\",\"name\":\"Ren\"}}");
+        const std::string renHex = extractStrField(renResp, "guid", false);
+        const std::string renRd = e.run("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + renHex + "\",\"field\":\"param:samples\"}}");
+        const std::string renEp = extractStrField(renRd, "epoch", true);
+        const u64 renRv = extractU64Field(renRd, "revision", true);
+        const std::string renBad = e.run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + renHex + "\",\"field\":\"param:samples\",\"epoch\":\"" + renEp + "\",\"revision\":" + std::to_string(renRv) + ",\"value\":4294967296}]}}");
+        CHECK(renBad.find("\"ok\":false") != std::string::npos && renBad.find("INVALID_ARGUMENT") != std::string::npos,
+              "U3v G9-01 render.param:samples rejects 2^32 overflow with INVALID_ARGUMENT");
+    }
+}
+
 static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
     // 1. RT-02: subdivideMesh preserves split UV seams and localOrigin across Flat lv=1/2 & Loop lv=1
     {
@@ -23736,7 +24109,8 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                 CHECK(cleared && restored, "C-136 mesh.toSplinePatch clears orphaned polygon MorphTag and restores on Undo");
             }
 
-            // C-147 + Hypothesis #3: SceneClipboard::paste mints canonical 32-hex root AuthorData IDs and remaps inter-record refs.
+            // C-147 + Hypothesis #3: SceneClipboard::paste mints canonical 32-hex root AuthorData IDs,
+            // clones outgoing-only closure (skipping incoming-only root records), and remaps inter-record refs.
             {
                 SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
                 ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
@@ -23749,22 +24123,29 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                     "{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}",
                     "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rB.id + "\"}"
                 };
+                AuthorRecord rIn{}; rIn.id = "cccccccccccccccccccccccccccccccc"; rIn.name = "IncomingOnly"; rIn.kind = "source"; rIn.payload = "in";
+                rIn.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}"};
+                AuthorRecord rObj{}; rObj.id = "dddddddddddddddddddddddddddddddd"; rObj.name = "HeroOut"; rObj.kind = "source"; rObj.payload = "out";
+                rObj.refsJson = {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rA.id + "\"}"};
                 sc.authorData().replace(Guid128{}, rB);
                 sc.authorData().replace(Guid128{}, rA);
+                sc.authorData().replace(Guid128{}, rIn);
+                sc.authorData().replace(heroG, rObj);
                 sc.setSelection(std::array<EntityId, 1>{hero});
                 SceneClipboard clip;
                 CHECK(clip.copySelected(sc), "C-147 clipboard copySelected succeeds");
                 const auto pasted = clip.paste(sc, true);
                 const AuthorEnvelope* env = sc.authorData().find(Guid128{});
-                bool idsOk = pasted.size() == 1u && env && env->records.size() == 4u;
+                bool idsOk = pasted.size() == 1u && env && env->records.size() == 5u;
                 bool refRemapped = false;
                 if (idsOk) {
                     std::unordered_set<std::string> newIds;
                     for (const auto& [rid, rec] : env->records) {
                         if (!isHex32(rid) || !isHex32(rec.id)) idsOk = false;
-                        if (rid != rA.id && rid != rB.id) newIds.insert(rid);
+                        if (rid != rA.id && rid != rB.id && rid != rIn.id) newIds.insert(rid);
                     }
                     for (const auto& nid : newIds) {
+                        if (env->records.at(nid).name == "IncomingOnly") idsOk = false;
                         for (const auto& rj : env->records.at(nid).refsJson) {
                             if (rj.find("\"owner\":\"scene\"") != std::string::npos) {
                                 for (const auto& other : newIds) {
@@ -23774,7 +24155,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         }
                     }
                 }
-                CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex root AuthorData IDs and remaps inter-record refs");
+                CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex outgoing-only root AuthorData IDs and remaps inter-record refs");
             }
 
             // C-62: mesh.edit({op:"slice"}) assigns face tags to generated cap triangles.
@@ -24315,7 +24696,10 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         AuthorRecord bigR{}; bigR.id = "44444444444444444444444444444444"; bigR.name = "Big"; bigR.kind = "source";
                         bigR.payload.assign(256u * 1024u, 'Z');
                         bigR.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"};
+                        AuthorRecord heroOut{}; heroOut.id = "44444444444444444444444444444445"; heroOut.name = "Out"; heroOut.kind = "source";
+                        heroOut.refsJson = {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + bigR.id + "\"}"};
                         clSc.authorData().replace(Guid128{}, bigR);
+                        clSc.authorData().replace(clSc.guids()[clSc.toDense(hero)], heroOut);
                         clSc.setSelection(std::array<EntityId, 1>{hero});
                         SceneClipboard clip; clip.copySelected(clSc);
                         const u64 clHb0 = clSc.historyBytes();
@@ -26374,6 +26758,7 @@ int main(int argc, char** argv) {
         {"AxisTravelBeltStockAndSurfaces", "cpu", [&]{ testAxisTravelBeltStockAndSurfaces(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
         {"U3uSharedFieldsContract", "cpu", [&]{ testU3uSharedFieldsContract(); }},
+        {"U3vUnifiedAuthorContractAndMerge", "cpu", [&]{ testU3vUnifiedAuthorContractAndMerge(); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},
         {"Dx12UniteParity", "hardware", {}},

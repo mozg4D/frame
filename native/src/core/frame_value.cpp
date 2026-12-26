@@ -1,0 +1,432 @@
+#include "core/frame_value.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace frame::hash {
+namespace {
+
+u16 fvReadU16LE(const u8* p) {
+    u16 v = 0;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+
+f64 fvReadF64LE(const u8* p) {
+    f64 v = 0.0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+void fvWriteF64LE(std::vector<u8>& out, f64 v) {
+    const size_t at = out.size();
+    out.resize(at + 8);
+    std::memcpy(out.data() + at, &v, 8);
+}
+
+// Convert UTF-16 code units (from FrameValue tag 12) to UTF-8 / WTF-8.
+// Valid surrogate pairs decode to 4-byte UTF-8 (U+10000..U+10FFFF); unpaired
+// lone surrogates stay WTF-8 internally and re-encode under tag 12 (UTF-16LE).
+std::string fvUtf16ToUtf8(const u8* bytes, size_t codeUnitCount) {
+    std::string out;
+    out.reserve(codeUnitCount);
+    for (size_t i = 0; i < codeUnitCount; ++i) {
+        const u16 u = fvReadU16LE(bytes + i * 2);
+        if (u >= 0xD800u && u <= 0xDBFFu && i + 1 < codeUnitCount) {
+            const u16 lo = fvReadU16LE(bytes + (i + 1) * 2);
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                const u32 cp = 0x10000u + ((static_cast<u32>(u - 0xD800u) << 10) | static_cast<u32>(lo - 0xDC00u));
+                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                ++i;
+                continue;
+            }
+        }
+        if (u < 0x80u) {
+            out.push_back(static_cast<char>(u));
+        } else if (u < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (u >> 6)));
+            out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xE0u | (u >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((u >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+// Validate strict RFC 3629 UTF-8; if lone surrogates (WTF-8) appear, convert to UTF-16LE for tag 12.
+bool fvIsStrictUtf8(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const u8 b0 = static_cast<u8>(s[i]);
+        if (b0 < 0x80u) { ++i; continue; }
+        if ((b0 & 0xE0u) == 0xC0u) {
+            if (i + 1 >= s.size()) return false;
+            const u8 b1 = static_cast<u8>(s[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            const u32 cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            if (cp < 0x80u) return false;
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (i + 2 >= s.size()) return false;
+            const u8 b1 = static_cast<u8>(s[i + 1]), b2 = static_cast<u8>(s[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            const u32 cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (i + 3 >= s.size()) return false;
+            const u8 b1 = static_cast<u8>(s[i + 1]), b2 = static_cast<u8>(s[i + 2]), b3 = static_cast<u8>(s[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            const u32 cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+void fvWtf8ToUtf16Units(std::string_view s, std::vector<u16>& outUnits) {
+    outUnits.clear();
+    outUnits.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const u8 b0 = static_cast<u8>(s[i]);
+        if (b0 < 0x80u) {
+            outUnits.push_back(b0);
+            ++i;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size() && (static_cast<u8>(s[i + 1]) & 0xC0u) == 0x80u) {
+            const u32 cp = ((b0 & 0x1Fu) << 6) | (static_cast<u8>(s[i + 1]) & 0x3Fu);
+            outUnits.push_back(cp >= 0x80u ? static_cast<u16>(cp) : static_cast<u16>(0xFFFDu));
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size() &&
+                   (static_cast<u8>(s[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<u8>(s[i + 2]) & 0xC0u) == 0x80u) {
+            const u32 cp = ((b0 & 0x0Fu) << 12) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 2]) & 0x3Fu);
+            outUnits.push_back(cp >= 0x800u ? static_cast<u16>(cp) : static_cast<u16>(0xFFFDu));
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size() &&
+                   (static_cast<u8>(s[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<u8>(s[i + 2]) & 0xC0u) == 0x80u &&
+                   (static_cast<u8>(s[i + 3]) & 0xC0u) == 0x80u) {
+            const u32 cp = ((b0 & 0x07u) << 18) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 12) |
+                           ((static_cast<u8>(s[i + 2]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 3]) & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                const u32 v = cp - 0x10000u;
+                outUnits.push_back(static_cast<u16>(0xD800u + (v >> 10)));
+                outUnits.push_back(static_cast<u16>(0xDC00u + (v & 0x3FFu)));
+            } else {
+                outUnits.push_back(0xFFFDu);
+            }
+            i += 4;
+        } else {
+            outUnits.push_back(0xFFFDu);
+            ++i;
+        }
+    }
+}
+
+// Canonical typed-array element byte widths matching index.html:8045:
+// [Uint8, Int8, Uint16, Int16, Uint32, Int32, Float32, Float64, Uint8Clamped]
+constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
+
+} // namespace
+
+bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
+    size_t at = 0;
+    std::vector<std::string> strings;
+    const size_t maxDecodedBytes = std::min<size_t>(
+        256ull * 1024ull * 1024ull,
+        std::max<size_t>(bytes.size() * 32u, 64u * 1024u));
+    size_t totalDecodedBytes = 0u;
+    auto chargeCount = [&](u64 count, size_t elemBytes) -> bool {
+        if (elemBytes == 0u) return true;
+        const size_t avail = maxDecodedBytes - totalDecodedBytes;
+        if (count > static_cast<u64>(avail / elemBytes)) return false;
+        totalDecodedBytes += static_cast<size_t>(count) * elemBytes;
+        return true;
+    };
+
+    auto readByte = [&](u8& b) -> bool {
+        if (at >= bytes.size()) return false;
+        b = bytes[at++];
+        return true;
+    };
+    auto readUint = [&](u64& val) -> bool {
+        constexpr u64 kMaxSafeInt = 9007199254740991ull;
+        val = 0;
+        u64 factor = 1;
+        for (int i = 0; i < 8; ++i) {
+            u8 b = 0;
+            if (!readByte(b)) return false;
+            const u64 contrib = static_cast<u64>(b & 0x7Fu) * factor;
+            if (contrib > kMaxSafeInt || val > kMaxSafeInt - contrib) return false;
+            val += contrib;
+            if (!(b & 0x80u)) {
+                if (i > 0 && b == 0) return false; // Noncanonical
+                return true;
+            }
+            factor *= 128ull;
+        }
+        return false;
+    };
+
+    auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
+        if (depth > 128) return false;
+        u8 tag = 0;
+        if (!readByte(tag)) return false;
+        dst = FrameValue{};
+        switch (tag) {
+            case 0: dst.kind = FrameValue::Kind::Null; return true;
+            case 1: dst.kind = FrameValue::Kind::Undefined; return true;
+            case 2: dst.kind = FrameValue::Kind::Bool; dst.boolVal = false; return true;
+            case 3: dst.kind = FrameValue::Kind::Bool; dst.boolVal = true; return true;
+            case 4: {
+                u64 v = 0;
+                if (!readUint(v)) return false;
+                dst.kind = FrameValue::Kind::Int;
+                dst.intVal = static_cast<i64>(v);
+                return true;
+            }
+            case 5: {
+                u64 v = 0;
+                if (!readUint(v)) return false;
+                dst.kind = FrameValue::Kind::Int;
+                dst.intVal = -static_cast<i64>(v) - 1;
+                return true;
+            }
+            case 6: {
+                if (at + 8 > bytes.size()) return false;
+                dst.kind = FrameValue::Kind::Double;
+                dst.dblVal = fvReadF64LE(bytes.data() + at);
+                at += 8;
+                return true;
+            }
+            case 7: {
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                if (!chargeCount(n, 1u)) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal.assign(reinterpret_cast<const char*>(bytes.data() + at), static_cast<size_t>(n));
+                if (!fvIsStrictUtf8(dst.strVal)) return false;
+                at += static_cast<size_t>(n);
+                strings.push_back(dst.strVal);
+                return true;
+            }
+            case 8: {
+                u64 idx = 0;
+                if (!readUint(idx) || idx >= strings.size()) return false;
+                if (!chargeCount(strings[static_cast<size_t>(idx)].size(), 1u)) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal = strings[static_cast<size_t>(idx)];
+                return true;
+            }
+            case 12: {
+                u64 n = 0;
+                if (!readUint(n) || n > (bytes.size() - at) / 2) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal = fvUtf16ToUtf8(bytes.data() + at, static_cast<size_t>(n));
+                if (!chargeCount(dst.strVal.size(), 1u)) return false;
+                at += static_cast<size_t>(n) * 2;
+                strings.push_back(dst.strVal);
+                return true;
+            }
+            case 9: {
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                if (!chargeCount(n, sizeof(void*))) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    if (!self(self, dst.arrayVal[static_cast<size_t>(i)], depth + 1)) return false;
+                }
+                return true;
+            }
+            case 10: {
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                if (!chargeCount(n, 2u * sizeof(void*))) return false;
+                dst.kind = FrameValue::Kind::Object;
+                dst.objectVal.reserve(static_cast<size_t>(n));
+                std::unordered_set<std::string> seenKeys;
+                seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
+                for (u64 i = 0; i < n; ++i) {
+                    FrameValue keyVal{};
+                    if (!self(self, keyVal, depth + 1) || keyVal.kind != FrameValue::Kind::String) return false;
+                    if (!seenKeys.insert(keyVal.strVal).second) return false;
+                    FrameValue itemVal{};
+                    if (!self(self, itemVal, depth + 1)) return false;
+                    dst.objectVal.emplace_back(std::move(keyVal.strVal), std::move(itemVal));
+                }
+                return true;
+            }
+            case 11: {
+                u8 arrKind = 0;
+                u64 n = 0;
+                if (!readByte(arrKind) || arrKind > 8 || !readUint(n) || n > bytes.size() - at) return false;
+                if ((n % kTypedArrayElemBytes[arrKind]) != 0u) return false;
+                if (!chargeCount(n, 1u)) return false;
+                dst.kind = FrameValue::Kind::TypedBytes;
+                dst.typedVal.arrayKind = arrKind;
+                dst.typedVal.bytes.assign(bytes.begin() + static_cast<ptrdiff_t>(at),
+                                          bytes.begin() + static_cast<ptrdiff_t>(at + n));
+                at += static_cast<size_t>(n);
+                return true;
+            }
+            case 13: { // Float64 vector (>=3)
+                u64 n = 0;
+                if (!readUint(n) || n > (bytes.size() - at) / 8) return false;
+                if (!chargeCount(n, 8u)) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Double;
+                    dst.arrayVal[static_cast<size_t>(i)].dblVal = fvReadF64LE(bytes.data() + at);
+                    at += 8;
+                }
+                return true;
+            }
+            case 14: { // Zigzag i32 vector (>=3)
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                if (!chargeCount(n, 4u)) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    u64 word = 0;
+                    if (!readUint(word) || word > 0xFFFFFFFFull) return false;
+                    const u32 w = static_cast<u32>(word);
+                    const i32 s = static_cast<i32>((w >> 1) ^ (~(w & 1u) + 1u));
+                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Int;
+                    dst.arrayVal[static_cast<size_t>(i)].intVal = s;
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    };
+
+    if (!visit(visit, out, 0) || at != bytes.size()) {
+        if (outError) *outError = "Failed to decode FrameValue binary tree";
+        return false;
+    }
+    return true;
+}
+
+bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
+    outBytes.clear();
+    std::unordered_map<std::string, u64> strings;
+
+    auto writeUint = [&](u64 n) {
+        do {
+            u8 b = static_cast<u8>(n & 0x7Fu);
+            n >>= 7;
+            if (n) b |= 0x80u;
+            outBytes.push_back(b);
+        } while (n);
+    };
+    auto writeText = [&](const std::string& s) {
+        auto it = strings.find(s);
+        if (it != strings.end()) {
+            outBytes.push_back(8);
+            writeUint(it->second);
+            return;
+        }
+        const u64 id = strings.size();
+        strings.emplace(s, id);
+        if (fvIsStrictUtf8(s)) {
+            outBytes.push_back(7);
+            writeUint(s.size());
+            outBytes.insert(outBytes.end(), reinterpret_cast<const u8*>(s.data()),
+                            reinterpret_cast<const u8*>(s.data()) + s.size());
+        } else {
+            // Preserve lone surrogates (WTF-8 from tag 12) using canonical UTF-16LE tag 12
+            // instead of emitting invalid UTF-8 under tag 7 (which PWA fatal TextDecoder rejects).
+            std::vector<u16> units;
+            fvWtf8ToUtf16Units(s, units);
+            outBytes.push_back(12);
+            writeUint(units.size());
+            for (u16 u : units) {
+                outBytes.push_back(static_cast<u8>(u & 0xFFu));
+                outBytes.push_back(static_cast<u8>((u >> 8) & 0xFFu));
+            }
+        }
+    };
+
+    auto visit = [&](auto& self, const FrameValue& v, int depth) -> bool {
+        if (depth > 128) return false;
+        switch (v.kind) {
+            case FrameValue::Kind::Null:      outBytes.push_back(0); return true;
+            case FrameValue::Kind::Undefined: outBytes.push_back(1); return true;
+            case FrameValue::Kind::Bool:      outBytes.push_back(v.boolVal ? 3 : 2); return true;
+            case FrameValue::Kind::Int: {
+                const u64 mag = (v.intVal >= 0) ? static_cast<u64>(v.intVal) : static_cast<u64>(-(v.intVal + 1));
+                if (mag >= (1ull << 56)) {
+                    if (outError) *outError = "FrameValue integer exceeds 56-bit HASH varint range";
+                    return false;
+                }
+                outBytes.push_back(v.intVal >= 0 ? 4 : 5);
+                writeUint(mag);
+                return true;
+            }
+            case FrameValue::Kind::Double:
+                outBytes.push_back(6);
+                fvWriteF64LE(outBytes, v.dblVal);
+                return true;
+            case FrameValue::Kind::String:
+                writeText(v.strVal);
+                return true;
+            case FrameValue::Kind::TypedBytes:
+                if (v.typedVal.arrayKind > 8u ||
+                    (v.typedVal.bytes.size() % kTypedArrayElemBytes[v.typedVal.arrayKind]) != 0u) {
+                    if (outError) *outError = "Invalid HASH typed array kind or byte alignment";
+                    return false;
+                }
+                outBytes.push_back(11);
+                outBytes.push_back(v.typedVal.arrayKind);
+                writeUint(v.typedVal.bytes.size());
+                outBytes.insert(outBytes.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
+                return true;
+            case FrameValue::Kind::Array:
+                outBytes.push_back(9);
+                writeUint(v.arrayVal.size());
+                for (const auto& item : v.arrayVal) {
+                    if (!self(self, item, depth + 1)) return false;
+                }
+                return true;
+            case FrameValue::Kind::Object:
+                outBytes.push_back(10);
+                writeUint(v.objectVal.size());
+                for (const auto& [k, item] : v.objectVal) {
+                    writeText(k);
+                    if (!self(self, item, depth + 1)) return false;
+                }
+                return true;
+        }
+        return false;
+    };
+
+    if (!visit(visit, value, 0)) {
+        if (outError) *outError = "Failed to encode FrameValue binary tree";
+        return false;
+    }
+    return true;
+}
+
+} // namespace frame::hash

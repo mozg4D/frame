@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
@@ -1752,10 +1753,13 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
             }
         }
         if (copy.hasAuthorData) {
+            editor::author::StringMap ownerMap;
+            ownerMap.reserve(hexRemap.size());
+            for (const auto& [oldHex, newHex] : hexRemap) ownerMap.emplace_back(oldHex, newHex);
+            editor::author::sortStringMap(ownerMap);
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
-                for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexRemap);
-                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
+                editor::author::remapAuthorRecordRefsInPlace(rec, ownerMap, {}, false);
             }
         }
         for (auto& tg : copy.materialTags) {
@@ -3432,10 +3436,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                             }
                         }
                         if (copy.hasAuthorData) {
+                            editor::author::StringMap ownerMap;
+                            ownerMap.reserve(hexRemap.size());
+                            for (const auto& [oldHex, newHex] : hexRemap) ownerMap.emplace_back(oldHex, newHex);
+                            editor::author::sortStringMap(ownerMap);
                             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                                 (void)rid;
-                                for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexRemap);
-                                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
+                                editor::author::remapAuthorRecordRefsInPlace(rec, ownerMap, {}, false);
                             }
                         }
                         for (auto& tg : copy.materialTags) tg.tagUid = allocateFreshGuid();

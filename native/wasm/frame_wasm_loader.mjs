@@ -3677,6 +3677,32 @@ export async function loadFrameWasm(wasmSource) {
             if (!h) throw new Error('nativeFieldOptions failed');
             return JSON.parse(textDecoder.decode(takeBytesHandle(h)));
         },
+
+        authorValidate(mode, bytes) {
+            const u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+            ensurePureAnimScratch(u8.byteLength + 16, 0, 0);
+            if (u8.byteLength) new Uint8Array(mem.buffer, paTextPtr, u8.byteLength).set(u8);
+            const ok = ex.frame_wasm_author_validate_v1(mode >>> 0, u8.byteLength ? paTextPtr : 0, u8.byteLength >>> 0) === 1;
+            return ok ? '' : (lastError() || 'Invalid author data');
+        },
+
+        authorTransform(mode, bytes) {
+            const u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+            ensurePureAnimScratch(u8.byteLength + 16, 0, 0);
+            if (u8.byteLength) new Uint8Array(mem.buffer, paTextPtr, u8.byteLength).set(u8);
+            const h = ex.frame_wasm_author_transform_v1(mode >>> 0, u8.byteLength ? paTextPtr : 0, u8.byteLength >>> 0) >>> 0;
+            if (!h) throw new Error(lastError() || 'authorTransform failed');
+            return takeBytesHandle(h);
+        },
+
+        authorPlanReplace(bytes) {
+            const u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+            ensurePureAnimScratch(u8.byteLength + 16, 0, 0);
+            if (u8.byteLength) new Uint8Array(mem.buffer, paTextPtr, u8.byteLength).set(u8);
+            const h = ex.frame_wasm_author_plan_replace_v1(u8.byteLength ? paTextPtr : 0, u8.byteLength >>> 0) >>> 0;
+            if (!h) throw new Error(lastError() || 'authorPlanReplace failed');
+            return takeBytesHandle(h);
+        },
     };
 
     function unpackSvgo(bytes) {

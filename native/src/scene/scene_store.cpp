@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/author_contract.hpp"
 
 namespace frame {
 
@@ -220,62 +221,16 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             captureStack.push_back({kids[ki], false});
         }
     }
-    // Capture transitive root authorData records referencing any copied entity GUID
-    // or referenced by copied entities / other kept root records (fixed-point closure).
+    // Capture outgoing transitive root authorData closure referenced by copied objects
+    // (skipping unresolved refs, matching Web FrameAuthorData.closure).
     if (const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{})) {
-        auto extractSceneRecordRefId = [](std::string_view rj) -> std::string {
-            const bool isSceneOwner = (rj.find("\"owner\":\"scene\"") != std::string_view::npos) ||
-                                      (rj.find("\"owner\": \"scene\"") != std::string_view::npos);
-            if (!isSceneOwner) return {};
-            const bool isRecordKind = (rj.find("\"kind\":\"record\"") != std::string_view::npos) ||
-                                      (rj.find("\"kind\": \"record\"") != std::string_view::npos);
-            if (!isRecordKind) return {};
-            size_t p = rj.find("\"id\"");
-            if (p == std::string_view::npos) return {};
-            p = rj.find(':', p + 4u);
-            if (p == std::string_view::npos) return {};
-            ++p;
-            while (p < rj.size() && (rj[p] == ' ' || rj[p] == '\t' || rj[p] == '\r' || rj[p] == '\n')) ++p;
-            if (p >= rj.size() || rj[p] != '"') return {};
-            const size_t q = rj.find('"', p + 1u);
-            if (q == std::string_view::npos) return {};
-            return std::string(rj.substr(p + 1u, q - (p + 1u)));
-        };
-        std::unordered_set<std::string> copiedHex;
-        for (const auto& e : entries_) copiedHex.insert(e.guid.toHex());
-        std::unordered_set<std::string> keepRootIds;
-        std::vector<std::string> queue;
-        auto addRootId = [&](const std::string& rid) {
-            if (!rid.empty() && rootEnv->records.contains(rid) && keepRootIds.insert(rid).second) {
-                queue.push_back(rid);
-            }
-        };
-        for (const auto& [recId, rec] : rootEnv->records) {
-            for (const auto& rj : rec.refsJson) {
-                for (const auto& h : copiedHex) {
-                    if (rj.find(h) != std::string::npos) { addRootId(recId); break; }
-                }
-                if (keepRootIds.contains(recId)) break;
-            }
-        }
+        std::vector<const AuthorEnvelope*> objEnvs;
+        objEnvs.reserve(entries_.size());
         for (const auto& e : entries_) {
-            if (!e.hasAuthorData) continue;
-            for (const auto& [rid, rec] : e.authorEnvelope.records) {
-                (void)rid;
-                for (const auto& rj : rec.refsJson) {
-                    addRootId(extractSceneRecordRefId(rj));
-                }
-            }
+            if (e.hasAuthorData) objEnvs.push_back(&e.authorEnvelope);
         }
-        for (size_t qi = 0; qi < queue.size(); ++qi) {
-            const auto it = rootEnv->records.find(queue[qi]);
-            if (it == rootEnv->records.end()) continue;
-            for (const auto& rj : it->second.refsJson) {
-                addRootId(extractSceneRecordRefId(rj));
-            }
-        }
-        std::vector<std::string> orderedIds(keepRootIds.begin(), keepRootIds.end());
-        std::sort(orderedIds.begin(), orderedIds.end());
+        const std::vector<std::string> orderedIds = editor::author::computeAuthorClosureIds(*rootEnv, objEnvs);
+        frozenRootAuthorRecords_.reserve(orderedIds.size());
         for (const auto& rid : orderedIds) {
             frozenRootAuthorRecords_.push_back(rootEnv->records.at(rid));
         }
@@ -519,31 +474,16 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             rootIdRemap.emplace(rec.id, std::move(freshId));
         }
     }
-    auto remapAuthorRefEntry = [&](std::string rj) -> std::string {
-        const bool isSceneOwner = (rj.find("\"owner\":\"scene\"") != std::string::npos) ||
-                                  (rj.find("\"owner\": \"scene\"") != std::string::npos);
-        if (isSceneOwner) {
-            size_t p = rj.find("\"id\"");
-            if (p != std::string::npos) {
-                p = rj.find(':', p + 4u);
-                if (p != std::string::npos) {
-                    ++p;
-                    while (p < rj.size() && (rj[p] == ' ' || rj[p] == '\t' || rj[p] == '\r' || rj[p] == '\n')) ++p;
-                    if (p < rj.size() && rj[p] == '"') {
-                        const size_t q = rj.find('"', p + 1u);
-                        if (q != std::string::npos) {
-                            const std::string oldId = rj.substr(p + 1u, q - (p + 1u));
-                            if (auto it = rootIdRemap.find(oldId); it != rootIdRemap.end()) {
-                                rj.replace(p + 1u, q - (p + 1u), it->second);
-                            }
-                        }
-                    }
-                }
-            }
-            return rj;
-        }
-        return remapGuidHexInText(std::move(rj), hexGuidRemap);
-    };
+
+    editor::author::StringMap ownerHexMap;
+    ownerHexMap.reserve(hexGuidRemap.size());
+    for (const auto& [oldHex, newHex] : hexGuidRemap) ownerHexMap.emplace_back(oldHex, newHex);
+    editor::author::sortStringMap(ownerHexMap);
+
+    editor::author::StringMap rootIdMapSorted;
+    rootIdMapSorted.reserve(rootIdRemap.size());
+    for (const auto& [oldId, newId] : rootIdRemap) rootIdMapSorted.emplace_back(oldId, newId);
+    editor::author::sortStringMap(rootIdMapSorted);
 
     std::vector<EntityId> created;
     created.reserve(entries_.size());
@@ -588,8 +528,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         if (copy.hasAuthorData) {
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
-                for (auto& rj : rec.refsJson) rj = remapAuthorRefEntry(std::move(rj));
-                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
+                editor::author::remapAuthorRecordRefsInPlace(rec, ownerHexMap, rootIdMapSorted, true);
             }
         }
         // Remap frozen material IDs and regenerate fresh unique MaterialFaceTag::tagUid values!
@@ -667,35 +606,48 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         }
     }
 
-    // Clone transitive root authorData closure with fresh root IDs and remapped object references
+    // Clone transitive root authorData closure atomically (+1 envelope revision,
+    // preserving cloned record revisions, retiring fresh IDs on Undo).
     if (!frozenRootAuthorRecords_.empty()) {
         const AuthorEnvelope* curRoot = scene.authorData().find(Guid128{});
         const bool hadBeforeRoot = (curRoot != nullptr);
         const AuthorEnvelope beforeRootEnv = hadBeforeRoot ? *curRoot : AuthorEnvelope{};
+        AuthorEnvelope mergedRoot = beforeRootEnv;
+        mergedRoot.version = 1u;
         bool anyRootAdded = false;
         for (const auto& rec : frozenRootAuthorRecords_) {
+            if (mergedRoot.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) break;
             AuthorRecord cloned = rec;
             cloned.id = rootIdRemap.at(rec.id);
-            for (auto& rj : cloned.refsJson) rj = remapAuthorRefEntry(std::move(rj));
-            if (!cloned.refsJson.empty()) cloned.rawRefsValue.clear();
-            std::string err;
-            if (scene.authorData().replace(Guid128{}, cloned, std::nullopt, &err)) {
+            cloned.revision = rec.revision;
+            editor::author::remapAuthorRecordRefsInPlace(cloned, ownerHexMap, rootIdMapSorted, true);
+            if (mergedRoot.records.emplace(cloned.id, std::move(cloned)).second) {
                 anyRootAdded = true;
             }
         }
-        if (recordUndo && anyRootAdded) {
-            const AuthorEnvelope afterRootEnv = *scene.authorData().find(Guid128{});
-            HistoryCustomOp adOp{};
-            adOp.approxBytes = 256u + store_detail::authorEnvelopeHeapBytes(beforeRootEnv) +
-                               store_detail::authorEnvelopeHeapBytes(afterRootEnv);
-            adOp.sceneUndoFn = [hadBeforeRoot, beforeRootEnv](SceneStore& self) {
-                if (hadBeforeRoot) self.authorData().restoreEnvelope(Guid128{}, beforeRootEnv);
-                else self.authorData().eraseOwner(Guid128{});
-            };
-            adOp.sceneRedoFn = [afterRootEnv](SceneStore& self) {
-                self.authorData().restoreEnvelope(Guid128{}, afterRootEnv);
-            };
-            hist.ops.push_back(std::move(adOp));
+        if (anyRootAdded) {
+            mergedRoot.revision = beforeRootEnv.revision + 1u;
+            scene.authorData().restoreEnvelope(Guid128{}, mergedRoot);
+            if (recordUndo) {
+                AuthorEnvelope undoRootEnv = beforeRootEnv;
+                undoRootEnv.version = 1u;
+                for (const auto& [oldId, newId] : rootIdRemap) {
+                    (void)oldId;
+                    if (!undoRootEnv.records.contains(newId)) undoRootEnv.retired.insert(newId);
+                }
+                const bool restoreUndoEnv = hadBeforeRoot || !undoRootEnv.retired.empty();
+                HistoryCustomOp adOp{};
+                adOp.approxBytes = 256u + store_detail::authorEnvelopeHeapBytes(beforeRootEnv) +
+                                   store_detail::authorEnvelopeHeapBytes(mergedRoot);
+                adOp.sceneUndoFn = [restoreUndoEnv, undoRootEnv](SceneStore& self) {
+                    if (restoreUndoEnv) self.authorData().restoreEnvelope(Guid128{}, undoRootEnv);
+                    else self.authorData().eraseOwner(Guid128{});
+                };
+                adOp.sceneRedoFn = [mergedRoot](SceneStore& self) {
+                    self.authorData().restoreEnvelope(Guid128{}, mergedRoot);
+                };
+                hist.ops.push_back(std::move(adOp));
+            }
         }
     }
 

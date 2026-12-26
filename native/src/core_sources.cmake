@@ -4,6 +4,7 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/CoreId.cmake")
 
 set(FRAME_CORE_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/core/frame_value.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/core/job_system.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/core/pure_math.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/gzip_codec.cpp"
@@ -86,6 +87,7 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/rescale.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/numeric_scrub.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/fields_contract.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/author_contract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/inspection.cpp"
 )
 
