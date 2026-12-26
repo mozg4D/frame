@@ -2,6 +2,58 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3u Unified portable C++23/WASM `FrameFields` & `AuthorData` parity, cross-host HASH & Undo epoch fencing
+
+[Measured pair](https://github.com/mozg4D/frame/tree/4be5fe924114f3c7da104c1dc6b934154c5bad3a) · [Evidence](evidence/U3u.json)
+
+On top of `U3t` (`c5cc63cc` / `45ce94fc`), `U3u` moved the authoritative `FrameFields` / `FrameParameters` validation rules, 33-type native parameter catalog, write-batch preflight, and UTF-16 boundary checks into a single portable C++23 unit compiled into both Desktop DX12 and WASM PWA, removing duplicate validation branches on both hosts and closing all Codex `fields.mjs` matrix/name divergences plus all `C4-DELTA` findings (`W-05`, `F-05/07/08/13/15/16/18`, `AD-01/02/04/05/06`, `XH-02/03/04`, `HS-01`, `PERF-02`) with **0 compiler warnings** across all 4 builds:
+
+- **Portable C++23 contract (`native/src/editor/fields_contract.{hpp,cpp}`):** Shared by `Frame.exe`, `frame_core_tests.exe`, and `wasm/frame-core.wasm` via `FRAME_PORTABLE_EDITOR_SOURCES` (`tools/inventory` linked shared routes **`53 -> 54`**). Implements strict UTF-8/UTF-16 validation (`<= 4096` UTF-16 code units for `name`, `<= 128` for `field`, `<= 16384` for param strings; rejects NUL and unpaired surrogates/malformed UTF-8 without normalization or trimming), full 33-type parameter catalog (with static hardware `size` list matching `index.html:12484`), `classifyField`, `validateNumericValue`, `32 B` `FieldWriteCheckRow` batch preflight (`validateWriteBatch`), and `nativeFieldOptionsJson()` (keys restricted to `unit`/`minimum`/`maximum`/`integer`/`access` per `FrameParameters.validateOptions`). Fixed `W-05` in `author_rules::isValidFieldName` (`native/src/core/pure_math.cpp`) to count UTF-16 code units rather than UTF-8 bytes.
+- **WASM ABI & Web adapter (`wasm_core_io_api.cpp`, `native/wasm/CMakeLists.txt`, `frame_wasm_loader.mjs`, `index.html`):** Added 3 exports (`frame_wasm_field_{validate_text,write_preflight,native_options}_v1`; total exports **`245 -> 248`**, function exports **`243 -> 246`**). Wired `FrameFields.{validate,scalar,descriptor,readBatch,write}` and built-in `definitions[type][3]` to C++23 WASM, removed duplicate JS validation branches, fixed `frame_wasm_loader.mjs` (`takeBytes` -> `takeBytesHandle` and `?? 0` for `NaN` safety in `preflightFieldWrites`), preserved per-field error messages (`"Invalid native visible"`, `"Unsupported native field"`, `"Field is read-only"`, `"Invalid native name"`), and added `PERF-02` targeted owner lookup (`FrameAuthorData.resolveOwner` zero-allocation single pass; `FrameFields.ownersFor` for `<= 16` requested owners).
+- **Desktop `fields.*`, animation & `authorData.*` parity (`frame_ai_collaboration.cpp`, `frame_ai_values.cpp`, `frame_ai_tools.cpp`, `animation.cpp`, `hash_codec.cpp`):**
+  - Replaced legacy ad-hoc `fields.{list,read,readBatch,write}` with `fields_contract`, exposing only `name`/`visible` + declared params (hiding `enabled` and `param:object`), marking read-only & animated params `access:"read-only"`, `phase:"current"`, `revision:null`, rejecting invalid/read-only/extra-key/duplicate/missing/raw-invalid-UTF-8 writes atomically without mutating state or wiping Redo, accepting Cube `param:size x/y/z` `>= 0` (rejecting `< 0`), returning post-write observation arrays, returning per-item `missing-owner`/`unsupported-field` rows in `fields.readBatch`, and evaluating/locking animated Cube `param:size x/y/z` (`F-05`).
+  - Rotated `collabDocEpoch` and reset `fieldCasGeneration` on `scene.historyReplayRevision()` change inside `syncCollab()` BEFORE any epoch comparison, fencing pre-Undo and pre-delete `authorData.replace` and `fields.readBatch` tokens (`F-18`, `HS-01`).
+  - Fixed tree `param:type` batch ordering (preset defaults applied before sibling params), added `op.meshLeases` for COW mesh crease splits, and guarded the manual mesh-crease revision increment with `observeFieldRevisions() == state->fieldObservedRevisions` so both pure and mixed crease edits advance revision by exactly `+1`.
+  - Fixed `AD-01` (require `revision` in `parseAuthorRecord` and enforce `author_rules::validateCasRecordStep`), `AD-02` (reject extra keys in `expected`), `AD-04` (persist `authorAllocations` tombstones into `retired` on Undo restore across HASH save/reopen), `AD-05`/`XH-02`/`XH-03` (preserve exact empty `source.name` and emit/import canonical `schema`/`binding` payloads without `{format,version,data}` wrapper), `AD-06` (`authorData.inspect` returns typed `"references"` availability array), and `XH-04` (semantic `FrameValue` equality bridging Web `Kind::Int` wire tags and JSON `Kind::Double` on `authorData.replace`).
+
+### Compatibility Map for Remaining 4 Public Schema Differences (`properties: 4`, `required: 4`)
+
+All 4 remaining schema diffs in `tools/inventory/report.py` are intentional backward-compatibility envelopes preserving 6 active legacy native tests (`main_tests.cpp` `C44-05/06` L2871/2874, `C-93` L3112, Stage 3.9 L5561, `C-70` L6717-6718, Stage 3.10 `$ref` L7325-7326; `shared-contract-suite.mjs:646-656` `native-specific/field-CAS/*`):
+
+| Tool | Canonical Web schema (`required`) | Native superset args (legacy callers) |
+| --- | --- | --- |
+| `fields.list` | `{owner}` (`["owner"]`) | `+ entity` (`[]`) — legacy `FrameFieldsStore` listing |
+| `fields.read` | `{owner, field}` (`["owner", "field"]`) | `+ name, entity` (`[]`) — legacy typed `FrameField` read |
+| `fields.write` | `{writes}` (`["writes"]`) | `+ name, kind, numValue, boolValue, value, entity, expectedRevision` (`[]`) — legacy `FrameField` CAS |
+| `authorData.replace` | `{owner, expected, records}` (`["owner", "expected", "records"]`) | `+ id, payload, kind, format, entity, expectedRevision` (`[]`) — legacy single-record replace |
+
+### Verification & Live Benchmarks
+
+The measured build (`4be5fe924114f3c7da104c1dc6b934154c5bad3a`, version `2026 26 dec 13:42`, core `f24d471f96259c97521d7328f1734741ac5e12cc7a43750c3d3484b96416271a`, WASM `sha256-Ma2dER7+q/8S3KRDxf1EMIpgqESVA5lx6HzAw8WuunE=`) passed all 4 builds (`build:pair`, `build-inventory`, `build-inventory --trace`, clean `build_cpu.py`) with **0 compiler warnings**, `frame_core_tests.exe` (**45 suites, `509,502` assertions, `0` failures**, adding `testU3uSharedFieldsContract` incl. `AD-01/02/04/05/06`, `XH-04`, `HS-01`, tree order, single rename/crease rev bumps), **`comprehensive.mjs --scope=cpu` (`70/70` stages, `516,333` checks)**, `codex-u3t-check/fields.mjs` (**10/10 cases, exact Web/EXE parity**), `scene-control-ai-cpu.mjs` (`720`), `scene-control-ai-browser.mjs --headless` (**`2,095`**), `plugins-core-cpu.mjs` (`194`), `plugins-core-browser.mjs --headless` (**`287`**), `web-shared.mjs --headless` (**`2,843`**), `native-shared.mjs` (**`2,911` checks, `442/442`**), `runtime-pair.mjs`, `runtime-pair.mjs --inventory-only`, `command-contract.mjs`, `standalone-editor.mjs --binary=Frame.exe`, `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated`, `document-hash.mjs`, `web-sync-contract.mjs`, `syntax.mjs` (`16`), `wasm-contract-matrix.mjs` (`226`), `wasm-web-accel.mjs` (`33`), `test_inventory.py` (**17/17**), and `tools/inventory/report.py --check` (`shared: 54`, `shadowed: 31`, `readOnlyHint: 0`, `problems: []`).
+
+Live `bench_fields.mjs` (15 samples, 3 warmup, NVIDIA WebGPU DPR 1 / RTX 2080 Ti DX12; WASM `pureAnimOps` crossings `44,262 -> 53,659`, `+9,397` unified contract checks):
+
+| Op | Web `U3t` → `U3u` median (p95) ms | EXE `U3t` → `U3u` median (p95) ms |
+| --- | ---: | ---: |
+| `list_1` | `1.312 → 1.428` (`1.832 → 1.998`) | `0.147 → 0.118` (`0.250 → 0.176`) |
+| `read_1` | `0.792 → 0.778` (`0.943 → 0.972`) | `0.105 → 0.057` (`0.123 → 0.086`) |
+| `readBatch_1` | `0.805 → 0.859` (`1.158 → 0.978`) | `0.106 → 0.086` (`0.127 → 0.118`) |
+| `readBatch_128` | `24.815 → 24.499` (`26.971 → 26.591`) | `1.290 → 1.937` (`1.365 → 2.043`) |
+| `write_1` | `66.629 → 66.322` (`73.849 → 71.100`) | `0.823 → 0.601` (`1.177 → 0.794`) |
+| `write_128` | `699.995 → 651.031` (`783.222 → 710.403`) | `72.393 → 64.997` (`75.174 → 72.502`) |
+
+*(C4 isolated `PERF-02` 50k-owner Web check also confirmed `list` `10.16 → 2.22 ms`, `rb1` `8.65 → 0.65 ms`, `wr1` `9.11 → 2.14 ms`, `wr128` `16.73 → 9.54 ms`.)*
+
+| Artifact | Change from `c5cc63cc` (`45ce94fc` receipt) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | +7,348 | +1,696 | +1,217 |
+| Service worker | 0 | +1 | +1 |
+| WASM | +18,748 | +5,383 | +3,852 |
+| Packaged EXE | +66,683 | +33,149 | — |
+| Standalone editor HTML | +9,439 | +7,144 | — |
+
+WASM exports: `245 → 248` total (`243 → 246` function exports, `+3` for `frame_wasm_field_{validate_text,write_preflight,native_options}_v1`). Native PE deltas: `.text +44,032 B`, `.rdata +13,312 B`, `.data +1,024 B`, `.pdata +512 B`, `.fptable 0`, `.rsrc 0`, `.reloc +512 B`, `overlay +7,291 B`.
+
 ## U3t Complete desktop COW, subdivide UV seams & `localOrigin`, distant viewport framing/component parity & portable `createOnly`
 
 [Measured pair](https://github.com/mozg4D/frame/tree/c5cc63cc79ebd63ca97ef1be75bcf4a692d03b12) · [Evidence](evidence/U3t.json)
