@@ -198,7 +198,7 @@ const harness=new Function('env','FrameWasmCore',`
   window={FrameSpline},FramePlugins={owner:()=>null},polygonGenerator=()=>false,
   frameSoloContains=()=>true,acknowledgeReplicaPublication=noop,
   byId=new Map(nodes.map(n=>[n.id,n])),node=id=>byId.get(id),
-  objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshRenderGroups=noop,
+  objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,meshRenderGroups=noop,
   classifiedSurfaceWire=()=>false,replicaResources=()=>[],syncPoseWorld=()=>false,deferHoverMaps=noop,draw=noop,
   meshAllocator=(r,m)=>(label)=>{
    if(label==='instance face range'&&m.hashId===env.failOwner){

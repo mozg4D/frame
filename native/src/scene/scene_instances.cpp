@@ -120,9 +120,10 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
             occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
             occ.sourceId             = root;
             occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
-            const Mat4d leafFrame    = relativeTo.isValid()
-                                           ? objectRelativeFrame(root, relativeTo)
-                                           : worldTransforms_[slot].metres();
+            const Mat4d leafFrame    = placedEntityWorld(root,
+                                           relativeTo.isValid()
+                                               ? objectRelativeFrame(root, relativeTo)
+                                               : worldTransforms_[slot].metres());
             occ.world                = Mat4d::mulAffine(transformPrefix, leafFrame);
             occ.sourceToOccurrence   = fromSymmetry ? symWorld : Mat4d::identity();
             occ.meshIndex            = meshIndices_[slot];
@@ -1075,7 +1076,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             EvaluatedOccurrence occ{};
             occ.ownerId     = entityIds_[i];
             occ.sourceId    = entityIds_[i];
-            occ.world       = worldTransforms_[i].metres();
+            occ.world       = placedEntityWorld(entityIds_[i], worldTransforms_[i].metres());
             occ.meshIndex   = meshIndices_[i];
             occ.materialId  = effectiveMaterialId(entityIds_[i]);
             occ.localSphere = localSpheres_[i];
@@ -1124,7 +1125,7 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
 // =============================================================================
 
 void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
-    const Mat4d& w = worldTransforms_[slot].metres();
+    const Mat4d w = placedEntityWorld(entityIds_[slot], worldTransforms_[slot].metres());
     dst.localToGpuOrigin = Float3x4::fromWorldCameraRelative(w, gpuOrigin_);
 
     const BoundingSphere4f ls = localSpheres_[slot];
@@ -1335,7 +1336,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
             EvaluatedOccurrence occ{};
             occ.ownerId     = entityIds_[i];
             occ.sourceId    = entityIds_[i];
-            occ.world       = worldTransforms_[i].metres();
+            occ.world       = placedEntityWorld(entityIds_[i], worldTransforms_[i].metres());
             occ.meshIndex   = meshIndices_[i];
             occ.materialId  = effectiveMaterialId(entityIds_[i]);
             occ.localSphere = localSpheres_[i];

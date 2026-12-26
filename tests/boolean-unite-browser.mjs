@@ -1589,6 +1589,136 @@ async function removedVolumeChecks(page){
 })();
 export {removedVolumeSourceChecks, removedVolumeChecks};
 
+async function distantUniteChecks(page){
+  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
+  const cube=(half)=>({
+    vertices:[-1,-1,-1,1,-1,-1,1,1,-1,-1,1,-1,-1,-1,1,1,-1,1,1,1,1,-1,1,1].map(v=>v*half),
+    indices:[0,2,1,0,3,2,4,5,6,4,6,7,1,2,6,1,6,5,0,4,7,0,7,3,3,7,6,3,6,2,0,1,5,0,5,4],
+  });
+  const tr=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+  const inspect=async()=> (await call('scene.inspect')).objects;
+  const checkBounds=(diag,center,side,originVol,originTris,label)=>{
+    check(label+' finite & valid',diag.finite&&diag.indicesValid&&diag.triangles===originTris,{tris:diag.triangles,originTris});
+    for(let k=0;k<3;k++){
+      const span=diag.bounds.max[k]-diag.bounds.min[k];
+      const mid=(diag.bounds.min[k]+diag.bounds.max[k])*0.5;
+      check(`${label} axis ${k} span`,Math.abs(span-side)<0.05,{span,side,bounds:diag.bounds});
+      check(`${label} axis ${k} center`,Math.abs(mid-center[k])<1e-2,{mid,want:center[k],bounds:diag.bounds});
+    }
+    check(label+' volume',Math.abs(diag.signedVolume-originVol)<=0.02*Math.abs(originVol),{vol:diag.signedVolume,originVol});
+  };
+  const checkNormals=async(id,label)=>{
+    const n=await call('diagnostics.normals',{id,corners:[0,1,2,3,4,5]});
+    check(label+' normals finite unit',n.invalidAliases===0&&n.logicalVertexMismatches===0&&n.samples.every(s=>s.normal.every(Number.isFinite)&&Math.abs(Math.hypot(...s.normal)-1)<1e-2),n);
+  };
+  for(const side of [0.4,2.0]){
+    await call('scene.new');
+    const D=(await call('mesh.create',{name:'D',...cube(side*0.5)})).hash;
+    const U=(await call('scene.create',{type:'unite',inputs:[D],params:{resolution:32,smoothing:0,optimize:0,fast:true}})).hash;
+    const oObj=(await inspect()).find(o=>o.hash===U);
+    const oDiag=await call('diagnostics.mesh',{id:U,geometry:true});
+    check(`origin ${side}mm built`,!oObj.buildError&&!oObj.evaluation?.empty&&oDiag.triangles>0,oObj);
+    const cases=[
+      {name:'owner+10kmX',move:'owner',pos:[1e7,0,0]},
+      {name:'operand+10kmX',move:'operand',pos:[1e7,0,0]},
+      {name:'operand-10kmX',move:'operand',pos:[-1e7,0,0]},
+      {name:'operand+10kmY',move:'operand',pos:[0,1e7,0]},
+    ];
+    for(const tc of cases){
+      await call('scene.new');
+      const d=(await call('mesh.create',{name:'D',...cube(side*0.5)})).hash;
+      const u=(await call('scene.create',{type:'unite',inputs:[d],params:{resolution:32,smoothing:0,optimize:0,fast:true}})).hash;
+      await call('transform.setLiveBatch',{coordinates:'world',items:[{id:tc.move==='owner'?u:d,matrix:tr(...tc.pos)}]});
+      const objs=await inspect(),uo=objs.find(o=>o.hash===u),dObj=objs.find(o=>o.hash===d);
+      check(`${side}mm ${tc.name} authored frames intact`,
+        uo.worldMatrix[12]===(tc.move==='owner'?tc.pos[0]:0)&&uo.worldMatrix[13]===(tc.move==='owner'?tc.pos[1]:0)&&
+        dObj.worldMatrix[12]===tc.pos[0]&&dObj.worldMatrix[13]===tc.pos[1],{uo:uo.worldMatrix,dObj:dObj.worldMatrix});
+      check(`${side}mm ${tc.name} no error`,!uo.buildError&&!uo.evaluation?.empty,uo.evaluation);
+      const diag=await call('diagnostics.mesh',{id:u,geometry:true});
+      checkBounds(diag,tc.pos,side,oDiag.signedVolume,oDiag.triangles,`${side}mm ${tc.name} immediate`);
+      await checkNormals(u,`${side}mm ${tc.name}`);
+      if(side===0.4&&tc.name==='operand+10kmX'){
+        await call('scene.update',{id:u,params:{resolution:40}});
+        await call('scene.update',{id:u,params:{resolution:32}});
+        checkBounds(await call('diagnostics.mesh',{id:u,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm rebuilt');
+        const saved=await call('scene.export',{includeData:true});
+        await call('scene.open',{name:'distant-unite.hash',base64:saved.base64});
+        checkBounds(await call('diagnostics.mesh',{id:u,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm reopened');
+        // Sibling probe cube at 10,000,001 mm -> exact 0.6 mm gap
+        const probe=(await call('mesh.create',{name:'Probe',...cube(0.2)})).hash;
+        await call('transform.setLiveBatch',{coordinates:'world',items:[{id:probe,matrix:tr(10000001,0,0)}]});
+        const gap=await call('measure.gap',{from:[u],to:[probe]});
+        check('0.4mm measure.gap exact 0.6mm',gap.closest&&Math.abs(gap.closest.distance-0.6)<0.05,gap);
+        await call('scene.delete',{ids:[probe]});
+        // Instance referencing distant Unite (offset applied ONCE)
+        const inst=(await call('scene.create',{type:'instance',params:{object:u}})).hash;
+        await call('transform.setLiveBatch',{coordinates:'world',items:[{id:inst,matrix:tr(1e7,1000,0)}]});
+        const instObj=(await inspect()).find(o=>o.hash===inst);
+        check('0.4mm instance bounds offset applied once',instObj.bounds&&
+          Math.abs((instObj.bounds.min[0]+instObj.bounds.max[0])*0.5-1e7)<1e-2&&
+          Math.abs((instObj.bounds.min[1]+instObj.bounds.max[1])*0.5-1000)<1e-2&&
+          Math.abs((instObj.bounds.max[0]-instObj.bounds.min[0])-0.4)<0.05,instObj.bounds);
+        await call('scene.delete',{ids:[inst]});
+        // GLB export round trip
+        const glb=await call('scene.export',{format:'glb',includeData:true});
+        await call('scene.open',{name:'distant-unite.glb',base64:glb.base64});
+        const glbMesh=(await inspect()).find(o=>o.mesh);
+        check('0.4mm GLB reopened mesh',!!glbMesh,glbMesh);
+        checkBounds(await call('diagnostics.mesh',{id:glbMesh.hash,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm GLB reopened');
+        // Re-open HASH and verify Make Editable + Undo + Redo + HASH save/reopen of baked mesh
+        await call('scene.open',{name:'distant-unite.hash',base64:saved.base64});
+        const baked=await call('scene.convert',{id:u});
+        check('0.4mm bake converted to mesh',baked.type==='mesh',baked);
+        checkBounds(await call('diagnostics.mesh',{id:baked.hash,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm baked');
+        await call('edit.history',{action:'undo'});
+        await page.evaluate(()=>FrameSpline.flush());
+        checkBounds(await call('diagnostics.mesh',{id:u,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm bake undo');
+        await call('edit.history',{action:'redo'});
+        await page.evaluate(()=>FrameSpline.flush());
+        checkBounds(await call('diagnostics.mesh',{id:baked.hash,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm bake redo');
+        const bakedSaved=await call('scene.export',{includeData:true});
+        await call('scene.open',{name:'distant-unite-baked.hash',base64:bakedSaved.base64});
+        checkBounds(await call('diagnostics.mesh',{id:baked.hash,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm baked reopened');
+        // Symmetry of distant Unite (C3-DELTA 4b: mirror at -10km; conjugation cancels localOrigin cleanly)
+        await call('scene.open',{name:'distant-unite.hash',base64:saved.base64});
+        const sym=(await call('scene.create',{type:'symmetry',inputs:[u],params:{X:true}})).hash;
+        await page.evaluate(()=>FrameSpline.flush());
+        const symObj=(await inspect()).find(o=>o.hash===sym);
+        check('0.4mm symmetry mirror spans -10km to +10km',symObj.bounds&&
+          Math.abs(symObj.bounds.min[0]+10000000.2)<0.05&&
+          Math.abs(symObj.bounds.max[0]-10000000.2)<0.05&&
+          Math.abs(symObj.bounds.center[0])<1e-2&&
+          Math.abs((symObj.bounds.max[1]-symObj.bounds.min[1])-0.4)<0.05,symObj.bounds);
+        // scene.connect on converted distant Unite mesh + nearby cube (+10km + 1mm) -> 1.4mm span at +10km (C3-DELTA 4b)
+        await call('scene.open',{name:'distant-unite.hash',base64:saved.base64});
+        const bakedForConn=await call('scene.convert',{id:u});
+        const cProbe=(await call('mesh.create',{name:'CProbe',...cube(0.2)})).hash;
+        await call('transform.setLiveBatch',{coordinates:'world',items:[{id:cProbe,matrix:tr(10000001,0,0)}]});
+        const connRes=await call('scene.connect',{ids:[bakedForConn.hash,cProbe]});
+        const connHash=connRes.objects?.[0]?.hash;
+        check('0.4mm scene.connect succeeded',!!connHash,connRes);
+        const cDiag=await call('diagnostics.mesh',{id:connHash,geometry:true});
+        check('0.4mm scene.connect preserves 1.4mm span at +10km',
+          cDiag.bounds&&cDiag.bounds.min[0]>9999999.5&&cDiag.bounds.max[0]<10000001.5&&
+          Math.abs((cDiag.bounds.max[0]-cDiag.bounds.min[0])-1.4)<0.1,cDiag.bounds);
+        await call('edit.history',{action:'undo'});
+        await page.evaluate(()=>FrameSpline.flush());
+        checkBounds(await call('diagnostics.mesh',{id:bakedForConn.hash,geometry:true}),tc.pos,side,oDiag.signedVolume,oDiag.triangles,'0.4mm connect undo');
+      }
+    }
+  }
+  // Genuine empty sub-cell debris control (0.4 mm cubes 10 km apart -> both < 1 voxel at res=32)
+  await call('scene.new');
+  const e0=(await call('mesh.create',{name:'E0',...cube(0.2)})).hash;
+  const e1=(await call('mesh.create',{name:'E1',...cube(0.2)})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:e1,matrix:tr(1e7,0,0)}]});
+  const eu=(await call('scene.create',{type:'unite',inputs:[e0,e1],params:{resolution:32,smoothing:0,optimize:0,fast:true}})).hash;
+  const euObj=(await inspect()).find(o=>o.hash===eu);
+  check('Genuine sub-cell debris stays empty cleanly',!euObj.buildError&&euObj.evaluation?.empty&&euObj.evaluation?.report?.triangles===0,euObj.evaluation);
+  return {pass:true,checks,timings};
+}
+
 export const booleanUniteBrowserStages = [
   {id: "engineering", run: engineeringChecks},
   {id: "booleanGpuGrid", run: booleanGpuGridChecks},
@@ -1596,6 +1726,7 @@ export const booleanUniteBrowserStages = [
   {id: "booleanThreading", run: booleanThreadingChecks, isolated: true},
   {id: "booleanPatchFeedback", run: booleanPatchFeedbackChecks},
   {id: "uniteGenerator", run: uniteGeneratorChecks, isolated: true},
+  {id: "distantUnite", run: distantUniteChecks, isolated: true},
   {id: "uniteQualityGpu", run: uniteQualityGpuChecks},
   {id: "removedVolume", run: removedVolumeChecks},
 ];

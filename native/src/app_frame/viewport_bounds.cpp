@@ -188,7 +188,7 @@ bool computeEntityTightWorldAabb(const SceneStore& scene,
     auto expandEntitySlot = [&](u32 slot, const Mat4d& world) {
         const u32 mi = scene.meshIndices()[slot];
         if (mi < assets.canonical.size() && assets.canonical[mi].bounds.min.x <= assets.canonical[mi].bounds.max.x) {
-            expandLocalBox(assets.canonical[mi].bounds, world);
+            expandLocalBox(assets.canonical[mi].bounds, assets.canonical[mi].placedFrame(world));
             return;
         }
         if (const auto* sd = scene.splineData(scene.entityIds()[slot]); sd && !sd->cage.vertices.empty()) {
@@ -473,7 +473,7 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
             for (EntityId rid : roots) {
                 const u32 slot = scene.toDense(rid);
                 if (slot >= worlds.size()) continue;
-                const Mat4d& w  = worlds[slot];
+                const Mat4d w  = scene.placedEntityWorld(rid, worlds[slot]);
                 const auto&  ls = spheres[slot];
                 const Vec3d  wc = w.transformPoint({ls.x, ls.y, ls.z});
                 const f64    r  = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4);
@@ -498,7 +498,7 @@ bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
     auto expandSlot = [&](u32 slot) {
         if (scene.meshIndices()[slot] == kInvalidU32) return;
         const auto& ls = scene.localSpheres()[slot];
-        const Mat4d& w = scene.worldTransforms()[slot];
+        const Mat4d w = scene.placedEntityWorld(scene.entityIds()[slot], scene.worldTransforms()[slot]);
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
         const f32 r = static_cast<f32>(std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4));
         outBox.expand({static_cast<f32>(wc.x) - r, static_cast<f32>(wc.y) - r, static_cast<f32>(wc.z) - r});

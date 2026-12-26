@@ -824,6 +824,7 @@ void SceneStore::clear() {
     materialTags_.clear();
     namedSurfaces_.clear();
     entityErrors_.clear();
+    entityMeshLocalOrigin_.clear();
     lastGeneratorErrors_.clear();
     resolvedSplineSummaries_.clear();
     booleanEvalReports_.clear();
@@ -2750,6 +2751,10 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     localSpheres_.push_back(desc.localSphere);
     meshIndices_.push_back(desc.meshIndex);
     adjustLiveMeshRef(desc.meshIndex, +1);
+    if (canonicalMeshesMut_ && desc.meshIndex < canonicalMeshesMut_->size() &&
+        (*canonicalMeshesMut_)[desc.meshIndex].hasLocalOrigin()) {
+        entityMeshLocalOrigin_[id.raw] = (*canonicalMeshesMut_)[desc.meshIndex].localOrigin;
+    }
     materialIds_.push_back(desc.materialId);
     colorRgba8_.push_back(desc.colorRgba8);
     roughness8_.push_back(desc.roughness8);
@@ -3001,6 +3006,7 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     if (!materialTags_.empty())          materialTags_.erase(id.raw);
     if (!namedSurfaces_.empty())         namedSurfaces_.erase(id.raw);
     if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
+    if (!entityMeshLocalOrigin_.empty()) entityMeshLocalOrigin_.erase(id.raw);
     if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
     if (!resolvedSplineSummaries_.empty()) resolvedSplineSummaries_.erase(id.raw);
     if (!booleanEvalReports_.empty())    booleanEvalReports_.erase(id.raw);
@@ -3633,10 +3639,20 @@ void SceneStore::adjustLiveMeshRef(u32 mi, i32 delta) {
 void SceneStore::assignMeshIndexSlot(u32 slot, u32 newMi) {
     if (slot >= meshIndices_.size()) return;
     const u32 oldMi = meshIndices_[slot];
-    if (oldMi == newMi) return;
-    adjustLiveMeshRef(oldMi, -1);
-    meshIndices_[slot] = newMi;
-    adjustLiveMeshRef(newMi, +1);
+    if (oldMi != newMi) {
+        adjustLiveMeshRef(oldMi, -1);
+        meshIndices_[slot] = newMi;
+        adjustLiveMeshRef(newMi, +1);
+    }
+    if (slot < entityIds_.size()) {
+        const u32 rawId = entityIds_[slot].raw;
+        if (canonicalMeshesMut_ && newMi < canonicalMeshesMut_->size() &&
+            (*canonicalMeshesMut_)[newMi].hasLocalOrigin()) {
+            entityMeshLocalOrigin_[rawId] = (*canonicalMeshesMut_)[newMi].localOrigin;
+        } else if (!entityMeshLocalOrigin_.empty()) {
+            entityMeshLocalOrigin_.erase(rawId);
+        }
+    }
 }
 
 void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere) {

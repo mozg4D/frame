@@ -6,6 +6,7 @@
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
+#include "editor/rescale.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -293,6 +294,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_replay_position_v1(double* words, uint32_t
     if (!editor::writePosition(frame, change, inverse != 0)) return 0;
     std::memcpy(words + 9, frame.m + 12, 3 * sizeof(double));
     return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_rescale_v1(editor::RescaleRow* rows, uint32_t count, double factor) {
+    using Row = editor::RescaleRow;
+    static_assert(sizeof(Row) == 128 && alignof(Row) == 8);
+    if (!rows || !count || count > UINT32_MAX / sizeof(Row) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(Row) ||
+        !validInputBytes(rows, static_cast<size_t>(count) * sizeof(Row))) {
+        return 0;
+    }
+    return static_cast<uint32_t>(editor::planRescale({rows, count}, factor));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {

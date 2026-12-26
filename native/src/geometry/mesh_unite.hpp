@@ -23,6 +23,9 @@ struct UniteParams {
 
 struct UniteOperand {
     const CanonicalMesh* mesh = nullptr;
+    // Transforms `mesh->positions` directly into Unite space. Callers holding a
+    // CanonicalMesh with `hasLocalOrigin()` must compose `mesh->placedFrame(rel)`
+    // before passing it here (`collectSubtreeMeshes` already does this).
     Mat4d                relativeTransform = Mat4d::identity();
     u32                  baseMaterialId    = kInvalidU32;
 };

@@ -745,7 +745,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     };
     struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; i32 matIdx; bool hasUv; };
     struct MeshOutDesc { std::vector<PrimDesc> prims; };
-    struct NodeDesc { std::string name; u32 meshIdx; };
+    struct NodeDesc { std::string name; u32 meshIdx; bool hasTranslation = false; Vec3d translation{}; };
 
     std::vector<BvDesc>      bvs;
     std::vector<AccDesc>     accs;
@@ -778,12 +778,30 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
 
         const bool flipWinding = (occ.world.determinant3x3() < 0.0);
         const Mat4d invT = Mat4d::inverseAffine(occ.world);
+        const Vec3d occTrans = occ.world.translationVec();
+        const Vec3d occTransMm = occTrans * 1000.0;
+        if (!std::isfinite(occTrans.x) || !std::isfinite(occTrans.y) || !std::isfinite(occTrans.z) ||
+            !std::isfinite(static_cast<f32>(occTrans.x)) || !std::isfinite(static_cast<f32>(occTrans.y)) ||
+            !std::isfinite(static_cast<f32>(occTrans.z)) ||
+            !std::isfinite(occTransMm.x) || !std::isfinite(occTransMm.y) || !std::isfinite(occTransMm.z) ||
+            !std::isfinite(static_cast<f32>(occTransMm.x)) || !std::isfinite(static_cast<f32>(occTransMm.y)) ||
+            !std::isfinite(static_cast<f32>(occTransMm.z))) {
+            return false;
+        }
+        const bool separateTrans = m.hasLocalOrigin() ||
+            std::max({std::abs(occTrans.x), std::abs(occTrans.y), std::abs(occTrans.z)}) > 10.0;
+        Mat4d posFrame = occ.world;
+        if (separateTrans) {
+            posFrame.m[12] = 0.0;
+            posFrame.m[13] = 0.0;
+            posFrame.m[14] = 0.0;
+        }
 
         std::vector<Vec3f> wPos(vc);
         std::vector<Vec3f> wNorm(vc);
         Aabb3f box{};
         for (size_t v = 0; v < vc; ++v) {
-            const Vec3d wp = occ.world.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z});
+            const Vec3d wp = posFrame.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z});
             const Vec3d wpMm = wp * 1000.0;
             if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
                 !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
@@ -950,7 +968,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         if (meshOut.prims.empty()) continue;
         const u32 meshOutIdx = static_cast<u32>(outMeshes.size());
         outMeshes.push_back(std::move(meshOut));
-        nodes.push_back({m.name.empty() ? ("Mesh_" + std::to_string(oi)) : m.name, meshOutIdx});
+        nodes.push_back({m.name.empty() ? ("Mesh_" + std::to_string(oi)) : m.name, meshOutIdx, separateTrans, occTrans});
     }
 
     if (outMeshes.empty() || formatOverflow) return false;
@@ -1000,7 +1018,11 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
 
     js << "\"nodes\":[";
     for (size_t i = 0; i < nodes.size(); ++i) {
-        js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(nodes[i].name) << "\",\"mesh\":" << nodes[i].meshIdx << "}";
+        js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(nodes[i].name) << "\",\"mesh\":" << nodes[i].meshIdx;
+        if (nodes[i].hasTranslation) {
+            js << ",\"translation\":[" << nodes[i].translation.x << "," << nodes[i].translation.y << "," << nodes[i].translation.z << "]";
+        }
+        js << "}";
     }
     js << "],";
 

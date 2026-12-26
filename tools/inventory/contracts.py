@@ -202,6 +202,13 @@ def public_rows(scan, sources, registry):
                'function restorePosition(', 'FrameWasmCore.replayPosition('),
         'Set one pivot coordinate in mm. Check the projected owner before transfer and replay exact local translations on the live basis. Preserve live selection.',
         'U2.2', 'shared')
+    add('edit.history', 'portable rescale',
+        locate(sources, 'editor/rescale.cpp', 'RescaleStatus planRescale(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::rescaleSelectedOrScene(', 'editor::planRescale(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_rescale_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_plan_rescale_v1(', 'FrameWasmCore.planRescale(', 'async function rescaleScene('),
+        'Select transform roots stopping at Cloner boundaries, stage local mm frames and validate all affected root and descendant world frames before mutating.',
+        'U3', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

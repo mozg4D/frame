@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
 #include <cstring>
@@ -1186,6 +1187,10 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         localSpheres_.push_back(rec.localSphere);
         meshIndices_.push_back(rec.meshIndex);
         adjustLiveMeshRef(rec.meshIndex, +1);
+        if (canonicalMeshesMut_ && rec.meshIndex < canonicalMeshesMut_->size() &&
+            (*canonicalMeshesMut_)[rec.meshIndex].hasLocalOrigin()) {
+            entityMeshLocalOrigin_[id.raw] = (*canonicalMeshesMut_)[rec.meshIndex].localOrigin;
+        }
         materialIds_.push_back(rec.materialId);
         colorRgba8_.push_back(rec.colorRgba8);
         roughness8_.push_back(rec.roughness8);
@@ -2399,67 +2404,115 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 }
 
 bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
+    const u32 n = count();
+    if (n == 0u) return false;
     if (!std::isfinite(factor) || factor <= 1e-9 || std::abs(factor - 1.0) <= 1e-15) return false;
 
-    std::vector<EntityId> targets;
-    const bool hasSelection = (selectedCount_ > 0);
-    if (hasSelection) {
-        targets = selectedRoots();
+    const bool hasSelection = (selectedCount_ > 0u);
+    std::vector<u32> denseSlots;
+    std::vector<editor::RescaleRow> rows;
+
+    if (!hasSelection) {
+        denseSlots.resize(n);
+        rows.resize(n);
+        for (u32 slot = 0u; slot < n; ++slot) {
+            denseSlots[slot] = slot;
+            const u32 pSlot = parentSlots_[slot];
+            const u32 txParent = (pSlot != kInvalidU32 && pSlot < n && kinds_[pSlot] != EntityKind::Cloner)
+                ? pSlot : kInvalidU32;
+            rows[slot].txParent = txParent;
+            rows[slot].flags = 0u;
+            rows[slot].local = localTransforms_[slot].packedMm();
+            rows[slot].pivot = localPivots_[slot].millimetres().translationVec();
+        }
     } else {
-        // Frame contract: with no selection, scale all world-root entities (including Cloner direct
-        // children whose world frames are independent of the Cloner) about world origin (B-19).
-        for (u32 i = 0; i < count(); ++i) {
-            const u32 pSlot = parentSlots_[i];
-            if (pSlot == kInvalidU32 || kinds_[pSlot] == EntityKind::Cloner) targets.push_back(entityIds_[i]);
+        // Sparse transform subgraph: selected slots + transform ancestors + transform descendants
+        // (stops strictly at Cloner boundaries without scanning unrelated scene owners).
+        std::unordered_map<u32, u32> slotToRow;
+        auto addSlot = [&](u32 slot) -> u32 {
+            auto [it, inserted] = slotToRow.emplace(slot, static_cast<u32>(denseSlots.size()));
+            if (inserted) denseSlots.push_back(slot);
+            return it->second;
+        };
+        std::vector<u32> seeds;
+        seeds.reserve(selectedCount_);
+        if (!selectedList_.empty()) {
+            for (EntityId sid : selectedList_) {
+                const u32 s = handles_.toDense(sid);
+                if (s != kInvalidU32 && s < n && (flags_[s] & kEntitySelected)) seeds.push_back(s);
+            }
+        }
+        if (seeds.empty()) {
+            for (u32 s = 0u; s < n; ++s) {
+                if ((flags_[s] & kEntitySelected) != 0u) seeds.push_back(s);
+            }
+        }
+        if (seeds.empty()) return false;
+        ensureChildIndex();
+        std::vector<u32> queue;
+        for (u32 s : seeds) {
+            addSlot(s);
+            queue.push_back(s);
+        }
+        // Walk down transform descendants from every seed (stopping at Cloner children)
+        // BEFORE walking up ancestors so intermediate unselected nodes are expanded (R15c).
+        for (size_t qi = 0u; qi < queue.size(); ++qi) {
+            const u32 s = queue[qi];
+            if (kinds_[s] == EntityKind::Cloner) continue;
+            for (u32 child : childSlotsOf(s)) {
+                if (slotToRow.emplace(child, static_cast<u32>(denseSlots.size())).second) {
+                    denseSlots.push_back(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+        // Walk up transform ancestors from every seed.
+        for (u32 s : seeds) {
+            u32 cur = s;
+            u32 guard = 0u;
+            while (guard++ < n) {
+                const u32 p = parentSlots_[cur];
+                if (p == kInvalidU32 || p >= n || kinds_[p] == EntityKind::Cloner) break;
+                const bool already = slotToRow.contains(p);
+                addSlot(p);
+                if (already) break;
+                cur = p;
+            }
+        }
+        rows.resize(denseSlots.size());
+        for (size_t ri = 0u; ri < denseSlots.size(); ++ri) {
+            const u32 slot = denseSlots[ri];
+            const u32 pSlot = parentSlots_[slot];
+            u32 txParent = kInvalidU32;
+            if (pSlot != kInvalidU32 && pSlot < n && kinds_[pSlot] != EntityKind::Cloner) {
+                if (auto it = slotToRow.find(pSlot); it != slotToRow.end()) txParent = it->second;
+            }
+            rows[ri].txParent = txParent;
+            rows[ri].flags = (flags_[slot] & kEntitySelected) ? editor::kRescaleSelected : 0u;
+            rows[ri].local = localTransforms_[slot].packedMm();
+            rows[ri].pivot = localPivots_[slot].millimetres().translationVec();
         }
     }
-    if (targets.empty()) return false;
+
+    if (editor::planRescale(rows, factor) != editor::RescaleStatus::Changed) return false;
 
     TransformDeltaEntry delta{};
-    delta.items.reserve(targets.size());
-
-    // Preflight every rescaled SceneFrame BEFORE mutating any entity or history so
-    // overflow to Inf/NaN leaves live transforms and pending Redo untouched (C-118 / C56-04).
-    for (EntityId id : targets) {
-        const u32 slot = handles_.toDense(id);
-        const auto beforeLocal = localTransforms_[slot];
-        const Mat4d localMm = beforeLocal.millimetres();
-        Mat4d afterLocal = localMm;
-
-        // Uniform scale S(f) commutes with every parent linear map P_A:
-        //   selected (about own local pivot p): L'_A = f*L_A, L'_t = L_t + (1 - f)*(L_A * p)
-        //   unselected (world root about 0):    L'_A = f*L_A, L'_t = f*L_t
-        // Computing directly in local mm avoids parent inversion and 2^54 cancellation (B-19).
-        for (int c = 0; c < 3; ++c) {
-            afterLocal.m[c * 4 + 0] *= factor;
-            afterLocal.m[c * 4 + 1] *= factor;
-            afterLocal.m[c * 4 + 2] *= factor;
-        }
-        if (hasSelection) {
-            const Vec3d p = localPivots_[slot].millimetres().translationVec();
-            if (p.x != 0.0 || p.y != 0.0 || p.z != 0.0) {
-                const Vec3d shift = localMm.transformVector(p) * (1.0 - factor);
-                afterLocal.m[12] += shift.x;
-                afterLocal.m[13] += shift.y;
-                afterLocal.m[14] += shift.z;
-            }
-        } else {
-            afterLocal.m[12] *= factor;
-            afterLocal.m[13] *= factor;
-            afterLocal.m[14] *= factor;
-        }
-
-        const auto frame = SceneFrame::fromMm(afterLocal);
-        if (!frame.finite()) return false;
-        delta.items.push_back({id, beforeLocal, frame, localPivots_[slot], localPivots_[slot], false, guids_[slot]});
+    for (size_t ri = 0u; ri < rows.size(); ++ri) {
+        if ((rows[ri].flags & editor::kRescaleRoot) == 0u) continue;
+        const u32 slot = denseSlots[ri];
+        const EntityId id = entityIds_[slot];
+        const SceneFrame beforeLocal = localTransforms_[slot];
+        const SceneFrame afterLocal = SceneFrame::fromMm(rows[ri].local);
+        delta.items.push_back({id, beforeLocal, afterLocal, localPivots_[slot], localPivots_[slot], false, guids_[slot]});
     }
+    if (delta.items.empty()) return false;
 
     for (const auto& item : delta.items) {
         freezeGroupPivots(item.id, delta.frozenGroupPivots);
         setLocalTransform(item.id, item.afterLocal);
     }
 
-    if (recordUndo && !delta.items.empty()) {
+    if (recordUndo) {
         HistoryEntry h{};
         h.label = (factor > 1.0) ? "Rescale x10" : "Rescale /10";
         h.ops.push_back(std::move(delta));
@@ -2558,8 +2611,10 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
                 symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
                 dispMm = Mat4d::mulAffine(symMm, dispMm);
             }
-            const Mat4d relW = toRelMm(dispMm);
             const u32 mi = meshIndices_[ns];
+            const Mat4d relW = (mi < meshes.size())
+                                   ? toRelMm(meshes[mi].placedFrameMm(dispMm))
+                                   : toRelMm(dispMm);
             if (mi < meshes.size() && !meshes[mi].positions.empty()) {
                 const Aabb3f& b = meshes[mi].bounds;
                 for (int c = 0; c < 8; ++c) {
@@ -3117,13 +3172,47 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         (meshIndices_[gSlot] != kInvalidU32 || k == EntityKind::Plant)) {
         const EntityId genParent = parentOf(genId);
         const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
+        SceneFrame bakedLocal = localTransforms_[gSlot];
+        SceneFrame bakedPivot = localPivots_[gSlot];
+        const Vec3d origM = (meshIndices_[gSlot] != kInvalidU32 && canonicalMeshesMut_ &&
+                             meshIndices_[gSlot] < canonicalMeshesMut_->size())
+                                ? (*canonicalMeshesMut_)[meshIndices_[gSlot]].localOrigin
+                                : Vec3d{0.0, 0.0, 0.0};
+        const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
+        if (hasOrig) {
+            const Vec3d origMm = origM * 1000.0;
+            Mat4d bakedLocalMm = bakedLocal.millimetres();
+            const Vec3d shiftMm = bakedLocalMm.transformVector(origMm);
+            bakedLocalMm.m[12] += shiftMm.x;
+            bakedLocalMm.m[13] += shiftMm.y;
+            bakedLocalMm.m[14] += shiftMm.z;
+            bakedLocal = SceneFrame::fromMm(bakedLocalMm);
+            Mat4d bakedPivotMm = bakedPivot.millimetres();
+            bakedPivotMm.m[12] -= origMm.x;
+            bakedPivotMm.m[13] -= origMm.y;
+            bakedPivotMm.m[14] -= origMm.z;
+            bakedPivot = SceneFrame::fromMm(bakedPivotMm);
+            if (!bakedLocal.finite() || !bakedPivot.finite()) return baked;
+        }
         EntityCreateDesc md{};
         md.name        = baseName + "_Editable";
         md.kind        = EntityKind::Mesh;
         md.parent      = genParent;
-        md.local       = localTransforms_[gSlot];
-        md.pivot       = localPivots_[gSlot];
+        md.local       = bakedLocal;
+        md.pivot       = bakedPivot;
         md.meshIndex   = (meshIndices_[gSlot] != kInvalidU32) ? cloneMeshIndex(meshIndices_[gSlot]) : kInvalidU32;
+        if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
+            if (md.meshIndex == meshIndices_[gSlot]) {
+                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
+                CanonicalMesh copy = (*canonicalMeshesMut_)[meshIndices_[gSlot]];
+                copy.localOrigin = {0.0, 0.0, 0.0};
+                copy.provenanceId = nextCanonicalMeshProvenanceId();
+                md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
+                canonicalMeshesMut_->push_back(std::move(copy));
+            } else {
+                (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+            }
+        }
         md.materialId  = materialIds_[gSlot];
         md.localSphere = localSpheres_[gSlot];
         md.colorRgba8  = colorRgba8_[gSlot];

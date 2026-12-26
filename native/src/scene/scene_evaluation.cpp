@@ -511,6 +511,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             meshes[mIdx] = std::move(generated);
         }
         assignMeshIndexSlot(slot, mIdx);
+        if (meshes[mIdx].hasLocalOrigin()) {
+            entityMeshLocalOrigin_[id.raw] = meshes[mIdx].localOrigin;
+        } else if (!entityMeshLocalOrigin_.empty()) {
+            entityMeshLocalOrigin_.erase(id.raw);
+        }
         localSpheres_[slot] = meshes[mIdx].sphere;
         markDirtySlot(slot);
         fullGpuUploadPending_ = true;
@@ -521,6 +526,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
         assignMeshIndexSlot(slot, kInvalidU32);
+        if (!entityMeshLocalOrigin_.empty()) entityMeshLocalOrigin_.erase(id.raw);
         localSpheres_[slot] = {0.0f, 0.0f, 0.0f, 0.0f};
         markDirtySlot(slot);
         fullGpuUploadPending_ = true;
@@ -1856,7 +1862,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                 const u32 cMeshIdx = meshIndices_[cSlot];
                 if (cMeshIdx < meshes.size() && meshes[cMeshIdx].indices.size() >= 3 && meshes[cMeshIdx].indices.size() <= 48000u) {
                     const CanonicalMesh& cm = meshes[cMeshIdx];
-                    const Mat4d toLocal = Mat4d::mulAffine(invOwnerW, worldTransforms_[cSlot].metres());
+                    const Mat4d toLocal = Mat4d::mulAffine(invOwnerW, placedEntityWorld(cid, worldTransforms_[cSlot].metres()));
                     const bool flipW = (toLocal.determinant3x3() < 0.0);
                     PhysicsMeshCollider mc{};
                     const size_t tc = cm.indices.size() / 3;
@@ -1881,8 +1887,9 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                     }
                 }
                 const auto& ls = localSpheres_[cSlot];
-                const Vec3d cw = worldTransforms_[cSlot].metres().transformPoint({ls.x, ls.y, ls.z});
-                const Vec3d scl = worldTransforms_[cSlot].metres().columnLengths();
+                const Mat4d colliderW = placedEntityWorld(cid, worldTransforms_[cSlot].metres());
+                const Vec3d cw = colliderW.transformPoint({ls.x, ls.y, ls.z});
+                const Vec3d scl = colliderW.columnLengths();
                 const f64 maxS = std::max({scl.x, scl.y, scl.z, 1e-4});
                 const Vec3d ownerScl = worldTransforms_[slot].metres().columnLengths();
                 const f64 minOwnS = std::max(std::min({ownerScl.x, ownerScl.y, ownerScl.z}), 1e-4);

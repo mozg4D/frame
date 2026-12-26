@@ -459,14 +459,14 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         const bool allSel   = (scene.selectedCount() == n);
 
         auto measureSlot = [&](u32 slot) {
-            const Mat4d& w = worlds[slot];
+            const Mat4d mw = scene.placedEntityWorld(scene.entityIds()[slot], worlds[slot]);
             const u32 mIdx = mIdxs[slot];
             if (mIdx < meshes.size() && meshes[mIdx].bounds.min.x <= meshes[mIdx].bounds.max.x) {
-                pushMeshAabb(w, meshes[mIdx].bounds);
+                pushMeshAabb(mw, meshes[mIdx].bounds);
             } else if (spheres[slot].r > 0.0f) {
                 const auto& ls = spheres[slot];
-                const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-                const f64 r = static_cast<f64>(ls.r) * w.maxAxisScale();
+                const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
+                const f64 r = static_cast<f64>(ls.r) * mw.maxAxisScale();
                 const f64 pcx = dot(wc, axX), pcy = dot(wc, axY), pcz = dot(wc, axZ);
                 mn.x = std::min(mn.x, pcx - r); mx.x = std::max(mx.x, pcx + r);
                 mn.y = std::min(mn.y, pcy - r); mx.y = std::max(mx.y, pcy + r);
@@ -591,9 +591,11 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
                                     : scene.worldTransforms()[slot];
             const u32 mIdx = scene.meshIndices()[slot];
             if (mIdx < meshes.size() && !meshes[mIdx].positions.empty()) {
+                const Mat4d meshW = scene.placedEntityWorld(desc, scene.worldTransforms()[slot]);
+                const Mat4d meshDispW = symActive ? Mat4d::mulAffine(symSourceToOcc, meshW) : meshW;
                 for (const Vec3f& p : meshes[mIdx].positions) {
                     restMax = std::max({restMax, static_cast<f64>(std::abs(p.x)), static_cast<f64>(std::abs(p.y)), static_cast<f64>(std::abs(p.z))});
-                    pushWorldPt(dispW.transformPoint({p.x, p.y, p.z}));
+                    pushWorldPt(meshDispW.transformPoint({p.x, p.y, p.z}));
                 }
             } else if (const SplineNodeData* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
                 for (const auto& v : sd->cage.vertices) {

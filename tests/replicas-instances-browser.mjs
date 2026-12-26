@@ -505,6 +505,143 @@ try{
   })();
 }
 
+async function rescaleClonerChecks(page){
+  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
+  const cube={
+    vertices:[-100,-100,-100,100,-100,-100,100,100,-100,-100,100,-100,-100,-100,100,100,-100,100,100,100,100,-100,100,100],
+    indices:[0,2,1,0,3,2,4,5,6,4,6,7,1,2,6,1,6,5,0,4,7,0,7,3,3,7,6,3,6,2,0,1,5,0,5,4],
+  };
+  const btnUp=page.locator('[aria-label="Rescale selected objects ×10"]');
+  const btnDown=page.locator('[aria-label="Rescale selected objects ÷10"]');
+  const matrixCases=[
+    {ids:[],g:[10,0],c:[10,0],d:[10,500]},
+    {ids:['G'],g:[10,0],c:[10,0],d:[1,50]},
+    {ids:['C'],g:[1,0],c:[10,0],d:[1,50]},
+    {ids:['D'],g:[1,0],c:[1,0],d:[10,50]},
+    {ids:['G','C'],g:[10,0],c:[10,0],d:[1,50]},
+    {ids:['C','D'],g:[1,0],c:[10,0],d:[10,50]},
+    {ids:['G','D'],g:[10,0],c:[10,0],d:[10,50]},
+    {ids:['G','C','D'],g:[10,0],c:[10,0],d:[10,50]},
+  ];
+  for(const tc of matrixCases){
+    await call('scene.new');
+    const G=(await call('scene.create',{type:'group',name:'G'})).hash;
+    const D=(await call('mesh.create',{name:'D',...cube})).hash;
+    const C=(await call('scene.create',{type:'cloner',name:'C',inputs:[D],parent:G,params:{type:'radial',count:3}})).hash;
+    await call('transform.setLiveBatch',{coordinates:'world',items:[{id:D,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,50,0,0,1]}]});
+    await call('animation.seek',{frame:17});
+    const byName={G,C,D};
+    await call('scene.select',{mode:'object',ids:tc.ids.map(k=>byName[k])});
+    const read=async()=>{
+      const {objects,selection}=await call('scene.inspect');
+      const row=h=>objects.find(o=>o.hash===h);
+      return {
+        sel:selection.objects.slice().sort(),
+        g:[row(G).worldMatrix[0],row(G).worldMatrix[12]],
+        c:[row(C).worldMatrix[0],row(C).worldMatrix[12]],
+        d:[row(D).worldMatrix[0],row(D).worldMatrix[12]],
+        frame:(await call('animation.inspect')).frame,
+      };
+    };
+    const wantSel=tc.ids.map(k=>byName[k]).sort();
+    await btnUp.click();
+    const after=await read();
+    check(`R ${tc.ids.join(',')||'empty'} ×10`,JSON.stringify(after.sel)===JSON.stringify(wantSel)&&
+      after.frame===17&&after.g[0]===tc.g[0]&&after.c[0]===tc.c[0]&&after.d[0]===tc.d[0]&&after.d[1]===tc.d[1],after);
+    await call('edit.history',{action:'undo'});
+    const undo=await read();
+    check(`R ${tc.ids.join(',')||'empty'} undo`,undo.g[0]===1&&undo.c[0]===1&&undo.d[0]===1&&undo.d[1]===50&&undo.frame===17,undo);
+    await call('edit.history',{action:'redo'});
+    const redo=await read();
+    check(`R ${tc.ids.join(',')||'empty'} redo`,redo.g[0]===tc.g[0]&&redo.c[0]===tc.c[0]&&redo.d[0]===tc.d[0]&&redo.d[1]===tc.d[1]&&redo.frame===17,redo);
+    await btnDown.click();
+    const back=await read();
+    check(`R ${tc.ids.join(',')||'empty'} ÷10`,Math.abs(back.g[0]-1)<1e-12&&Math.abs(back.c[0]-1)<1e-12&&Math.abs(back.d[0]-1)<1e-12&&Math.abs(back.d[1]-50)<1e-9,back);
+  }
+  // Mirrored/sheared G + nonzero pivot on D + W32-02 Cloner under translated G + HASH round-trip
+  await call('scene.new');
+  const G=(await call('scene.create',{type:'group',name:'G'})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:G,matrix:[-2,0,0,0,1,3,0,0,0,0,1,0,100,200,0,1]}]});
+  const D=(await call('mesh.create',{name:'D',...cube})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:D,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,50,0,0,1]}]});
+  const C=(await call('scene.create',{type:'cloner',name:'C',inputs:[D],parent:G,params:{type:'radial',count:3}})).hash;
+  const dAfterCreate=(await call('scene.inspect')).objects.find(o=>o.hash===D);
+  check('W32-02 Cloner creation under translated G preserves D world X=50',dAfterCreate.worldMatrix[12]===50,dAfterCreate.worldMatrix);
+  await call('scene.select',{mode:'object',ids:[D]});
+  await call('view.set',{pivot:true});
+  await call('transform.set',{channel:'position',axis:0,value:60});
+  await call('view.set',{pivot:false});
+  await call('scene.select',{mode:'object',ids:[C,D]});
+  await btnUp.click();
+  const sAfter=(await call('scene.inspect')).objects;
+  const dObj=sAfter.find(o=>o.hash===D),cObj=sAfter.find(o=>o.hash===C);
+  check('R12 mirrored/sheared + nonzero pivot ×10',dObj.worldMatrix[0]===10&&Math.abs(dObj.worldMatrix[12]-(-40))<1e-9&&Math.abs(cObj.worldMatrix[0]-(-20))<1e-9,{d:dObj.worldMatrix,c:cObj.worldMatrix});
+  const saved=await call('scene.export',{includeData:true});
+  await call('scene.open',{name:'rescale-cloner.hash',base64:saved.base64});
+  const rObjs=(await call('scene.inspect')).objects;
+  check('R12 HASH reopen preserves rescaled Cloner child',Math.abs(rObjs.find(o=>o.hash===D).worldMatrix[12]-(-40))<1e-9&&rObjs.find(o=>o.hash===D).worldMatrix[0]===10,rObjs);
+  // R15a: invalid descendant world overflow rejects cleanly and preserves Redo
+  await call('scene.new');
+  const P=(await call('scene.create',{type:'group',name:'P'})).hash;
+  const K=(await call('scene.create',{type:'group',name:'K'})).hash;
+  await call('scene.update',{id:K,parent:P});
+  await call('transform.setLiveBatch',{coordinates:'local',items:[
+    {id:P,matrix:[1e155,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+    {id:K,matrix:[1e153,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+  ]});
+  const S=(await call('scene.create',{type:'group',name:'S'})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:S,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,12,0,0,1]}]});
+  await call('edit.history',{action:'undo'});
+  await call('scene.select',{mode:'object',ids:[P]});
+  await btnUp.click();
+  const pAfter=(await call('scene.inspect')).objects.find(o=>o.hash===P);
+  check('R15a invalid descendant leaves P unchanged',pAfter.worldMatrix[0]===1e155,pAfter.worldMatrix);
+  await call('edit.history',{action:'redo'});
+  const sRedone=(await call('scene.inspect')).objects.find(o=>o.hash===S);
+  check('R15a preserves pending Redo',sRedone.worldMatrix[12]===12,sRedone.worldMatrix);
+  // R15b: valid child world (5e307) under overflowing rescaled root (1e308 * 10) rejects cleanly and preserves Redo
+  await call('scene.new');
+  const P2=(await call('scene.create',{type:'group',name:'P2'})).hash;
+  const K2=(await call('scene.create',{type:'group',name:'K2'})).hash;
+  await call('scene.update',{id:K2,parent:P2});
+  await call('transform.setLiveBatch',{coordinates:'local',items:[
+    {id:P2,matrix:[1e308,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+    {id:K2,matrix:[0.5,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+  ]});
+  const S2=(await call('scene.create',{type:'group',name:'S2'})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:S2,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,12,0,0,1]}]});
+  await call('edit.history',{action:'undo'});
+  await call('scene.select',{mode:'object',ids:[P2]});
+  await btnUp.click();
+  const p2After=(await call('scene.inspect')).objects.find(o=>o.hash===P2);
+  check('R15b overflowing root leaves P2 unchanged',p2After.worldMatrix[0]===1e308,p2After.worldMatrix);
+  await call('edit.history',{action:'redo'});
+  const s2Redone=(await call('scene.inspect')).objects.find(o=>o.hash===S2);
+  check('R15b preserves pending Redo',s2Redone.worldMatrix[12]===12,s2Redone.worldMatrix);
+  // R15c: unselected intermediate X between selected A and B must still expand unselected sibling Y (1e153)
+  await call('scene.new');
+  const A3=(await call('scene.create',{type:'group',name:'A3'})).hash;
+  const X3=(await call('scene.create',{type:'group',name:'X3',parent:A3})).hash;
+  const B3=(await call('scene.create',{type:'group',name:'B3',parent:X3})).hash;
+  const Y3=(await call('scene.create',{type:'group',name:'Y3',parent:X3})).hash;
+  await call('transform.setLiveBatch',{coordinates:'local',items:[
+    {id:A3,matrix:[1e155,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+    {id:Y3,matrix:[1e153,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+  ]});
+  const S3=(await call('scene.create',{type:'group',name:'S3'})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:S3,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,12,0,0,1]}]});
+  await call('edit.history',{action:'undo'});
+  await call('scene.select',{mode:'object',ids:[A3,B3]});
+  await btnUp.click();
+  const a3After=(await call('scene.inspect')).objects.find(o=>o.hash===A3);
+  check('R15c unselected sibling Y beneath intermediate X leaves A3 unchanged',a3After.worldMatrix[0]===1e155,a3After.worldMatrix);
+  await call('edit.history',{action:'redo'});
+  const s3Redone=(await call('scene.inspect')).objects.find(o=>o.hash===S3);
+  check('R15c preserves pending Redo',s3Redone.worldMatrix[12]===12,s3Redone.worldMatrix);
+  return {pass:true,checks,timings};
+}
+
 export const replicasInstancesBrowserStages = [
   {id: "instanceFiles", run: instanceFileChecks, isolated: true},
   {id: "instanceExtrude", run: instanceExtrudeChecks},
@@ -512,6 +649,7 @@ export const replicasInstancesBrowserStages = [
   {id: "instanceSymmetryCopy", run: instanceSymmetryCopyChecks},
   {id: "symmetrySelection", run: symmetrySelectionChecks},
   {id: "replicaFeedback", run: replicaFeedbackChecks},
+  {id: "rescaleCloner", run: rescaleClonerChecks, isolated: true},
   {id: "witch", run: witchChecks, script: true},
   {id: "objectClonerWitch", run: objectClonerWitchChecks, script: true},
 ];

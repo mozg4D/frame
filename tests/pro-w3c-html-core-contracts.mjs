@@ -376,39 +376,51 @@ function numericChecks() {
     assert.deepEqual(scaled, [10, .1]); assert.equal(calls.length, 4);
   });
 
-  function rescaleFixture(selectedIds) {
+  function rescaleFixture(selectedIds, customObjects = null, customLocals = null, customPivots = null) {
     const context = load(take('const FM=(()=>{', '\n    const CAMERA_RELATIVE_WGSL='));
     const FM = run(context, 'FM');
-    const objects = [
+    const objects = customObjects || [
       {hash: 'a', parent: null}, {hash: 'b', parent: 'a'}, {hash: 'c', parent: null}
     ];
-    const locals = new Map(objects.map(o => [o.hash, FM.I()]));
-    locals.get('a').set([10, 20, 30], 12); locals.get('a')[4] = .25;
-    locals.get('b').set([2, -3, 4], 12); locals.get('c').set([-10, 5, 3], 12);
-    const pivots = new Map(objects.map(o => [o.hash, FM.translation([1, 2, 3])]));
+    const locals = customLocals || new Map(objects.map(o => [o.hash, FM.I()]));
+    if (!customLocals) {
+      locals.get('a').set([10, 20, 30], 12); locals.get('a')[4] = .25;
+      locals.get('b').set([2, -3, 4], 12); locals.get('c').set([-10, 5, 3], 12);
+    }
+    const pivots = customPivots || new Map(objects.map(o => [o.hash, FM.translation([1, 2, 3])]));
     const writes = [], frozen = [], commits = [];
-    const parent = hash => objects.find(o => o.hash === hash)?.parent;
-    const world = hash => parent(hash) ? FM.mul(world(parent(hash)), locals.get(hash)) : locals.get(hash).slice();
+    const byHash = new Map(objects.map(o => [o.hash, o]));
+    const structuralParent = hash => byHash.get(hash)?.parent ?? null;
+    const txParent = hash => {
+      const p = structuralParent(hash);
+      return p && byHash.get(p)?.type !== 'cloner' ? p : null;
+    };
+    const world = hash => txParent(hash) ? FM.mul(world(txParent(hash)), locals.get(hash)) : locals.get(hash).slice();
     const before = () => ({worlds: new Map(objects.map(o => [o.hash, world(o.hash)]))});
+    let pivotCalls = 0;
+    const pivotCallHashes = [];
     Object.assign(context, {selected: new Set(selectedIds), scene: {meshes: []},
       editDrag: null, editFinishing: false, node: id => ({nativeHash: id}),
-      poseObjects: () => objects, frameNodeByHash: () => ({type: 'mesh', params: {}}),
+      FrameWasmCore: frameWasm,
+      poseObjects: () => objects, frameNodeByHash: h => ({type: byHash.get(h)?.type || 'mesh', params: {}}),
       objectReference: () => null, snapshotFrames: before, freezePivots: roots => frozen.push(...roots),
-      objectWorld: world, objectPivot: hash => pivots.get(hash), transformParent: parent,
+      objectWorld: world, objectLocal: hash => locals.get(hash).slice(),
+      objectPivot: hash => { pivotCalls++; pivotCallHashes.push(hash); return pivots.get(hash); }, transformParent: txParent,
       putFrame: (hash, field, matrix) => { assert.equal(field, 'matrix'); locals.set(hash, matrix); writes.push(hash); },
       syncPoseWorld: () => {}, syncReplicas: () => {}, objectBoundsUnion: () => ({}),
       commitFrames: snapshot => { commits.push(snapshot); return true; },
       notifyTransformUI: () => {}, draw: () => {}, selectionBox: {}}
     );
     run(context, take('async function rescaleScene(factor){', '\n    function autoPivot()'));
-    return {context, world, before: before(), locals, pivots, writes, frozen, commits};
+    return {context, FM, world, before: before(), locals, pivots, writes, frozen, commits,
+      pivotCalls: () => pivotCalls, pivotCallHashes: () => pivotCallHashes.slice()};
   }
   check('Rescale selected roots acts about fixed pivots once and preserves descendant affine shape', async () => {
     const f = rescaleFixture(['a', 'b']);
     const a = Array.from(f.before.worlds.get('a')), localB = Array.from(f.locals.get('b'));
     const c = Array.from(f.before.worlds.get('c'));
     const pivot = f.context.objectWorld('a');
-    const FM = run(f.context, 'FM'), fixed = FM.point(pivot, [1, 2, 3]);
+    const FM = f.FM, fixed = FM.point(pivot, [1, 2, 3]);
     await f.context.rescaleScene(10);
     assert.deepEqual(f.writes, ['a']); assert.deepEqual(f.frozen, ['a']); assert.equal(f.commits.length, 1);
     assert.deepEqual(Array.from(f.locals.get('b')), localB);
@@ -434,6 +446,94 @@ function numericChecks() {
     }
     for (const invalid of [0, -1, 1, NaN, Infinity]) await f.context.rescaleScene(invalid);
     assert.equal(f.commits.length, 2);
+  });
+  check('Rescale obeys Cloner transform boundaries, nested Cloners, shear, pivots and descendant overflow', async () => {
+    const objs = [{hash: 'G', parent: null, type: 'group'}, {hash: 'C', parent: 'G', type: 'cloner'}, {hash: 'D', parent: 'C', type: 'mesh'}];
+    const mk = () => {
+      const FM = run(load(take('const FM=(()=>{', '\n    const CAMERA_RELATIVE_WGSL=')), 'FM');
+      const locals = new Map([['G', FM.I()], ['C', FM.I()], ['D', FM.translation([50, 0, 0])]]);
+      const pivots = new Map([['G', FM.I()], ['C', FM.I()], ['D', FM.I()]]);
+      return {locals, pivots, FM};
+    };
+    for (const [sel, wantG, wantC, wantD, wantDX] of [
+      [[], 10, 10, 10, 500], [['G'], 10, 10, 1, 50], [['C'], 1, 10, 1, 50], [['D'], 1, 1, 10, 50],
+      [['G', 'C'], 10, 10, 1, 50], [['C', 'D'], 1, 10, 10, 50], [['G', 'D'], 10, 10, 10, 50], [['G', 'C', 'D'], 10, 10, 10, 50]
+    ]) {
+      const {locals, pivots} = mk();
+      const f = rescaleFixture(sel, objs, locals, pivots);
+      await f.context.rescaleScene(10);
+      assert.equal(f.world('G')[0], wantG, `R sel=${sel} G`);
+      assert.equal(f.world('C')[0], wantC, `R sel=${sel} C`);
+      assert.equal(f.world('D')[0], wantD, `R sel=${sel} D`);
+      assert.equal(f.world('D')[12], wantDX, `R sel=${sel} D.x`);
+    }
+    // Nested Cloners + mirrored/sheared G + nonzero pivot on D (R11 + R12)
+    {
+      const nObjs = [
+        {hash: 'G', parent: null, type: 'group'}, {hash: 'C1', parent: 'G', type: 'cloner'},
+        {hash: 'G2', parent: 'C1', type: 'group'}, {hash: 'C2', parent: 'G2', type: 'cloner'},
+        {hash: 'D2', parent: 'C2', type: 'mesh'}, {hash: 'E2', parent: 'D2', type: 'mesh'}
+      ];
+      const {FM} = mk();
+      const gMat = FM.I(); gMat[0] = -2; gMat[4] = 1; gMat[5] = 3; gMat.set([100, 200, 0], 12);
+      const locals = new Map([['G', gMat], ['C1', FM.I()], ['G2', FM.I()], ['C2', FM.I()], ['D2', FM.translation([50, 0, 0])], ['E2', FM.I()]]);
+      const pivots = new Map([['G', FM.I()], ['C1', FM.translation([3, 4, 0])], ['G2', FM.I()], ['C2', FM.I()], ['D2', FM.translation([10, -5, 2])], ['E2', FM.I()]]);
+      const f = rescaleFixture(['G', 'G2', 'E2'], nObjs, locals, pivots);
+      await f.context.rescaleScene(10);
+      assert.deepEqual(f.writes.sort(), ['E2', 'G', 'G2']);
+      assert.equal(f.world('G')[0], -20);
+      assert.equal(f.world('G2')[0], 10);
+      assert.equal(f.world('D2')[0], 1);
+      assert.equal(f.world('E2')[0], 10);
+    }
+    // Invalid descendant overflow (R15a) & unselected huge parent (R15b) reject with 0 writes/commits
+    {
+      const {FM} = mk();
+      const pObjs = [{hash: 'P', parent: null, type: 'group'}, {hash: 'K', parent: 'P', type: 'mesh'}];
+      const pA = FM.I(); pA[0] = pA[5] = pA[10] = 1e155;
+      const kA = FM.I(); kA[0] = kA[5] = kA[10] = 1e153;
+      const fA = rescaleFixture(['P'], pObjs, new Map([['P', pA], ['K', kA]]), new Map([['P', FM.I()], ['K', FM.I()]]));
+      await fA.context.rescaleScene(10);
+      assert.equal(fA.writes.length, 0); assert.equal(fA.frozen.length, 0); assert.equal(fA.commits.length, 0);
+      const pB = FM.I(); pB[0] = pB[5] = pB[10] = 1e308;
+      const kB = FM.I(); kB[0] = kB[5] = kB[10] = 0.5;
+      const fB = rescaleFixture(['K'], pObjs, new Map([['P', pB], ['K', kB]]), new Map([['P', FM.I()], ['K', FM.I()]]));
+      await fB.context.rescaleScene(10);
+      assert.equal(fB.writes.length, 0); assert.equal(fB.frozen.length, 0); assert.equal(fB.commits.length, 0);
+      // R15c: unselected intermediate X between selected A and B must still expand unselected sibling Y (scale 1e153)
+      const cObjs = [
+        {hash: 'A', parent: null, type: 'group'},
+        {hash: 'X', parent: 'A', type: 'group'},
+        {hash: 'B', parent: 'X', type: 'group'},
+        {hash: 'Y', parent: 'X', type: 'group'},
+      ];
+      const aM = FM.I(); aM[0] = 1e155;
+      const yM = FM.I(); yM[0] = 1e153;
+      const fC = rescaleFixture(['A', 'B'], cObjs,
+        new Map([['A', aM], ['X', FM.I()], ['B', FM.I()], ['Y', yM]]),
+        new Map(cObjs.map(o => [o.hash, FM.I()])));
+      await fC.context.rescaleScene(10);
+      assert.equal(fC.writes.length, 0); assert.equal(fC.frozen.length, 0); assert.equal(fC.commits.length, 0);
+    }
+    // Pivot lookup work: 0 objectPivot calls on whole-scene rescale; chosen.size only on selected leaf under deep groups
+    {
+      const {FM} = mk();
+      const chainObjs = [
+        {hash: 'G0', parent: null, type: 'group'},
+        {hash: 'G1', parent: 'G0', type: 'group'},
+        {hash: 'G2', parent: 'G1', type: 'group'},
+        {hash: 'L', parent: 'G2', type: 'mesh'},
+        {hash: 'U', parent: null, type: 'mesh'},
+      ];
+      const chainLocals = new Map(chainObjs.map(o => [o.hash, FM.I()]));
+      const chainPivots = new Map(chainObjs.map(o => [o.hash, FM.I()]));
+      const fAll = rescaleFixture([], chainObjs, chainLocals, chainPivots);
+      await fAll.context.rescaleScene(10);
+      assert.equal(fAll.pivotCalls(), 0, 'empty-selection rescale must not call objectPivot');
+      const fLeaf = rescaleFixture(['L'], chainObjs, chainLocals, chainPivots);
+      await fLeaf.context.rescaleScene(10);
+      assert.deepEqual(fLeaf.pivotCallHashes(), ['L'], 'selected-leaf rescale must call objectPivot only for chosen owners');
+    }
   });
   // END NUMERIC CHECKS
 }

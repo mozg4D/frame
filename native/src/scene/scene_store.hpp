@@ -1317,6 +1317,33 @@ public:
     EntityId transformParentOf(EntityId id) const;
     bool     isPoseConstrained(EntityId id) const;
     Mat4d    objectRelativeFrame(EntityId source, EntityId target = EntityId::invalid(), bool inMm = false) const;
+    Vec3d    entityMeshLocalOrigin(EntityId id) const noexcept {
+        if (entityMeshLocalOrigin_.empty() || !id.isValid()) return {0.0, 0.0, 0.0};
+        const auto it = entityMeshLocalOrigin_.find(id.raw);
+        return it != entityMeshLocalOrigin_.end() ? it->second : Vec3d{0.0, 0.0, 0.0};
+    }
+    Mat4d    placedEntityWorld(EntityId id, const Mat4d& baseFrame) const noexcept {
+        if (entityMeshLocalOrigin_.empty() || !id.isValid()) return baseFrame;
+        const auto it = entityMeshLocalOrigin_.find(id.raw);
+        if (it == entityMeshLocalOrigin_.end()) return baseFrame;
+        Mat4d out = baseFrame;
+        const Vec3d shift = baseFrame.transformVector(it->second);
+        out.m[12] += shift.x;
+        out.m[13] += shift.y;
+        out.m[14] += shift.z;
+        return out;
+    }
+    Mat4d    placedEntityWorldMm(EntityId id, const Mat4d& baseFrameMm) const noexcept {
+        if (entityMeshLocalOrigin_.empty() || !id.isValid()) return baseFrameMm;
+        const auto it = entityMeshLocalOrigin_.find(id.raw);
+        if (it == entityMeshLocalOrigin_.end()) return baseFrameMm;
+        Mat4d out = baseFrameMm;
+        const Vec3d shift = baseFrameMm.transformVector(it->second * 1000.0);
+        out.m[12] += shift.x;
+        out.m[13] += shift.y;
+        out.m[14] += shift.z;
+        return out;
+    }
     bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
@@ -1503,6 +1530,7 @@ private:
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::vector<NamedSurfaceDef>> namedSurfaces_;
     std::unordered_map<u32, std::string>                  entityErrors_;
+    std::unordered_map<u32, Vec3d>                        entityMeshLocalOrigin_;
     mutable std::unordered_map<u32, std::string>          lastGeneratorErrors_;
     std::unordered_map<u32, ResolvedSplineSummary>        resolvedSplineSummaries_;
     std::unordered_map<u32, BooleanEvalReport>            booleanEvalReports_;
