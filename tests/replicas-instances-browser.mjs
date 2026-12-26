@@ -412,6 +412,8 @@ const {replicaFeedbackChecks} = (() => {
   }
   await clear();const round=await call('scene.create',{type:'circle'}),extrude=await call('scene.create',{type:'extrude',inputs:[round.hash]}),mirror=await call('scene.create',{type:'symmetry',inputs:[extrude.hash]});await call('view.set',{index:0,single:true,shading:'solid-isoparms',focus:mirror.hash});await call('diagnostics.frame',{frames:3});const pattern=await call('scene.create',{type:'cloner',inputs:[mirror.hash],params:{'count x':3,'count y':1,'count z':1}});await call('view.set',{focus:pattern.hash});await call('diagnostics.frame',{frames:3});const curveFrames=await page.evaluate(hash=>{const meshes=frameEngine.scene.meshes.filter(m=>m.hashId===hash);return {count:meshes.length,uniforms:new Set(meshes.map(m=>m.objectFrame)).size,owned:meshes.every(m=>m.objectFrame?.size===128&&m.buffers.includes(m.objectFrame))};},pattern.hash);check('Nested spline replicas own independent 128-byte affine uniforms',curveFrames.count===6&&curveFrames.uniforms===6&&curveFrames.owned,curveFrames);await call('scene.update',{id:mirror.hash,params:{Y:true}});await call('diagnostics.frame',{frames:3});check('Nested spline axis change retains all source cages',(await call('diagnostics.replicas',{id:pattern.hash,limit:0})).count===12);
   await clear();const cube=await call('scene.create',{type:'cube'});await page.locator('#tabAttributes').click();const input=page.locator('#attrContent [data-field="size x"]'),r=await input.boundingBox();await page.mouse.click(r.x+4,r.y+r.height/2);check('Whole numeric input accepts caret',await input.evaluate(e=>document.activeElement===e));
+  // Finish the numeric session before the next editor command takes ownership.
+  await input.press('Enter');
   const thousand=await call('scene.create',{type:'cloner',inputs:[cube.hash],params:{'count x':10,'count y':10,'count z':10}});await call('view.set',{index:0,single:true,shading:'solid',mode:'object',focus:thousand.hash});await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:5});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});const bundleState=await page.evaluate(()=>({executions:frameEngine.renderer.geometryBundles?.executions||0,scene:frameEngine.renderer.geometryBundles?.scene===frameEngine.scene}));check('1000 exact copies use the full-scene object bundle path',copies.count===1000&&bundleState.scene&&bundleState.executions>0&&copies.resources.batchedDraws?.instances===0&&copies.resources.batchedDraws.calls===0,{resources:copies.resources,bundleState});await call('view.set',{mode:'vertex'});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('1000 exact copies retain one instanced draw in component mode',copies.resources.batchedDraws?.instances===1000&&copies.resources.batchedDraws.calls===1,copies.resources);await call('view.set',{mode:'object'});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('Object fallback clears the preceding component instancing counters',copies.resources.batchedDraws?.instances===0&&copies.resources.batchedDraws.calls===0,copies.resources);check('Replica selection storage does not grow with copy count',copies.resources.selectionMasks===1&&copies.resources.ownedBytes<=1000*512,copies.resources);
   const material=await call('material.create',{name:'shared mask check',params:{h:190}});await call('material.assign',{id:thousand.hash,material:material.uid});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('All occurrences share one compiled material table',copies.resources.materialTables===1,copies.resources);
   await clear();const triangle=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]});await call('view.set',{single:true,index:2,mode:'polygon',focus:triangle.hash});await call('scene.select',{ids:[triangle.hash],mode:'polygon'});await page.waitForTimeout(500);await page.evaluate(()=>{window._flashes=0;window._flashWatch=new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&(n.matches?.('.frame-bounds-flash')||n.querySelector?.('.frame-bounds-flash')))_flashes++;});_flashWatch.observe(document.body,{childList:true,subtree:true});});const p=(await call('view.project',{point:[0,0,0]})).screen;await call('mesh.edit',{id:triangle.hash,op:'addPoint',face:0,barycentric:[.3,.3,.4]});await page.waitForTimeout(100);check('Add Point avoids selection bounding flash',await page.evaluate(()=>{_flashWatch.disconnect();return _flashes===0;}));
@@ -642,7 +644,79 @@ async function rescaleClonerChecks(page){
   return {pass:true,checks,timings};
 }
 
+async function navigationLodChecks(page){
+  const checks=[],timings=[];
+  const check=(name,pass,detail)=>{checks.push({name,pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
+  const result=await page.evaluate(async()=>{
+    const call=(name,args={})=>frameAI.call(name,args);
+    await call('scene.new');
+    const cube=await call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
+    const patch=await call('scene.convert',{id:cube.hash});
+    await call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:8}});
+    const copies=await call('scene.create',{type:'cloner',inputs:[patch.hash],params:{type:'radial',count:132}});
+    const nested=await call('scene.create',{type:'instance',params:{object:copies.hash}});
+    await call('scene.select',{mode:'object',ids:[nested.hash]});
+    await call('view.set',{index:0,single:true,shading:'solid-isoparms'});
+    frameEngine.focusSpline(patch.hash);
+    const near=(await call('view.set',{index:0})).camera;
+    const far=near.slice();
+    for(let axis=8;axis<=10;axis++)far[axis]*=100;
+    const scene=frameEngine.scene,source=scene.meshes.find(m=>m.hashId===patch.hash&&!m.replicaMatrix);
+    const waitFor=async(camera,coarse)=>{
+      await call('view.set',{index:0,camera});
+      const until=performance.now()+3000;
+      while((source.fastPatch.activeLod<source.fastPatch.fullLod)!==coarse&&performance.now()<until)
+        await new Promise(requestAnimationFrame);
+    };
+    await waitFor(near,false);
+    const rows=scene.meshes.filter(m=>m.replicaMatrix).map(m=>({m,pose:m.objectFrame,range:m.connected.range}));
+    let transforms=0;
+    const onTransform=()=>transforms++;
+    window.addEventListener('frame-engine-transform',onTransform);
+    try{
+      const phases=[];
+      for(const coarse of [true,false,true,false]){
+        const start=performance.now();
+        await waitFor(coarse?far:near,coarse);
+        await frameEngine.renderer.device.queue.onSubmittedWorkDone();
+        let faces=0,ranges=true;
+        for(const m of scene.meshes){ranges&&=m.faceBase===faces;faces+=m.triangleCount;}
+        phases.push({coarse,level:source.fastPatch.activeLod,triangles:source.triangleCount,
+          ms:performance.now()-start,ranges:ranges&&faces===scene.triangleCount,
+          stable:rows.every(({m,pose,range})=>scene.meshes.includes(m)&&m.objectFrame===pose&&m.connected.range===range),
+          bound:rows.every(({m})=>m.positions===source.positions&&m.indices===source.indices&&m.normals===source.normals&&
+            m.triangleCount===source.triangleCount&&m.connected.flags===source.replicaFlags&&m.connected.flags!==source.connected.flags)});
+      }
+      return {count:rows.length,nested:rows.filter(({m})=>m.replicaSource?.replicaSource===source).length,phases,transforms};
+    }finally{window.removeEventListener('frame-engine-transform',onTransform);}
+  });
+  const {count,nested,phases,transforms}=result;
+  check('Dense source has direct and nested occurrences',count===264&&nested===132,result);
+  check('Repeated camera transitions reduce triangles then restore full detail',
+    phases.every(p=>p.coarse?p.level<8&&p.triangles<phases[1].triangles:p.level===8&&p.triangles===phases[1].triangles),phases);
+  check('Camera LOD keeps occurrence identity, pose, ranges and shared geometry',
+    phases.every(p=>p.stable&&p.ranges&&p.bound),phases);
+  check('Camera LOD does not publish transform edits',transforms===0,result);
+  const ms=Math.max(...phases.slice(1).map(p=>p.ms));
+  timings.push({name:'Cached assembly LOD transition',ms,budgetMs:500});
+  check('Cached camera LOD settles within budget',ms<500,phases);
+  const box=await page.locator('#frame-engine-canvas').boundingBox();
+  await page.mouse.move(box.x+box.width*.6,box.y+box.height*.45);
+  const start=performance.now();
+  for(let i=0;i<4;i++)await page.mouse.wheel(0,1000);
+  // No draw or diagnostic calls here. A quiet wheel must publish the last view by itself.
+  await page.waitForFunction(()=>{
+    const m=frameEngine.scene.meshes.find(m=>m.fastPatch&&!m.replicaMatrix);
+    return m.fastPatch.activeLod<m.fastPatch.fullLod;
+  },null,{timeout:3000});
+  const settled=performance.now()-start;
+  timings.push({name:'Wheel to settled assembly LOD',ms:settled,budgetMs:2000});
+  check('Real wheel input converges without another redraw request',settled<2000,settled);
+  return {pass:true,checks,timings};
+}
+
 export const replicasInstancesBrowserStages = [
+  {id: "navigationLod", run: navigationLodChecks, isolated: true},
   {id: "instanceFiles", run: instanceFileChecks, isolated: true},
   {id: "instanceExtrude", run: instanceExtrudeChecks},
   {id: "instanceGeneratorChildren", run: instanceGeneratorChildrenChecks},

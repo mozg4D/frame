@@ -10,6 +10,14 @@ import vm from "node:vm";
 import {buildZooScene, gridCage, ringCage} from "./scenes/generate-zoo-10k.mjs";
 import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 
+function actualSyncSource(html){
+  return [
+    extractFunction(html,'retainBorrowed'),
+    extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts='),
+    extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(')
+  ].join('\n');
+}
+
 // --- hash-address-cache.mjs ---
 export async function hashAddressCacheChecks() {
   return (async () => {
@@ -663,7 +671,7 @@ const {replicaSourceHierarchyChecks} = await (async () => {
   async function replicaSourceHierarchyChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const source=extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects('),I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+  const source=actualSyncSource(html),I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
   function fixture(count=10000){const rows=[{id:'root',nativeHash:'root',parent:null,type:'group',params:{},enabled:true,visible:true},...Array.from({length:count},(_,i)=>({id:'i'+i,nativeHash:'h'+i,parent:null,type:'instance',params:{object:'root'},enabled:true,visible:true}))],byId=new Map(rows.map(n=>[n.id,n])),byHash=new Map(rows.map(n=>[n.nativeHash,n]));let arrayReads=0;
    const nodes=new Proxy(rows,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key))arrayReads++;return Reflect.get(target,key,receiver);}}),scene={meshes:[],curveReplicas:[]};
    const env={nodes,scene,renderer:{},polygonGenerator:()=>false,classifiedSurfaceWire:()=>false,draw:()=>{},FM:{I,inv:I,mul:I,fromEuler:I,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i])},node:id=>byId.get(id),objectReference:id=>byHash.get(id)||byId.get(id),meshLocalMatrix:()=>null,objectWorld:I,objectPivot:I,frameSoloContains:()=>true,FramePlugins:{owner:()=>null},FrameSpline:{generators:new Set(),states:new Map(),generatorSources:()=>[]},splineDisplays:new Map(),replicaPlacements:new Map(),surfaceSamplers:new Map(),disposeSurfaceSampler:()=>{},selectionScope:'objects',objectSelection:[],objectDescendants:()=>[],syncPoseWorld:()=>false,unionSelectionBounds:()=>null,replicaBuilding:false,splineLoadBatch:false,appearanceSignature:'',deferHoverMaps:()=>{},children:()=>{throw Error('Global children scan during replica synchronization');},descendants:()=>{throw Error('Global descendant scan during replica synchronization');}};
@@ -690,7 +698,7 @@ const {replicaVisibilityWorkChecks} = await (async () => {
  const FrameWasmCore=await loadActualBrowserFrameWasmCore();
  const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const source=extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(');
+  const source=actualSyncSource(html);
   const visSource=extractFunction(source,'vis');assert.ok(hasCode(source,'const ownerByHash=nodeByHash;'));
   const legacy="function vis(n,child=false){return !!n&&n.visible&&(n.enabled||FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility===false||child&&(window.FrameSpline?.generators.has(n.type)||['cloner','symmetry'].includes(n.type)))&&(!n.parent||vis(node(n.parent),true));}",K={generators:new Set(['extrude','spline_patch','boolean'])},plugins={owner:n=>n.pluginParent?{viewport:{enabledAffectsVisibility:false}}:null},makeVis=(node,old=false)=>Function('node','FramePlugins','window',`const visibility=new WeakMap();${old?legacy:visSource};return vis;`)(node,plugins,{FrameSpline:K});
   check('Both completed visibility modes preserve disabled generator, Cloner, Symmetry and plugin-parent semantics',()=>{for(const type of ['group','extrude','cloner','symmetry','plugin'])for(const enabled of [false,true])for(const visible of [false,true]){const n={type,enabled,visible,parent:null,pluginParent:type==='plugin'},actual=makeVis(()=>null),old=makeVis(()=>null);for(const child of [false,true,false,true])assert.equal(actual(n,child),old(n,child),JSON.stringify({type,enabled,visible,child}));}const vis=makeVis(()=>null);for(const n of [null,undefined,false,0])assert.equal(vis(n),false);});
@@ -794,7 +802,7 @@ const {bakedClonerSelectionChecks} = await (async () => {
   async function bakedClonerSelectionChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  try{
-  const bakeBody=extractFunction(html,'bakeCloner'),fragment=extractBetween(bakeBody,'const token=canonical.cowToken','scene.meshes.push(mesh)'),connectedSource=extractBetween(html,'function createConnectedState(','let selectionGeneration');
+  const bakeBody=extractFunction(html,'bakeCloner'),fragment=extractFunction(html,'retainBorrowed')+'\n'+extractBetween(bakeBody,'const token=canonical.cowToken','scene.meshes.push(mesh)'),connectedSource=extractBetween(html,'function createConnectedState(','let selectionGeneration');
   assert.ok(fragment.length>500&&hasCode(connectedSource,'async function traverseConnected'));
   let nextId=0;const makeBuffer=descriptor=>({...descriptor,id:++nextId}),usage={STORAGE:1,COPY_SRC:2,COPY_DST:4,UNIFORM:8,INDIRECT:16,MAP_READ:32},workspace={capacity:12,a:makeBuffer({}),b:makeBuffer({}),control:makeBuffer({}),args:[makeBuffer({}),makeBuffer({})],buffers:[]},sourceFlags=makeBuffer({label:'source selection',size:16}),sourceGroups=[{wave:{resources:['indices','heads','next',sourceFlags]}},{wave:{resources:['indices','heads','next',sourceFlags]}}],canonical={vertexCount:12,triangleCount:20,positions:makeBuffer({}),indices:makeBuffer({}),heads:makeBuffer({}),next:makeBuffer({}),boundsMin:[0,0,0],boundsMax:[1,1,1],connected:{flags:sourceFlags,range:makeBuffer({}),workspace,groups:sourceGroups,a:workspace.a,b:workspace.b,control:workspace.control,args:workspace.args}},gpu={device:{limits:{maxComputeWorkgroupsPerDimension:65535},queue:{writeBuffer(){}}},connectedWorkspace:workspace,connected:{prepare:{name:'prepare'},wave:{name:'wave'}}},gpuLeases=new Map(),meshAllocator=(_gpu,mesh)=>(label,size,bufferUsage)=>{const buffer=makeBuffer({label,size,usage:bufferUsage});mesh.buffers.push(buffer);return buffer;},environment={canonical,child:{nativeHash:'copy'},renderer:gpu,gpuLeases,replicaResources:m=>[m.positions,m.indices],meshAllocator,GPUBufferUsage:usage},createCopy=source=>Function(...Object.keys(environment),source+'return mesh;')(...Object.values(environment)),copy=createCopy(fragment),oldCopy=createCopy(replaceCode(fragment,'workspace:null,groups:null,',''));
   assert.notEqual(copy.connected.flags,sourceFlags);assert.notEqual(copy.connected.range,canonical.connected.range);assert.equal(copy.connected.workspace,null);assert.equal(copy.connected.groups,null);checks.push({name:'Baking allocates private selection state and invalidates inherited connected bindings',pass:true});
@@ -1376,9 +1384,6 @@ const {replicaFailedPathChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
   const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 const owner=(id,type='instance',parent=null)=>({id,nativeHash:id,type,parent,enabled:true,visible:true,params:type==='cloner'?{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':5,'spacing y':0,'spacing z':0}:{object:'source'}});
-function actualSyncSource(html){
- return extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(');
-}
 function legacyFailureSource(source){
  const call='catch(e){failReplicaOwners(n,e);}';
  if(!hasCode(source,call))return source;
@@ -1478,7 +1483,7 @@ const {scopedReplicaSyncChecks} = await (async () => {
  const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const source=extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(');
+  const source=actualSyncSource(html);
   const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],owner=(id,type='instance',parent=null)=>({id,nativeHash:id,type,parent,params:type==='instance'?{object:'source'}:type==='symmetry'?{X:true}: {type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':5,'spacing y':0,'spacing z':0},enabled:true,visible:true});
   function fixture(count=3){
    const root={id:'source',nativeHash:'source',parent:null,type:'mesh',params:{},enabled:true,visible:true},rows=[root,...Array.from({length:count},(_,i)=>owner('i'+i))],mesh={hashId:'source',vertexCount:3,count:3,triangleCount:1,positions:{key:'positions1'},indices:{key:'indices1'},normals:{key:'normals1'},renderIndices:{key:'render1'},version:1,geometryRevision:1,localBoundsMin:[0,0,0],localBoundsMax:[1,1,1],boundsMin:[0,0,0],boundsMax:[1,1,1],connected:{flags:{},range:{}},normalCount:1,buffers:[],replicaFlags:{}},scene={meshes:[mesh],curveReplicas:[]},disposed=[],released=[],counts={references:0,relative:0,topology:0,pose:0};let allocation=0;
