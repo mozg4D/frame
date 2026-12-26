@@ -1838,7 +1838,7 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
                                         GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
     const u32 slot = scene.toDense(ownerId);
-    const Mat4d& ownerWorld = scene.worldTransforms()[slot];
+    const Mat4d ownerWorld = mesh.placedFrame(scene.worldTransforms()[slot]);
 
     Vec3d pivotWorld{};
     if (!mesh_edit::computeComponentFrame(mesh, topo, sel, mode, ownerWorld, pivotWorld)) return false;
@@ -2004,7 +2004,7 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
 
     // Pre-flight hit test before mutating topology for Ctrl+Drag copy / Shift+Drag extrude!
     const u32 slot = scene.toDense(ownerId);
-    const Mat4d& ownerWorld = scene.worldTransforms()[slot];
+    const Mat4d ownerWorld = mesh.placedFrame(scene.worldTransforms()[slot]);
     Vec3d pivotWorld{};
     if (!mesh_edit::computeComponentFrame(mesh, topo, sel, mode, ownerWorld, pivotWorld)) return false;
     Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();

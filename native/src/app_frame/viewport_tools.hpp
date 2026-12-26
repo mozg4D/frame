@@ -233,6 +233,7 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
                                        f32 uiScale,
                                        u8 alphaByte,
                                        editor::GizmoDrawList& out);
+bool computeSelectionOrSceneBoundsD(const SceneStore& scene, Vec3d& outMin, Vec3d& outMax);
 bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox);
 void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam);
 void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes);

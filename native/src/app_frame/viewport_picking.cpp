@@ -101,7 +101,7 @@ MeshComponentHover pickMeshComponentScreen(const SceneStore& scene,
     if (mIdx >= assets.canonical.size()) return out;
 
     const CanonicalMesh& cm = assets.canonical[mIdx];
-    const Mat4d& world = scene.worldTransforms()[slot];
+    const Mat4d world = cm.placedFrame(scene.worldTransforms()[slot]);
     const Mat4d invWorld = Mat4d::inverseAffine(world);
     const f32 sc = std::max(uiScale, 1.0f);
 
@@ -408,7 +408,7 @@ void buildComponentOverlay(const SceneStore& scene,
     const u32 mIdx = scene.meshIndices()[slot];
     if (mIdx >= assets.canonical.size()) return;
     const CanonicalMesh& cm = assets.canonical[mIdx];
-    const Mat4d& world = scene.worldTransforms()[slot];
+    const Mat4d world = cm.placedFrame(scene.worldTransforms()[slot]);
 
     auto projLocal = [&](Vec3f lp, Vec2f& outPx) -> bool {
         const Vec3d wp = world.transformPoint({lp.x, lp.y, lp.z});
@@ -807,7 +807,7 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
             const u32 pmIdx = scene.meshIndices()[pSlot];
             if (pmIdx < assets.canonical.size()) {
                 const CanonicalMesh& pcm = assets.canonical[pmIdx];
-                const Mat4d& pw = scene.worldTransforms()[pSlot];
+                const Mat4d pw = pcm.placedFrame(scene.worldTransforms()[pSlot]);
                 const u32 cid = spHover->patchCellId;
                 const u32 hovFill = packRgba8(56, 217, 255, 97);
                 for (u32 t = 0; t < pcm.triCellIds.size(); ++t) {

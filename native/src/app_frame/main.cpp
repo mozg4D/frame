@@ -951,6 +951,36 @@ int main(int argc, char** argv) {
         scene.commitHistory(std::move(he));
     };
 
+    auto ensureUniqueMeshSlotForEdit = [&](EntityId owner, u32& mIdx) -> u32 {
+        if (!owner.isValid() || !scene.isAlive(owner) || mIdx >= assets.canonical.size()) return mIdx;
+        if (!scene.isMeshSlotShared(owner, mIdx, /*includeCustomLeases=*/false)) return mIdx;
+        const u32 oldIdx = mIdx;
+        CanonicalMesh copy = assets.canonical[oldIdx];
+        copy.provenanceId = nextCanonicalMeshProvenanceId();
+        const u32 newIdx = assets.addMesh(std::move(copy));
+        scene.setMeshIndex(owner, newIdx, assets.spheres[newIdx]);
+        if (compSel.meshIndex == oldIdx) compSel.meshIndex = newIdx;
+        mIdx = newIdx;
+        return newIdx;
+    };
+
+    auto commitUvMeshEditWithCow = [&](u32 mi, CanonicalMesh before, const char* label) {
+        const EntityId sel = scene.selectedEntity();
+        if (sel.isValid() && scene.isAlive(sel) &&
+            scene.meshIndices()[scene.toDense(sel)] == mi &&
+            scene.isMeshSlotShared(sel, mi, /*includeCustomLeases=*/false)) {
+            CanonicalMesh edited = std::move(assets.canonical[mi]);
+            assets.canonical[mi] = before;
+            assets.rebuildMesh(mi);
+            edited.provenanceId = nextCanonicalMeshProvenanceId();
+            const u32 newMi = assets.addMesh(std::move(edited));
+            scene.setMeshIndex(sel, newMi, assets.spheres[newMi]);
+            if (compSel.meshIndex == mi) compSel.meshIndex = newMi;
+            mi = newMi;
+        }
+        commitMeshMutationWithUndo(mi, std::move(before), label);
+    };
+
     EntityId    lastSyncedEnvCam     = EntityId::invalid();
     std::string lastSyncedEnvModeStr{};
     std::string lastSyncedEnvPath{};
@@ -1489,13 +1519,19 @@ int main(int argc, char** argv) {
         }
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
+        CanonicalMesh work   = before;
+        mesh_edit::ComponentSelection workSel = compSel;
         u32 added = 0;
         if (editMode == mesh_edit::EditMode::Polygon) {
-            added = mesh_edit::extrudeSelectedFaces(assets.canonical[mIdx], compSel, 0.25f);
+            added = mesh_edit::extrudeSelectedFaces(work, workSel, 0.25f);
         } else if (editMode == mesh_edit::EditMode::Edge) {
-            added = mesh_edit::extrudeSelectedEdges(assets.canonical[mIdx], compSel, {0.0f, 0.25f, 0.0f});
+            added = mesh_edit::extrudeSelectedEdges(work, workSel, {0.0f, 0.25f, 0.0f});
         }
         if (added > 0) {
+            ensureUniqueMeshSlotForEdit(owner, mIdx);
+            assets.canonical[mIdx] = std::move(work);
+            workSel.meshIndex = mIdx;
+            compSel = std::move(workSel);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Extrude", beforeSel);
             statusBanner = "Extruded (+" + std::to_string(added) + " tris)";
         }
@@ -1512,11 +1548,17 @@ int main(int argc, char** argv) {
         if (compSel.empty(editMode)) return;
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
+        CanonicalMesh work   = before;
+        mesh_edit::ComponentSelection workSel = compSel;
         std::vector<i32> sourceFaces;
-        const u32 removed = mesh_edit::deleteSelectedComponents(assets.canonical[mIdx], compSel, editMode, &sourceFaces);
+        const u32 removed = mesh_edit::deleteSelectedComponents(work, workSel, editMode, &sourceFaces);
         if (removed > 0) {
             gizmo.clearTempComponentPivot();
             gizmo.clearHover();
+            ensureUniqueMeshSlotForEdit(owner, mIdx);
+            assets.canonical[mIdx] = std::move(work);
+            workSel.meshIndex = mIdx;
+            compSel = std::move(workSel);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Delete Components", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Deleted " + std::to_string(removed) + " tris";
         }
@@ -1825,19 +1867,6 @@ int main(int argc, char** argv) {
         return !outMeshIndices.empty();
     };
 
-    auto ensureUniqueMeshSlotForEdit = [&](EntityId owner, u32& mIdx) -> u32 {
-        if (!owner.isValid() || !scene.isAlive(owner) || mIdx >= assets.canonical.size()) return mIdx;
-        if (!scene.isMeshSlotShared(owner, mIdx, /*includeCustomLeases=*/false)) return mIdx;
-        const u32 oldIdx = mIdx;
-        CanonicalMesh copy = assets.canonical[oldIdx];
-        copy.provenanceId = nextCanonicalMeshProvenanceId();
-        const u32 newIdx = assets.addMesh(std::move(copy));
-        scene.setMeshIndex(owner, newIdx, assets.spheres[newIdx]);
-        if (compSel.meshIndex == oldIdx) compSel.meshIndex = newIdx;
-        mIdx = newIdx;
-        return newIdx;
-    };
-
     auto performMeshRetopo = [&](bool isotropic) {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) { statusBanner = "Select a mesh for Retopology"; return; }
@@ -1936,6 +1965,27 @@ int main(int argc, char** argv) {
 
     bool               softSelectionEnabled = false;
     f32                softSelectionRadius   = 0.1f; // Exact HTML default: 100 mm = 0.1 m
+    auto beginComponentDragWithCow = [&](EntityId owner, u32& mIdx, const ViewportCamera& cam,
+                                         u32 viewW, u32 viewH, f32 uiSc, f32 mx, f32 my,
+                                         bool ctrlDown, bool shiftDown,
+                                         editor::GizmoPart forcedPart = editor::GizmoPart::None) -> bool {
+        if (!owner.isValid() || !scene.isAlive(owner) || mIdx >= assets.canonical.size()) return false;
+        if (!scene.isMeshSlotShared(owner, mIdx, /*includeCustomLeases=*/false)) {
+            return gizmo.beginComponentDragEx(scene, owner, assets.canonical[mIdx], compTopo, compSel, editMode,
+                                              cam, viewW, viewH, uiSc, mx, my,
+                                              softSelectionEnabled, softSelectionRadius, ctrlDown, shiftDown, forcedPart);
+        }
+        CanonicalMesh work = assets.canonical[mIdx];
+        if (!gizmo.beginComponentDragEx(scene, owner, work, compTopo, compSel, editMode,
+                                        cam, viewW, viewH, uiSc, mx, my,
+                                        softSelectionEnabled, softSelectionRadius, ctrlDown, shiftDown, forcedPart)) {
+            return false;
+        }
+        ensureUniqueMeshSlotForEdit(owner, mIdx);
+        assets.canonical[mIdx] = std::move(work);
+        compTopoMeshIdx = mIdx;
+        return true;
+    };
     u32                softHeatmapMeshIdx    = kInvalidU32;
     u64                softHeatmapSig        = 0;
     std::vector<render::WorldLineVertex> worldSplineLines;
@@ -2095,7 +2145,7 @@ int main(int argc, char** argv) {
     };
 
     auto executeMeshLineCutSegment = [&](EntityId owner,
-                                         u32 mIdx,
+                                         u32& mIdx,
                                          const ViewportCamera& cam,
                                          u32 viewW,
                                          u32 viewH,
@@ -2108,7 +2158,7 @@ int main(int argc, char** argv) {
             return 0u;
         }
         mesh_edit::LineCutCameraDesc desc{};
-        desc.worldMatrix     = scene.worldTransforms()[scene.toDense(owner)];
+        desc.worldMatrix     = scene.placedEntityWorld(owner, scene.worldTransforms()[scene.toDense(owner)]);
         desc.camPosWorld     = cam.positionWorld();
         const Vec3f r = cam.right(), u = cam.up(), f = cam.forward();
         desc.rightWorld      = {r.x, r.y, r.z};
@@ -2125,6 +2175,7 @@ int main(int argc, char** argv) {
         };
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
+        CanonicalMesh work   = before;
         std::span<const u32> allowedFaces{};
         std::span<const mesh_edit::EdgeKey> allowedEdges{};
         if (editMode == mesh_edit::EditMode::Polygon && !compSel.faces.empty()) {
@@ -2135,9 +2186,11 @@ int main(int argc, char** argv) {
         std::vector<i32> sourceFaces;
         bool changed = false;
         const u32 added = mesh_edit::lineCutWithCamera(
-            assets.canonical[mIdx], desc, linePts, meshLineCutVisibleOnly,
+            work, desc, linePts, meshLineCutVisibleOnly,
             allowedFaces, allowedEdges, &sourceFaces, nullptr, &changed);
         if (changed || added > 0) {
+            ensureUniqueMeshSlotForEdit(owner, mIdx);
+            assets.canonical[mIdx] = std::move(work);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Mesh Line Cut", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Line Cut (+" + std::to_string(added) + " tris" +
                            (meshLineCutVisibleOnly ? ", visible only)" : ", cut through)");
@@ -2292,7 +2345,7 @@ int main(int argc, char** argv) {
     };
 
     auto performCtrlInsertVertex = [&](EntityId owner,
-                                       u32 mIdx,
+                                       u32& mIdx,
                                        const ViewportCamera& cam,
                                        u32 viewW,
                                        u32 viewH,
@@ -2374,15 +2427,19 @@ int main(int argc, char** argv) {
         }
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
+        CanonicalMesh work   = before;
         u32 newV = kInvalidU32;
         std::vector<i32> sourceFaces;
         bool ok = false;
         if (bestEdge >= 0) {
-            ok = mesh_edit::insertVertexOnEdge(assets.canonical[mIdx], lv[bestEdge], lv[(bestEdge + 1) % 3], bestEdgeT, newV, &sourceFaces);
+            ok = mesh_edit::insertVertexOnEdge(work, lv[bestEdge], lv[(bestEdge + 1) % 3], bestEdgeT, newV, &sourceFaces);
         } else {
-            ok = mesh_edit::insertVertexOnTriangleOrEdge(assets.canonical[mIdx], canonTri, localHit, false, newV, &sourceFaces);
+            ok = mesh_edit::insertVertexOnTriangleOrEdge(work, canonTri, localHit, false, newV, &sourceFaces);
         }
         if (ok) {
+            ensureUniqueMeshSlotForEdit(owner, mIdx);
+            assets.canonical[mIdx] = std::move(work);
+            compSel.meshIndex = mIdx;
             compSel.selectVertex(newV, false, false);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Insert Vertex", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Inserted vertex #" + std::to_string(newV);
@@ -2541,11 +2598,12 @@ int main(int argc, char** argv) {
         if (!seedEdges.empty()) {
             const mesh_edit::ComponentSelection beforeSel = compSel;
             CanonicalMesh before = assets.canonical[mIdx];
+            CanonicalMesh work   = before;
             u32 totalAdded = 0u;
             std::vector<i32> sourceFaces;
             for (const auto& ek : seedEdges) {
                 std::vector<i32> stepSrc;
-                const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[mIdx], ek, &stepSrc);
+                const u32 added = mesh_edit::closeBoundaryHole(work, ek, &stepSrc);
                 if (added > 0u) {
                     totalAdded += added;
                     if (!stepSrc.empty()) {
@@ -2564,6 +2622,8 @@ int main(int argc, char** argv) {
             }
             if (totalAdded > 0) {
                 cancelPolygonTools();
+                ensureUniqueMeshSlotForEdit(owner, mIdx);
+                assets.canonical[mIdx] = std::move(work);
                 commitMeshMutationWithUndo(mIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                 statusBanner = "Closed hole (+" + std::to_string(totalAdded) + " tris)";
                 return;
@@ -2603,11 +2663,14 @@ int main(int argc, char** argv) {
         if (compSel.edges.size() >= 2) {
             const mesh_edit::ComponentSelection beforeSel = compSel;
             CanonicalMesh before = assets.canonical[mIdx];
+            CanonicalMesh work   = before;
             std::vector<i32> sourceFaces;
-            const u32 added = mesh_edit::bridgeEdgeChains(assets.canonical[mIdx], compSel.edges, &sourceFaces);
+            const u32 added = mesh_edit::bridgeEdgeChains(work, compSel.edges, &sourceFaces);
             if (added > 0) {
                 meshBridgeHasPreSel = false;
                 cancelPolygonTools();
+                ensureUniqueMeshSlotForEdit(owner, mIdx);
+                assets.canonical[mIdx] = std::move(work);
                 commitMeshMutationWithUndo(mIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                 statusBanner = "Bridged edges (+" + std::to_string(added) + " tris)";
                 return;
@@ -6567,11 +6630,12 @@ int main(int argc, char** argv) {
 
     auto clearEntityUvTagWithUndo = [&](EntityId target) {
         if (!target.isValid() || !scene.isAlive(target)) return;
-        const u32 mi = scene.meshIndices()[scene.toDense(target)];
+        u32 mi = scene.meshIndices()[scene.toDense(target)];
         if (mi >= assets.canonical.size()) return;
+        if (!assets.canonical[mi].hasAuthoredUv && assets.canonical[mi].uvs.empty()) return;
+        CanonicalMesh before = assets.canonical[mi];
+        ensureUniqueMeshSlotForEdit(target, mi);
         auto& cm = assets.canonical[mi];
-        if (!cm.hasAuthoredUv && cm.uvs.empty()) return;
-        CanonicalMesh before = cm;
         cm.hasAuthoredUv = false;
         cm.uvs.clear();
         commitMeshMutationWithUndo(mi, std::move(before), "Remove UV Tag");
@@ -7747,7 +7811,7 @@ int main(int argc, char** argv) {
             bool mcGizAllowRot   = false;
             if (!activeSplineId.isValid() && hasCompTarget) {
                 if (mesh_edit::computeComponentFrame(assets.canonical[compMeshIdx], compTopo, compSel, editMode,
-                                                     scene.worldTransforms()[scene.toDense(compOwner)], mcGizPivot)) {
+                                                     assets.canonical[compMeshIdx].placedFrame(scene.worldTransforms()[scene.toDense(compOwner)]), mcGizPivot)) {
                     const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
                     mcGizBasis = (gizmo.coordSpace() == editor::CoordSpace::Object)
                                      ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(compOwner)])
@@ -8470,8 +8534,6 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::ApplyMeshCreaseAngle: {
-            std::vector<u32> creaseMeshes;
-            resolveSelectedCreaseMeshes(creaseMeshes);
             const f32 targetDeg = std::clamp(editorUi.pendingCreaseDeg(), 0.0f, 180.0f);
 
             std::vector<EntityId> selEntities;
@@ -8483,6 +8545,50 @@ int main(int argc, char** argv) {
             };
             addSelEnt(scene.selectedEntity());
             for (EntityId e : scene.selectedEntities()) addSelEnt(e);
+
+            if (!creaseScrubCacheValid && editorUi.pendingCreaseDeg() >= 0.0f && !selEntities.empty()) {
+                std::vector<EntityId> targetEntities;
+                std::unordered_set<u32> targetRaws;
+                auto addTarget = [&](EntityId eid) {
+                    if (!eid.isValid() || !scene.isAlive(eid)) return;
+                    if (targetRaws.insert(eid.raw).second) targetEntities.push_back(eid);
+                };
+                for (EntityId eid : selEntities) {
+                    addTarget(eid);
+                    if (scene.kinds()[scene.toDense(eid)] == EntityKind::StockAsset) {
+                        for (EntityId subId : scene.subtreeOf(eid)) addTarget(subId);
+                    }
+                }
+                std::unordered_set<u32> externallyShared;
+                for (u32 s = 0; s < scene.count(); ++s) {
+                    const EntityId sid = scene.entityIds()[s];
+                    if (!scene.isAlive(sid) || targetRaws.contains(sid.raw)) continue;
+                    const u32 sm = scene.meshIndices()[s];
+                    if (sm < assets.canonical.size()) externallyShared.insert(sm);
+                }
+                std::unordered_map<u32, u32> clonedMap;
+                for (EntityId eid : targetEntities) {
+                    u32 mi = scene.meshIndices()[scene.toDense(eid)];
+                    if (mi >= assets.canonical.size() || !externallyShared.contains(mi)) continue;
+                    auto it = clonedMap.find(mi);
+                    if (it != clonedMap.end()) {
+                        const u32 newIdx = it->second;
+                        scene.setMeshIndex(eid, newIdx, assets.spheres[newIdx]);
+                        if (compSel.meshIndex == mi) compSel.meshIndex = newIdx;
+                    } else {
+                        const u32 oldIdx = mi;
+                        CanonicalMesh copy = assets.canonical[oldIdx];
+                        copy.provenanceId = nextCanonicalMeshProvenanceId();
+                        const u32 newIdx = assets.addMesh(std::move(copy));
+                        scene.setMeshIndex(eid, newIdx, assets.spheres[newIdx]);
+                        if (compSel.meshIndex == oldIdx) compSel.meshIndex = newIdx;
+                        clonedMap.emplace(oldIdx, newIdx);
+                    }
+                }
+            }
+
+            std::vector<u32> creaseMeshes;
+            resolveSelectedCreaseMeshes(creaseMeshes);
 
             if (!creaseMeshes.empty() || !selEntities.empty()) {
                 auto captureCreaseBefore = [&]() {
@@ -8680,13 +8786,14 @@ int main(int argc, char** argv) {
                         break;
                     }
                     if (!hudCompScrubActive || hudCompScrubMeshIdx != mIdx) {
+                        ensureUniqueMeshSlotForEdit(owner, mIdx);
                         hudCompBeforeMesh   = assets.canonical[mIdx];
                         hudCompBeforeSel    = compSel;
                         hudCompAffLogVerts  = compSel.affectedLogicalVertices(assets.canonical[mIdx], compTopo, editMode);
                         hudCompScrubMeshIdx = mIdx;
                         hudCompScrubActive  = true;
                     }
-                    const Mat4d& ownerWorld = scene.worldTransforms()[scene.toDense(owner)];
+                    const Mat4d ownerWorld = assets.canonical[mIdx].placedFrame(scene.worldTransforms()[scene.toDense(owner)]);
                     const Mat4d invOwnerW   = Mat4d::inverseAffine(ownerWorld);
                     Mat4d effWorldDelta = worldDelta;
                     if (useStretch) {
@@ -8734,7 +8841,7 @@ int main(int argc, char** argv) {
             if (mi < assets.canonical.size()) {
                 CanonicalMesh before{};
                 if (editorUi.takeUvBeforeSnapshot(before) && !in.leftDown) {
-                    commitMeshMutationWithUndo(mi, std::move(before), "Edit UVs");
+                    commitUvMeshEditWithCow(mi, std::move(before), "Edit UVs");
                 } else {
                     assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
@@ -10298,12 +10405,15 @@ int main(int argc, char** argv) {
                             if (endE.valid && isBoundaryEdgeInTopo(compTopo, endE.edge) && !(endE.edge == meshBridgeEdgeA)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[mi];
+                                CanonicalMesh work   = before;
                                 std::vector<i32> sourceFaces;
-                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[mi], meshBridgeEdgeA, endE.edge, &sourceFaces);
+                                const u32 added = mesh_edit::bridgeEdges(work, meshBridgeEdgeA, endE.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshBridgeHasEdgeA  = false;
                                     meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
+                                    ensureUniqueMeshSlotForEdit(ow, mi);
+                                    assets.canonical[mi] = std::move(work);
                                     commitMeshMutationWithUndo(mi, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                                 } else {
@@ -10515,7 +10625,7 @@ int main(int argc, char** argv) {
                 } else if (hasCompTarget) {
                     Vec3d compPivot{};
                     if (mesh_edit::computeComponentFrame(assets.canonical[compMeshIdx], compTopo, compSel, editMode,
-                                                         scene.worldTransforms()[scene.toDense(compOwner)], compPivot)) {
+                                                         assets.canonical[compMeshIdx].placedFrame(scene.worldTransforms()[scene.toDense(compOwner)]), compPivot)) {
                         const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
                         Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
                                           ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(compOwner)])
@@ -10836,12 +10946,15 @@ int main(int argc, char** argv) {
                             } else if (!(bHit.edge == meshBridgeEdgeA)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[compMeshIdx];
+                                CanonicalMesh work   = before;
                                 std::vector<i32> sourceFaces;
-                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[compMeshIdx], meshBridgeEdgeA, bHit.edge, &sourceFaces);
+                                const u32 added = mesh_edit::bridgeEdges(work, meshBridgeEdgeA, bHit.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshBridgeHasEdgeA  = false;
                                     meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
+                                    ensureUniqueMeshSlotForEdit(compOwner, compMeshIdx);
+                                    assets.canonical[compMeshIdx] = std::move(work);
                                     commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                                 } else {
@@ -10950,9 +11063,8 @@ int main(int argc, char** argv) {
                             gizmoOwnerWindowId = 0u;
                             captured = true;
                         } else if (!captured && hasCompTarget &&
-                            gizmo.beginComponentDragEx(scene, compOwner, assets.canonical[compMeshIdx], compTopo, compSel, editMode,
-                                                       activeCam, pw, ph, uiState.effUiScale, lx, ly,
-                                                       softSelectionEnabled, softSelectionRadius, in.ctrlDown, in.shiftDown)) {
+                            beginComponentDragWithCow(compOwner, compMeshIdx, activeCam, pw, ph, uiState.effUiScale, lx, ly,
+                                                      in.ctrlDown, in.shiftDown)) {
                             gizmoOwnerWindowId = 0u;
                             assets.rebuildMesh(compMeshIdx);
                             gpuMeshesDirty = true;
@@ -11141,9 +11253,8 @@ int main(int argc, char** argv) {
                                     const bool loneV = (editMode == mesh_edit::EditMode::Vertex && aff.size() == 1);
                                     const editor::GizmoPart vp = gizmo.resolveViewDragPart(
                                         !loneV && !gizmo.pivotEdit(), !loneV || gizmo.pivotEdit());
-                                    if (gizmo.beginComponentDragEx(scene, compOwner, assets.canonical[compMeshIdx], compTopo, compSel, editMode,
-                                                                   activeCam, ppw, pph, uiState.effUiScale, plx, ply,
-                                                                   softSelectionEnabled, softSelectionRadius, in.ctrlDown, in.shiftDown, vp)) {
+                                    if (beginComponentDragWithCow(compOwner, compMeshIdx, activeCam, ppw, pph, uiState.effUiScale, plx, ply,
+                                                                  in.ctrlDown, in.shiftDown, vp)) {
                                         gizmoOwnerWindowId = 0u;
                                         assets.rebuildMesh(compMeshIdx);
                                         gpuMeshesDirty = true;
@@ -11594,10 +11705,13 @@ int main(int argc, char** argv) {
                                     } else {
                                         const mesh_edit::ComponentSelection beforeSel = compSel;
                                         CanonicalMesh before = assets.canonical[compMeshIdx];
+                                        CanonicalMesh work   = before;
                                         std::vector<i32> sourceFaces;
-                                        const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[compMeshIdx], eHit.edge, &sourceFaces);
+                                        const u32 added = mesh_edit::closeBoundaryHole(work, eHit.edge, &sourceFaces);
                                         if (added > 0) {
                                             meshCloseHoleHoverEdges.clear();
+                                            ensureUniqueMeshSlotForEdit(compOwner, compMeshIdx);
+                                            assets.canonical[compMeshIdx] = std::move(work);
                                             commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                                             statusBanner = "Closed hole (+" + std::to_string(added) + " tris)";
                                         } else {
@@ -12144,11 +12258,14 @@ int main(int argc, char** argv) {
                             isBoundaryEdgeInTopo(compTopo, endE.edge) && !(endE.edge == meshBridgeEdgeA)) {
                             const mesh_edit::ComponentSelection beforeSel = compSel;
                             CanonicalMesh before = assets.canonical[dCompMeshIdx];
+                            CanonicalMesh work   = before;
                             std::vector<i32> sourceFaces;
-                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, endE.edge, &sourceFaces);
+                            const u32 added = mesh_edit::bridgeEdges(work, meshBridgeEdgeA, endE.edge, &sourceFaces);
                             if (added > 0) {
                                 meshBridgeHasEdgeA = false;
                                 meshBridgeHoverEdges.clear();
+                                ensureUniqueMeshSlotForEdit(dCompOwner, dCompMeshIdx);
+                                assets.canonical[dCompMeshIdx] = std::move(work);
                                 commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                 statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                             }
@@ -12295,11 +12412,14 @@ int main(int argc, char** argv) {
                         } else if (!(bHit.edge == meshBridgeEdgeA)) {
                             const mesh_edit::ComponentSelection beforeSel = compSel;
                             CanonicalMesh before = assets.canonical[dCompMeshIdx];
+                            CanonicalMesh work   = before;
                             std::vector<i32> sourceFaces;
-                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, bHit.edge, &sourceFaces);
+                            const u32 added = mesh_edit::bridgeEdges(work, meshBridgeEdgeA, bHit.edge, &sourceFaces);
                             if (added > 0) {
                                 meshBridgeHasEdgeA = false;
                                 meshBridgeHoverEdges.clear();
+                                ensureUniqueMeshSlotForEdit(dCompOwner, dCompMeshIdx);
+                                assets.canonical[dCompMeshIdx] = std::move(work);
                                 commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                 statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                             }
@@ -12331,9 +12451,8 @@ int main(int argc, char** argv) {
                     gizmoOwnerWindowId = dw.windowId;
                     dCaptured = true;
                 } else if (dHasCompTarget && !dPolyToolActive &&
-                           gizmo.beginComponentDragEx(scene, dCompOwner, assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
-                                                      dCam, paneW, paneH, dUiScale, dlx, dly,
-                                                      softSelectionEnabled, softSelectionRadius, din.ctrlDown, din.shiftDown)) {
+                           beginComponentDragWithCow(dCompOwner, dCompMeshIdx, dCam, paneW, paneH, dUiScale, dlx, dly,
+                                                     din.ctrlDown, din.shiftDown)) {
                     gizmoOwnerWindowId = dw.windowId;
                     assets.rebuildMesh(dCompMeshIdx);
                     gpuMeshesDirty = true;
@@ -12388,7 +12507,7 @@ int main(int argc, char** argv) {
                     } else if (dHasCompTarget) {
                         Vec3d compPivot{};
                         if (mesh_edit::computeComponentFrame(assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
-                                                             scene.worldTransforms()[scene.toDense(dCompOwner)], compPivot)) {
+                                                             assets.canonical[dCompMeshIdx].placedFrame(scene.worldTransforms()[scene.toDense(dCompOwner)]), compPivot)) {
                             const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
                             Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
                                               ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dCompOwner)])
@@ -12503,9 +12622,8 @@ int main(int argc, char** argv) {
                                 const bool loneV = (editMode == mesh_edit::EditMode::Vertex && aff.size() == 1);
                                 const editor::GizmoPart vp = gizmo.resolveViewDragPart(
                                     !loneV && !gizmo.pivotEdit(), !loneV || gizmo.pivotEdit());
-                                if (gizmo.beginComponentDragEx(scene, dCompOwner, assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
-                                                               dCam, paneW, paneH, dUiScale, dplx, dply,
-                                                               softSelectionEnabled, softSelectionRadius, din.ctrlDown, din.shiftDown, vp)) {
+                                if (beginComponentDragWithCow(dCompOwner, dCompMeshIdx, dCam, paneW, paneH, dUiScale, dplx, dply,
+                                                              din.ctrlDown, din.shiftDown, vp)) {
                                     gizmoOwnerWindowId = dw.windowId;
                                     assets.rebuildMesh(dCompMeshIdx);
                                     gpuMeshesDirty = true;
@@ -12691,10 +12809,13 @@ int main(int argc, char** argv) {
                             if (eHit.valid && isBoundaryEdgeInTopo(compTopo, eHit.edge) && !isMorphTopologyLocked(dCompOwner)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[dCompMeshIdx];
+                                CanonicalMesh work   = before;
                                 std::vector<i32> sourceFaces;
-                                const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[dCompMeshIdx], eHit.edge, &sourceFaces);
+                                const u32 added = mesh_edit::closeBoundaryHole(work, eHit.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshCloseHoleHoverEdges.clear();
+                                    ensureUniqueMeshSlotForEdit(dCompOwner, dCompMeshIdx);
+                                    assets.canonical[dCompMeshIdx] = std::move(work);
                                     commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Closed hole (+" + std::to_string(added) + " tris)";
                                 }
@@ -12895,7 +13016,7 @@ int main(int argc, char** argv) {
             bool dCompAllowScale = false, dCompAllowRot = false;
             if (!dActiveSplineId.isValid() && dHasCompTarget) {
                 if (mesh_edit::computeComponentFrame(assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
-                                                     scene.worldTransforms()[scene.toDense(dCompOwner)], dCompPivot)) {
+                                                     assets.canonical[dCompMeshIdx].placedFrame(scene.worldTransforms()[scene.toDense(dCompOwner)]), dCompPivot)) {
                     const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
                     dCompBasis = (gizmo.coordSpace() == editor::CoordSpace::Object)
                                      ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dCompOwner)])
@@ -13856,7 +13977,7 @@ int main(int argc, char** argv) {
                 const u32 mi = editorUi.lastUvEditedMeshIndex();
                 CanonicalMesh beforeUv{};
                 if (mi < assets.canonical.size() && editorUi.takeUvBeforeSnapshot(beforeUv)) {
-                    commitMeshMutationWithUndo(mi, std::move(beforeUv), "Edit UV");
+                    commitUvMeshEditWithCow(mi, std::move(beforeUv), "Edit UV");
                 }
             } else if (twEv == ui::EditorHostEvent::UvSmartUnwrap)        performUvProjection(uv_tools::UvProjectionKind::SmartUnwrap);
             else if (twEv == ui::EditorHostEvent::UvProjectBox)           performUvProjection(uv_tools::UvProjectionKind::Box);

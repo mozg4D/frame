@@ -22528,6 +22528,148 @@ static void testU3sDistantSplineGenerators(JobSystem& jobs) {
           "U3s bake distant SplinePatch folds localOrigin and Undo restores");
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
+    // 1. RT-02: subdivideMesh preserves split UV seams and localOrigin across Flat lv=1/2 & Loop lv=1
+    {
+        CanonicalMesh quad{};
+        quad.name = "SeamQuad";
+        quad.creaseAngleDeg = 44.0f;
+        quad.localOrigin = {10000.0, 0.0, 0.0};
+        quad.positions = {
+            {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}
+        };
+        quad.indices = {0, 1, 2, 3, 4, 5};
+        const std::vector<Vec2f> cornerUvs = {
+            {0.0f, 0.0f}, {0.3f, 0.0f}, {0.0f, 0.5f},
+            {0.7f, 0.0f}, {1.0f, 0.0f}, {0.7f, 0.5f}
+        };
+        quad.computeCreaseNormals(cornerUvs);
+        quad.recomputeBounds();
+
+        auto uvStats = [](const CanonicalMesh& m, f64& totalArea, f64& maxUSpan) {
+            totalArea = 0.0;
+            maxUSpan  = 0.0;
+            if (m.uvs.size() != m.positions.size()) return;
+            for (size_t t = 0; t + 2u < m.indices.size(); t += 3u) {
+                const Vec2f a = m.uvs[m.indices[t + 0]];
+                const Vec2f b = m.uvs[m.indices[t + 1]];
+                const Vec2f c = m.uvs[m.indices[t + 2]];
+                const f64 area = 0.5 * std::abs(static_cast<f64>(b.x - a.x) * static_cast<f64>(c.y - a.y) -
+                                                static_cast<f64>(c.x - a.x) * static_cast<f64>(b.y - a.y));
+                totalArea += area;
+                const f64 uMin = std::min({a.x, b.x, c.x});
+                const f64 uMax = std::max({a.x, b.x, c.x});
+                maxUSpan = std::max(maxUSpan, uMax - uMin);
+            }
+        };
+
+        for (const auto& cfg : std::array<std::pair<u32, bool>, 3>{{{1u, false}, {2u, false}, {1u, true}}}) {
+            CanonicalMesh sub{};
+            f64 area = 0.0, maxSpan = 0.0;
+            const bool ok = cad::subdivideMesh(quad, cfg.first, cfg.second, sub);
+            uvStats(sub, area, maxSpan);
+            CHECK(ok && sub.hasAuthoredUv && sub.hasLocalOrigin() &&
+                  std::abs(sub.localOrigin.x - 10000.0) < 1e-9 &&
+                  std::abs(area - 0.15) < 1e-5 && maxSpan <= 0.31,
+                  "U3t subdivideMesh preserves split UV seams and localOrigin");
+        }
+    }
+
+    // 2. Retopology entry points preserve localOrigin
+    {
+        CanonicalMesh box{};
+        box.name = "FarBox";
+        box.creaseAngleDeg = 44.0f;
+        box.localOrigin = {10000.0, 0.0, 0.0};
+        const f32 h = 0.0002f;
+        box.positions = {
+            {-h,-h,-h},{h,-h,-h},{h,h,-h},{-h,h,-h},
+            {-h,-h, h},{h,-h, h},{h,h, h},{-h,h, h}
+        };
+        box.indices = {
+            0,2,1, 0,3,2,  4,5,6, 4,6,7,
+            0,1,5, 0,5,4,  2,3,7, 2,7,6,
+            0,4,7, 0,7,3,  1,2,6, 1,6,5
+        };
+        box.computeCreaseNormals();
+        box.recomputeBounds();
+
+        cad::RetopoParams rp{};
+        rp.targetRatio = 0.5f;
+        CanonicalMesh qemOut{}, isoOut{}, sliceOut{};
+        CHECK(cad::retopologizeQem(box, rp, qemOut) && qemOut.hasLocalOrigin() &&
+              std::abs(qemOut.localOrigin.x - 10000.0) < 1e-9,
+              "U3t retopologizeQem preserves localOrigin");
+        CHECK(cad::isotropicRemesh(box, 0.0f, 1u, true, isoOut) && isoOut.hasLocalOrigin() &&
+              std::abs(isoOut.localOrigin.x - 10000.0) < 1e-9,
+              "U3t isotropicRemesh preserves localOrigin");
+        CHECK(cad::sliceMeshWithPlane(box, {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, false, true, sliceOut) ==
+              cad::PlaneSliceResult::Sliced && sliceOut.hasLocalOrigin() &&
+              std::abs(sliceOut.localOrigin.x - 10000.0) < 1e-9,
+              "U3t sliceMeshWithPlane preserves localOrigin");
+
+        // 3. Distant +10 km Float64 viewport bounds precision (no Aabb3f collapse)
+        SceneStore bSc;
+        std::vector<CanonicalMesh> bMs;
+        bSc.setCanonicalMeshesRef(&bMs);
+        bSc.ensureDefaultMaterial();
+        const u32 mi = static_cast<u32>(bMs.size());
+        bMs.push_back(box);
+        EntityCreateDesc ed{};
+        ed.kind = EntityKind::Mesh;
+        ed.name = "FarSmall";
+        ed.meshIndex = mi;
+        ed.localSphere = box.sphere;
+        const EntityId eid = bSc.createEntity(ed);
+        bSc.selectSingle(eid);
+        bSc.evaluateHierarchy(jobs);
+        Vec3d lo{}, hi{};
+#if !defined(FRAME_TEST_CPU_ONLY)
+        const bool bOk = app::computeSelectionOrSceneBoundsD(bSc, lo, hi);
+#else
+        const u32 sl = bSc.toDense(eid);
+        const Mat4d wM = bSc.placedEntityWorld(eid, bSc.worldTransforms()[sl]);
+        const auto& ls = bSc.localSpheres()[sl];
+        const Vec3d wc = wM.transformPoint({ls.x, ls.y, ls.z});
+        const f64 r = std::max(static_cast<f64>(ls.r) * wM.maxAxisScale(), 1e-4);
+        lo = {wc.x - r, wc.y - r, wc.z - r};
+        hi = {wc.x + r, wc.y + r, wc.z + r};
+        const bool bOk = true;
+#endif
+        const f64 cx = 0.5 * (lo.x + hi.x);
+        const f64 halfX = 0.5 * (hi.x - lo.x);
+        CHECK(bOk && std::abs(cx - 10000.0) < 1e-6 && halfX >= 0.0002 - 1e-6,
+              "U3t computeSelectionOrSceneBoundsD preserves sub-mm bounds at +10km");
+    }
+
+    // 4. TR-01: Portable Windows atomic createOnly write check
+    {
+        const std::filesystem::path tmpP =
+            std::filesystem::temp_directory_path() / "frame_u3t_createonly_test.bin";
+        std::error_code ec;
+        std::filesystem::remove(tmpP, ec);
+        const std::vector<u8> bytesA = {'F', 'R', 'M', '1'};
+        const std::vector<u8> bytesB = {'X', 'X', 'X', 'X'};
+        std::string ioErr;
+        const bool w1 = editor::writeBytesToFile(tmpP, bytesA, true, ioErr);
+        std::string ioErr2;
+        const bool w2 = editor::writeBytesToFile(tmpP, bytesB, true, ioErr2);
+        std::vector<u8> readBack;
+        if (std::ifstream ifs(tmpP, std::ios::binary); ifs.is_open()) {
+            readBack.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        std::filesystem::remove(tmpP, ec);
+        CHECK(w1 && !w2 && ioErr2.find("FILE_EXISTS") != std::string::npos && readBack == bytesA,
+              "U3t writeBytesToFile atomic createOnly rejects overwrite and preserves bytes");
+    }
+}
+
 static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
     // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
     {
@@ -25381,6 +25523,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                                 }
                                             }
                                             testU3sDistantSplineGenerators(jobs);
+                                            testU3tRetopoViewportAndTools(jobs);
                                             // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
                                             {
                                                 cad::UniteParams upQ = up; upQ.fast = false;
