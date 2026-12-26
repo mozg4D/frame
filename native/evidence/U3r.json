@@ -1,0 +1,3022 @@
+{
+  "stage": "U3r",
+  "revision": "a9eb6ced8614c0dca3f114e68b07089a1b0686bc",
+  "coreSourceId": "722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 268,
+    "scopes": 17755,
+    "sites": {
+      "call": 130590,
+      "entry": 885,
+      "write": 59140,
+      "mutator": 32453,
+      "case": 1516,
+      "conditional": 80
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "05157224ffd8ed6acb08832b6896bac7c41c89657dec1f2906b086bc4e3caa69",
+    "sitesSHA256": "52c9a829deb969d4d6ad078e1503eb780fa1d0f35ac630723e151519f757f145"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 184,
+      "plugin": 18
+    },
+    "shadowed": 31,
+    "hub": 14,
+    "inputRoutes": 33,
+    "differences": {
+      "schema": 120,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 0
+    }
+  },
+  "links": {
+    "nativeMap": "3b7f1534848947955e3410ef939095b579ba09501c903cac0a8a087225a436ee",
+    "wasmMap": "98197d3dffc8caa3df1b5772461055380df220441e4f1497de44abfda89c6f7e",
+    "commands": {
+      "desktop": [
+        "frame::editor::BatchSymbols::validate",
+        "frame::editor::CommandService::step"
+      ],
+      "wasmExports": [
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_command_close_v1"
+      ]
+    },
+    "parentAssignment": {
+      "desktop": "frame::editor::changeParent",
+      "parentStandalone": false,
+      "parentHelper": true,
+      "publication": [
+        "frame::editor::parentTarget",
+        "frame::SceneStore::installParentFrame",
+        "frame::editor::writeGroupRow",
+        "frame::editor::writeOwnerPayload",
+        "frame::SceneStore::validTargetGraph",
+        "frame::SceneStore::updateTargetPlacement",
+        "frame::SceneStore::readTargetGraph",
+        "frame::SceneStore::evaluateHierarchy",
+        "frame::SceneStore::evaluatedFrame",
+        "frame::SceneStore::deleteEntitiesWithUndo"
+      ],
+      "validatorStandalone": false,
+      "wasmValidatorStandalone": false,
+      "orderStandalone": true,
+      "wasmOrderStandalone": false,
+      "freezeStandalone": true,
+      "wasmFreezeStandalone": false,
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "writeStandalone": false,
+      "wasmWriteStandalone": false,
+      "selection": "frame::editor::orderSelection",
+      "selectionStandalone": false,
+      "selectionSortHelper": true,
+      "wasmExports": [
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_target_orient"
+      ]
+    },
+    "cameraOrientation": {
+      "desktop": "frame::SceneStore::evaluatedFrame",
+      "implementation": "frame::orientTargetWorldFrame",
+      "wasmExport": "frame_wasm_target_orient",
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "pivotPreserveStandalone": true,
+      "wasmPivotPreserveStandalone": false
+    },
+    "pointProjection": {
+      "desktop": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "implementation": "frame::projectPointMm",
+      "wasmExport": "frame_wasm_project_point_v1",
+      "projectStandalone": false,
+      "camMethodStandalone": false,
+      "wasmProjectStandalone": false
+    },
+    "selection": {
+      "desktop": "frame::editor::orderSelection",
+      "wasmExports": [
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "focusStandalone": false,
+      "exchangeStandalone": true
+    },
+    "inspection": {
+      "desktop": "frame::editor::inspectGroups",
+      "wasmExport": "frame_wasm_inspect_groups_v1",
+      "wasmStandalone": false
+    },
+    "position": {
+      "desktop": "frame::editor::placePosition",
+      "positionStandalone": false,
+      "positionHelper": true,
+      "writeStandalone": false,
+      "wasmExports": [
+        "frame_wasm_position_v1",
+        "frame_wasm_replay_position_v1"
+      ]
+    },
+    "rescale": {
+      "desktop": "frame::SceneStore::rescaleSelectedOrScene",
+      "implementation": "frame::editor::planRescale",
+      "wasmExport": "frame_wasm_plan_rescale_v1",
+      "rescaleStandalone": true,
+      "wasmRescaleStandalone": false
+    },
+    "numericScrub": {
+      "desktop": "frame::editor::advanceNumericScrub",
+      "implementation": "frame::editor::advanceNumericScrub",
+      "wasmExport": "frame_wasm_numeric_scrub_step_v1",
+      "scrubStandalone": true,
+      "wasmScrubStandalone": false
+    },
+    "browserDrop": {
+      "desktop": "frame::editor::moveRows",
+      "wasmExport": "frame_wasm_move_rows_v1",
+      "wasmStandalone": false
+    },
+    "rowOrder": {
+      "desktop": "frame::editor::writeRowOrder",
+      "wasmExport": "frame_wasm_write_row_order_v1",
+      "wasmStandalone": false
+    },
+    "hierarchyPlacement": {
+      "desktop": "frame::editor::placeHierarchy",
+      "wasmExport": "frame_wasm_place_hierarchy_v1",
+      "wasmStandalone": true
+    },
+    "ungroup": {
+      "desktop": "frame::editor::editHierarchy",
+      "wasmExport": "frame_wasm_edit_hierarchy_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "1b32962a73b51e6728087039aebc3bcaeb3ed12d8c484ed70b43c289460d3fb4",
+    "mappedText": "3159b893c63693aa9604494821924289c15d45de0308e8d59fb22a8f8e5a4e63",
+    "shippedText": "3159b893c63693aa9604494821924289c15d45de0308e8d59fb22a8f8e5a4e63",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 240,
+    "commonQualifiedNames": 145,
+    "editorNames": {
+      "desktop": 181,
+      "wasm": 6
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 46537,
+  "byWork": {
+    "U6": 2872,
+    "U0–U2": 27,
+    "U10": 2522,
+    "U9": 2916,
+    "U4": 11600,
+    "U5": 3213,
+    "U8": 8797,
+    "U7": 4484,
+    "U2–U3": 147,
+    "U3": 8824,
+    "U2.2": 26,
+    "U2.3": 7,
+    "U2.1": 10,
+    "U2": 1092
+  },
+  "dispositions": {
+    "pending": 46399,
+    "shared": 53,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4176943,
+      "sha256": "ea3244cc43d647529df08734397fb6be3e8b38ed892c3a1aff06f450f0cb6693"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "b0c16b37c8a8e92841e56475a119421f255a8b3e63d43a7d2cb9e282158d9535"
+    },
+    "Frame.html": {
+      "bytes": 8922522,
+      "sha256": "a4f759d40bf01e035054061c0828849073cd73f75534cd7f9b3f27fa3cc74ecb"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5452135,
+      "sha256": "87e4071dd27a542c3e79cf064c93196e6a3dbfbd688437452bbe0006a7994221"
+    },
+    "Frame.exe": {
+      "bytes": 24281178,
+      "sha256": "3a79017b6e38750698552e5e4850cad63b4165f91d0995f124af3df689b3e12d"
+    }
+  },
+  "reportSHA256": "4320ee7eb8589d4a03989fafe342af4b0db380afbb76508853be05aedfd1e970",
+  "problems": [],
+  "previous": "e0eaf793ba87f9ca4d1e6a3c7a8af84cf82caae3",
+  "indexSHA256": "ea3244cc43d647529df08734397fb6be3e8b38ed892c3a1aff06f450f0cb6693",
+  "version": "2026 26 dec 05:45",
+  "scope": "U3r. Desktop shadowed handler parity (C-144 isolated temp dir in scene.open, scene.saveAs subset & createOnly via shared buildSubsetSceneForIds/writeBytesToFile, C-142 scene.convert hierarchy+CAD eval, scene.file.reload CAS, scene.file.sync local-dirty CONFLICT guard, view.set validation/camera-lock/placedEntityWorld/localSphere guard, uv.window pre-selection action validation), Desktop COW on 5 interactive mesh ops via ensureUniqueMeshSlotForEdit, Component transform & animation parity (CA-01 crease split normals, CA-02 shear-free polarDecomposeBasis Object-space bounds/size/rotation, CA-03 finite animation eval, CA-04 1e-9 scale floor, CA-05 non-uniform scale component rotate), U4 dirty propagation scoping (separate cadStructureRevision_, meshSlotRev_ with unordered_map::find, visited-set BFS across ancestors & multi-hop Instances, persistent lastCsgEvalCache_, lastParamSolidCache_ with material/tag/slotRev/UV signature), and shared both-hosts distant +10 km Boolean Float64 rebase + localOrigin (boolean_csg, mesh_boolean, scene_evaluation, scene_hierarchy applyConvertedSnapInPlace fix, wasm_boolean_api frame_wasm_boolean_finish_f64, index.html Float64Array cagePoints). WASM exports 244 -> 245 (+1 func export 242 -> 243), strictly 0 compiler warnings across all 4 builds.",
+  "commitsSincePrevious": [
+    "a9eb6ced8614c0dca3f114e68b07089a1b0686bc"
+  ],
+  "tests": {
+    "cpuSuites": 44,
+    "cpuAssertions": 509410,
+    "cpuFailures": 0,
+    "comprehensiveCpuStages": "69/69",
+    "comprehensiveCpuChecks": 516151,
+    "nativeShared": 2821,
+    "commandContract": {
+      "coreSourceId": "722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84",
+      "exe": "3a79017b6e38750698552e5e4850cad63b4165f91d0995f124af3df689b3e12d",
+      "adapter": [
+        "nvidia",
+        false,
+        1
+      ],
+      "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+      "constraints": {
+        "rejected": 14,
+        "changed": 8,
+        "unchanged": 1,
+        "rollback": 2
+      },
+      "targetStates": 20,
+      "targetReplyStates": 12,
+      "dependencyStates": 33,
+      "deletionStates": 42,
+      "horizonStates": 25,
+      "originStates": 35,
+      "projectionStates": 40,
+      "solidStates": 27,
+      "propertyStates": 12,
+      "kindConflicts": 8,
+      "transientStates": 5,
+      "missingPositions": {
+        "blocked": 16,
+        "repaired": 8
+      },
+      "livePositions": {
+        "states": 8,
+        "charges": [
+          860,
+          860
+        ]
+      },
+      "retirement": [
+        {
+          "steps": 500,
+          "journal": "position",
+          "start": [
+            2,
+            0,
+            "Atomic Batch",
+            true,
+            42.25
+          ],
+          "full": [
+            500,
+            0,
+            "Position",
+            true,
+            500
+          ],
+          "recent": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "changed": false,
+          "last": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "replayed": [
+            500,
+            0,
+            "Position",
+            true,
+            500
+          ]
+        },
+        {
+          "steps": 500,
+          "journal": "parent",
+          "start": [
+            2,
+            0,
+            "Atomic Batch",
+            true,
+            42.25
+          ],
+          "full": [
+            500,
+            0,
+            "UI",
+            true,
+            42.25
+          ],
+          "recent": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "changed": false,
+          "last": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "replayed": [
+            500,
+            0,
+            "UI",
+            true,
+            42.25
+          ]
+        }
+      ],
+      "ambiguous": {
+        "blocked": 8,
+        "repaired": 4
+      },
+      "descriptors": [
+        "scene.ungroup",
+        "scene.group",
+        "scene.select",
+        "scene.inspect",
+        "edit.history",
+        "api.batch"
+      ],
+      "documentStates": 31,
+      "parentStates": 12,
+      "parentBytes": {
+        "pwa": [
+          [
+            405,
+            405,
+            405
+          ],
+          [
+            405,
+            405,
+            405
+          ]
+        ],
+        "native": [
+          [
+            4000,
+            4000,
+            4000
+          ],
+          [
+            4000,
+            4000,
+            4000
+          ]
+        ]
+      },
+      "staleParents": 12,
+      "staleSelections": 8,
+      "staleGroups": 28,
+      "lifetimeStates": 6,
+      "groupBytes": {
+        "pwa": [
+          {
+            "extra": 0,
+            "operation": "create",
+            "bytes": [
+              214,
+              424,
+              214
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 0,
+            "operation": "group",
+            "bytes": [
+              738,
+              948,
+              738
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 0,
+            "operation": "ungroup",
+            "bytes": [
+              1014,
+              820,
+              1014
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "create",
+            "bytes": [
+              214,
+              424,
+              214
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "group",
+            "bytes": [
+              738,
+              948,
+              738
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "ungroup",
+            "bytes": [
+              1014,
+              820,
+              1014
+            ],
+            "handleBytes": 4
+          }
+        ],
+        "native": [
+          {
+            "extra": 0,
+            "operation": "create",
+            "bytes": [
+              8152,
+              8168,
+              8152
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 0,
+            "operation": "group",
+            "bytes": [
+              15976,
+              15992,
+              15976
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 0,
+            "operation": "ungroup",
+            "bytes": [
+              16136,
+              16168,
+              16136
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "create",
+            "bytes": [
+              8152,
+              8168,
+              8152
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "group",
+            "bytes": [
+              15976,
+              15992,
+              15976
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "ungroup",
+            "bytes": [
+              16136,
+              16168,
+              16136
+            ],
+            "handleBytes": 0
+          }
+        ]
+      },
+      "creationScope": 4,
+      "branchScope": 16,
+      "anchorStates": 18,
+      "nestedStates": 6,
+      "atomicParents": 6,
+      "positionStates": 19,
+      "selectionStates": 14,
+      "inspectionStates": 12,
+      "groupReplyStates": 16,
+      "replayStates": 55,
+      "replyStates": 21,
+      "precisionStates": 31,
+      "positionRedoStates": 227,
+      "scopeStates": 9,
+      "fifo": [
+        [
+          [
+            "A"
+          ],
+          "A"
+        ],
+        [
+          [
+            "B",
+            "A"
+          ],
+          "B"
+        ]
+      ],
+      "browserMenu": true,
+      "gesture": true,
+      "browser": {
+        "bad": [
+          "Choose Group objects",
+          "arguments.ids[0] must be string",
+          "arguments.ids must be array",
+          "arguments.ids[0] is too long",
+          "Unknown arguments.id"
+        ],
+        "preflight": 24,
+        "ordered": true,
+        "retry": true,
+        "fifo": true,
+        "atomic": true
+      },
+      "native": {
+        "bad": [
+          "Choose Group objects",
+          "arguments.ids[0] must be string",
+          "arguments.ids must be array",
+          "arguments.ids[0] is too long",
+          "Unknown arguments.id"
+        ],
+        "preflight": 24,
+        "ordered": true,
+        "retry": true,
+        "fifo": true,
+        "atomic": true
+      }
+    },
+    "syntax": 16,
+    "wasmMatrix": 226,
+    "wasmAccel": 33,
+    "webSync": "PASS",
+    "proW3cContracts": 107,
+    "performanceCpu": 344,
+    "viewportGizmoCpu": 276,
+    "replicasInstancesCpu": 115,
+    "replicasInstancesBrowserRescaleCloner": 41,
+    "booleanUniteBrowser": 165,
+    "inventoryTests": 16,
+    "hashBrowser": 7,
+    "hashCpu": 174,
+    "independentAudits": {
+      "c3_unite_consumers_extended_audit": "16/16 PASS (U1X-01b distant Boolean FIXED)",
+      "c3_u3_component_and_anim_audit": "5/5 PASS (CA-01..CA-05)",
+      "c3_u4_dirty_prop_audit": "13/13 PASS (U4-00..U4-12)",
+      "c3_u3_transform_roots_audit": "5/5 PASS",
+      "c3_boolean_distant_wasm_audit": "3/3 PASS (incl. WASM-BOOL-DISTANT-F64-CAGE-EDGES useF64=true distDispEdges=36)",
+      "c3_u3_numeric_scrub_wasm_audit": "6/6 PASS",
+      "c3_u3_numeric_scrub_pwa": "8/8 PASS",
+      "c3_rescale_pwa_wasm_audit": "28/28 PASS",
+      "c3_pwa_scene_create_cloner_audit": "4/4 PASS",
+      "c3_pwa_unite_symmetry_audit": "1/1 PASS",
+      "c3_u3_numeric_scrub_audit": "7/8 PASS (NS-08 dosMs=51.45ms vs <50.0ms on untouched numeric_scrub; queued for U3s)"
+    },
+    "compilerWarnings": 0
+  },
+  "skipped": [
+    "Full browser suite",
+    "DPR 2",
+    "Other plugins",
+    "Physical Windows input",
+    "Interactive WebView2",
+    "Broad manual acceptance"
+  ],
+  "sizes": {
+    "6c3e09e": {
+      "index.html": {
+        "bytes": 4176344,
+        "gzip9": 1082678,
+        "sha256": "1d948343ae09f68bf553a23ff3935bf20ca6aaa9cec1a88120c1c4d8677ce68c",
+        "br11": 820736
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2275,
+        "sha256": "3df52cc60164ef96fc616fc529ff9d6fb6c5252b52d4182970230692ebb69b49",
+        "br11": 1929
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5444557,
+        "gzip9": 1919268,
+        "sha256": "a55caa6a390f49f524b1ba9f2019e04abb9eb94caa2bd312d76d80f201fd8625",
+        "br11": 1365787,
+        "exports": 244,
+        "funcExports": 242
+      },
+      "Frame.exe": {
+        "bytes": 24257093,
+        "gzip9": 17152551,
+        "sha256": "637f3c365a2731d787b37a0da0e10f97541fb6c3803c279c14a36df0075cb548"
+      },
+      "Frame.html": {
+        "bytes": 8917662,
+        "gzip9": 6716304,
+        "sha256": "897f2045a1e1a69debef3575eb4808fed7581899985655f72744c0fc00706656"
+      }
+    },
+    "f0c7990": {
+      "index.html": {
+        "bytes": 4073244,
+        "gzip9": 1053278,
+        "sha256": "3f642cbc56dab5350154cbd78b4a00dcc480ce7191bd944ebe6051cf642d3bdc"
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2274,
+        "sha256": "9af40a7917bcc003d442767f7aa48dbfd9e5767986bef4961c1f7a0fb6e0fb26"
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5288039,
+        "gzip9": 1876765,
+        "sha256": "89340ebf53979356f4d59cc34a90c1de0110d03ec9d1f79a09a8716589024225",
+        "br11": 1332607,
+        "exports": 207
+      },
+      "Frame.exe": {
+        "bytes": 23310504,
+        "gzip9": 16672402,
+        "sha256": "afcd8a90462d53f9d00509bbcfbb94b74820eac17cf47a76bc3dfce320759aa9"
+      }
+    },
+    "candidate": {
+      "index.html": {
+        "bytes": 4176943,
+        "gzip9": 1082828,
+        "sha256": "ea3244cc43d647529df08734397fb6be3e8b38ed892c3a1aff06f450f0cb6693",
+        "br11": 820988
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2275,
+        "sha256": "b0c16b37c8a8e92841e56475a119421f255a8b3e63d43a7d2cb9e282158d9535",
+        "br11": 1926
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5452135,
+        "gzip9": 1922761,
+        "sha256": "87e4071dd27a542c3e79cf064c93196e6a3dbfbd688437452bbe0006a7994221",
+        "br11": 1367774,
+        "exports": 245,
+        "funcExports": 243
+      },
+      "Frame.exe": {
+        "bytes": 24281178,
+        "gzip9": 17165772,
+        "sha256": "3a79017b6e38750698552e5e4850cad63b4165f91d0995f124af3df689b3e12d"
+      },
+      "Frame.html": {
+        "bytes": 8922522,
+        "gzip9": 6719582,
+        "sha256": "a4f759d40bf01e035054061c0828849073cd73f75534cd7f9b3f27fa3cc74ecb"
+      }
+    },
+    "fromAccepted": {
+      "index.html": {
+        "bytes": 599,
+        "gzip9": 150,
+        "br11": 252
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 0,
+        "br11": -3
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 7578,
+        "gzip9": 3493,
+        "br11": 1987,
+        "exports": 1,
+        "funcExports": 1
+      },
+      "Frame.exe": {
+        "bytes": 24085,
+        "gzip9": 13221
+      },
+      "Frame.html": {
+        "bytes": 4860,
+        "gzip9": 3278
+      }
+    },
+    "fromOriginal": {
+      "index.html": {
+        "bytes": 103699,
+        "gzip9": 29550
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 1
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 164096,
+        "gzip9": 45996,
+        "br11": 35167,
+        "exports": 38
+      },
+      "Frame.exe": {
+        "bytes": 970674,
+        "gzip9": 493370
+      },
+      "Frame.html": {}
+    },
+    "nativeCode": {
+      "previous": {
+        ".text": 11011072,
+        ".rdata": 1329152,
+        ".data": 523776,
+        ".pdata": 280576,
+        ".fptable": 512,
+        ".rsrc": 5214720,
+        ".reloc": 16896,
+        "headersAndPadding": 1024,
+        "overlay": 5879365
+      },
+      "current": {
+        ".text": 11030528,
+        ".rdata": 1330176,
+        ".data": 524288,
+        ".pdata": 281088,
+        ".fptable": 512,
+        ".rsrc": 5214720,
+        ".reloc": 16896,
+        "headersAndPadding": 1024,
+        "overlay": 5881946
+      },
+      "delta": {
+        ".text": 19456,
+        ".rdata": 1024,
+        ".data": 512,
+        ".pdata": 512,
+        ".fptable": 0,
+        ".rsrc": 0,
+        ".reloc": 0,
+        "headersAndPadding": 0,
+        "overlay": 2581
+      }
+    }
+  },
+  "crossSave": {
+    "coreSourceId": "722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84",
+    "adapter": {
+      "vendor": "nvidia",
+      "description": "",
+      "fallback": false,
+      "dpr": 1
+    },
+    "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+    "interchange": [
+      {
+        "label": "PWA to EXE",
+        "transfer": {
+          "parts": 10,
+          "bytes": 1310
+        },
+        "owners": [
+          "Z",
+          "Group",
+          "B",
+          "A",
+          "P"
+        ],
+        "steps": [
+          {
+            "action": "select",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore parent",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent again",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore wrapper",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper again",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "100 moves",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "commit",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          },
+          {
+            "action": "undo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback with redo",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "redo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          }
+        ],
+        "payload": {
+          "parts": 7,
+          "bytes": 877,
+          "names": 7,
+          "compared": {
+            "before": 23,
+            "after": 23,
+            "common": 23,
+            "bytes": 877,
+            "required": 22,
+            "identical": true
+          }
+        },
+        "compared": {
+          "before": 22,
+          "after": 22,
+          "common": 22,
+          "bytes": 1310,
+          "required": 22,
+          "identical": true
+        },
+        "pivots": [
+          {
+            "stage": "create",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "move",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "undo",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "redo",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "return",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "group",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          }
+        ],
+        "lifecycle": {
+          "variants": 4,
+          "eof": true,
+          "released": true
+        },
+        "cameras": [
+          {
+            "size": 12,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              -163.39152319254052,
+              163.39152319254035,
+              408.9401930721515,
+              -163.39152319254052,
+              -93.40862003928258,
+              408.9401930721515,
+              163.39152319254035,
+              -93.40862003928258,
+              408.9401930721515,
+              1,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              -163.39152319254052,
+              163.39152319254035,
+              408.9401930721515,
+              -163.39152319254052,
+              -93.40862003928258,
+              408.9401930721515,
+              163.39152319254035,
+              -93.40862003928258,
+              408.9401930721515,
+              1,
+              0,
+              4,
+              2,
+              3,
+              3
+            ]
+          },
+          {
+            "size": 23,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              4,
+              2,
+              3,
+              3
+            ]
+          },
+          {
+            "size": 27,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              5,
+              2,
+              2,
+              0
+            ]
+          }
+        ],
+        "perspectives": [
+          {
+            "name": "new",
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "live": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "points": [
+              {
+                "point": [
+                  294.21539015496705,
+                  280.22586011784745,
+                  -294.2153901549671
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -48.71317383467783,
+                  0.22586011784750326,
+                  48.71317383467783
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  7.855368660245972,
+                  0.22586011784750326,
+                  105.28171632960164
+                ],
+                "web": [
+                  0.12071067811865469,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865492,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -76.99744508213973,
+                  69.5078924206026,
+                  76.99744508213973
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "loaded",
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "live": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "points": [
+              {
+                "point": [
+                  294.21539015496705,
+                  280.22586011784745,
+                  -294.2153901549671
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -48.71317383467783,
+                  0.22586011784750326,
+                  48.71317383467783
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  7.855368660245972,
+                  0.22586011784750326,
+                  105.28171632960164
+                ],
+                "web": [
+                  0.12071067811865469,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865492,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -76.99744508213973,
+                  69.5078924206026,
+                  76.99744508213973
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "pan",
+            "expected": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  -22.815673010592583,
+                  382.2133631112257,
+                  -91.06115785949467
+                ],
+                "web": [
+                  0,
+                  -2.5263741715914673e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  -1.9829099602607447e-16
+                ]
+              },
+              {
+                "point": [
+                  -134.38557670197528,
+                  34.46121037075221,
+                  333.46280713501767
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -57.013027111440266,
+                  34.46121037075221,
+                  353.79722549060875
+                ],
+                "web": [
+                  0.12071067811865469,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865506,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -147.01296555533636,
+                  97.16694364122014,
+                  381.5100762120312
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865475
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  -0.12071067811865473
+                ]
+              }
+            ]
+          },
+          {
+            "name": "pole",
+            "expected": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  24.999999999999996,
+                  291.25,
+                  -273
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  24.999999999999986,
+                  -268.75,
+                  -272.99999999999994
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  102.372549590535,
+                  -268.75,
+                  -252.66558164440886
+                ],
+                "web": [
+                  0.12071067811865469,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  4.665581644408892,
+                  -268.75,
+                  -195.62745040946493
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865475
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "flipped",
+            "expected": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  26.781265906773456,
+                  291.3523352700388,
+                  -279.7777244618292
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  30.937553022578186,
+                  -268.4088824332041,
+                  -295.59241487276404
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  108.3101026131132,
+                  -268.4088824332041,
+                  -275.25799651717296
+                ],
+                "web": [
+                  0.12071067811865482,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  10.611805201126678,
+                  -270.7448442173072,
+                  -218.25285670204542
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.12071067811865473
+                ]
+              }
+            ]
+          },
+          {
+            "name": "angles",
+            "expected": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  16.378161510405658,
+                  300.64958459054253,
+                  -207.05220008184494
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -3.73946163198114,
+                  -237.41805136485812,
+                  -53.17400027281644
+                ],
+                "web": [
+                  0,
+                  -1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  -1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  75.58548986520191,
+                  -237.41805136485812,
+                  -42.80326886324085
+                ],
+                "web": [
+                  0.12071067811865482,
+                  -1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  -1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -13.704024011764634,
+                  -215.2483813603335,
+                  23.044194592123034
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865495
+                ],
+                "desktop": [
+                  0,
+                  -0.12071067811865499
+                ]
+              }
+            ]
+          }
+        ],
+        "flags": [
+          7,
+          4,
+          5,
+          6,
+          0,
+          1,
+          2,
+          3
+        ],
+        "libraries": [
+          {
+            "names": [],
+            "sizes": [
+              251,
+              251,
+              251
+            ]
+          },
+          {
+            "names": [
+              "Default"
+            ],
+            "sizes": [
+              406,
+              406,
+              406
+            ]
+          },
+          {
+            "names": [
+              "Lake"
+            ],
+            "sizes": [
+              405,
+              405,
+              405
+            ]
+          },
+          {
+            "names": [
+              "Lake",
+              "Default"
+            ],
+            "sizes": [
+              536,
+              536,
+              536
+            ]
+          },
+          {
+            "names": [
+              "Default",
+              "Default"
+            ],
+            "sizes": [
+              537,
+              537,
+              537
+            ]
+          }
+        ],
+        "units": [
+          {
+            "display": 1,
+            "rescale": 2,
+            "bytes": 281
+          },
+          {
+            "display": 2,
+            "rescale": 3,
+            "bytes": 281
+          },
+          {
+            "display": 1,
+            "rescale": 3,
+            "bytes": 281
+          },
+          {
+            "display": 2,
+            "rescale": 2,
+            "bytes": 253
+          }
+        ],
+        "targets": [
+          {
+            "name": "Goal",
+            "parented": true,
+            "linked": false,
+            "bytes": 715,
+            "record": 8
+          },
+          {
+            "name": "",
+            "parented": false,
+            "linked": false,
+            "bytes": 669,
+            "record": 8
+          },
+          {
+            "name": "Aim",
+            "parented": true,
+            "linked": true,
+            "bytes": 757,
+            "record": 51
+          },
+          {
+            "name": "Root",
+            "parented": false,
+            "linked": true,
+            "bytes": 716,
+            "record": 51
+          }
+        ]
+      },
+      {
+        "label": "EXE to PWA",
+        "transfer": {
+          "parts": 10,
+          "bytes": 1310
+        },
+        "owners": [
+          "Z",
+          "Group",
+          "B",
+          "A",
+          "P"
+        ],
+        "steps": [
+          {
+            "action": "select",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore parent",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent again",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore wrapper",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper again",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "100 moves",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "commit",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          },
+          {
+            "action": "undo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback with redo",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "redo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          }
+        ],
+        "payload": {
+          "parts": 7,
+          "bytes": 877,
+          "names": 7,
+          "compared": {
+            "before": 23,
+            "after": 23,
+            "common": 23,
+            "bytes": 877,
+            "required": 22,
+            "identical": true
+          }
+        },
+        "compared": {
+          "before": 22,
+          "after": 22,
+          "common": 22,
+          "bytes": 1310,
+          "required": 22,
+          "identical": true
+        },
+        "pivots": [
+          {
+            "stage": "create",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "move",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "undo",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "redo",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "return",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "group",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          }
+        ],
+        "lifecycle": {
+          "variants": 4,
+          "eof": true,
+          "released": true
+        },
+        "targets": [
+          {
+            "name": "Goal",
+            "parented": true,
+            "linked": false,
+            "bytes": 715,
+            "record": 8
+          },
+          {
+            "name": "",
+            "parented": false,
+            "linked": false,
+            "bytes": 669,
+            "record": 8
+          },
+          {
+            "name": "Aim",
+            "parented": true,
+            "linked": true,
+            "bytes": 757,
+            "record": 51
+          },
+          {
+            "name": "Root",
+            "parented": false,
+            "linked": true,
+            "bytes": 716,
+            "record": 51
+          }
+        ]
+      }
+    ]
+  },
+  "traces": {
+    "documentHub": {
+      "role": "leader",
+      "second": "proxy",
+      "isolated": true,
+      "embeddedHub": "a4d7b69ef251a537eeb38ce50638de3ebb29e1eb84e9edd8e9f57c5cec2bbc38",
+      "coreSourceId": "722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84",
+      "input": {
+        "pwa": 32,
+        "native": 32
+      },
+      "parent": {
+        "pwa": 12,
+        "native": 12
+      },
+      "position": {
+        "pwa": 19,
+        "native": 19
+      },
+      "selection": {
+        "pwa": 12,
+        "native": 12
+      },
+      "inspection": {
+        "pwa": 10,
+        "native": 10
+      },
+      "replay": {
+        "pwa": 50,
+        "native": 50
+      },
+      "precision": {
+        "pwa": 31,
+        "native": 31
+      },
+      "pwa": 31,
+      "transientPosition": {
+        "pwa": 5,
+        "native": 5
+      },
+      "lifetime": {
+        "pwa": 6,
+        "native": 6
+      },
+      "nestedCreation": {
+        "pwa": 6,
+        "native": 6
+      },
+      "targetCreation": {
+        "pwa": 20,
+        "native": 20
+      },
+      "parentTransaction": {
+        "pwa": 6,
+        "native": 6
+      },
+      "groupReplies": {
+        "pwa": 16,
+        "native": 16
+      },
+      "multiDrop": {
+        "pwa": 17,
+        "native": 17
+      },
+      "branchDrop": {
+        "pwa": 24,
+        "native": 24
+      },
+      "branchHistory": {
+        "web": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          }
+        ],
+        "desktop": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          }
+        ]
+      },
+      "positionRedo": {
+        "pwa": 227,
+        "native": 227
+      },
+      "replies": {
+        "pwa": 20,
+        "native": 20
+      },
+      "scope": {
+        "pwa": 9,
+        "native": 9
+      },
+      "numericRedo": {
+        "pwa": 20,
+        "native": 20
+      },
+      "numericPivots": {
+        "pwa": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ],
+        "native": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ]
+      },
+      "targetLinks": {
+        "pwa": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        },
+        "native": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        }
+      },
+      "targetReplies": {
+        "pwa": 12,
+        "native": 12
+      },
+      "targetDependencies": {
+        "pwa": 33,
+        "native": 33
+      },
+      "targetDeletion": {
+        "pwa": 42,
+        "native": 42
+      },
+      "targetOrigin": {
+        "pwa": 35,
+        "native": 35
+      },
+      "pointProjection": {
+        "pwa": 40,
+        "native": 40
+      },
+      "cameraHorizon": {
+        "pwa": 25,
+        "native": 25
+      },
+      "native": 31,
+      "nativeFold": {
+        "saved": 7,
+        "reopened": "Neighbor",
+        "expanded": "Leaf",
+        "afterExpand": 3
+      }
+    },
+    "probes": {
+      "logSummary": "document-hub.mjs --trace-input --isolated PASS (409 lines; RC=0)",
+      "bytes": 18442
+    },
+    "ungroup": {
+      "operation": "scene.ungroup",
+      "symbol": "frame::editor::editHierarchy",
+      "coreSourceId": "722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84",
+      "cases": [
+        "explicit",
+        "emptyIds",
+        "unknownGuid",
+        "emptyGroup",
+        "repeat1",
+        "repeat2",
+        "repeat3",
+        "mixedTargets",
+        "nested",
+        "implicit"
+      ]
+    },
+    "indexSHA256": "ea3244cc43d647529df08734397fb6be3e8b38ed892c3a1aff06f450f0cb6693"
+  }
+}
