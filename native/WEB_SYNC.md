@@ -2,6 +2,32 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3p Distant Unite Float64 `localOrigin`, portable C++23 Rescale and C3-DELTA fixes
+
+[Measured pair](https://github.com/mozg4D/frame/tree/20325eb66bd555bc3bc5da850a273424be0e0f78) · [Evidence](evidence/U3p.json)
+
+On top of `U3o` (`d0dc54a1` / `b2d3a82d`), both editors resolved the two independently reproduced `U3o` issues (`C-260`/`C90-03` distant Unite and portable C++23 Rescale), closed live `W32-02`/`W31-04` and all independent `C3-DELTA.md` Section 4/4b findings (incl. shared `R15c`), increased linked shared routes from `51` to `52`, and kept strictly **0 compiler warnings** across all 4 builds (`build-pair`, `build-inventory`, `build-trace`, clean `build_cpu.py`):
+
+- **Distant Unite (`C-260` / `C90-03`):** Eliminated the `worldVertsMm` heap allocation in `mesh_unite.cpp` in favor of a 2-pass Float64 mm bounding scan + exact IEEE-754 threshold (`maxAbsMm * 1.1920928955078125e-7 > approxCellMm * 1e-3`, keeping near-origin slanted-plate grid phase bit-exact). Kept centered Float32 vertices paired with a Float64 `localOrigin` across both Native (`CanonicalMesh::localOrigin` / sparse `entityMeshLocalOrigin_` / `placedEntityWorld`) and PWA (`mesh.localOrigin` / `meshLocalMatrix` / `meshWorldMatrix`), applied exactly once across render, bounds, occurrences, picking, `Instance`, `Symmetry` (`objectOccurrenceTransform`), nested `Unite`, Bake/Undo/Redo, Undo Delete (`createEntity`, `restoreCompactMeshBatch`), `TransformGizmo` (`computeFrame`, `findVertexSnapTarget`, `beginDrag`), `measureSelectionWorldBounds`, `scene.connect` / `connectMeshes` / `connectObjectsNow`, `performConvertToSplinePatch`, `viewport_picking`, `viewport_bounds`, GLB (Float64 node `"translation"` preserving `C-242` `f32` range checks), HASH, STL/3MF, `measure.gap`, and `diagnostics.mesh`. Genuine sub-cell debris remains cleanly empty without error.
+- **Portable C++23 Rescale (`R01..R15c`, `W32-02`/`W31-04`):** Added `native/src/editor/rescale.{hpp,cpp}` (`RescaleRow` 128 B, `planRescale`, iterative `O(n)` downward-first BFS topological ordering stopping at `EntityKind::Cloner`, full staged local + descendant/ancestor world finiteness validation) and `_frame_wasm_plan_rescale_v1` (`242 -> 243` total WASM exports; `+1` function export `237 -> 238`). Replaced both `SceneStore::rescaleSelectedOrScene` (sparse subgraph when selected) and PWA `rescaleScene` (single WASM crossing; skipping `objectPivot` calls when `all || !chosen.has(h)`) with zero duplicate host math; stopped `SceneStore::freezeGroupPivots` at `Cloner` boundaries; fixed `R15a`, `R15b`, and `R15c` (unselected sibling `Y` beneath unselected intermediate `X` between selected `A` and `B`, running downward BFS before upward ancestor walk in both hosts); and fixed `W32-02`/`W31-04` (`prepareParentChange(child, a.type === 'cloner' ? null : parent)` and `FrameHash.T.ids` with `[parentHash]` array in `scene.create` and `setLocalFrame`).
+- **Historical Notes Reconciled:** `C76-03` (`5/5`) and `C86-05` (`6/6`) are verified closed/passing on `b2d3a82d` and their stale notes are retired; `W29-02` is confirmed as a test-side mock defect (`applyNativeCamera` writes main Persp `viewStates[0]`); `C-15.4` remains deferred to `U10`.
+
+### Verification
+
+The measured build (`20325eb66bd555bc3bc5da850a273424be0e0f78`, version `2026 26 dec 03:42`, core `b52f5cb85080a8e1a9f49c5955ed9bc5e1869adea58bbb0814604314ab8c3d12`, WASM `sha256-f76sBm6QBZZjC73dOYc4k1HsVP3OrJo4ur6h/1v5tbY=`) passed `build-pair.cmd` (live DX12 + WebGPU `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs`, Web & EXE Players, **0 compiler warnings**), `build-inventory.cmd` (**0 warnings**), `build-inventory.cmd --trace` (**0 warnings**), clean `build_cpu.py` (**0 warnings**), **`comprehensive.mjs --scope=cpu` (`69/69` stages, `516,115` checks)**, `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated` (note: first concurrent run hit a single 1-ULP `-1.9600000000000002` vs `-1.9600000000000004` assertion in `document-input.mjs:446` while the clean rerun passed `RC=0` across all `227`/`20`/`35`/`40`/`25` checks — flagged to inspect under Reserve #1 numeric input), `document-hash.mjs`, `runtime-pair.mjs --inventory-only`, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (107, incl. `R15c` + `objectPivot` call counts), `performance-cpu.mjs` (344), `replicas-instances-cpu.mjs` (115), `replicas-instances-browser.mjs --headless --only=rescaleCloner` (41, incl. `R01..R08`, `W32-02`, `R12`, `R15a..R15c`), `boolean-unite-browser.mjs --headless --only=distantUnite,uniteGenerator` (165, incl. Symmetry `-10km..+10km` and `scene.connect` `1.4mm` span + Undo), `test_inventory.py` (14/14), `tools/inventory/report.py --check` (`shared: 52`, `shadowed: 31`, `readOnlyHint: 0`, `sameCode: true`, `sameWasm: true`, `rescale` linked, `problems: []`), Codex probes (`run.cmd`, `web-unite.mjs`, `web.mjs`), and C3 probes (`c3_rescale_pwa_wasm_audit.mjs` **28/28**, `c3_pwa_unite_symmetry_audit.mjs` **PASS `M00=-1 M12=0`**).
+
+`planRescale` WASM micro-benchmark (`a3-bench-u3p-20261226.log`): `small_3` (`384 B`) **`0.0035 ms`**, `deep_200` (`25.6 KiB`) **`0.0205 ms`**, `sparse_5000` (`640 KiB`, 1 selected) **`0.3726 ms`**, `whole_scene_5000` (`640 KiB`, 5000 roots) **`2.8191 ms`** (all `status=2`).
+
+| Artifact | Change from `b2d3a82d` (`d0dc54a1` pair) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | +7,584 | +1,963 | +1,402 |
+| Service worker | 0 | 0 | +2 |
+| WASM | +4,421 | +1,786 | +209 |
+| Packaged EXE | +20,855 | +11,646 | +9,330 |
+| Standalone editor HTML | +5,002 | +3,895 | +5,151 |
+
+WASM exports: `242 -> 243` (`237 -> 238` function exports, `+1` for `frame_wasm_plan_rescale_v1`). LOC delta (Commit #1): prod `+826/-200` (incl. `rescale.{hpp,cpp}` `176` LOC), tests `+967/-30`, tools `+41/-2`.
+
 ## U3o Wave 89–96 security, crash-safety, Floating Origin Unite and `readOnlyHint` parity
 
 [Measured pair](https://github.com/mozg4D/frame/tree/d0dc54a15030282913df81cb25f6e9d21d78a126) · [Evidence](evidence/U3o.json)

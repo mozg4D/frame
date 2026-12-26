@@ -1,0 +1,287 @@
+{
+  "stage": "U3p",
+  "revision": "20325eb66bd555bc3bc5da850a273424be0e0f78",
+  "coreSourceId": "b52f5cb85080a8e1a9f49c5955ed9bc5e1869adea58bbb0814604314ab8c3d12",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 266,
+    "scopes": 17725,
+    "sites": {
+      "call": 130263,
+      "entry": 885,
+      "write": 58964,
+      "mutator": 32383,
+      "case": 1516,
+      "conditional": 80
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "2f806b45efe4e325b455fba9b775cd756956c59cd04ba3e876f21f8dc2e843e3",
+    "sitesSHA256": "a34d98d9821288bc24766c079b2a061b2d973827c611bd1590cb3b74c2c9ad3e"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 184,
+      "plugin": 18
+    },
+    "shadowed": 31,
+    "hub": 14,
+    "inputRoutes": 33,
+    "differences": {
+      "schema": 120,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 0
+    }
+  },
+  "links": {
+    "nativeMap": "fa807084c97d6d600b30e6168033c86e7947c0bae462ff02c16c08b2af44d5aa",
+    "wasmMap": "99efe4b1fe3b72b404d54b8e5b0ce5d43bd1723044da1a02e9c36f0766d4e026",
+    "commands": {
+      "desktop": [
+        "frame::editor::BatchSymbols::validate",
+        "frame::editor::CommandService::step"
+      ],
+      "wasmExports": [
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_command_close_v1"
+      ]
+    },
+    "parentAssignment": {
+      "desktop": "frame::editor::changeParent",
+      "parentStandalone": false,
+      "parentHelper": true,
+      "publication": [
+        "frame::editor::parentTarget",
+        "frame::SceneStore::installParentFrame",
+        "frame::editor::writeGroupRow",
+        "frame::editor::writeOwnerPayload",
+        "frame::SceneStore::validTargetGraph",
+        "frame::SceneStore::updateTargetPlacement",
+        "frame::SceneStore::readTargetGraph",
+        "frame::SceneStore::evaluateHierarchy",
+        "frame::SceneStore::evaluatedFrame",
+        "frame::SceneStore::deleteEntitiesWithUndo"
+      ],
+      "validatorStandalone": false,
+      "wasmValidatorStandalone": false,
+      "orderStandalone": true,
+      "wasmOrderStandalone": false,
+      "freezeStandalone": true,
+      "wasmFreezeStandalone": false,
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "writeStandalone": false,
+      "wasmWriteStandalone": false,
+      "selection": "frame::editor::orderSelection",
+      "selectionStandalone": false,
+      "selectionSortHelper": true,
+      "wasmExports": [
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_target_orient"
+      ]
+    },
+    "cameraOrientation": {
+      "desktop": "frame::SceneStore::evaluatedFrame",
+      "implementation": "frame::orientTargetWorldFrame",
+      "wasmExport": "frame_wasm_target_orient",
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "pivotPreserveStandalone": true,
+      "wasmPivotPreserveStandalone": false
+    },
+    "pointProjection": {
+      "desktop": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "implementation": "frame::projectPointMm",
+      "wasmExport": "frame_wasm_project_point_v1",
+      "projectStandalone": false,
+      "camMethodStandalone": false,
+      "wasmProjectStandalone": false
+    },
+    "selection": {
+      "desktop": "frame::editor::orderSelection",
+      "wasmExports": [
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "focusStandalone": false,
+      "exchangeStandalone": true
+    },
+    "inspection": {
+      "desktop": "frame::editor::inspectGroups",
+      "wasmExport": "frame_wasm_inspect_groups_v1",
+      "wasmStandalone": false
+    },
+    "position": {
+      "desktop": "frame::editor::placePosition",
+      "writeStandalone": false,
+      "wasmExports": [
+        "frame_wasm_position_v1",
+        "frame_wasm_replay_position_v1"
+      ]
+    },
+    "rescale": {
+      "desktop": "frame::SceneStore::rescaleSelectedOrScene",
+      "implementation": "frame::editor::planRescale",
+      "wasmExport": "frame_wasm_plan_rescale_v1",
+      "rescaleStandalone": true,
+      "wasmRescaleStandalone": false
+    },
+    "browserDrop": {
+      "desktop": "frame::editor::moveRows",
+      "wasmExport": "frame_wasm_move_rows_v1",
+      "wasmStandalone": false
+    },
+    "rowOrder": {
+      "desktop": "frame::editor::writeRowOrder",
+      "wasmExport": "frame_wasm_write_row_order_v1",
+      "wasmStandalone": false
+    },
+    "hierarchyPlacement": {
+      "desktop": "frame::editor::placeHierarchy",
+      "wasmExport": "frame_wasm_place_hierarchy_v1",
+      "wasmStandalone": true
+    },
+    "ungroup": {
+      "desktop": "frame::editor::editHierarchy",
+      "wasmExport": "frame_wasm_edit_hierarchy_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "85fe6d145731949076b2e0f83dd3e146e6bbad5c8f947f7e98488c5f9fd53b2d",
+    "mappedText": "bf554b302ed8b0fed5cde3879ba96fb3f153b8bfe9860a05083300a99bcfcc8d",
+    "shippedText": "bf554b302ed8b0fed5cde3879ba96fb3f153b8bfe9860a05083300a99bcfcc8d",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 238,
+    "commonQualifiedNames": 146,
+    "editorNames": {
+      "desktop": 177,
+      "wasm": 6
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 46470,
+  "byWork": {
+    "U6": 2872,
+    "U0\u2013U2": 27,
+    "U10": 2522,
+    "U9": 2916,
+    "U4": 11571,
+    "U5": 3211,
+    "U8": 8799,
+    "U7": 4484,
+    "U2\u2013U3": 147,
+    "U3": 8788,
+    "U2.2": 26,
+    "U2.3": 7,
+    "U2.1": 10,
+    "U2": 1090
+  },
+  "dispositions": {
+    "pending": 46333,
+    "shared": 52,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4175326,
+      "sha256": "b4f2e63d7a305b7e491d4e409f6cfb29a82672ce725f8f25097db5819c9a04a0"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "cce121f0e056d911b1705a55c0a617bef10fd396cd95591ebe1379ea8c2a50b9"
+    },
+    "Frame.html": {
+      "bytes": 8915898,
+      "sha256": "14f61a458594b834df4a03c3eef13fdf33ebc7522ac0de10e02c898dbc042653"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5441481,
+      "sha256": "e56f4afa7869f7c2237262698515cf1cc19af3f3d8a32f300946812e73f1ba4f"
+    },
+    "Frame.exe": {
+      "bytes": 24246642,
+      "sha256": "62ce8c9f1138d21cb95a54c3980d04dab779b30d055c675be8cb458e55ae9b7b"
+    }
+  },
+  "reportSHA256": "ea2f7df71834af5bc358aace11dd7c9de6c0c4bb52b8deb3048889ef88e6e50e",
+  "problems": []
+}
