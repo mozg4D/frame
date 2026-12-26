@@ -140,6 +140,8 @@ struct DirectExtrusionSurface {
     u32              vertexCount = 0;
     u32              triCount = 0;
     bool             profileReused = false;
+    bool             hasLocalOrigin = false;
+    Vec3d            localOriginMm{0.0, 0.0, 0.0};
     f64              buildMs = 0.0;
     u32              independentSources = 1;
 };

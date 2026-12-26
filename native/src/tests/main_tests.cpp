@@ -22420,6 +22420,114 @@ static void testAtomicHistory(JobSystem& jobs) {
     CHECK(!sc.rollbackAtomicBatch(), "Never report rollback success for missing inverse");
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void testU3sDistantSplineGenerators(JobSystem& jobs) {
+    // U3s regressions: distant +10 km spline generators (DSG-01..05) + default pivot + SplinePatch bake/Undo
+    constexpr f64 kDistMmS = 10000000.0;
+    constexpr f64 kSideMmS = 0.4;
+    auto makeSq = [&](SceneStore& sc, EntityId par, const char* nm, f64 oxMm) {
+        EntityCreateDesc d{}; d.kind = EntityKind::ParamSpline; d.name = nm; d.parent = par;
+        d.local = SceneFrame::fromMm(Mat4d::translation({oxMm, 0.0, 0.0}));
+        d.paramSplineDesc.shape = SplineShapeType::Square;
+        d.paramSplineDesc.side1 = kSideMmS * 0.001; d.paramSplineDesc.side2 = kSideMmS * 0.001;
+        d.paramSplineDesc.exactSide1.record(kSideMmS, kSideMmS * 0.001);
+        d.paramSplineDesc.exactSide2.record(kSideMmS, kSideMmS * 0.001);
+        return sc.createEntity(d);
+    };
+    auto measure = [&](const SceneStore& sc, const std::vector<CanonicalMesh>& ms, EntityId id,
+                       f64& spanX, f64& cx, f64& area, f64& vol, size_t& nonDegen) {
+        spanX = cx = area = vol = 0.0; nonDegen = 0u;
+        const u32 sl = sc.toDense(id);
+        const u32 mi = sc.meshIndices()[sl];
+        if (mi >= ms.size() || ms[mi].positions.empty() || ms[mi].indices.empty()) return;
+        const auto& m = ms[mi];
+        const Mat4d wM = sc.placedEntityWorld(id, sc.worldTransforms()[sl]);
+        f64 loX = 1e30, hiX = -1e30, vol6 = 0.0;
+        const Vec3d ref = wM.transformPoint({m.positions[0].x, m.positions[0].y, m.positions[0].z}) * 1000.0;
+        for (const auto& p : m.positions) {
+            const f64 x = wM.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+            loX = std::min(loX, x); hiX = std::max(hiX, x);
+        }
+        for (size_t t = 0; t + 2u < m.indices.size(); t += 3u) {
+            const Vec3d a = wM.transformPoint({m.positions[m.indices[t]].x, m.positions[m.indices[t]].y, m.positions[m.indices[t]].z}) * 1000.0 - ref;
+            const Vec3d b = wM.transformPoint({m.positions[m.indices[t+1]].x, m.positions[m.indices[t+1]].y, m.positions[m.indices[t+1]].z}) * 1000.0 - ref;
+            const Vec3d c = wM.transformPoint({m.positions[m.indices[t+2]].x, m.positions[m.indices[t+2]].y, m.positions[m.indices[t+2]].z}) * 1000.0 - ref;
+            const f64 ar = 0.5 * length(cross(b - a, c - a));
+            area += ar; if (ar > 1e-9) ++nonDegen;
+            vol6 += dot(a, cross(b, c));
+        }
+        spanX = hiX - loX; cx = 0.5 * (loX + hiX); vol = std::abs(vol6) / 6.0;
+    };
+    SceneStore sSc; std::vector<CanonicalMesh> sMs; sSc.setCanonicalMeshesRef(&sMs); sSc.ensureDefaultMaterial();
+    // Planar Extrude + default pivot includes localOrigin
+    EntityCreateDesc exD{}; exD.kind = EntityKind::Extrude; exD.name = "FarExt";
+    const EntityId exId = sSc.createEntity(exD);
+    cad::ExtrudeParams ep{}; ep.depth = kSideMmS * 0.001; ep.bevelSize = 0.0;
+    sSc.setExtrudeParams(exId, ep, false); makeSq(sSc, exId, "SqE", kDistMmS);
+    // Filleted Extrude (FastPatch)
+    EntityCreateDesc efD{}; efD.kind = EntityKind::Extrude; efD.name = "FarExtF";
+    const EntityId efId = sSc.createEntity(efD);
+    cad::ExtrudeParams ef{}; ef.depth = 0.001; ef.bevelSize = 0.00005; ef.startBevelRound = true; ef.endBevelRound = true;
+    sSc.setExtrudeParams(efId, ef, false); makeSq(sSc, efId, "SqEF", kDistMmS);
+    // SplinePatch + bake -> Mesh folding localOrigin + Undo
+    EntityCreateDesc spD{}; spD.kind = EntityKind::SplinePatch; spD.name = "FarPat";
+    const EntityId spId = sSc.createEntity(spD);
+    sSc.setSplinePatchParams(spId, SplinePatchParams{}, false); makeSq(sSc, spId, "SqP", kDistMmS);
+    // Sweep
+    EntityCreateDesc swD{}; swD.kind = EntityKind::Sweep; swD.name = "FarSw";
+    const EntityId swId = sSc.createEntity(swD);
+    sSc.setSweepParams(swId, cad::SweepParams{}, false); makeSq(sSc, swId, "SqSw", kDistMmS);
+    EntityCreateDesc lnD{}; lnD.kind = EntityKind::Spline; lnD.name = "LnSw"; lnD.parent = swId;
+    lnD.local = SceneFrame::fromMm(Mat4d::translation({kDistMmS, 0.0, 0.0}));
+    SplineNodeData lnd{}; lnd.cage.version = 4; lnd.cage.approxAngle = 10.0;
+    lnd.cage.vertices = {{"v0", {0, 0, 0}}, {"v1", {0, 0, 0.001}}};
+    SplineSegment ls{}; ls.id = "s0"; ls.a = 0; ls.b = 1; ls.sequence = "q0";
+    lnd.cage.segments = {ls}; lnd.cage.sequences = {{"q0", false, 0, {0}}}; lnd.cage.nextId = 4;
+    const EntityId lnId = sSc.createEntity(lnD); sSc.setSplineData(lnId, std::move(lnd));
+    // Lathe
+    EntityCreateDesc ltD{}; ltD.kind = EntityKind::Lathe; ltD.name = "FarLt";
+    ltD.pivot = SceneFrame::fromMm(Mat4d::translation({kDistMmS, 0.0, 0.0}));
+    const EntityId ltId = sSc.createEntity(ltD);
+    sSc.setLatheParams(ltId, cad::LatheParams{}, false); makeSq(sSc, ltId, "SqLt", kDistMmS + 1.0);
+
+    sSc.evaluateHierarchy(jobs);
+    std::vector<u32> sReb;
+    sSc.evaluateCadGenerators(sMs, sReb, {}, {}, &jobs);
+    sSc.evaluateHierarchy(jobs);
+
+    f64 sx=0,cx=0,ar=0,vl=0; size_t nd=0;
+    measure(sSc, sMs, exId, sx, cx, ar, vl, nd);
+    const f64 extPivX = sSc.localPivots()[sSc.toDense(exId)].m[12] * 1000.0;
+    CHECK(nd >= 12u && std::abs(sx - 0.4) < 5e-3 && std::abs(vl - 0.064) < 5e-3 &&
+          std::abs(cx - (kDistMmS + 0.2)) < 0.02 && std::abs(extPivX - kDistMmS) < 0.5 &&
+          sMs[sSc.meshIndices()[sSc.toDense(exId)]].hasLocalOrigin(),
+          "U3s distant +10km planar Extrude preserves span/vol/localOrigin/defaultPivot");
+    measure(sSc, sMs, efId, sx, cx, ar, vl, nd);
+    CHECK(nd > 0u && std::abs(sx - 0.4) < 0.02 && vl > 0.08 && vl < 0.20,
+          "U3s distant +10km filleted Extrude FastPatch preserves span/vol");
+    measure(sSc, sMs, spId, sx, cx, ar, vl, nd);
+    CHECK(nd >= 2u && std::abs(sx - 0.4) < 5e-3 && std::abs(ar - 0.16) < 5e-3,
+          "U3s distant +10km SplinePatch preserves span/area");
+    measure(sSc, sMs, swId, sx, cx, ar, vl, nd);
+    CHECK(nd >= 8u && std::abs(sx - 0.4) < 0.02 && vl > 0.10,
+          "U3s distant +10km Sweep preserves span/vol");
+    measure(sSc, sMs, ltId, sx, cx, ar, vl, nd);
+    CHECK(nd >= 32u && std::abs(sx - 2.8) < 0.05 && std::abs(vl - 1.206) < 0.10,
+          "U3s distant +10km Lathe preserves span/vol");
+    const auto bakedSp = sSc.bakeGeneratorToEntities(spId, true);
+    sSc.evaluateHierarchy(jobs);
+    const u32 bSpMi = bakedSp.empty() ? kInvalidU32 : sSc.meshIndices()[sSc.toDense(bakedSp[0])];
+    CHECK(!bakedSp.empty() && bSpMi < sMs.size() && !sMs[bSpMi].hasLocalOrigin() &&
+          std::abs(sSc.worldTransforms()[sSc.toDense(bakedSp[0])].translationVec().x - 10000.0) < 0.01 &&
+          sSc.undo() && sSc.meshIndices()[sSc.toDense(spId)] < sMs.size() &&
+          sMs[sSc.meshIndices()[sSc.toDense(spId)]].hasLocalOrigin(),
+          "U3s bake distant SplinePatch folds localOrigin and Undo restores");
+}
+
 static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
     // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
     {
@@ -25272,6 +25380,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                                           "U3r distant +10km Boolean finishBooleanSession preserves Float64 cagePoints display edges");
                                                 }
                                             }
+                                            testU3sDistantSplineGenerators(jobs);
                                             // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
                                             {
                                                 cad::UniteParams upQ = up; upQ.fast = false;

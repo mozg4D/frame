@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-h+QHHdJ6VCw+ec8GTJMZbmo9v71ohDdFK74ABqeZQiE=">
-<meta name="frame-version" content="2026 26 dec 05:45">
+<meta name="frame-wasm" content="sha256-9xU8kVx/CXru3VZVE01EifhVUUjkF+SXefT32/n4s3s=">
+<meta name="frame-version" content="2026 26 dec 07:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36836,10 +36836,11 @@ const FrameWasmCore=(()=>{
         out.resolved=resolved;
       }
       if(rf&8){
-        const vc=r32(),tc=r32(),cells=r32(),isrc=r32(),reused=bytes[ref.o++]!==0,bmin=[rf32(),rf32(),rf32()],bmax=[rf32(),rf32(),rf32()];
+        const vc=r32(),tc=r32(),cells=r32(),isrc=r32(),surfFlags=bytes[ref.o++],reused=(surfFlags&1)!==0,hasLo=(surfFlags&2)!==0,bmin=[rf32(),rf32(),rf32()],bmax=[rf32(),rf32(),rf32()];
         const vf=r32(),vCopy=bytes.slice(ref.o,ref.o+vf*4);ref.o+=vf*4;const ic=r32(),iCopy=bytes.slice(ref.o,ref.o+ic*4);ref.o+=ic*4;
         const hc=r32(),hCopy=bytes.slice(ref.o,ref.o+hc*4);ref.o+=hc*4;
-        out.direct=true;out.surface={vertices:new Float32Array(vCopy.buffer),indices:new Uint32Array(iCopy.buffer),patchHardEdges:new Uint32Array(hCopy.buffer),boundsMin:bmin,boundsMax:bmax,nativeExact:true,tasks:new Uint8Array(0),packets:new Float32Array(0),
+        const localOrigin=hasLo?[r64(),r64(),r64()]:null;
+        out.direct=true;out.surface={vertices:new Float32Array(vCopy.buffer),indices:new Uint32Array(iCopy.buffer),patchHardEdges:new Uint32Array(hCopy.buffer),localOrigin,boundsMin:bmin,boundsMax:bmax,nativeExact:true,tasks:new Uint8Array(0),packets:new Float32Array(0),
           report:{backend:'planar-extrude',cells,gpuCells:0,cpuCells:0,vertices:vc,triangles:tc,profileReused:reused,buildMs:0,diagnostics:{generatedFamily:'extrude',directPlanar:true,independentSources:isrc,cycleSearchComplete:true,candidateCapReached:false}}};
       }
       if(rf&16)out.delta=[r64(),r64(),r64()];
@@ -44154,7 +44155,8 @@ window.frameEngine=(()=>{
       const saved=nativeValue(h,'pivot');if(saved)return FM.unpack(saved);const n=frameNodeByHash(h);
       if(n?.type==='extrude'){
         const mesh=(inspection?inspection.meshes.get(h)||[]:scene.meshes).find(m=>(inspection||m.hashId===h)&&!m.replicaMatrix),min=mesh?localMeshBox(mesh).min:splineDisplays.get(h)?.min;
-        return min?.every(Number.isFinite)?FM.translation(min):FM.I();
+        const o=mesh?.localOrigin;
+        return min?.every(Number.isFinite)?FM.translation(min.map((v,k)=>v+(o?o[k]:0))):FM.I();
       }
       if (n && ['group', 'target', 'symmetry', 'instance', 'cloner'].includes(n.type))
         return FM.I();
@@ -68271,14 +68273,32 @@ state.pending = false; }
       const verts=Object.keys(data.vertices),segs=Object.entries(data.segments).map(([id,e])=>[id,e.a,e.b,e.sequence,!!e.boundary]);
       return mode==='cad'?frameValueKey([verts,segs,data.sequences]):frameValueKey(['fast-patch-v3',mode,subdiv,verts,segs,data.sequences]);
     }
-    function packFastPatchControls(data,cageVertIds,cageEdgeIds,vertArr,edgeArr,cachedVertMap=null){
+    function fastPatchComputeOrigin(data,cageVertIds){
+      if(!cageVertIds?.length)return null;
+      let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+      for(let i=0;i<cageVertIds.length;i++){
+        const p=data.vertices[cageVertIds[i]];if(!p)continue;
+        if(p[0]<minX)minX=p[0];if(p[0]>maxX)maxX=p[0];
+        if(p[1]<minY)minY=p[1];if(p[1]>maxY)maxY=p[1];
+        if(p[2]<minZ)minZ=p[2];if(p[2]>maxZ)maxZ=p[2];
+      }
+      if(!Number.isFinite(minX))return null;
+      const maxAbs=Math.max(Math.abs(minX),Math.abs(minY),Math.abs(minZ),Math.abs(maxX),Math.abs(maxY),Math.abs(maxZ));
+      const ext=Math.max(maxX-minX,maxY-minY,maxZ-minZ);
+      return maxAbs*1.1920928955078125e-7>Math.max(ext,1e-3)*1e-4
+        ?[0.5*(minX+maxX),0.5*(minY+maxY),0.5*(minZ+maxZ)]
+        :null;
+    }
+    function packFastPatchControls(data,cageVertIds,cageEdgeIds,vertArr,edgeArr,cachedVertMap=null,localOrigin=null){
+      const ox=localOrigin?localOrigin[0]:0,oy=localOrigin?localOrigin[1]:0,oz=localOrigin?localOrigin[2]:0;
       const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
       const inc=(x,y,z)=>{if(x<min[0])min[0]=x;if(y<min[1])min[1]=y;if(z<min[2])min[2]=z;if(x>max[0])max[0]=x;if(y>max[1])max[1]=y;if(z>max[2])max[2]=z;};
       const vertMap=cachedVertMap||new Map();
       for(let i=0;i<cageVertIds.length;i++){
         const id=cageVertIds[i],p=data.vertices[id];if(!cachedVertMap)vertMap.set(id,i);
-        vertArr[i*4]=p[0];vertArr[i*4+1]=p[1];vertArr[i*4+2]=p[2];vertArr[i*4+3]=0;
-        inc(p[0],p[1],p[2]);
+        const rx=p[0]-ox,ry=p[1]-oy,rz=p[2]-oz;
+        vertArr[i*4]=rx;vertArr[i*4+1]=ry;vertArr[i*4+2]=rz;vertArr[i*4+3]=0;
+        inc(rx,ry,rz);
       }
       const uView=new Uint32Array(edgeArr.buffer,edgeArr.byteOffset,edgeArr.length);
       for(let i=0;i<cageEdgeIds.length;i++){
@@ -68293,18 +68313,19 @@ state.pending = false; }
         const va=data.vertices[e.a],vb=data.vertices[e.b],ha=e.ha||[0,0,0],hb=e.hb||[0,0,0];
         edgeArr[o]=ha[0];edgeArr[o+1]=ha[1];edgeArr[o+2]=ha[2];uView[o+3]=ai;
         edgeArr[o+4]=hb[0];edgeArr[o+5]=hb[1];edgeArr[o+6]=hb[2];uView[o+7]=bi;
-        inc(va[0]+ha[0],va[1]+ha[1],va[2]+ha[2]);
-        inc(vb[0]+hb[0],vb[1]+hb[1],vb[2]+hb[2]);
+        inc(va[0]-ox+ha[0],va[1]-oy+ha[1],va[2]-oz+ha[2]);
+        inc(vb[0]-ox+hb[0],vb[1]-oy+hb[1],vb[2]-oz+hb[2]);
       }
       if(!Number.isFinite(min[0]))return {min:[0,0,0],max:[0,0,0]};
       return {min,max};
     }
-    function fastPatchPackFlat(positionsFlat,handlesFlat,edgeEndpoints,vertArr,edgeArr){
+    function fastPatchPackFlat(positionsFlat,handlesFlat,edgeEndpoints,vertArr,edgeArr,localOrigin=null){
+      const ox=localOrigin?localOrigin[0]:0,oy=localOrigin?localOrigin[1]:0,oz=localOrigin?localOrigin[2]:0;
       const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
       const inc=(x,y,z)=>{if(x<min[0])min[0]=x;if(y<min[1])min[1]=y;if(z<min[2])min[2]=z;if(x>max[0])max[0]=x;if(y>max[1])max[1]=y;if(z>max[2])max[2]=z;};
       const vCount=positionsFlat.length/3;
       for(let i=0;i<vCount;i++){
-        const x=positionsFlat[i*3],y=positionsFlat[i*3+1],z=positionsFlat[i*3+2];
+        const x=positionsFlat[i*3]-ox,y=positionsFlat[i*3+1]-oy,z=positionsFlat[i*3+2]-oz;
         vertArr[i*4]=x;vertArr[i*4+1]=y;vertArr[i*4+2]=z;vertArr[i*4+3]=0;
         inc(x,y,z);
       }
@@ -68315,8 +68336,8 @@ state.pending = false; }
         const hbx=hasH?handlesFlat[h+3]:0,hby=hasH?handlesFlat[h+4]:0,hbz=hasH?handlesFlat[h+5]:0;
         edgeArr[o]=hax;edgeArr[o+1]=hay;edgeArr[o+2]=haz;uView[o+3]=ai;
         edgeArr[o+4]=hbx;edgeArr[o+5]=hby;edgeArr[o+6]=hbz;uView[o+7]=bi;
-        inc(positionsFlat[ai*3]+hax,positionsFlat[ai*3+1]+hay,positionsFlat[ai*3+2]+haz);
-        inc(positionsFlat[bi*3]+hbx,positionsFlat[bi*3+1]+hby,positionsFlat[bi*3+2]+hbz);
+        inc(positionsFlat[ai*3]-ox+hax,positionsFlat[ai*3+1]-oy+hay,positionsFlat[ai*3+2]-oz+haz);
+        inc(positionsFlat[bi*3]-ox+hbx,positionsFlat[bi*3+1]-oy+hby,positionsFlat[bi*3+2]-oz+hbz);
       }
       if(!Number.isFinite(min[0]))return {min:[0,0,0],max:[0,0,0]};
       return {min,max};
@@ -68441,12 +68462,12 @@ state.pending = false; }
       const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
       const diag=Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]),sc=diag>0?2/diag:1;
       mesh.center=[cx,cy,cz];mesh.scale=sc;
-      const world=mesh.frameWorld||objectWorld(mesh.hashId),box=transformedBox(localMeshBox(mesh),world);
+      const world=mesh.frameWorld||meshWorldMatrix(mesh),box=transformedBox(localMeshBox(mesh),world);
       mesh.boundsMin=box.min;mesh.boundsMax=box.max;
       if(mesh.fastPatch){mesh.fastPatch.bounds={min:[mn[0],mn[1],mn[2]],max:[mx[0],mx[1],mx[2]]};mesh.fastPatch.boundsDirty=false;}
       for(const rep of scene?.meshes||[])if(replicaInheritsMesh(rep,mesh)){
         rep.localBoundsMin=[mn[0],mn[1],mn[2]];rep.localBoundsMax=[mx[0],mx[1],mx[2]];
-        const rbox=transformedBox(localMeshBox(mesh),rep.frameWorld||objectWorld(rep.hashId));
+        const rbox=transformedBox(localMeshBox(mesh),rep.frameWorld||meshWorldMatrix(rep));
         rep.boundsMin=rbox.min;rep.boundsMax=rbox.max;
       }
       if(scene?.meshes?.includes(mesh)){updateSceneBounds();if(navigationScene?.scene===scene)navigationScene.ready=false;if(renderer)retireOrderedReplicas(renderer);}
@@ -68558,6 +68579,8 @@ state.pending = false; }
     // A new angular count shifts the packed vertex ranges. Copy untouched
     // runs on the device and evaluate only writers incident on the edit.
     function relocatePatchCells(gpu,prior,fp,lod,changed){
+      const pLo=prior?.localOrigin||null,nLo=fp?.localOrigin||null;
+      if((pLo==null)!==(nLo==null)||(pLo&&nLo&&(Math.abs(pLo[0]-nLo[0])>1e-6||Math.abs(pLo[1]-nLo[1])>1e-6||Math.abs(pLo[2]-nLo[2])>1e-6)))return null;
       const old=prior?.lods.get(prior.fullLod);
       if(!changed||!old?.incidence||!lod.incidence||old.controlStamp!==prior.controlStamp||
           prior.edgeStamp!==prior.controlStamp||prior.resolvedCells!==fp.resolvedCells||
@@ -68601,18 +68624,19 @@ state.pending = false; }
     }
     function packIncidentControls(gpu,fp,jobs){
       // Grow conservative drag bounds locally. Exact bounds are reduced on settle.
-      const min=fp.bounds.min.slice(),max=fp.bounds.max.slice(),q=gpu.device.queue;
+      const min=fp.bounds.min.slice(),max=fp.bounds.max.slice(),q=gpu.device.queue,lo=fp.localOrigin;
       const include=(k,v)=>{min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);};
       for(const i of jobs.verts){
         const p=fp.data.vertices[fp.cageVertIds[i]];
-        for(let k=0;k<3;k++){fp.cageVerts[4*i+k]=p[k];include(k,p[k]);}
+        for(let k=0;k<3;k++){const rv=p[k]-(lo?lo[k]:0);fp.cageVerts[4*i+k]=rv;include(k,rv);}
         q.writeBuffer(fp.cageVertsBuf,16*i,fp.cageVerts,4*i,4);
       }
       for(const i of jobs.edges){
         const e=fp.data.segments[fp.cageEdgeIds[i]],a=fp.data.vertices[e.a],b=fp.data.vertices[e.b];
         for(let k=0;k<3;k++){
-          include(k,a[k]+(fp.cageEdges[8*i+k]=e.ha?.[k]||0));
-          include(k,b[k]+(fp.cageEdges[8*i+4+k]=e.hb?.[k]||0));
+          const ok=lo?lo[k]:0;
+          include(k,(a[k]-ok)+(fp.cageEdges[8*i+k]=e.ha?.[k]||0));
+          include(k,(b[k]-ok)+(fp.cageEdges[8*i+4+k]=e.hb?.[k]||0));
         }
         q.writeBuffer(fp.cageEdgesBuf,32*i,fp.cageEdges,8*i,8);
         if(fp.mode==='organic'){
@@ -68780,7 +68804,7 @@ state.pending = false; }
       const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
       const diag=Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]),sc=diag>0?2/diag:1;
       mesh.center=[cx,cy,cz];mesh.scale=sc;
-      const world=mesh.frameWorld||objectWorld(mesh.hashId),box=transformedBox(localMeshBox(mesh),world);
+      const world=mesh.frameWorld||meshWorldMatrix(mesh),box=transformedBox(localMeshBox(mesh),world);
       mesh.boundsMin=box.min;mesh.boundsMax=box.max;
       const info=new Float32Array([cx,cy,cz,sc,mn[0],mn[1],mn[2],0,mx[0],mx[1],mx[2],0]);
       if(mesh.fastPatch){
@@ -68804,8 +68828,12 @@ state.pending = false; }
       if(!lod)return null;
       if(fp.flatControls||lod.controlStamp!==fp.controlStamp)return pluginUnknownAccuracy;
       if(fp.proofStamp!==fp.controlStamp){
+        const lo=this.localOrigin;
+        const accBounds=lo
+          ?{min:this.localBoundsMin.map((v,k)=>v+lo[k]),max:this.localBoundsMax.map((v,k)=>v+lo[k])}
+          :{min:this.localBoundsMin,max:this.localBoundsMax};
         fp.proof=computeFastPatchSourceAccuracy(fp.data,fp.resolvedCells,fp.edgeMap,lod.edgeSubdivs,
-          fp.mode,{min:this.localBoundsMin,max:this.localBoundsMax},fp.planarProofs,fp.cellSigs);
+          fp.mode,accBounds,fp.planarProofs,fp.cellSigs);
         fp.proofStamp=fp.controlStamp;
       }
       return fp.proof;
@@ -68833,9 +68861,10 @@ state.pending = false; }
         ringEdges:resolvedCells.ringHardEdges});
       delete resolvedCells.ringHardEdges;
       const d=gpu.device;
+      const localOrigin=fastPatchComputeOrigin(data,compiled.cageVertIds);
       const cageVerts=new Float32Array(compiled.cageVertIds.length*4);
       const cageEdges=new Float32Array(compiled.cageEdgeIds.length*(patchMode==='organic'?8+FAST_RMF_N:8));
-      const bounds=packFastPatchControls(data,compiled.cageVertIds,compiled.cageEdgeIds,cageVerts,cageEdges);
+      const bounds=packFastPatchControls(data,compiled.cageVertIds,compiled.cageEdgeIds,cageVerts,cageEdges,null,localOrigin);
       if(patchMode==='organic')packOrganicDensity(cageVerts,cageEdges,compiled.cageEdgeIds.length);
       const cageVertsBuf=makeGPUBuffer(d,{label:'fast patch cage verts',size:Math.max(16,cageVerts.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
       const cageEdgesBuf=makeGPUBuffer(d,{label:'fast patch cage edges',size:Math.max(16,cageEdges.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
@@ -68859,6 +68888,7 @@ state.pending = false; }
         faceBase: 0,
         version: 1,
         hashId: n.nativeHash,
+        localOrigin: localOrigin ? [...localOrigin] : null,
         splineGenerated: true,
         frameVisible: true,
         splineToken: ++fastPatchTokenCounter,
@@ -68867,6 +68897,7 @@ state.pending = false; }
       const lods=new Map([[fullN,lodFull]]);
       next.fastPatch={
         mode:patchMode,
+        localOrigin: next.localOrigin,
         topoKey:topoKey||fastPatchTopoKey(data,patchMode,reqSubdiv),
         subdivKey:subdivKey||fastPatchSubdivKey(data,resolvedCells.fills,patchMode,reqSubdiv,patchUV),
         subdiv:reqSubdiv,fullLod:fullN,activeLod:fullN,autoLod:!!autoLod,
@@ -68978,7 +69009,7 @@ state.pending = false; }
             const d=gpu.device,pipes=await ensureFastPatchPipelines(gpu);
             if(!valid())return;
             newCageEdgesArr=new Float32Array(compiled.cageEdgeIds.length*8);
-            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap);
+            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap,fp.localOrigin);
             sharedCageEdgesBuf=makeGPUBuffer(d,{label:'fast patch cage edges',size:Math.max(16,newCageEdgesArr.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
             writeBufferChunked(d,sharedCageEdgesBuf,0,newCageEdgesArr);
             sharedEdgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
@@ -68997,7 +69028,7 @@ state.pending = false; }
           writeFastPatchInfo(gpu,nextLod.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
           const evalStamp=fp.controlStamp;
           if(edgesChanged){
-            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap);
+            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap,fp.localOrigin);
             writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
             writeBufferChunked(gpu.device,sharedCageEdgesBuf,0,newCageEdgesArr);
             const enc0=gpu.device.createCommandEncoder(),maxX=gpu.device.limits.maxComputeWorkgroupsPerDimension;
@@ -69031,7 +69062,7 @@ state.pending = false; }
           let needFreshNormals=false;
           if(fp.controlStamp!==evalStamp){
             if(edgesChanged){
-              packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap);
+              packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap,fp.localOrigin);
               writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
               writeBufferChunked(gpu.device,fp.cageEdgesBuf,0,fp.cageEdges);
               fp.edgeStamp=-1;
@@ -69117,9 +69148,20 @@ state.pending = false; }
       const lod=fp.lods.get(fp.activeLod);
       const jobs=!flatPositions&&changedSegments?fastPatchJobs(fp,lod,changedSegments):null;
       fp.flatControls=!!(flatPositions&&flatHandles);
+      let nextOrigin=fp.localOrigin||null,originChanged=false;
+      if(!jobs&&!flatPositions){
+        nextOrigin=fastPatchComputeOrigin(fp.data,fp.cageVertIds);
+        const curLo=fp.localOrigin||null;
+        originChanged=(nextOrigin==null)!==(curLo==null)||
+          (nextOrigin&&curLo&&(Math.abs(nextOrigin[0]-curLo[0])>1e-3||Math.abs(nextOrigin[1]-curLo[1])>1e-3||Math.abs(nextOrigin[2]-curLo[2])>1e-3));
+        if(originChanged){
+          mesh.localOrigin=nextOrigin?[...nextOrigin]:null;
+          fp.localOrigin=mesh.localOrigin;
+        }
+      }
       const bounds=jobs?packIncidentControls(gpu,fp,jobs):flatPositions&&flatHandles
-        ?fastPatchPackFlat(flatPositions,flatHandles,fp.edgeEndpoints,fp.cageVerts,fp.cageEdges)
-        :packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap);
+        ?fastPatchPackFlat(flatPositions,flatHandles,fp.edgeEndpoints,fp.cageVerts,fp.cageEdges,fp.localOrigin)
+        :packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap,fp.localOrigin);
       if(!jobs){
         if(fp.mode==='organic')packOrganicDensity(fp.cageVerts,fp.cageEdges,fp.cageEdgeIds.length);
         writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
@@ -69137,6 +69179,10 @@ state.pending = false; }
       }
       if(lod){dispatchFastPatchLod(gpu,fp,lod,jobs,localNormals);lod.controlStamp=fp.controlStamp;}
       writeFastPatchBounds(gpu,mesh,bounds);
+      if(originChanged){
+        if(scene?.meshes?.some(r=>replicaInheritsMesh(r,mesh)))syncReplicas();
+        syncPoseWorld();
+      }
       if(lod&&!localNormals&&!lod.useAnalyticNormals&&mesh.creasePolicy===2&&fp.edgeMap&&lod.edgeSubdivs){
         triggerFastPatchNormals(gpu,mesh,fp,live,redraw,hardReady);
       }else if(lod){
@@ -69171,7 +69217,7 @@ state.pending = false; }
       }
       if(scene)scene.deformRevision=(scene.deformRevision||0)+1;
       for(const rep of scene?.meshes||[])if(rep.replicaSource===mesh){
-        const box=transformedBox(localMeshBox(mesh),rep.frameWorld||objectWorld(rep.hashId));
+        const box=transformedBox(localMeshBox(mesh),rep.frameWorld||meshWorldMatrix(rep));
         rep.boundsMin=box.min;rep.boundsMax=box.max;rep.version=mesh.version;rep.fastPatchDeformVersion=mesh.fastPatchDeformVersion;
       }
       const ms=performance.now()-t0;

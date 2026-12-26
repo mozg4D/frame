@@ -892,10 +892,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     rl.axis = normalize(wm.transformVector({0.0, 1.0, 0.0}));
                     if (meshes && scene.meshIndices()[sl] < meshes->size()) {
                         const auto& cm = (*meshes)[scene.meshIndices()[sl]];
+                        const Mat4d placedM = cm.placedFrame(wm);
+                        rl.center = placedM.translationVec() * 1000.0;
                         if (!cm.positions.empty()) {
                             f64 maxR = 0.0;
                             for (const auto& p : cm.positions) {
-                                const Vec3d dp = wm.transformPoint({p.x, p.y, p.z}) * 1000.0 - rl.center;
+                                const Vec3d dp = placedM.transformPoint({p.x, p.y, p.z}) * 1000.0 - rl.center;
                                 const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
                                 maxR = std::max(maxR, length(rad));
                             }

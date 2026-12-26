@@ -2854,6 +2854,28 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
         const EntitySnapshot before = snapshotEntity(genId);
         const Guid128 targetGuid = guids_[gSlot];
+        bool hasBakeLocalOrigin = false;
+        Vec3d bakeOrigMm{0.0, 0.0, 0.0};
+        SceneFrame bakeNextLocal = before.local;
+        SceneFrame bakeNextPivot = before.pivot;
+        if (!toPatch && before.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
+            before.meshIndex < canonicalMeshesMut_->size() &&
+            (*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
+            bakeOrigMm = (*canonicalMeshesMut_)[before.meshIndex].localOrigin * 1000.0;
+            Mat4d afterLocalMm = before.local.millimetres();
+            const Vec3d shiftMm = afterLocalMm.transformVector(bakeOrigMm);
+            afterLocalMm.m[12] += shiftMm.x;
+            afterLocalMm.m[13] += shiftMm.y;
+            afterLocalMm.m[14] += shiftMm.z;
+            Mat4d afterPivotMm = before.pivot.millimetres();
+            afterPivotMm.m[12] -= bakeOrigMm.x;
+            afterPivotMm.m[13] -= bakeOrigMm.y;
+            afterPivotMm.m[14] -= bakeOrigMm.z;
+            bakeNextLocal = SceneFrame::fromMm(afterLocalMm);
+            bakeNextPivot = SceneFrame::fromMm(afterPivotMm);
+            if (!bakeNextLocal.finite() || !bakeNextPivot.finite()) return baked;
+            hasBakeLocalOrigin = true;
+        }
         HistoryEntry hist{};
         hist.label = "Make Editable";
         // Extra inputs and nested children survive, with their world transforms.
@@ -2922,11 +2944,39 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         after.hasSpline = after.hasParamSolid = false;
         after.splinePatchParams = {};
         after.splineData = {};
+        if (hasBakeLocalOrigin) {
+            const Mat4d invShiftMm = Mat4d::translation(bakeOrigMm * -1.0);
+            TransformDeltaEntry childShiftDelta{};
+            for (EntityId survivor : childrenOf(genId)) {
+                if (!isAlive(survivor)) continue;
+                const u32 sSlot = handles_.toDense(survivor);
+                const SceneFrame cBefore = localTransforms_[sSlot];
+                const SceneFrame cAfter = SceneFrame::fromMm(Mat4d::mulAffine(invShiftMm, cBefore.millimetres()));
+                if (!cAfter.finite()) continue;
+                const SceneFrame cPiv = localPivots_[sSlot];
+                setLocalTransform(survivor, cAfter);
+                if (recordUndo) {
+                    childShiftDelta.items.push_back({survivor, cBefore, cAfter, cPiv, cPiv, false, guids_[sSlot]});
+                }
+            }
+            if (recordUndo && !childShiftDelta.items.empty()) {
+                hist.ops.push_back(std::move(childShiftDelta));
+            }
+            CanonicalMesh copy = (*canonicalMeshesMut_)[before.meshIndex];
+            copy.localOrigin = {0.0, 0.0, 0.0};
+            copy.provenanceId = nextCanonicalMeshProvenanceId();
+            const u32 newSlot = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back(std::move(copy));
+            after.local = bakeNextLocal;
+            after.pivot = bakeNextPivot;
+            after.meshIndex = newSlot;
+        }
         applyConvertedSnapInPlace(genId, after);
         if (recordUndo) {
             HistoryCustomOp op{};
             op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
             if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
+            if (after.meshIndex != kInvalidU32 && after.meshIndex != before.meshIndex) op.meshLeases.push_back(after.meshIndex);
             auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
                 if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
                     self.applyConvertedSnapInPlace(e, snap);

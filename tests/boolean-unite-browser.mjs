@@ -1719,6 +1719,42 @@ async function distantUniteChecks(page){
   return {pass:true,checks,timings};
 }
 
+async function distantSplineGenChecks(page){
+  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
+  const tr=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+  const distX=1e7,side=0.4;
+  // 1) Planar Extrude at origin with 0.4 mm Square child at X = +10 km
+  await call('scene.new');
+  const sqE=(await call('scene.create',{type:'square',params:{'side 1':side,'side 2':side}})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:sqE,matrix:tr(distX,0,0)}]});
+  const ext=(await call('scene.create',{type:'extrude',inputs:[sqE],params:{offset:side}})).hash;
+  await page.evaluate(()=>FrameSpline.flush());
+  const eMeshLo=await page.evaluate(h=>{const m=frameEngine.scene.meshes.find(x=>x.hashId===h&&!x.replicaMatrix);return m?.localOrigin||null;},ext);
+  const eDiag=await call('diagnostics.mesh',{id:ext,geometry:true});
+  check('distant planar Extrude has localOrigin near +10km',Array.isArray(eMeshLo)&&Math.abs(eMeshLo[0]-distX)<1,eMeshLo);
+  check('distant planar Extrude spans 0.4mm on all 3 axes',
+    eDiag.finite&&eDiag.triangles>=12&&
+    Math.abs((eDiag.bounds.max[0]-eDiag.bounds.min[0])-side)<0.02&&
+    Math.abs((eDiag.bounds.max[1]-eDiag.bounds.min[1])-side)<0.02&&
+    Math.abs((eDiag.bounds.max[2]-eDiag.bounds.min[2])-side)<0.02&&
+    Math.abs(eDiag.signedVolume-0.064)<0.005,eDiag);
+  // 2) SplinePatch FastPatch at origin with 0.4 mm Square child at X = +10 km
+  await call('scene.new');
+  const sqP=(await call('scene.create',{type:'square',params:{'side 1':side,'side 2':side}})).hash;
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:sqP,matrix:tr(distX,0,0)}]});
+  const pat=(await call('scene.create',{type:'spline_patch',inputs:[sqP]})).hash;
+  await page.evaluate(()=>FrameSpline.flush());
+  const pMeshLo=await page.evaluate(h=>{const m=frameEngine.scene.meshes.find(x=>x.hashId===h&&!x.replicaMatrix);return m?.localOrigin||null;},pat);
+  const pDiag=await call('diagnostics.mesh',{id:pat,geometry:true});
+  check('distant SplinePatch FastPatch has localOrigin near +10km',Array.isArray(pMeshLo)&&Math.abs(pMeshLo[0]-distX)<1,pMeshLo);
+  check('distant SplinePatch FastPatch spans 0.4mm x 0.4mm with valid tris',
+    pDiag.finite&&pDiag.triangles>=2&&
+    Math.abs((pDiag.bounds.max[0]-pDiag.bounds.min[0])-side)<0.02&&
+    Math.abs((pDiag.bounds.max[1]-pDiag.bounds.min[1])-side)<0.02,pDiag);
+  return {pass:true,checks,timings};
+}
+
 export const booleanUniteBrowserStages = [
   {id: "engineering", run: engineeringChecks},
   {id: "booleanGpuGrid", run: booleanGpuGridChecks},
@@ -1727,6 +1763,7 @@ export const booleanUniteBrowserStages = [
   {id: "booleanPatchFeedback", run: booleanPatchFeedbackChecks},
   {id: "uniteGenerator", run: uniteGeneratorChecks, isolated: true},
   {id: "distantUnite", run: distantUniteChecks, isolated: true},
+  {id: "distantSplineGen", run: distantSplineGenChecks, isolated: true},
   {id: "uniteQualityGpu", run: uniteQualityGpuChecks},
   {id: "removedVolume", run: removedVolumeChecks},
 ];

@@ -7,6 +7,7 @@
 #include "geometry/spline_sampling.hpp"
 #include "geometry/uv_tools.hpp"
 
+#include <cstring>
 #include <span>
 
 namespace frame {
@@ -280,7 +281,7 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
             return;
         }
         const BoundingSphere4f ls = localSpheres_[slot];
-        const Mat4d& w = worldTransforms_[slot].metres();
+        const Mat4d w = placedEntityWorld(id, worldTransforms_[slot].metres());
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
         const f64 wr = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.01);
         f32 maxPxDiam = 0.0f;
@@ -534,16 +535,49 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     };
 
     auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
+        // Floating Origin rebase for distant cages so Float32 GPU/CPU FastPatch keeps full precision (DSG-02..05).
+        bool rebase = false;
+        Vec3d originM{0.0, 0.0, 0.0};
+        if (!cage.vertices.empty()) {
+            Vec3d minM{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+            Vec3d maxM{-minM.x, -minM.y, -minM.z};
+            auto inc = [&](const Vec3d& p) {
+                minM.x = std::min(minM.x, p.x); maxM.x = std::max(maxM.x, p.x);
+                minM.y = std::min(minM.y, p.y); maxM.y = std::max(maxM.y, p.y);
+                minM.z = std::min(minM.z, p.z); maxM.z = std::max(maxM.z, p.z);
+            };
+            for (const auto& v : cage.vertices) inc(v.pos);
+            for (const auto& s : cage.segments) {
+                if (s.a < cage.vertices.size()) inc(cage.vertices[s.a].pos + s.ha);
+                if (s.b < cage.vertices.size()) inc(cage.vertices[s.b].pos + s.hb);
+            }
+            const f64 maxAbsMm = std::max({std::abs(minM.x), std::abs(minM.y), std::abs(minM.z),
+                                           std::abs(maxM.x), std::abs(maxM.y), std::abs(maxM.z)}) * 1000.0;
+            const f64 extMm = std::max({maxM.x - minM.x, maxM.y - minM.y, maxM.z - minM.z}) * 1000.0;
+            if (maxAbsMm * 1.1920928955078125e-7 > std::max(extMm, 1e-3) * 1e-4) {
+                rebase = true;
+                originM = (minM + maxM) * 0.5;
+            }
+        }
+        SplineCageData shifted;
+        const SplineCageData* evalCage = &cage;
+        if (rebase) {
+            shifted = cage;
+            for (auto& v : shifted.vertices) v.pos = v.pos - originM;
+            evalCage = &shifted;
+        }
         const auto& evaluate = gpuPatchFn ? gpuPatchFn : hostPatchEvaluator;
-        if (evaluate && evaluate(cage, opts, outCm) && !outCm.indices.empty()) {
+        if (evaluate && evaluate(*evalCage, opts, outCm) && !outCm.indices.empty()) {
+            if (rebase) outCm.localOrigin = originM;
             return true;
         }
         // Match HTML/WASM & Dx12SplinePatchGenerator: evaluate planar/cell tolerances in millimetres (1000x scene metres).
-        SplineCageData mmCage = cage;
+        SplineCageData mmCage = *evalCage;
         for (auto& v : mmCage.vertices) v.pos = v.pos * 1000.0;
         for (auto& s : mmCage.segments) { s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0; }
         if (!evaluateSplinePatch(mmCage, opts, outCm)) return false;
         for (auto& p : outCm.positions) p = p * 0.001f;
+        if (rebase) outCm.localOrigin = originM;
         outCm.recomputeBounds();
         return true;
     };
@@ -1119,7 +1153,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 const bool isId = std::abs(piv.m[12]) < 1e-12 && std::abs(piv.m[13]) < 1e-12 && std::abs(piv.m[14]) < 1e-12 &&
                                   std::abs(piv.m[0] - 1.0) < 1e-12 && std::abs(piv.m[5] - 1.0) < 1e-12 && std::abs(piv.m[10] - 1.0) < 1e-12;
                 if (isId && m.bounds.min.x <= m.bounds.max.x) {
-                    localPivots_[i] = Mat4d::translation({m.bounds.min.x, m.bounds.min.y, m.bounds.min.z});
+                    localPivots_[i] = Mat4d::translation({m.bounds.min.x + m.localOrigin.x,
+                                                          m.bounds.min.y + m.localOrigin.y,
+                                                          m.bounds.min.z + m.localOrigin.z});
                 }
                 extrudeDefaultPivotSet_.insert(id.raw);
             };

@@ -61,6 +61,8 @@ f64 numericPrecision12(f64 v) {
     if (!std::isfinite(v)) return v;
     if (v == 0.0) return 0.0;
     char buf[64]{};
+#if defined(__EMSCRIPTEN__)
+    // Preserve -103 KiB Ryu .rodata saving in WASM; glibc/musl snprintf uses "C" locale.
     const int len = std::snprintf(buf, sizeof(buf), "%.12g", v);
     if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) return v;
     for (int i = 0; i < len; ++i) {
@@ -68,7 +70,15 @@ f64 numericPrecision12(f64 v) {
     }
     f64 out = v;
     const auto parsed = std::from_chars(buf, buf + len, out);
-    return (parsed.ec == std::errc{}) ? out : v;
+    return (parsed.ec == std::errc{}) ? ((out == 0.0) ? 0.0 : out) : v;
+#else
+    // Native exact IEEE-754 formatting (matches JS toPrecision(12) symmetric midpoint rounding, no UCRT lock).
+    const auto tc = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 12);
+    if (tc.ec != std::errc{}) return v;
+    f64 out = v;
+    const auto parsed = std::from_chars(buf, tc.ptr, out);
+    return (parsed.ec == std::errc{}) ? ((out == 0.0) ? 0.0 : out) : v;
+#endif
 }
 
 i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, f64 dxDip, f64 dyDip) {
@@ -98,10 +108,11 @@ i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, 
     if (q == 0) return 0;
 
     state.accum -= rawQ * 6.0;
-    const i64 steps = std::min<i64>(std::abs(q), 100000LL);
+    const i64 steps = std::min<i64>(std::abs(q), 10000LL);
     const f64 sign  = (q > 0) ? 1.0 : -1.0;
 
     for (i64 i = 0; i < steps; ++i) {
+        const f64 prevVal = state.value;
         const f64 step = (isDiag || state.value == 0.0) ? state.crossing : numericStepFor(spec, state.value);
         state.crossing = step;
         const f64 next = numericClamp(spec, state.value + sign * step);
@@ -118,6 +129,7 @@ i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, 
         }
         if (!std::isfinite(clamped)) break;
         state.value = (clamped == 0.0) ? 0.0 : clamped;
+        if (state.value == prevVal) break;
     }
     return 1;
 }
