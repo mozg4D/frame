@@ -215,7 +215,7 @@ constexpr NativeParamSpec kHumanParams[] = {
 constexpr NativeParamSpec kRenderParams[] = {
     {"resolution x",               "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
     {"resolution y",               "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"samples",                    "", ValueKind::Number,  kFieldHasMin | kFieldIsInteger | kFieldReadWrite, 1.0, 0.0, {}},
+    {"samples",                    "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, 4294967295.0, {}},
     {"renderer",                   "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kRenderers},
     {"realtime",                   "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kOnOff},
     {"realtime during navigation", "", ValueKind::Boolean, kFieldNone, 0.0, 0.0, {}},

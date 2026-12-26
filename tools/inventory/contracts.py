@@ -223,6 +223,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_field_validate_text_v1(', 'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v1('),
         'Share native field eligibility, read-only/animated classification, UTF-16 name/field/param limits and batched write preflight across both hosts.',
         'U9', 'shared')
+    add('authorData.replace', 'portable authorData contract',
+        locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapAuthorRecordRefsInPlace(', 'planAuthorReplace(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(', 'author::classifyReferenceStatus(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(', 'frame_wasm_author_plan_replace_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_author_validate_v1(', 'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
+        'Share AuthorData schema validation, typed ref remap/merge/closure, semantic CAS planning and reference status classification across both hosts.',
+        'U9', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

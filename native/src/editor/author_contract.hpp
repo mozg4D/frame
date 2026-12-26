@@ -1,0 +1,117 @@
+#pragma once
+
+#include "core/frame_value.hpp"
+#include "core/types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace frame {
+struct AuthorEnvelope;
+struct AuthorRecord;
+}
+
+namespace frame::editor::author {
+
+using StringMap = std::vector<std::pair<std::string, std::string>>;
+void sortStringMap(StringMap& map);
+const std::string* findStringMap(const StringMap& sortedMap, std::string_view key);
+
+// Authoritative FrameAuthorData contract constants shared by Windows DX12 and
+// WebAssembly PWA (zero Win32/DX12/exception/RTTI headers).
+inline constexpr size_t kMaxAuthorBytes       = 4u * 1024u * 1024u;
+inline constexpr size_t kMaxAuthorStringUtf16 = 1048576u;
+inline constexpr size_t kMaxAuthorKeyUtf16    = 256u;
+inline constexpr size_t kMaxAuthorRecords     = 512u;
+inline constexpr size_t kMaxAuthorRetired     = 4096u;
+inline constexpr size_t kMaxAuthorRefs        = 256u;
+inline constexpr size_t kMaxAuthorDepth       = 24u;
+inline constexpr size_t kMaxAuthorItems       = 100000u;
+inline constexpr size_t kMaxAuthorNameUtf16   = 256u;
+inline constexpr size_t kMaxAuthorFormatUtf16 = 128u;
+inline constexpr i64    kMaxSafeInt           = 9007199254740991ll;
+
+enum class AuthorStatus : u32 {
+    Ok              = 0,
+    InvalidArgument = 1,
+    Conflict        = 2,
+    LimitExceeded   = 3,
+    NotFound        = 4,
+};
+
+const char* statusErrorCode(AuthorStatus status);
+
+void appendJsonEscaped(std::string& out, std::string_view s);
+bool appendFrameValueJson(const hash::FrameValue& value, std::string& out);
+bool parseJsonToFrameValue(std::string_view src, hash::FrameValue& out);
+
+// Semantic FrameValue equality: treats Int and Double safe-integer representations
+// as equal (e.g. Web wire Int(0) vs JSON Double(0.0), -0.0 == 0.0) and compares
+// Object keys independently of insertion order.
+bool sameFrameValue(const hash::FrameValue& a, const hash::FrameValue& b);
+bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b);
+
+// Canonical validators matching FrameAuthorData.{json,reference,record,envelope}.
+bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError);
+bool validateAuthorReference(const hash::FrameValue& ref, std::string& outError);
+bool validateAuthorRecord(const hash::FrameValue& rec, std::string& outError);
+bool validateAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
+
+// Canonical reference remapping, envelope merge, and transitive closure.
+bool remapAuthorRefsArray(hash::FrameValue& refsArr,
+                          const StringMap& ownerMap,
+                          const StringMap& rootMap,
+                          bool hasRootMap);
+bool remapAuthorEnvelope(const hash::FrameValue& input,
+                         const StringMap& ownerMap,
+                         const StringMap& rootMap,
+                         bool hasRootMap,
+                         hash::FrameValue& out,
+                         std::string& outError);
+bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
+                                  const StringMap& ownerMap,
+                                  const StringMap& rootMap,
+                                  bool hasRootMap);
+bool mergeAuthorEnvelopes(const hash::FrameValue* current,
+                          const hash::FrameValue* incoming,
+                          const StringMap& ownerMap,
+                          const StringMap& rootMap,
+                          bool& outHasEnvelope,
+                          hash::FrameValue& out,
+                          std::string& outError);
+bool computeAuthorClosure(const hash::FrameValue& root,
+                          std::span<const hash::FrameValue> objectEnvelopes,
+                          bool& outHasClosure,
+                          hash::FrameValue& outClosure,
+                          std::string& outError);
+std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
+                                                 std::span<const AuthorEnvelope* const> objectEnvelopes);
+
+struct AuthorReplacePlan {
+    AuthorStatus     status = AuthorStatus::Ok;
+    std::string      error;
+    bool             changed = false;
+    hash::FrameValue nextEnvelope{};
+};
+
+AuthorReplacePlan planAuthorReplace(const hash::FrameValue& previousEnvelope,
+                                    const std::vector<std::string>& allocatedIds,
+                                    std::string_view currentEpoch,
+                                    std::string_view expectedEpoch,
+                                    u64 expectedRevision,
+                                    const hash::FrameValue& incomingRecords);
+
+std::string_view classifyReferenceStatus(bool unresolved,
+                                         bool ownerIsScene,
+                                         bool ownerMissing,
+                                         bool ownerAmbiguous,
+                                         std::string_view refKind,
+                                         bool recordPresent,
+                                         std::string_view fieldAvailability);
+
+} // namespace frame::editor::author

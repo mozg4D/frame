@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
 #include <bit>
 #include <cstring>
@@ -302,99 +303,40 @@ bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> all
 }
 
 bool validAuthorJson(const MiniJson& value, std::string& error) {
-    size_t count = 0, textBytes = 0;
-    auto visit = [&](auto& self, const MiniJson& item, size_t depth) -> bool {
-        if (++count > 100000u || depth > 24u) return false;
-        if (item.kind == MiniJson::Kind::String) {
-            const auto length = wellFormedUtf16Length(item.sVal);
-            if (!length || *length > 1048576u) return false;
-            textBytes += *length * 2u;
-        }
-        for (const auto& child : item.arr) if (!self(self, child, depth + 1u)) return false;
-        for (const auto& [key, child] : item.obj) {
-            const auto length = wellFormedUtf16Length(key);
-            if (!length || *length > 256u || key == "__proto__" || key == "constructor" || key == "prototype") return false;
-            textBytes += *length * 2u;
-            if (!self(self, child, depth + 1u)) return false;
-        }
-        return textBytes <= 4u * 1024u * 1024u;
-    };
-    std::vector<u8> encoded;
-    if (!visit(visit, value, 0) || !hash::encodeFrameValue(jsonFrameValue(value), encoded) || encoded.size() > 4u * 1024u * 1024u) {
-        error = "Author data exceeds structural, Unicode or encoded capacity limits";
-        return false;
-    }
-    return true;
+    return author::validateAuthorJsonValue(jsonFrameValue(value), error);
 }
 
 bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error) {
-    const auto* id = item.get("id");
-    const auto* revision = item.get("revision");
-    const auto* name = item.get("name");
-    const auto* kind = item.get("kind");
-    const auto* refs = item.get("refs");
-    const auto* payload = item.get("payload");
-    if (!jsonKeys(item, {"id", "revision", "name", "kind", "refs", "payload"}) ||
-        !id || id->kind != MiniJson::Kind::String || !authorId(id->sVal) ||
-        !revision || revision->kind != MiniJson::Kind::Number || revision->nVal < 0 ||
-        revision->nVal >= 9007199254740991.0 || std::trunc(revision->nVal) != revision->nVal ||
-        !name || name->kind != MiniJson::Kind::String || wellFormedUtf16Length(name->sVal).value_or(257u) > 256u ||
-        !kind || kind->kind != MiniJson::Kind::String || !refs || refs->kind != MiniJson::Kind::Array ||
-        refs->arr.size() > 256u || !payload || payload->kind != MiniJson::Kind::Object) {
-        error = "Invalid author record shape, identity or revision";
-        return false;
+    const hash::FrameValue fv = jsonFrameValue(item);
+    if (!author::validateAuthorRecord(fv, error)) return false;
+    record = AuthorRecord{};
+    record.id = fv.findKey("id")->strVal;
+    record.revision = static_cast<u64>(fv.findKey("revision")->asNumber(0.0));
+    record.name = fv.findKey("name")->strVal;
+    record.kind = fv.findKey("kind")->strVal;
+    const auto* refs = fv.findKey("refs");
+    for (const auto& rf : refs->arrayVal) {
+        std::string rj;
+        if (!author::appendFrameValueJson(rf, rj)) { error = "Author reference contains a non-JSON value"; return false; }
+        record.refsJson.push_back(std::move(rj));
     }
-    record.id = id->sVal; record.name = name->sVal; record.kind = kind->sVal;
-    record.revision = static_cast<u64>(revision->nVal);
-    for (const auto& ref : refs->arr) {
-        const auto* rk = ref.get("kind"); const auto* owner = ref.get("owner");
-        const auto* rid = ref.get("id"); const auto* field = ref.get("field");
-        const auto* unresolved = ref.get("unresolved");
-        if (!jsonKeys(ref, {"kind", "owner", "id", "field", "unresolved"}) ||
-            !rk || rk->kind != MiniJson::Kind::String || !owner || owner->kind != MiniJson::Kind::String ||
-            (owner->sVal != "scene" && !authorId(owner->sVal)) ||
-            (unresolved && (unresolved->kind != MiniJson::Kind::Bool || !unresolved->bVal))) {
-            error = "Invalid typed author reference"; return false;
-        }
-        const bool valid = rk->sVal == "object" ? owner->sVal != "scene" && !rid && !field :
-                           rk->sVal == "field" ? owner->sVal != "scene" && !rid && field && field->kind == MiniJson::Kind::String &&
-                                                   !field->sVal.empty() && wellFormedUtf16Length(field->sVal).value_or(129u) <= 128u :
-                           rk->sVal == "record" && rid && rid->kind == MiniJson::Kind::String && authorId(rid->sVal) && !field;
-        if (!valid) { error = "Invalid typed author reference target"; return false; }
-        const auto refJson = frameValueJson(jsonFrameValue(ref));
-        if (!refJson) { error = "Author reference contains a non-JSON value"; return false; }
-        record.refsJson.push_back(*refJson);
-    }
-    hash::encodeFrameValue(jsonFrameValue(*refs), record.rawRefsValue);
+    hash::encodeFrameValue(*refs, record.rawRefsValue);
+    const auto* payload = fv.findKey("payload");
     if (record.kind == "source") {
-        const auto* language = payload->get("language"); const auto* text = payload->get("text");
-        if (!jsonKeys(*payload, {"language", "text"}) || !language || language->kind != MiniJson::Kind::String ||
-            (language->sVal != "javascript" && language->sVal != "html" && language->sVal != "css" && language->sVal != "text") ||
-            !text || text->kind != MiniJson::Kind::String) { error = "Invalid inert source payload"; return false; }
-        record.format = language->sVal; record.payload = text->sVal;
+        record.format = payload->findKey("language")->strVal;
+        record.payload = payload->findKey("text")->strVal;
     } else if (record.kind == "opaque") {
-        const auto* format = payload->get("format"); const auto* version = payload->get("version"); const auto* data = payload->get("data");
-        if (!jsonKeys(*payload, {"format", "version", "data"}) || !format || format->kind != MiniJson::Kind::String || format->sVal.empty() ||
-            wellFormedUtf16Length(format->sVal).value_or(129u) > 128u || !version || version->kind != MiniJson::Kind::Number ||
-            version->nVal < 1 || version->nVal > 9007199254740991.0 || std::trunc(version->nVal) != version->nVal || !data) {
-            error = "Invalid declared opaque record: expected {format, version, data}"; return false;
-        }
-        record.format = format->sVal; record.payloadVersion = version->nVal;
-        hash::encodeFrameValue(jsonFrameValue(*data), record.rawDataValue);
-        if (data->kind == MiniJson::Kind::String) record.payload = data->sVal;
+        record.format = payload->findKey("format")->strVal;
+        record.payloadVersion = payload->findKey("version")->asNumber(1.0);
+        const auto* data = payload->findKey("data");
+        hash::encodeFrameValue(*data, record.rawDataValue);
+        if (data->kind == hash::FrameValue::Kind::String) record.payload = data->strVal;
     } else if (record.kind == "schema") {
-        const auto* format = payload->get("format"); const auto* definition = payload->get("definition");
-        if (!jsonKeys(*payload, {"format", "definition"}) || !format || format->kind != MiniJson::Kind::String || format->sVal != "json-schema" ||
-            !definition || definition->kind != MiniJson::Kind::Object) { error = "Invalid inert schema payload"; return false; }
         record.format = "json-schema";
-        hash::encodeFrameValue(jsonFrameValue(*payload), record.rawDataValue);
+        hash::encodeFrameValue(*payload, record.rawDataValue);
     } else if (record.kind == "binding") {
-        const auto* target = payload->get("target");
-        if (!jsonKeys(*payload, {"target"}) || !target || target->kind != MiniJson::Kind::Number || target->nVal < 0 ||
-            target->nVal >= static_cast<f64>(refs->arr.size()) || std::trunc(target->nVal) != target->nVal ||
-            refs->arr[static_cast<size_t>(target->nVal)].get("kind")->sVal != "field") { error = "Binding requires a typed field target"; return false; }
-        hash::encodeFrameValue(jsonFrameValue(*payload), record.rawDataValue);
-    } else { error = "Unsupported author record kind"; return false; }
+        hash::encodeFrameValue(*payload, record.rawDataValue);
+    }
     return true;
 }
 

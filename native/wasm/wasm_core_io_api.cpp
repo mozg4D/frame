@@ -9,6 +9,7 @@
 #include "editor/rescale.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/fields_contract.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -390,6 +391,209 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_native_options_v1() {
     const std::string json = editor::fields::nativeFieldOptionsJson();
     std::vector<uint8_t> bytes(json.begin(), json.end());
     return storeBytesResult(std::move(bytes));
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
+    setLastError("");
+    if (fvLen > editor::author::kMaxAuthorBytes) {
+        setLastError("Author data exceeds encoded limit");
+        return 0;
+    }
+    if (fvLen > 0u && (!fvPtr || !validInputBytes(fvPtr, fvLen))) {
+        setLastError("Invalid author data buffer");
+        return 0;
+    }
+    hash::FrameValue fv{};
+    std::string err;
+    if (!hash::decodeFrameValue({fvPtr, fvLen}, fv, &err)) {
+        setLastError(err.empty() ? "Invalid author data encoding" : err);
+        return 0;
+    }
+    bool ok = false;
+    switch (mode) {
+    case 0u: ok = editor::author::validateAuthorJsonValue(fv, err); break;
+    case 1u: ok = editor::author::validateAuthorReference(fv, err); break;
+    case 2u: ok = editor::author::validateAuthorRecord(fv, err); break;
+    case 3u: ok = editor::author::validateAuthorEnvelope(fv, err); break;
+    default: err = "Unsupported author validation mode"; break;
+    }
+    if (!ok) {
+        setLastError(err.empty() ? "Invalid author data" : err);
+        return 0;
+    }
+    return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
+    setLastError("");
+    auto packFv = [](const hash::FrameValue& v) -> uint32_t {
+        std::vector<uint8_t> out;
+        if (!hash::encodeFrameValue(v, out)) {
+            setLastError("Failed to encode author transform result");
+            return 0u;
+        }
+        return storeBytesResult(std::move(out));
+    };
+    auto failObj = [&](const std::string& msg) -> uint32_t {
+        hash::FrameValue res{};
+        res.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue okV{}; okV.kind = hash::FrameValue::Kind::Bool; okV.boolVal = false;
+        hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = msg;
+        res.objectVal.emplace_back("ok", std::move(okV));
+        res.objectVal.emplace_back("error", std::move(erV));
+        return packFv(res);
+    };
+    auto okObj = [&](bool hasVal, hash::FrameValue val) -> uint32_t {
+        hash::FrameValue res{};
+        res.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue okV{}; okV.kind = hash::FrameValue::Kind::Bool; okV.boolVal = true;
+        hash::FrameValue hvV{}; hvV.kind = hash::FrameValue::Kind::Bool; hvV.boolVal = hasVal;
+        res.objectVal.emplace_back("ok", std::move(okV));
+        res.objectVal.emplace_back("hasValue", std::move(hvV));
+        if (hasVal) res.objectVal.emplace_back("value", std::move(val));
+        return packFv(res);
+    };
+    auto readMapPairs = [](const hash::FrameValue* arr) -> editor::author::StringMap {
+        editor::author::StringMap m;
+        if (!arr || arr->kind != hash::FrameValue::Kind::Array) return m;
+        m.reserve(arr->arrayVal.size());
+        for (const auto& pair : arr->arrayVal) {
+            if (pair.kind == hash::FrameValue::Kind::Array && pair.arrayVal.size() == 2u &&
+                pair.arrayVal[0].kind == hash::FrameValue::Kind::String &&
+                pair.arrayVal[1].kind == hash::FrameValue::Kind::String) {
+                m.emplace_back(pair.arrayVal[0].strVal, pair.arrayVal[1].strVal);
+            }
+        }
+        editor::author::sortStringMap(m);
+        return m;
+    };
+
+    if (fvLen == 0u || fvLen > 32u * 1024u * 1024u || !fvPtr || !validInputBytes(fvPtr, fvLen)) {
+        return failObj("Invalid author transform buffer");
+    }
+    hash::FrameValue req{};
+    std::string err;
+    if (!hash::decodeFrameValue({fvPtr, fvLen}, req, &err) || req.kind != hash::FrameValue::Kind::Object) {
+        return failObj(err.empty() ? "Invalid author transform request" : err);
+    }
+
+    if (mode == 0u) {
+        const auto* inp = req.findKey("input");
+        if (!inp || inp->kind == hash::FrameValue::Kind::Null || inp->kind == hash::FrameValue::Kind::Undefined) {
+            return okObj(false, {});
+        }
+        const auto ownerMap = readMapPairs(req.findKey("ownerMap"));
+        const auto rootMap = readMapPairs(req.findKey("rootMap"));
+        const auto* hasRoot = req.findKey("hasRootMap");
+        const bool hasRootMap = (hasRoot && hasRoot->kind == hash::FrameValue::Kind::Bool && hasRoot->boolVal);
+        hash::FrameValue out{};
+        if (!editor::author::remapAuthorEnvelope(*inp, ownerMap, rootMap, hasRootMap, out, err)) {
+            return failObj(err);
+        }
+        return okObj(true, std::move(out));
+    }
+    if (mode == 1u) {
+        const auto ownerMap = readMapPairs(req.findKey("ownerMap"));
+        const auto rootMap = readMapPairs(req.findKey("rootMap"));
+        bool hasOut = false;
+        hash::FrameValue out{};
+        if (!editor::author::mergeAuthorEnvelopes(req.findKey("current"), req.findKey("incoming"),
+                                                  ownerMap, rootMap, hasOut, out, err)) {
+            return failObj(err);
+        }
+        return okObj(hasOut, std::move(out));
+    }
+    if (mode == 2u) {
+        const auto* root = req.findKey("root");
+        const auto* objs = req.findKey("objectEnvelopes");
+        if (!root || root->kind == hash::FrameValue::Kind::Null || root->kind == hash::FrameValue::Kind::Undefined) {
+            return okObj(false, {});
+        }
+        std::span<const hash::FrameValue> envSpan{};
+        if (objs && objs->kind == hash::FrameValue::Kind::Array) envSpan = objs->arrayVal;
+        bool hasOut = false;
+        hash::FrameValue out{};
+        if (!editor::author::computeAuthorClosure(*root, envSpan, hasOut, out, err)) {
+            return failObj(err);
+        }
+        return okObj(hasOut, std::move(out));
+    }
+    return failObj("Unsupported author transform mode");
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPtr, uint32_t fvLen) {
+    setLastError("");
+    auto packResult = [](const editor::author::AuthorReplacePlan& plan) -> uint32_t {
+        hash::FrameValue res{};
+        res.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue stV{}; stV.kind = hash::FrameValue::Kind::Int; stV.intVal = static_cast<i64>(plan.status);
+        hash::FrameValue cdV{}; cdV.kind = hash::FrameValue::Kind::String;
+        const char* code = editor::author::statusErrorCode(plan.status);
+        cdV.strVal = code ? code : "";
+        hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = plan.error;
+        hash::FrameValue chV{}; chV.kind = hash::FrameValue::Kind::Bool; chV.boolVal = plan.changed;
+        res.objectVal.emplace_back("status", std::move(stV));
+        res.objectVal.emplace_back("code", std::move(cdV));
+        res.objectVal.emplace_back("error", std::move(erV));
+        res.objectVal.emplace_back("changed", std::move(chV));
+        if (plan.changed) res.objectVal.emplace_back("next", plan.nextEnvelope);
+        std::vector<uint8_t> out;
+        if (!hash::encodeFrameValue(res, out)) {
+            setLastError("Failed to encode author replace plan");
+            return 0u;
+        }
+        return storeBytesResult(std::move(out));
+    };
+    editor::author::AuthorReplacePlan failPlan{};
+    failPlan.status = editor::author::AuthorStatus::InvalidArgument;
+    if (fvLen == 0u || fvLen > 32u * 1024u * 1024u || !fvPtr || !validInputBytes(fvPtr, fvLen)) {
+        failPlan.error = "Invalid author replace buffer";
+        return packResult(failPlan);
+    }
+    hash::FrameValue req{};
+    if (!hash::decodeFrameValue({fvPtr, fvLen}, req, &failPlan.error) || req.kind != hash::FrameValue::Kind::Object) {
+        if (failPlan.error.empty()) failPlan.error = "Invalid author replace request";
+        return packResult(failPlan);
+    }
+    const auto* prev = req.findKey("previous");
+    const auto* alloc = req.findKey("allocated");
+    const auto* curEp = req.findKey("currentEpoch");
+    const auto* expEp = req.findKey("expectedEpoch");
+    const auto* expRv = req.findKey("expectedRevision");
+    const auto* recs = req.findKey("records");
+    if (!prev || !curEp || curEp->kind != hash::FrameValue::Kind::String ||
+        !expEp || expEp->kind != hash::FrameValue::Kind::String || !expRv || !recs) {
+        failPlan.error = "Invalid author replace request shape";
+        return packResult(failPlan);
+    }
+    std::vector<std::string> allocatedIds;
+    if (alloc && alloc->kind == hash::FrameValue::Kind::Array) {
+        allocatedIds.reserve(alloc->arrayVal.size());
+        for (const auto& item : alloc->arrayVal) {
+            if (item.kind == hash::FrameValue::Kind::String) allocatedIds.push_back(item.strVal);
+        }
+    }
+    u64 expectedRev = 0u;
+    bool validExpRev = false;
+    if (expRv->kind == hash::FrameValue::Kind::Int) {
+        if (expRv->intVal >= 0 && expRv->intVal < editor::author::kMaxSafeInt) {
+            expectedRev = static_cast<u64>(expRv->intVal);
+            validExpRev = true;
+        }
+    } else if (expRv->kind == hash::FrameValue::Kind::Double) {
+        const f64 d = expRv->dblVal;
+        if (std::isfinite(d) && std::trunc(d) == d && d >= 0.0 && d < 9007199254740991.0) {
+            expectedRev = static_cast<u64>(d);
+            validExpRev = true;
+        }
+    }
+    if (!validExpRev) {
+        failPlan.error = "expected requires integer revision";
+        return packResult(failPlan);
+    }
+    const auto plan = editor::author::planAuthorReplace(
+        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, *recs);
+    return packResult(plan);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {

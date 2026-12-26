@@ -718,6 +718,69 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
   }
 
+  add('author-data/inspect-references-and-runtime-field','author-data',async()=>{
+    const a=(await create('cube','RefOwnerA')).hash;
+    const missingOwner='f'.repeat(32);
+    const missingRec='e'.repeat(32);
+    const recId='b'.repeat(32);
+    const before=await call('authorData.get',{owner:a});
+    check('authorData.get reports runtime managed',before.runtime==='managed',before);
+    const rec={
+      id:recId,
+      revision:0,
+      name:'RefsProbe',
+      kind:'source',
+      refs:[
+        {kind:'field',owner:a,field:'param:size x'},
+        {kind:'object',owner:missingOwner},
+        {kind:'record',owner:'scene',id:missingRec},
+        {kind:'field',owner:a,field:'param:diameter'},
+        {kind:'record',owner:'scene',id:missingRec,unresolved:true},
+      ],
+      payload:{language:'text',text:'probe'},
+    };
+    const replaced=await call('authorData.replace',{owner:a,expected:{epoch:before.epoch,revision:before.data.revision},records:[rec]});
+    check('authorData.replace reports runtime managed',replaced.runtime==='managed',replaced);
+    const insp=await call('authorData.inspect',{owner:a});
+    check('authorData.inspect reports runtime managed and exact reference statuses',
+      insp.runtime==='managed'&&
+      stringify(insp.references.map(r=>r.status))===stringify(['available','missing-owner','missing-record','unsupported-field','unresolved-reference']),insp);
+    const histBefore=await call('edit.history',{action:'status'});
+    const noop=await call('authorData.replace',{owner:a,expected:{epoch:replaced.epoch,revision:replaced.data.revision},records:replaced.data.records});
+    const histAfter=await call('edit.history',{action:'status'});
+    check('no-op authorData.replace preserves revision and Undo depth',
+      noop.data.revision===replaced.data.revision&&histAfter.undoDepth===histBefore.undoDepth,{noop,histBefore,histAfter});
+  });
+
+  add('author-data/duplicate-preserves-refs-and-cas','author-data',async()=>{
+    const a=(await create('cube','DupSrc')).hash;
+    const before=await call('authorData.get',{owner:a});
+    const r1='c'.repeat(32),r2='d'.repeat(32);
+    await call('authorData.replace',{
+      owner:a,
+      expected:{epoch:before.epoch,revision:before.data.revision},
+      records:[{id:r1,revision:0,name:'BindA',kind:'binding',refs:[{kind:'field',owner:a,field:'param:size x'}],payload:{target:0}}],
+    });
+    const dupRes=await call('scene.duplicate',{ids:[a]});
+    const dup=(dupRes.objects||[]).find(o=>o.hash!==a)?.hash||(await inspect()).objects.find(o=>o.hash!==a&&o.name?.startsWith('DupSrc'))?.hash;
+    check('scene.duplicate created a distinct owner',typeof dup==='string'&&dup.length===32&&dup!==a,dupRes);
+    const dupInsp=await call('authorData.inspect',{owner:dup});
+    check('duplicated binding keeps inspect reference available on new owner',
+      dupInsp.references.length===1&&dupInsp.references[0].status==='available'&&dupInsp.references[0].ref.owner===dup,dupInsp);
+    const noopDup=await call('authorData.replace',{owner:dup,expected:{epoch:dupInsp.epoch,revision:dupInsp.data.revision},records:dupInsp.data.records});
+    check('no-op authorData.replace on duplicate succeeds without phantom CONFLICT',noopDup.data.revision===dupInsp.data.revision,noopDup);
+    const added=await call('authorData.replace',{
+      owner:dup,
+      expected:{epoch:noopDup.epoch,revision:noopDup.data.revision},
+      records:[...noopDup.data.records,{id:r2,revision:0,name:'Extra',kind:'source',refs:[],payload:{language:'text',text:'ok'}}],
+    });
+    check('adding sibling record on duplicate succeeds',added.data.records.length===2,added);
+    await history('undo');
+    check('Undo removes sibling record on duplicate',(await call('authorData.get',{owner:dup})).data.records.length===1);
+    await history('redo');
+    check('Redo restores sibling record on duplicate',(await call('authorData.get',{owner:dup})).data.records.length===2);
+  });
+
   add('materials/import-delete-undo','materials',async()=>{
     const obj='o Triangle\nv 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n';
     await call('scene.open',{name:'triangle.obj',base64:btoa(obj)});

@@ -3176,8 +3176,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 state->collabObservedDocGen  = scene.documentGeneration();
                 state->collabClaims.clear();
                 state->collabClaimOrder.clear();
-                state->fieldCasGeneration    = 0;
+                state->fieldCasGeneration      = 0;
+                state->fieldObservedReplayRev  = scene.historyReplayRevision();
                 state->fieldObservedRevisions.fill(0);
+                state->authorAllocations.clear();
+                state->authorReservationDocGen = scene.documentGeneration();
                 state->fileMgr.setRootScenePath(boundPath);
                 state->fileMgr.noteRootDocumentEvent(boundPath, eventKind, scene);
             };

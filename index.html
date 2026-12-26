@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Ma2dER7+q/8S3KRDxf1EMIpgqESVA5lx6HzAw8WuunE=">
-<meta name="frame-version" content="2026 26 dec 14:52">
+<meta name="frame-wasm" content="sha256-G+uo5Clpj4nzjsGyaeXb9Zwgp0DqbLPr2FZnE5hp2rs=">
+<meta name="frame-version" content="2026 26 dec 16:13">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13736,7 +13736,7 @@ const FrameAuthorData=(()=>{
  const limits=Object.freeze({bytes:4194304,string:1048576,records:512,refs:256,depth:24,items:100000});
  const error=(message,code='INVALID_ARGUMENT')=>{throw Object.assign(Error(message),{code});};
  const id=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(1,v),owner=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(4,v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
- function json(input) {
+ function copyJson(input) {
    let items = 0, bytes = 0;
    const seen = new Set();
    function copy(v, depth) {
@@ -13778,121 +13778,71 @@ const FrameAuthorData=(()=>{
      seen.delete(v);
      return out;
    }
-   const result = copy(input, 0);
+   return copy(input, 0);
+ }
+ function json(input) {
+   const result = copyJson(input);
    if (FrameValue.encode(result).byteLength > limits.bytes)
      error('Author data exceeds encoded limit');
    return result;
  }
+ function encodeChecked(value) {
+   try { return FrameValue.encode(value); }
+   catch (e) { error(e?.message || 'Invalid author data'); }
+ }
+ const decodeWasm = raw => FrameValue.decode(raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
  const keys=(v,allowed)=>{if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!allowed.includes(k)))error('Invalid author data shape');};
  function reference(r) {
-   keys(r, ['kind', 'owner', 'id', 'field', 'unresolved']);
-   if (r.unresolved !== undefined && r.unresolved !== true)
-     error('Invalid unresolved reference');
-   if (!owner(r.owner)) error('Invalid reference owner');
-   if (r.kind === 'object') {
-     if (r.owner === 'scene' || r.id !== undefined || r.field !== undefined)
-       error('Invalid object reference');
-   } else if (r.kind === 'field') {
-     if (r.owner === 'scene' || r.id !== undefined || typeof r.field !== 'string' ||
-         !r.field.length || r.field.length > 128)
-       error('Invalid field reference');
-   } else if (r.kind === 'record') {
-     if (!id(r.id) || r.field !== undefined)
-       error('Invalid record reference');
-   } else error('Unsupported typed reference');
+   const err = globalThis.frameWasm.authorValidate(1, encodeChecked(r));
+   if (err) error(err);
    return r;
  }
  function record(r) {
-   keys(r, ['id', 'revision', 'name', 'kind', 'refs', 'payload']);
-   if (!id(r.id) || !rev(r.revision) || typeof r.name !== 'string' ||
-       r.name.length > 256 || !Array.isArray(r.refs) || r.refs.length > limits.refs)
-     error('Invalid author record');
-   r.refs.forEach(reference);
-   if (r.kind === 'source') {
-     keys(r.payload, ['language', 'text']);
-     if (!['javascript', 'html', 'css', 'text'].includes(r.payload.language) ||
-         typeof r.payload.text !== 'string')
-       error('Invalid inert source');
-   } else if (r.kind === 'schema') {
-     keys(r.payload, ['format', 'definition']);
-     if (r.payload.format !== 'json-schema' || !r.payload.definition ||
-         typeof r.payload.definition !== 'object' || Array.isArray(r.payload.definition))
-       error('Invalid inert schema');
-   } else if (r.kind === 'binding') {
-     keys(r.payload, ['target']);
-     if (!Number.isInteger(r.payload.target) || r.payload.target < 0 ||
-         r.payload.target >= r.refs.length || r.refs[r.payload.target].kind !== 'field')
-       error('Binding requires a typed field target');
-   } else if (r.kind === 'opaque') {
-     keys(r.payload, ['format', 'version', 'data']);
-     if (typeof r.payload.format !== 'string' || !r.payload.format.length ||
-         r.payload.format.length > 128 || !Number.isSafeInteger(r.payload.version) ||
-         r.payload.version < 1 || !Object.hasOwn(r.payload, 'data'))
-       error('Invalid declared opaque record');
-   } else error('Unsupported author record kind');
+   const err = globalThis.frameWasm.authorValidate(2, encodeChecked(r));
+   if (err) error(err);
    return r;
  }
  function envelope(input) {
    if (input === undefined || input === null) return null;
-   const value = json(input);
-   keys(value, ['version', 'revision', 'records', 'retired']);
-   if (value.version !== 1 || !rev(value.revision) || !Array.isArray(value.records) ||
-       value.records.length > limits.records)
-     error('Invalid author data envelope');
-   const ids = new Set();
-   for (const r of value.records) {
-     record(r);
-     if (ids.has(r.id)) error('Duplicate author record ID');
-     ids.add(r.id);
-   }
-   if (value.retired !== undefined && (!Array.isArray(value.retired) ||
-         value.retired.length > 4096 || new Set(value.retired).size !== value.retired.length ||
-         value.retired.some(h => !id(h) || ids.has(h))))
-     error('Invalid retired author IDs');
+   const value = copyJson(input);
+   const enc = encodeChecked(value);
+   if (enc.byteLength > limits.bytes) error('Author data exceeds encoded limit');
+   const err = globalThis.frameWasm.authorValidate(3, enc);
+   if (err) error(err);
    return value;
  }
  function remap(input, mapping, rootMapping = null) {
-   const value = envelope(input);
-   if (!value) return null;
-   for (const r of value.records)
-     for (const ref of r.refs) {
-     if (ref.owner === 'scene') {
-       if (ref.kind === 'record' && rootMapping) {
-         if (rootMapping.has(ref.id) && !ref.unresolved)
-           ref.id = rootMapping.get(ref.id);
-         else ref.unresolved = true;
-       }
-     } else ref.owner = mapping.get(ref.owner) || ref.owner;
-   }
-   return value;
+   if (input === undefined || input === null) return null;
+   const req = {
+     input: json(input),
+     ownerMap: mapping ? [...mapping.entries()] : [],
+     rootMap: rootMapping ? [...rootMapping.entries()] : [],
+     hasRootMap: !!rootMapping
+   };
+   const res = decodeWasm(globalThis.frameWasm.authorTransform(0, FrameValue.encode(req)));
+   if (!res.ok) error(res.error);
+   return res.hasValue ? res.value : null;
  }
  function merge(current, incoming, mapping, rootMapping) {
-   const a = envelope(current), b = remap(incoming, mapping, rootMapping);
-   if (!b?.records.length) return a;
-   const records = [
-     ...a?.records || [],
-     ...b.records.map(r => ({ ...r, id: rootMapping.get(r.id) || r.id }))
-   ];
-   return envelope({
-       version: 1, revision: (a?.revision || 0) + 1, records, ...a?.retired ? { retired: a.retired }: {}
-     });
+   const req = {
+     current: current === undefined || current === null ? null : json(current),
+     incoming: incoming === undefined || incoming === null ? null : json(incoming),
+     ownerMap: mapping ? [...mapping.entries()] : [],
+     rootMap: rootMapping ? [...rootMapping.entries()] : []
+   };
+   const res = decodeWasm(globalThis.frameWasm.authorTransform(1, FrameValue.encode(req)));
+   if (!res.ok) error(res.error);
+   return res.hasValue ? res.value : null;
  }
  function closure(root, objects) {
-   root = envelope(root);
-   if (!root) return null;
-   const records = new Map(root.records.map(r => [r.id, r])), keep = new Set(),
-     visit = r => {
-     for (const ref of r.refs)
-       if (!ref.unresolved && ref.kind === 'record' && ref.owner === 'scene' &&
-           records.has(ref.id) && !keep.has(ref.id)) {
-       keep.add(ref.id);
-       visit(records.get(ref.id));
-     }
+   if (root === undefined || root === null) return null;
+   const req = {
+     root: json(root),
+     objectEnvelopes: objects.map(o => o.authoring?.authorData).filter(Boolean).map(json)
    };
-   for (const o of objects)
-     for (const r of o.authoring?.authorData?.records || [])
-     visit(r);
-   return keep.size ? { ...root, records: root.records.filter(r => keep.has(r.id)) }: null;
+   const res = decodeWasm(globalThis.frameWasm.authorTransform(2, FrameValue.encode(req)));
+   if (!res.ok) error(res.error);
+   return res.hasValue ? res.value : null;
  }
  let documentToken=crypto.randomUUID(),lifecycle=()=>{};const notify=reason=>{busy++;try{lifecycle(reason);}catch(error){console.error('Scene program lifecycle failed',error);}finally{busy--;}};
  let epoch=crypto.randomUUID(),generation=0,fileRevision=0,busy=0,documentReady=false,readRoot=()=>null,writeRoot=()=>error('Native scene not ready','NOT_READY');
@@ -13982,46 +13932,30 @@ const FrameAuthorData=(()=>{
  function expect(value,expected){keys(expected,['epoch','revision']);if(expected.epoch!==epoch||expected.revision!==get(value).data.revision)error('Author data changed; read current revision','CONFLICT');}
  function replace(value, expected, records) {
    expect(value, expected);
-   const previous = history(get(value).data, null, value),
-     next = envelope({ version: 1, revision: previous.revision + 1, records }),
-     retiredBefore = new Set(previous.retired || []);
-   if (next.records.some(r => retiredBefore.has(r.id)))
-     error('Author record identity was retired; use a fresh ID', 'CONFLICT');
-   const active = new Set(next.records.map(r => r.id)),
-     retired = [
-     ...previous.retired || [],
-     ...previous.records.filter(r => !active.has(r.id)).map(r => r.id)
-   ];
-   if (retired.length) {
-     next.retired = retired;
-     envelope(next);
-   }
-   const old = new Map(previous.records.map(r => [r.id, r]));
-   const envSt = globalThis.frameWasm.authorValidateCasEnvelope(0, 0, previous.revision, expected.revision, next.records.length, retired.length);
-   if (envSt === 2) error('Author data changed; read current revision', 'CONFLICT');
-   if (envSt === 6) error('Invalid author data envelope');
-   if (envSt === 7) error('Invalid retired author IDs');
-   for (const r of next.records) {
-     const before = old.get(r.id);
-     const same = !!before && frameValueKey({ ...before, revision: 0 }) === frameValueKey({ ...r, revision: 0 });
-     const st = globalThis.frameWasm.authorValidateCasRecordStep(!before, false, same, before ? before.revision : 0, r.revision);
-     if (st === 4) error('New record revision must be zero');
-     if (st !== 0) error('Record revision must advance exactly once', 'CONFLICT');
-   }
-  if (frameValueKey(next.records) === frameValueKey(previous.records))
-    return get(value);
-  const target = value === 'scene' ? null : resolveOwner(value),
-    publish = reservationPlan([[value, previous], [value, next]]);
-  commit(() => {
-      if (target) target.authorData = next;
-      else setRoot(next);
-      publish();
-    }, false);
-  frameSyncEngineVisibility();
-  return get(value);
+   const previous = get(value).data, cleanRecords = json(records);
+   const req = {
+     previous,
+     allocated: [...allocations.get(value) || []],
+     currentEpoch: epoch,
+     expectedEpoch: expected.epoch,
+     expectedRevision: expected.revision,
+     records: cleanRecords
+   };
+   const res = decodeWasm(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(req)));
+   if (res.status !== 0) error(res.error, res.code || 'INVALID_ARGUMENT');
+   if (!res.changed) return get(value);
+   const next = res.next, target = value === 'scene' ? null : resolveOwner(value),
+     publish = reservationPlan([[value, previous], [value, next]]);
+   commit(() => {
+       if (target) target.authorData = next;
+       else setRoot(next);
+       publish();
+     }, false);
+   frameSyncEngineVisibility();
+   return get(value);
  }
  function availability(ref, context = null) {
-   reference(ref);
+   if (!context) reference(ref);
    if (ref.unresolved) return { status: 'unresolved-reference' };
    if (ref.owner === 'scene') {
      const present = context ? context.root.has(ref.id) : root()?.records.some(r => r.id === ref.id);
@@ -14310,16 +14244,33 @@ const FrameFields=(()=>{
  }
  function bounded(value) {
    let count = 0, bytes = 0;
-   const stringBytes = s => utf8.encode(JSON.stringify(s)).byteLength;
+   const stringBytes = s => {
+     for (let i = 0; i < s.length; i++) {
+       const c = s.charCodeAt(i);
+       if (c < 0x20 || c > 0x7e || c === 34 || c === 92)
+         return utf8.encode(JSON.stringify(s)).byteLength;
+     }
+     return s.length + 2;
+   };
    const visit = (v, depth = 0) => {
      if (++count > limits.values || depth > 64)
        FrameAuthorData.error('Field response exceeds structural budget', 'LIMIT_EXCEEDED');
      if (v && typeof v === 'object') {
-       const entries = Object.entries(v);
-       bytes += 2 + Math.max(0, entries.length - 1);
-       for (const [key, x] of entries) {
-         if (!Array.isArray(v)) bytes += stringBytes(key) + 1;
-         visit(x, depth + 1);
+       bytes += 2;
+       let n = 0;
+       if (Array.isArray(v)) {
+         for (let i = 0; i < v.length; i++) {
+           if (!Object.hasOwn(v, i)) continue;
+           if (n++) bytes += 1;
+           visit(v[i], depth + 1);
+         }
+       } else {
+         for (const key in v) {
+           if (!Object.hasOwn(v, key)) continue;
+           if (n++) bytes += 1;
+           bytes += stringBytes(key) + 1;
+           visit(v[key], depth + 1);
+         }
        }
      } else bytes += typeof v === 'string' ? stringBytes(v) : String(v).length;
      if (bytes > limits.bytes)
@@ -14335,7 +14286,6 @@ const FrameFields=(()=>{
    return bounded({ owner, field, ...state });
  }
  function ownersFor(requested) {
-   if (requested.size > 16) return FrameAuthorData.owners();
    const index = new Map();
    for (const n of nodes) {
      if (!requested.has(n.nativeHash)) continue;
@@ -40268,6 +40218,32 @@ const FrameWasmCore=(()=>{
       const h=ex.frame_wasm_field_native_options_v1()>>>0;
       if(!h)throw Error('nativeFieldOptions failed');
       return JSON.parse(td.decode(takeBytes(h)));
+    },
+    authorValidate(mode,bytes){
+      requireReady();stats.pureAnimOps++;
+      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
+      ensurePureAnimScratch(u8.byteLength+16,0,0);
+      if(u8.byteLength)memU8.set(u8,paTextPtr);
+      const ok=ex.frame_wasm_author_validate_v1(mode>>>0,u8.byteLength?paTextPtr:0,u8.byteLength>>>0)===1;
+      return ok?'':(lastErr()||'Invalid author data');
+    },
+    authorTransform(mode,bytes){
+      requireReady();stats.pureAnimOps++;
+      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
+      ensurePureAnimScratch(u8.byteLength+16,0,0);
+      if(u8.byteLength)memU8.set(u8,paTextPtr);
+      const h=ex.frame_wasm_author_transform_v1(mode>>>0,u8.byteLength?paTextPtr:0,u8.byteLength>>>0)>>>0;
+      if(!h)throw Error(lastErr()||'authorTransform failed');
+      return takeBytes(h);
+    },
+    authorPlanReplace(bytes){
+      requireReady();stats.pureAnimOps++;
+      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
+      ensurePureAnimScratch(u8.byteLength+16,0,0);
+      if(u8.byteLength)memU8.set(u8,paTextPtr);
+      const h=ex.frame_wasm_author_plan_replace_v1(u8.byteLength?paTextPtr:0,u8.byteLength>>>0)>>>0;
+      if(!h)throw Error(lastErr()||'authorPlanReplace failed');
+      return takeBytes(h);
     }
   });
   globalThis.frameWasm=api;

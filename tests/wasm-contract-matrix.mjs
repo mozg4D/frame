@@ -970,6 +970,78 @@ export async function wasmContractMatrix() {
       });
     }
   }
+  await check('Portable authorData WASM contract validates, transforms and plans CAS', () => {
+    const fvEnc = v => H.values.encode(v);
+    const fvDec = b => H.values.decode(b);
+    const a = 'a'.repeat(32), b = 'b'.repeat(32), r1 = '1'.repeat(32), r2 = '2'.repeat(32), r3 = '3'.repeat(32), r4 = '4'.repeat(32);
+    const refObj = {kind:'object', owner:a};
+    const rec1 = {id:r1, revision:0, name:'Src', kind:'source', refs:[{kind:'record', owner:'scene', id:r2}], payload:{language:'text', text:'hi'}};
+    const rec2 = {id:r2, revision:0, name:'Dep', kind:'source', refs:[], payload:{language:'text', text:'dep'}};
+    const env = {version:1, revision:1, records:[rec1, rec2]};
+    assert.equal(invoke('authorValidate', 1, fvEnc(refObj)), '');
+    assert.equal(invoke('authorValidate', 2, fvEnc(rec1)), '');
+    assert.equal(invoke('authorValidate', 3, fvEnc(env)), '');
+    assert.notEqual(invoke('authorValidate', 1, fvEnc({kind:'object', owner:'scene'})), '');
+    assert.notEqual(invoke('authorValidate', 2, fvEnc({...rec1, kind:'binding', payload:{target:0}})), '');
+    const remapped = fvDec(invoke('authorTransform', 0, fvEnc({
+      input:{version:1, revision:1, records:[{...rec1, refs:[{kind:'record', owner:'scene', id:r2}, {kind:'record', owner:'scene', id:r3}, {kind:'object', owner:a}]}]},
+      ownerMap:[[a, b]], rootMap:[[r2, r4]], hasRootMap:true,
+    })));
+    assert.equal(remapped.ok, true);
+    assert.equal(remapped.value.records[0].refs[0].id, r4);
+    assert.equal(remapped.value.records[0].refs[1].unresolved, true);
+    assert.equal(remapped.value.records[0].refs[2].owner, b);
+    const merged = fvDec(invoke('authorTransform', 1, fvEnc({
+      current:{version:1, revision:2, records:[rec2]},
+      incoming:{version:1, revision:1, records:[{...rec1, refs:[]}]},
+      ownerMap:[], rootMap:[[r1, r3]],
+    })));
+    assert.equal(merged.ok, true);
+    assert.equal(merged.value.revision, 3);
+    assert.equal(merged.value.records.length, 2);
+    assert.equal(merged.value.records[1].id, r3);
+    const closed = fvDec(invoke('authorTransform', 2, fvEnc({
+      root:{version:1, revision:1, records:[rec1, rec2, {...rec2, id:r3, refs:[{kind:'object', owner:a}]}]},
+      objectEnvelopes:[{version:1, revision:1, records:[{...rec2, id:r4, refs:[{kind:'record', owner:'scene', id:r1}]}]}],
+    })));
+    assert.equal(closed.ok, true);
+    assert.deepEqual(closed.value.records.map(r => r.id).sort(), [r1, r2]);
+    const noopPlan = fvDec(invoke('authorPlanReplace', fvEnc({
+      previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:1, records:[rec1, rec2],
+    })));
+    assert.equal(noopPlan.status, 0);
+    assert.equal(noopPlan.changed, false);
+    const addPlan = fvDec(invoke('authorPlanReplace', fvEnc({
+      previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:1, records:[rec1, rec2, {...rec2, id:r3}],
+    })));
+    assert.equal(addPlan.status, 0);
+    assert.equal(addPlan.changed, true);
+    assert.equal(addPlan.next.revision, 2);
+    const conflictEp = fvDec(invoke('authorPlanReplace', fvEnc({
+      previous:env, allocated:[r1, r2], currentEpoch:'ep2', expectedEpoch:'ep1', expectedRevision:1, records:[],
+    })));
+    assert.equal(conflictEp.code, 'CONFLICT');
+    const retiredRe = fvDec(invoke('authorPlanReplace', fvEnc({
+      previous:{version:1, revision:2, records:[], retired:[r3]}, allocated:[r3], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:2, records:[{...rec2, id:r3}],
+    })));
+    assert.equal(retiredRe.code, 'CONFLICT');
+    // G5-03: mode=2 validateAuthorRecord runs validateAuthorJsonValue (NaN, __proto__, depth > 24).
+    const badOpaqueNan = {id:r1, revision:0, name:'Nan', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:Number.NaN}};
+    assert.notEqual(invoke('authorValidate', 2, fvEnc(badOpaqueNan)), '');
+    const protoObj = Object.defineProperty({}, '__proto__', {value:1, enumerable:true});
+    const badProto = {id:r1, revision:0, name:'Proto', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:protoObj}};
+    assert.notEqual(invoke('authorValidate', 2, fvEnc(badProto)), '');
+    let deep = 0; for (let i = 0; i < 26; i++) deep = {a: deep};
+    assert.notEqual(invoke('authorValidate', 2, fvEnc({id:r1, revision:0, name:'Deep', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:deep}})), '');
+    // G5-04: authorPlanReplace strictly rejects invalid expectedRevision without silent coercion.
+    for (const badRev of [-1, Number.NaN, 1.5, 'bad', null, false]) {
+      const r = fvDec(invoke('authorPlanReplace', fvEnc({
+        previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:badRev, records:[rec1, rec2],
+      })));
+      assert.notEqual(r.status, 0, 'Expected rejection for expectedRevision=' + String(badRev));
+    }
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,
