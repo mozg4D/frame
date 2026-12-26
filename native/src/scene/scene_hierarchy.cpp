@@ -176,7 +176,7 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     hasCustomSiblingOrder_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     if (!targetParams_.empty()) {
         allTransformsDirty_ = true;
@@ -482,7 +482,7 @@ void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
     }
     hasCustomSiblingOrder_ = !inverse || edit.wasCustom;
     if (edit.keys.empty()) return;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     if (!targetParams_.empty()) {
         allTransformsDirty_ = true;
@@ -876,7 +876,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     hasCustomSiblingOrder_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     if (!targetParams_.empty()) {
         allTransformsDirty_ = true;
@@ -1219,7 +1219,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         depthOrderDirty_      = true;
         allTransformsDirty_   = true;
         fullGpuUploadPending_ = true;
-        ++structureRevision_;
+        ++structureRevision_; ++cadStructureRevision_;
         ++transformRevision_;
     }
 }
@@ -1267,7 +1267,7 @@ bool SceneStore::installParentFrame(u32 slot, const editor::ParentEdit& edit, bo
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     ++transformRevision_;
     return true;
 }
@@ -2721,6 +2721,13 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     const u32 sl = handles_.toDense(target);
     if (sl == kInvalidU32) return;
     kinds_[sl]        = snap.kind;
+    localTransforms_[sl] = snap.local;
+    localPivots_[sl]     = snap.pivot;
+    if (!dirtyTransform_[sl]) {
+        dirtyTransform_[sl] = 1;
+        dirtyTransformList_.push_back(sl);
+    }
+    ++transformRevision_;
     assignMeshIndexSlot(sl, snap.meshIndex);
     localSpheres_[sl] = snap.localSphere;
     flags_[sl]        = static_cast<u8>((snap.flags & ~kEntityHovered) | (flags_[sl] & kEntitySelected));
@@ -2758,7 +2765,7 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     if (!snap.fields.empty()) fields_.restoreOwnerFields(guids_[sl], snap.fields);
     markDirtySlot(sl);
     markCadDirty();
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     fullGpuUploadPending_ = true;
 }
 
@@ -2791,7 +2798,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             assignMeshIndexSlot(gSlot, kInvalidU32);
             markDirtySlot(gSlot);
             markCadDirty();
-            ++structureRevision_;
+            ++structureRevision_; ++cadStructureRevision_;
             fullGpuUploadPending_ = true;
 
             const EntitySnapshot afterSnap = snapshotEntity(genId);
@@ -3046,7 +3053,38 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 after.kind = EntityKind::Mesh;
                 after.hasSpline = false;
                 after.splineData = {};
-                after.meshIndex = cloneMeshIndex(meshIndices_[gSlot]);
+                const u32 origSlotMi = meshIndices_[gSlot];
+                const Vec3d origM = (origSlotMi != kInvalidU32 && canonicalMeshesMut_ &&
+                                     origSlotMi < canonicalMeshesMut_->size())
+                                        ? (*canonicalMeshesMut_)[origSlotMi].localOrigin
+                                        : Vec3d{0.0, 0.0, 0.0};
+                const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
+                if (hasOrig) {
+                    const Vec3d origMm = origM * 1000.0;
+                    Mat4d bakedLocalMm = after.local.millimetres();
+                    const Vec3d shiftMm = bakedLocalMm.transformVector(origMm);
+                    bakedLocalMm.m[12] += shiftMm.x;
+                    bakedLocalMm.m[13] += shiftMm.y;
+                    bakedLocalMm.m[14] += shiftMm.z;
+                    after.local = SceneFrame::fromMm(bakedLocalMm);
+                    Mat4d bakedPivotMm = after.pivot.millimetres();
+                    bakedPivotMm.m[12] -= origMm.x;
+                    bakedPivotMm.m[13] -= origMm.y;
+                    bakedPivotMm.m[14] -= origMm.z;
+                    after.pivot = SceneFrame::fromMm(bakedPivotMm);
+                }
+                after.meshIndex = cloneMeshIndex(origSlotMi);
+                if (hasOrig && after.meshIndex != kInvalidU32 && canonicalMeshesMut_ && after.meshIndex < canonicalMeshesMut_->size()) {
+                    if (after.meshIndex == origSlotMi) {
+                        CanonicalMesh copy = (*canonicalMeshesMut_)[origSlotMi];
+                        copy.localOrigin = {0.0, 0.0, 0.0};
+                        copy.provenanceId = nextCanonicalMeshProvenanceId();
+                        after.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
+                        canonicalMeshesMut_->push_back(std::move(copy));
+                    } else {
+                        (*canonicalMeshesMut_)[after.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+                    }
+                }
                 // Materialize per-material face tags from Boolean mesh palette & triMaterialIds
                 if (canonicalMeshesMut_ && after.meshIndex < canonicalMeshesMut_->size()) {
                     const CanonicalMesh& bm = (*canonicalMeshesMut_)[after.meshIndex];

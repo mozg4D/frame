@@ -7,6 +7,209 @@ namespace frame::editor {
 
 using namespace ai_detail;
 
+bool buildSubsetSceneForIds(const SceneStore& scene,
+                            const std::vector<EntityId>& filterIds,
+                            SceneStore& subset,
+                            std::string& outErr) {
+    std::unordered_set<u32> keepRaw;
+    std::vector<EntityId> queue;
+    for (EntityId id : filterIds) {
+        if (!id.isValid() || !scene.isAlive(id)) {
+            outErr = "Entity not alive in ids filter";
+            return false;
+        }
+        queue.push_back(id);
+    }
+    auto enqueueWithSubtree = [&](EntityId root) {
+        if (!root.isValid() || !scene.isAlive(root)) return;
+        for (EntityId sub : scene.subtreeOf(root)) {
+            if (keepRaw.insert(sub.raw).second) queue.push_back(sub);
+        }
+    };
+    std::unordered_set<std::string> wantedRootRecIds;
+    std::vector<std::string> rootRecQueue;
+    const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{});
+    auto enqueueAuthorRecordRefs = [&](const AuthorRecord& rec) {
+        auto handleRef = [&](bool unresolved, const std::string& owner, const std::string& kind, const std::string& rid) {
+            if (unresolved || owner.empty()) return;
+            if (owner == "scene") {
+                if (kind == "record" && !rid.empty() && rootEnv && rootEnv->records.contains(rid)) {
+                    if (wantedRootRecIds.insert(rid).second) rootRecQueue.push_back(rid);
+                }
+            } else if (auto og = Guid128::fromHex(owner)) {
+                enqueueWithSubtree(scene.findByGuid(*og));
+            }
+        };
+        if (!rec.refsJson.empty()) {
+            for (const auto& rj : rec.refsJson) {
+                SimpleJson rv{};
+                if (!parseSimpleJson(rj, rv) || rv.k != SimpleJson::K::Obj) continue;
+                bool unresolved = false;
+                if (const SimpleJson* u = rv.find("unresolved"); u && u->k == SimpleJson::K::Bool) unresolved = u->b;
+                std::string owner, kind, rid;
+                if (const SimpleJson* o = rv.find("owner"); o && o->k == SimpleJson::K::Str) owner = o->s;
+                if (const SimpleJson* k = rv.find("kind");  k && k->k == SimpleJson::K::Str) kind = k->s;
+                if (const SimpleJson* idv = rv.find("id");  idv && idv->k == SimpleJson::K::Str) rid = idv->s;
+                handleRef(unresolved, owner, kind, rid);
+            }
+        } else if (!rec.rawRefsValue.empty()) {
+            hash::FrameValue fv{};
+            if (hash::decodeFrameValue(rec.rawRefsValue, fv) && fv.kind == hash::FrameValue::Kind::Array) {
+                for (const auto& item : fv.arrayVal) {
+                    if (item.kind != hash::FrameValue::Kind::Object) continue;
+                    bool unresolved = false;
+                    if (const auto* u = item.findKey("unresolved"); u && u->kind == hash::FrameValue::Kind::Bool) unresolved = u->boolVal;
+                    std::string owner, kind, rid;
+                    if (const auto* o = item.findKey("owner"); o && o->kind == hash::FrameValue::Kind::String) owner = o->strVal;
+                    if (const auto* k = item.findKey("kind");  k && k->kind == hash::FrameValue::Kind::String) kind = k->strVal;
+                    if (const auto* idv = item.findKey("id");  idv && idv->kind == hash::FrameValue::Kind::String) rid = idv->strVal;
+                    handleRef(unresolved, owner, kind, rid);
+                }
+            }
+        }
+    };
+    size_t qi = 0, rqi = 0;
+    while (qi < queue.size() || rqi < rootRecQueue.size()) {
+        while (qi < queue.size()) {
+            const EntityId cur = queue[qi++];
+            enqueueWithSubtree(cur);
+            if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
+            }
+            if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
+            }
+            if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
+            }
+            if (const auto* pt = scene.physicsTag(cur)) {
+                for (const Guid128& cg : pt->colliderEntityGuids) {
+                    if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
+                }
+            }
+            if (const AuthorEnvelope* env = scene.authorData().find(scene.guids()[scene.toDense(cur)])) {
+                for (const auto& [rid, rec] : env->records) {
+                    (void)rid;
+                    enqueueAuthorRecordRefs(rec);
+                }
+            }
+        }
+        while (rqi < rootRecQueue.size()) {
+            const std::string& rid = rootRecQueue[rqi++];
+            if (rootEnv) {
+                if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
+                    enqueueAuthorRecordRefs(it->second);
+                }
+            }
+        }
+    }
+    for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
+    for (const auto& m : scene.materials()) subset.addMaterial(m);
+    subset.setSavedDisplayUnit(scene.savedDisplayUnit());
+    subset.setSavedRescaleUnit(scene.savedRescaleUnit());
+    subset.setSavedShadingMode(scene.savedShadingMode());
+    subset.setSavedActiveViewIndex(scene.savedActiveViewIndex());
+    subset.setSavedSingleView(scene.savedSingleView());
+    for (u8 vi = 0; vi < 4u; ++vi) subset.setSavedViewShading(vi, scene.savedViewShading(vi));
+
+    std::unordered_set<Guid128, Guid128Hash> keepGuids;
+    std::vector<EntityId> orderedKept;
+    orderedKept.reserve(keepRaw.size());
+    for (const Guid128& g : scene.orderedGuids()) {
+        const EntityId eid = scene.findByGuid(g);
+        if (eid.isValid() && keepRaw.contains(eid.raw)) {
+            keepGuids.insert(g);
+            orderedKept.push_back(eid);
+        }
+    }
+    for (EntityId eid : orderedKept) {
+        EntitySnapshot snap = scene.snapshotEntity(eid);
+        const EntityId par = scene.parentOf(eid);
+        if (par.isValid() && !keepRaw.contains(par.raw)) {
+            snap.parentGuid = Guid128{};
+            snap.local = scene.liveWorldFrame(scene.toDense(eid));
+            if (snap.materialId == kInvalidU32) {
+                const u32 effMat = scene.effectiveMaterialId(eid);
+                if (effMat != kInvalidU32 && effMat < scene.materials().size()) {
+                    snap.materialId = effMat;
+                    snap.colorRgba8 = scene.materials()[effMat].previewRgba8();
+                }
+            }
+        }
+        subset.restoreEntitySnapshot(snap);
+    }
+    if (!wantedRootRecIds.empty() && rootEnv) {
+        AuthorEnvelope subsetRoot{};
+        subsetRoot.version  = rootEnv->version;
+        subsetRoot.revision = rootEnv->revision;
+        for (const auto& rid : wantedRootRecIds) {
+            if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
+                subsetRoot.records.emplace(rid, it->second);
+            }
+        }
+        if (!subsetRoot.records.empty()) {
+            subset.authorData().restoreEnvelope(Guid128{}, std::move(subsetRoot));
+        }
+    }
+    subset.animation().timeline() = scene.animation().timeline();
+    for (const auto& tr : scene.animation().tracks()) {
+        if (keepGuids.contains(tr.targetGuid) || subset.findMaterialByGuid(tr.targetGuid) != kInvalidU32) {
+            subset.animation().tracksMut().push_back(tr);
+        }
+    }
+    for (const auto& pt : scene.animation().pointTracks()) {
+        if (keepGuids.contains(pt.targetGuid)) subset.animation().pointTracksMut().push_back(pt);
+    }
+    for (const auto& [bg, binding] : scene.animation().pointBindings()) {
+        if (keepGuids.contains(bg)) subset.animation().pointBindingsMut()[bg] = binding;
+    }
+    JobSystem jobs(1);
+    subset.evaluateHierarchy(jobs);
+    return true;
+}
+
+bool writeBytesToFile(const std::filesystem::path& outPath,
+                      std::span<const u8> bytes,
+                      bool createOnly,
+                      std::string& outErr) {
+    if (createOnly) {
+        std::error_code ec;
+        if (std::filesystem::exists(outPath, ec)) {
+            outErr = "FILE_EXISTS: File already exists and createOnly is true";
+            return false;
+        }
+#ifdef _WIN32
+        FILE* f = nullptr;
+        const errno_t err = _wfopen_s(&f, outPath.c_str(), L"wbx");
+        if (err != 0 || !f) {
+            outErr = (err == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
+                                     : "Failed to write file";
+            return false;
+        }
+#else
+        FILE* f = std::fopen(outPath.c_str(), "wbx");
+        if (!f) {
+            outErr = (errno == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
+                                       : "Failed to write file";
+            return false;
+        }
+#endif
+        const size_t wrote = bytes.empty() ? 0u : std::fwrite(bytes.data(), 1u, bytes.size(), f);
+        const bool good = (wrote == bytes.size()) && (std::fflush(f) == 0);
+        std::fclose(f);
+        if (!good) outErr = "Failed to write file";
+        return good;
+    }
+    std::ofstream ofs(outPath, std::ios::binary);
+    if (!ofs.is_open()) { outErr = "Failed to write file"; return false; }
+    if (!bytes.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    ofs.flush();
+    if (!ofs.good()) { outErr = "Failed to write file"; return false; }
+    return true;
+}
+
 static std::string selectedHashes(const SceneStore& scene) {
     std::string list = "[";
     list.reserve(2 + scene.selectedCount() * size_t{35});
@@ -3097,167 +3300,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return ok ? CommandResult{true, "Merged " + p} : CommandResult{false, err.empty() ? "Merge failed" : err};
         });
 
-    auto buildSubsetSceneForIds = [&scene](const std::vector<EntityId>& filterIds,
-                                           SceneStore& subset,
-                                           std::string& outErr) -> bool {
-        std::unordered_set<u32> keepRaw;
-        std::vector<EntityId> queue;
-        for (EntityId id : filterIds) {
-            if (!id.isValid() || !scene.isAlive(id)) {
-                outErr = "Entity not alive in ids filter";
-                return false;
-            }
-            queue.push_back(id);
-        }
-        auto enqueueWithSubtree = [&](EntityId root) {
-            if (!root.isValid() || !scene.isAlive(root)) return;
-            for (EntityId sub : scene.subtreeOf(root)) {
-                if (keepRaw.insert(sub.raw).second) queue.push_back(sub);
-            }
-        };
-        std::unordered_set<std::string> wantedRootRecIds;
-        std::vector<std::string> rootRecQueue;
-        const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{});
-        auto enqueueAuthorRecordRefs = [&](const AuthorRecord& rec) {
-            auto handleRef = [&](bool unresolved, const std::string& owner, const std::string& kind, const std::string& rid) {
-                if (unresolved || owner.empty()) return;
-                if (owner == "scene") {
-                    if (kind == "record" && !rid.empty() && rootEnv && rootEnv->records.contains(rid)) {
-                        if (wantedRootRecIds.insert(rid).second) rootRecQueue.push_back(rid);
-                    }
-                } else if (auto og = Guid128::fromHex(owner)) {
-                    enqueueWithSubtree(scene.findByGuid(*og));
-                }
-            };
-            if (!rec.refsJson.empty()) {
-                for (const auto& rj : rec.refsJson) {
-                    SimpleJson rv{};
-                    if (!parseSimpleJson(rj, rv) || rv.k != SimpleJson::K::Obj) continue;
-                    bool unresolved = false;
-                    if (const SimpleJson* u = rv.find("unresolved"); u && u->k == SimpleJson::K::Bool) unresolved = u->b;
-                    std::string owner, kind, rid;
-                    if (const SimpleJson* o = rv.find("owner"); o && o->k == SimpleJson::K::Str) owner = o->s;
-                    if (const SimpleJson* k = rv.find("kind");  k && k->k == SimpleJson::K::Str) kind = k->s;
-                    if (const SimpleJson* idv = rv.find("id");  idv && idv->k == SimpleJson::K::Str) rid = idv->s;
-                    handleRef(unresolved, owner, kind, rid);
-                }
-            } else if (!rec.rawRefsValue.empty()) {
-                hash::FrameValue fv{};
-                if (hash::decodeFrameValue(rec.rawRefsValue, fv) && fv.kind == hash::FrameValue::Kind::Array) {
-                    for (const auto& item : fv.arrayVal) {
-                        if (item.kind != hash::FrameValue::Kind::Object) continue;
-                        bool unresolved = false;
-                        if (const auto* u = item.findKey("unresolved"); u && u->kind == hash::FrameValue::Kind::Bool) unresolved = u->boolVal;
-                        std::string owner, kind, rid;
-                        if (const auto* o = item.findKey("owner"); o && o->kind == hash::FrameValue::Kind::String) owner = o->strVal;
-                        if (const auto* k = item.findKey("kind");  k && k->kind == hash::FrameValue::Kind::String) kind = k->strVal;
-                        if (const auto* idv = item.findKey("id");  idv && idv->kind == hash::FrameValue::Kind::String) rid = idv->strVal;
-                        handleRef(unresolved, owner, kind, rid);
-                    }
-                }
-            }
-        };
-        size_t qi = 0, rqi = 0;
-        while (qi < queue.size() || rqi < rootRecQueue.size()) {
-            while (qi < queue.size()) {
-                const EntityId cur = queue[qi++];
-                enqueueWithSubtree(cur);
-                if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
-                    enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
-                }
-                if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
-                    enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
-                }
-                if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
-                    enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
-                }
-                if (const auto* pt = scene.physicsTag(cur)) {
-                    for (const Guid128& cg : pt->colliderEntityGuids) {
-                        if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
-                    }
-                }
-                if (const AuthorEnvelope* env = scene.authorData().find(scene.guids()[scene.toDense(cur)])) {
-                    for (const auto& [rid, rec] : env->records) {
-                        (void)rid;
-                        enqueueAuthorRecordRefs(rec);
-                    }
-                }
-            }
-            while (rqi < rootRecQueue.size()) {
-                const std::string& rid = rootRecQueue[rqi++];
-                if (rootEnv) {
-                    if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
-                        enqueueAuthorRecordRefs(it->second);
-                    }
-                }
-            }
-        }
-        for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
-        for (const auto& m : scene.materials()) subset.addMaterial(m);
-        subset.setSavedDisplayUnit(scene.savedDisplayUnit());
-        subset.setSavedRescaleUnit(scene.savedRescaleUnit());
-        subset.setSavedShadingMode(scene.savedShadingMode());
-        subset.setSavedActiveViewIndex(scene.savedActiveViewIndex());
-        subset.setSavedSingleView(scene.savedSingleView());
-        for (u8 vi = 0; vi < 4u; ++vi) subset.setSavedViewShading(vi, scene.savedViewShading(vi));
-
-        std::unordered_set<Guid128, Guid128Hash> keepGuids;
-        std::vector<EntityId> orderedKept;
-        orderedKept.reserve(keepRaw.size());
-        for (const Guid128& g : scene.orderedGuids()) {
-            const EntityId eid = scene.findByGuid(g);
-            if (eid.isValid() && keepRaw.contains(eid.raw)) {
-                keepGuids.insert(g);
-                orderedKept.push_back(eid);
-            }
-        }
-        for (EntityId eid : orderedKept) {
-            EntitySnapshot snap = scene.snapshotEntity(eid);
-            const EntityId par = scene.parentOf(eid);
-            if (par.isValid() && !keepRaw.contains(par.raw)) {
-                snap.parentGuid = Guid128{};
-                snap.local = scene.liveWorldFrame(scene.toDense(eid));
-                if (snap.materialId == kInvalidU32) {
-                    const u32 effMat = scene.effectiveMaterialId(eid);
-                    if (effMat != kInvalidU32 && effMat < scene.materials().size()) {
-                        snap.materialId = effMat;
-                        snap.colorRgba8 = scene.materials()[effMat].previewRgba8();
-                    }
-                }
-            }
-            subset.restoreEntitySnapshot(snap);
-        }
-        if (!wantedRootRecIds.empty() && rootEnv) {
-            AuthorEnvelope subsetRoot{};
-            subsetRoot.version  = rootEnv->version;
-            subsetRoot.revision = rootEnv->revision;
-            for (const auto& rid : wantedRootRecIds) {
-                if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
-                    subsetRoot.records.emplace(rid, it->second);
-                }
-            }
-            if (!subsetRoot.records.empty()) {
-                subset.authorData().restoreEnvelope(Guid128{}, std::move(subsetRoot));
-            }
-        }
-        subset.animation().timeline() = scene.animation().timeline();
-        for (const auto& tr : scene.animation().tracks()) {
-            if (keepGuids.contains(tr.targetGuid) || subset.findMaterialByGuid(tr.targetGuid) != kInvalidU32) {
-                subset.animation().tracksMut().push_back(tr);
-            }
-        }
-        for (const auto& pt : scene.animation().pointTracks()) {
-            if (keepGuids.contains(pt.targetGuid)) subset.animation().pointTracksMut().push_back(pt);
-        }
-        for (const auto& [bg, binding] : scene.animation().pointBindings()) {
-            if (keepGuids.contains(bg)) subset.animation().pointBindingsMut()[bg] = binding;
-        }
-        JobSystem jobs(1);
-        subset.evaluateHierarchy(jobs);
-        return true;
-    };
-
-    auto exportHashBytesForIds = [&scene, meshes, state, buildSubsetSceneForIds](
+    auto exportHashBytesForIds = [&scene, meshes, state](
                                      const std::vector<EntityId>* filterIds,
                                      std::vector<u8>& outBytes,
                                      std::string& outErr) -> bool {
@@ -3270,7 +3313,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return true;
         }
         SceneStore subset;
-        if (!buildSubsetSceneForIds(*filterIds, subset, outErr)) return false;
+        if (!buildSubsetSceneForIds(scene, *filterIds, subset, outErr)) return false;
         if (!hash::exportSceneToHash(subset, ms, outBytes, 1000.0, true, state->perspective())) {
             outErr = "HASH subset export failed";
             return false;
@@ -3278,47 +3321,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return true;
     };
 
-    auto writeBytesToFile = [](const std::filesystem::path& outPath, std::span<const u8> bytes,
-                               bool createOnly, std::string& outErr) -> bool {
-        if (createOnly) {
-            std::error_code ec;
-            if (std::filesystem::exists(outPath, ec)) {
-                outErr = "FILE_EXISTS: File already exists and createOnly is true";
-                return false;
-            }
-#ifdef _WIN32
-            FILE* f = nullptr;
-            const errno_t err = _wfopen_s(&f, outPath.c_str(), L"wbx");
-            if (err != 0 || !f) {
-                outErr = (err == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
-                                         : "Failed to write file";
-                return false;
-            }
-#else
-            FILE* f = std::fopen(outPath.c_str(), "wbx");
-            if (!f) {
-                outErr = (errno == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
-                                           : "Failed to write file";
-                return false;
-            }
-#endif
-            const size_t wrote = bytes.empty() ? 0u : std::fwrite(bytes.data(), 1u, bytes.size(), f);
-            const bool good = (wrote == bytes.size()) && (std::fflush(f) == 0);
-            std::fclose(f);
-            if (!good) outErr = "Failed to write file";
-            return good;
-        }
-        std::ofstream ofs(outPath, std::ios::binary);
-        if (!ofs.is_open()) { outErr = "Failed to write file"; return false; }
-        if (!bytes.empty()) {
-            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        ofs.flush();
-        if (!ofs.good()) { outErr = "Failed to write file"; return false; }
-        return true;
-    };
-
-    auto doSaveHash = [&scene, state, exportHashBytesForIds, writeBytesToFile](
+    auto doSaveHash = [&scene, state, exportHashBytesForIds](
                           const std::string& p,
                           bool createOnly = false,
                           const std::vector<EntityId>* filterIds = nullptr,
@@ -3425,7 +3428,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, state, buildSubsetSceneForIds, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -3464,7 +3467,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             SceneStore subsetScene;
             const SceneStore* exportScene = &scene;
             if (hasFilterIds && fmt != "hash") {
-                if (!buildSubsetSceneForIds(*idsArg, subsetScene, hashErr)) return {false, hashErr};
+                if (!buildSubsetSceneForIds(scene, *idsArg, subsetScene, hashErr)) return {false, hashErr};
                 exportScene = &subsetScene;
             }
             if (fmt == "hash")             ok = exportHashBytesForIds(hasFilterIds ? idsArg : nullptr, bytes, hashErr);

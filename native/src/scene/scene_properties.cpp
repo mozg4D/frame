@@ -1143,7 +1143,7 @@ void SceneStore::setNamedSurfaces(EntityId id, std::vector<NamedSurfaceDef> surf
     if (!isAlive(id)) return;
     if (surfaces.empty()) namedSurfaces_.erase(id.raw);
     else                  namedSurfaces_[id.raw] = std::move(surfaces);
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
 }
 
 std::vector<std::string> SceneStore::patchCellKeysForEntity(EntityId id) const {
@@ -1453,7 +1453,7 @@ void SceneStore::setInstanceParams(EntityId id, const InstanceParams& p, bool re
     kinds_[slot] = EntityKind::Instance;
     instanceParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<InstanceParams>(guids_[slot], EntityMetaField::InstanceParams, before, p);
         HistoryEntry h{"Edit Instance", {std::move(op)}};
@@ -1468,7 +1468,7 @@ void SceneStore::setSymmetryParams(EntityId id, const SymmetryParams& p, bool re
     kinds_[slot] = EntityKind::Symmetry;
     symmetryParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<SymmetryParams>(guids_[slot], EntityMetaField::SymmetryParams, before, p);
         HistoryEntry h{"Edit Symmetry", {std::move(op)}};
@@ -1483,7 +1483,7 @@ void SceneStore::setClonerParams(EntityId id, const ClonerParams& p, bool record
     kinds_[slot] = EntityKind::Cloner;
     clonerParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<ClonerParams>(guids_[slot], EntityMetaField::ClonerParams, before, p);
         HistoryEntry h{"Edit Cloner", {std::move(op)}};
@@ -1498,7 +1498,7 @@ void SceneStore::setLightParams(EntityId id, const LightParams& p, bool recordUn
     kinds_[slot] = EntityKind::Light;
     lightParams_[id.raw] = p;
     ++lightRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<LightParams>(guids_[slot], EntityMetaField::LightParams, before, p);
         HistoryEntry h{"Edit Light", {std::move(op)}};
@@ -1525,7 +1525,7 @@ void SceneStore::restoreSplineDataNoUndo(EntityId id,
     }
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
 }
 
 void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo) {
@@ -1565,7 +1565,7 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     }
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         const Guid128 ownerGuid = guids_[slot];
         HistoryEntry h{"Edit Spline", {}};
@@ -1631,7 +1631,7 @@ void SceneStore::setExtrudeParams(EntityId id, const cad::ExtrudeParams& p, bool
     extrudeParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<cad::ExtrudeParams>(guids_[slot], EntityMetaField::ExtrudeParams, before, p);
         HistoryEntry h{"Edit Extrude", {std::move(op)}};
@@ -1647,7 +1647,7 @@ void SceneStore::setLatheParams(EntityId id, const cad::LatheParams& p, bool rec
     latheParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<cad::LatheParams>(guids_[slot], EntityMetaField::LatheParams, before, p);
         HistoryEntry h{"Edit Lathe", {std::move(op)}};
@@ -1663,7 +1663,7 @@ void SceneStore::setSweepParams(EntityId id, const cad::SweepParams& p, bool rec
     sweepParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<cad::SweepParams>(guids_[slot], EntityMetaField::SweepParams, before, p);
         HistoryEntry h{"Edit Sweep", {std::move(op)}};
@@ -1679,7 +1679,7 @@ void SceneStore::setBooleanParams(EntityId id, const BooleanParams& p, bool reco
     booleanParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<BooleanParams>(guids_[slot], EntityMetaField::BooleanParams, before, p);
         HistoryEntry h{"Edit Boolean", {std::move(op)}};
@@ -1693,7 +1693,7 @@ void SceneStore::setCameraParams(EntityId id, const CameraParams& p, bool record
     const CameraParams before = cameraParams_.contains(id.raw) ? cameraParams_[id.raw] : CameraParams{};
     kinds_[slot] = EntityKind::Camera;
     cameraParams_[id.raw] = p;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<CameraParams>(guids_[slot], EntityMetaField::CameraParams, before, p);
         commitHistory(HistoryEntry{"Edit Camera", {std::move(op)}});
@@ -1711,7 +1711,7 @@ void SceneStore::setSplinePatchParams(EntityId id, const SplinePatchParams& p, b
     splinePatchParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<SplinePatchParams>(guids_[slot], EntityMetaField::SplinePatchParams, before, p);
         commitHistory(HistoryEntry{"Edit SplinePatch", {std::move(op)}});
@@ -1724,7 +1724,7 @@ void SceneStore::installTargetParams(EntityId id, const TargetParams& value) {
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
     ++transformRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
 }
 
 void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool recordUndo) {
@@ -1748,7 +1748,7 @@ void SceneStore::setUniteParams(EntityId id, const cad::UniteParams& p, bool rec
     uniteParams_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<cad::UniteParams>(guids_[slot], EntityMetaField::UniteParams, before, p);
         commitHistory(HistoryEntry{"Edit Unite", {std::move(op)}});
@@ -1763,7 +1763,7 @@ void SceneStore::setParamSolidDesc(EntityId id, const parametric::ParamSolidDesc
     paramSolidDescs_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<parametric::ParamSolidDesc>(guids_[slot], EntityMetaField::ParamSolidDesc, before, p);
         commitHistory(HistoryEntry{"Edit Parametric Solid", {std::move(op)}});
@@ -1778,7 +1778,7 @@ void SceneStore::setParamSplineDesc(EntityId id, const parametric::ParamSplineDe
     paramSplineDescs_[id.raw] = p;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         auto op = HistoryEntityMetaOp::make<parametric::ParamSplineDesc>(guids_[slot], EntityMetaField::ParamSplineDesc, before, p);
         commitHistory(HistoryEntry{"Edit Parametric Spline", {std::move(op)}});
@@ -1813,7 +1813,7 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
     plantParams_[id.raw] = next;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (presetChanged) ++materialRevision_;
     if (recordUndo) {
         if (presetChanged) {
@@ -1863,7 +1863,7 @@ void SceneStore::setStockAssetParams(EntityId id, const StockAssetParams& p, boo
     const StockAssetParams before = stockAssetParams_.contains(id.raw) ? stockAssetParams_[id.raw] : StockAssetParams{};
     kinds_[slot] = EntityKind::StockAsset;
     stockAssetParams_[id.raw] = p;
-    ++structureRevision_;
+    ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         const Guid128 g = guids_[slot];
         HistoryCustomOp cop{};

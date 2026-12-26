@@ -848,6 +848,9 @@ void SceneStore::clear() {
     lastCadEvalTransformRev_ = 0;
     pendingAutoLodEntities_.clear();
     lastCsgEvalCache_.clear();
+    lastParamSolidCache_.clear();
+    meshSlotRev_.clear();
+    cadStructureRevision_ = 1;
     depthOrder_.clear();
     levelOffsets_.clear();
     childOffsets_.clear();
@@ -870,6 +873,7 @@ void SceneStore::clear() {
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
+    ++cadStructureRevision_;
     ++transformRevision_;
     ++visibilityRevision_;
     ++lightRevision_;
@@ -2850,6 +2854,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
+    ++cadStructureRevision_;
     ++transformRevision_;
     if (resolvedKind == EntityKind::Camera) {
         refreshHistoryTextureBytes();
@@ -2907,7 +2912,7 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const Enti
             siblingOrders_[s] = nextSiblingOrder_;
             nextSiblingOrder_ += 16;
         }
-        if (!changes->empty()) ++structureRevision_;
+        if (!changes->empty()) { ++structureRevision_; ++cadStructureRevision_; }
     }
     auto& entries = atomic_.active ? atomic_.entries : undoStack_;
     if (!isAlive(id) || entries.empty()) return;
@@ -3012,6 +3017,7 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     if (!booleanEvalReports_.empty())    booleanEvalReports_.erase(id.raw);
     if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
     if (!lastCsgEvalCache_.empty())      lastCsgEvalCache_.erase(id.raw);
+    if (!lastParamSolidCache_.empty())   lastParamSolidCache_.erase(id.raw);
     if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;
     if ((!splineData_.empty() && splineData_.erase(id.raw) > 0) ||
         (!splinePatchParams_.empty() && splinePatchParams_.erase(id.raw) > 0) ||
@@ -3129,6 +3135,7 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
+    ++cadStructureRevision_;
     ++transformRevision_;
     ++visibilityRevision_;
     if (removedCamera) {
@@ -3265,6 +3272,9 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         paramSplineDescs_.clear();
         plantParams_.clear();
         lastCsgEvalCache_.clear();
+    lastParamSolidCache_.clear();
+    meshSlotRev_.clear();
+    cadStructureRevision_ = 1;
 
         selectedList_.clear();
         selectedCount_   = 0u;
@@ -3287,6 +3297,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         fullGpuUploadPending_ = true;
         ++selectionRevision_;
         ++structureRevision_;
+        ++cadStructureRevision_;
         ++transformRevision_;
         ++visibilityRevision_;
         if (removedLight) ++lightRevision_;
@@ -3371,6 +3382,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         if (hasGenErr) lastGeneratorErrors_.erase(id.raw);
         if (hasOpaque) opaqueObjectParams_.erase(id.raw);
         if (hasCsgCache) lastCsgEvalCache_.erase(id.raw);
+        if (!lastParamSolidCache_.empty()) lastParamSolidCache_.erase(id.raw);
         if (hasLight  && lightParams_.erase(id.raw) > 0u) removedLight = true;
         if ((hasSpline && splineData_.erase(id.raw) > 0u) ||
             (hasSP     && splinePatchParams_.erase(id.raw) > 0u) ||
@@ -3485,6 +3497,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
+    ++cadStructureRevision_;
     ++transformRevision_;
     ++visibilityRevision_;
     if (removedLight) ++lightRevision_;
@@ -3552,25 +3565,33 @@ void SceneStore::setLocalTransform(EntityId id, const SceneFrame& local) {
             }
         }
     }
-    // Moving a descendant of a CAD generator (SplinePatch/Extrude/Lathe/Sweep/Boolean/Unite) or an
-    // Instance source used by one immediately dirties CAD evaluation (BUG-C025) without hurting 500k scenes.
+    // Moving a descendant of a non-CSG CAD generator (SplinePatch/Extrude/Lathe/Sweep) or any
+    // Instance chain / Group-in-Instance feeding one immediately dirties CAD evaluation (BUG-C025 / U4-11).
+    // Boolean/Unite track operand transforms directly via transformRevision_ and CsgEvalCacheEntry (U4-03 / U4-07).
     if (hasCadGenerators()) {
+        auto isNonCsg = [](EntityKind k) {
+            return k == EntityKind::SplinePatch || k == EntityKind::Extrude ||
+                   k == EntityKind::Lathe || k == EntityKind::Sweep;
+        };
+        std::vector<u32> queue;
+        std::unordered_set<u32> seen;
+        queue.push_back(slot);
+        seen.insert(slot);
         bool affectsCad = false;
-        u32 cur = parentSlots_[slot];
-        u32 guard = 0;
-        while (cur != kInvalidU32 && cur < kinds_.size() && guard++ < count()) {
-            const EntityKind pk = kinds_[cur];
-            if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude || pk == EntityKind::Lathe ||
-                pk == EntityKind::Sweep) {
-                affectsCad = true;
-                break;
+        for (size_t qi = 0; qi < queue.size() && !affectsCad; ++qi) {
+            const u32 s = queue[qi];
+            const u32 p = parentSlots_[s];
+            if (p != kInvalidU32 && p < kinds_.size()) {
+                if (isNonCsg(kinds_[p])) { affectsCad = true; break; }
+                if (seen.insert(p).second) queue.push_back(p);
             }
-            cur = parentSlots_[cur];
-        }
-        if (!affectsCad && !instanceParams_.empty()) {
-            const Guid128 g = guids_[slot];
-            for (const auto& [instRaw, ip] : instanceParams_) {
-                if (ip.sourceGuid == g) { affectsCad = true; break; }
+            if (!instanceParams_.empty()) {
+                const Guid128 g = guids_[s];
+                for (const auto& [instRaw, ip] : instanceParams_) {
+                    if (ip.sourceGuid != g) continue;
+                    const u32 is = handles_.toDense(EntityId{instRaw});
+                    if (is != kInvalidU32 && seen.insert(is).second) queue.push_back(is);
+                }
             }
         }
         if (affectsCad) ++cadGeneratorRevision_;
@@ -3589,7 +3610,36 @@ void SceneStore::setLocalPivot(EntityId id, const SceneFrame& pivot) {
     }
     if (!targetParams_.empty()) allTransformsDirty_ = true;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
-    if (hasCadGenerators()) ++cadGeneratorRevision_;
+    if (hasCadGenerators()) {
+        auto isNonCsgCadKind = [](EntityKind k) {
+            return k == EntityKind::SplinePatch || k == EntityKind::Extrude ||
+                   k == EntityKind::Lathe || k == EntityKind::Sweep;
+        };
+        bool dirtyCad = (kinds_[slot] == EntityKind::Lathe);
+        if (!dirtyCad) {
+            std::vector<u32> queue;
+            std::unordered_set<u32> seen;
+            queue.push_back(slot);
+            seen.insert(slot);
+            for (size_t qi = 0; qi < queue.size() && !dirtyCad; ++qi) {
+                const u32 s = queue[qi];
+                const u32 p = parentSlots_[s];
+                if (p != kInvalidU32 && p < kinds_.size()) {
+                    if (isNonCsgCadKind(kinds_[p])) { dirtyCad = true; break; }
+                    if (seen.insert(p).second) queue.push_back(p);
+                }
+                if (!instanceParams_.empty()) {
+                    const Guid128 g = guids_[s];
+                    for (const auto& [instRaw, ip] : instanceParams_) {
+                        if (ip.sourceGuid != g) continue;
+                        const u32 is = handles_.toDense(EntityId{instRaw});
+                        if (is != kInvalidU32 && seen.insert(is).second) queue.push_back(is);
+                    }
+                }
+            }
+        }
+        if (dirtyCad) ++cadGeneratorRevision_;
+    }
     ++transformRevision_;
 }
 
@@ -3659,10 +3709,12 @@ void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f local
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     assignMeshIndexSlot(slot, meshIndex);
+    if (meshIndex != kInvalidU32) ++meshSlotRev_[meshIndex];
     localSpheres_[slot] = localSphere;
     markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     ++structureRevision_;
+    ++cadStructureRevision_;
 }
 
 void SceneStore::updateLocalSphere(EntityId id, BoundingSphere4f localSphere) {
@@ -3740,6 +3792,7 @@ void SceneStore::setEnabled(EntityId id, bool enabled) {
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     ++visibilityRevision_;
     ++structureRevision_;
+    ++cadStructureRevision_;
 }
 
 void SceneStore::setSelected(EntityId id, bool selected) {

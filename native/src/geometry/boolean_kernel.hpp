@@ -188,6 +188,8 @@ struct BooleanReport {
     u32 inheritedDefects = 0;
     u32 newDefectCount = 0;
     bool expectsClosed = true;
+    bool hasLocalOrigin = false;
+    std::array<f64, 3> localOrigin{0.0, 0.0, 0.0};
     FloatCheckResult postTransfer{};
 };
 
@@ -202,6 +204,8 @@ struct BooleanResult {
     std::vector<f32> seamPositions;
     std::vector<u32> seamIndices;
     std::vector<u32> displayEdges;
+    bool hasLocalOrigin = false;
+    std::array<f64, 3> localOrigin{0.0, 0.0, 0.0};
     BooleanReport report{};
 };
 
@@ -273,6 +277,8 @@ struct EvaluateSession {
     bool disjointEarlyReturn = false;
     GridBoxesResult gridBoxes{};
     bool hasGridBoxes = false;
+    bool hasLocalOrigin = false;
+    std::array<f64, 3> localOrigin{0.0, 0.0, 0.0};
 };
 
 // Stage 1: Resolve multi-part operands, refine sparse operands, prepare A & B
@@ -294,7 +300,8 @@ bool beginBooleanSession(Op op,
 BooleanResult finishBooleanSession(EvaluateSession& session,
                                    const GpuFilterInput* gpuFilter,
                                    std::span<const f32> cagePoints,
-                                   std::span<const u32> cageLines);
+                                   std::span<const u32> cageLines,
+                                   std::span<const f64> cagePointsF64 = {});
 
 // Convenience one-shot evaluation (used by Native Frame.exe & direct callers).
 BooleanResult evaluateBoolean3D(Op op,

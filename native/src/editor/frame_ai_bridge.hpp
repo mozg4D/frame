@@ -3,8 +3,11 @@
 #include "editor/command_bus.hpp"
 #include "scene/scene_store.hpp"
 
+#include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace frame::editor {
 
@@ -25,6 +28,16 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
                                       const std::string* storageHint = nullptr);
 
 bool isReadOnlyToolName(std::string_view name);
+
+// Shared subset scene builder and atomic file writer used by both core AI and Desktop shadowed handlers.
+bool buildSubsetSceneForIds(const SceneStore& scene,
+                            const std::vector<EntityId>& filterIds,
+                            SceneStore& subset,
+                            std::string& outErr);
+bool writeBytesToFile(const std::filesystem::path& outPath,
+                      std::span<const u8> bytes,
+                      bool createOnly,
+                      std::string& outErr);
 
 // Platform-agnostic (WASM-clean) JSON Automation Bridge matching web `window.frameAI`:
 // Supports:

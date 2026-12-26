@@ -1212,16 +1212,24 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         }
                         const auto affectedVerts = csel.affectedLogicalVertices(cm, topo, em);
                         if (!affectedVerts.empty()) {
+                            const Mat4d objBasis = Mat4d::polarDecomposeBasis(worldM);
+                            const Mat4d invObjBasis = Mat4d::inverseAffine(objBasis);
                             Vec3d bmin{ 1e30,  1e30,  1e30}, bmax{-1e30, -1e30, -1e30};
+                            Vec3d lmin{ 1e30,  1e30,  1e30}, lmax{-1e30, -1e30, -1e30};
                             for (u32 lv : affectedVerts) {
                                 const Vec3f& lp = topo.logicalPositions[lv];
-                                const Vec3d wp = worldSpace ? worldM.transformPoint({lp.x, lp.y, lp.z}) : Vec3d{lp.x, lp.y, lp.z};
-                                bmin.x = std::min(bmin.x, wp.x); bmin.y = std::min(bmin.y, wp.y); bmin.z = std::min(bmin.z, wp.z);
-                                bmax.x = std::max(bmax.x, wp.x); bmax.y = std::max(bmax.y, wp.y); bmax.z = std::max(bmax.z, wp.z);
+                                const Vec3d lpD{lp.x, lp.y, lp.z};
+                                lmin.x = std::min(lmin.x, lpD.x); lmin.y = std::min(lmin.y, lpD.y); lmin.z = std::min(lmin.z, lpD.z);
+                                lmax.x = std::max(lmax.x, lpD.x); lmax.y = std::max(lmax.y, lpD.y); lmax.z = std::max(lmax.z, lpD.z);
+                                const Vec3d wPos = worldM.transformPoint(lpD);
+                                const Vec3d bp = worldSpace ? wPos : invObjBasis.transformVector(wPos);
+                                bmin.x = std::min(bmin.x, bp.x); bmin.y = std::min(bmin.y, bp.y); bmin.z = std::min(bmin.z, bp.z);
+                                bmax.x = std::max(bmax.x, bp.x); bmax.y = std::max(bmax.y, bp.y); bmax.z = std::max(bmax.z, bp.z);
                             }
-                            const Vec3d centerM = (bmin + bmax) * 0.5;
-                            const Vec3d centerW = worldSpace ? centerM : worldM.transformPoint(centerM);
-                            const Vec3d curPosMm = centerM * 1000.0;
+                            const Vec3d centerB = (bmin + bmax) * 0.5;
+                            const Vec3d centerW = worldSpace ? centerB : objBasis.transformVector(centerB);
+                            const Vec3d centerPosM = worldSpace ? centerB : (lmin + lmax) * 0.5;
+                            const Vec3d curPosMm = centerPosM * 1000.0;
                             const Vec3d curSzMm  = (bmax - bmin) * 1000.0;
 
                             Mat4d localDelta = Mat4d::identity();
@@ -1244,8 +1252,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     else if (axis == 1) rad.y = val * (kPiD / 180.0);
                                     else rad.z = val * (kPiD / 180.0);
                                     const Mat4d rotM = Mat4d::trs({0, 0, 0}, rad, {1, 1, 1});
+                                    const Mat4d rotW = worldSpace ? rotM
+                                                                  : Mat4d::mulAffine(objBasis, Mat4d::mulAffine(rotM, invObjBasis));
                                     const Mat4d dW = Mat4d::mulAffine(Mat4d::translation(centerW),
-                                                     Mat4d::mulAffine(rotM, Mat4d::translation(centerW * -1.0)));
+                                                     Mat4d::mulAffine(rotW, Mat4d::translation(centerW * -1.0)));
                                     localDelta = Mat4d::mulAffine(invWorldM, Mat4d::mulAffine(dW, worldM));
                                 }
                             } else {
@@ -1258,7 +1268,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     const f64 ratio = val / curExt;
                                     if (std::abs(ratio - 1.0) <= 1e-12) isNoOp = true;
                                     else {
-                                        Vec3d ax{axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0};
+                                        const Vec3d ax = worldSpace
+                                            ? Vec3d{axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0}
+                                            : Vec3d{objBasis.m[axis * 4], objBasis.m[axis * 4 + 1], objBasis.m[axis * 4 + 2]};
                                         const Mat4d dW = Mat4d::applyStretchAbout(Mat4d::identity(), ax, ratio, centerW);
                                         localDelta = Mat4d::mulAffine(invWorldM, Mat4d::mulAffine(dW, worldM));
                                     }
@@ -1320,6 +1332,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                         }
                                     }
                                 }
+                                mesh_edit::recomputeCreaseNormalsPreservingUvs(working);
+                                working.recomputeBounds();
                                 u32 targetMi = mi;
                                 if (isMeshSlotShared(scene, compOwner, mi)) {
                                     targetMi = static_cast<u32>(meshes->size());

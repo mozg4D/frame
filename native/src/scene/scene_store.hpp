@@ -1557,16 +1557,26 @@ private:
     CloneMeshFn                    cloneMeshFn_;
     AnimationSystem animation_;
     u64             cadGeneratorRevision_   = 1;
+    u64             cadStructureRevision_   = 1;
     u64             lastCadEvalGenRev_      = 0;
     u64             lastCadEvalStructRev_   = 0;
     u64             lastCadEvalTransformRev_= 0;
     bool            interactiveTransformActive_ = false;
     std::unordered_set<u32> pendingAutoLodEntities_;
+    std::unordered_map<u32, u64> meshSlotRev_;
+    struct ParamSolidCacheEntry {
+        parametric::ParamSolidDesc desc{};
+        bool                       hadMesh = false;
+        u64                        matSig  = 0u;
+    };
+    std::unordered_map<u32, ParamSolidCacheEntry> lastParamSolidCache_;
     struct CsgOperandSig {
-        u32   branchIndex = 0u;
-        u32   meshIndex   = kInvalidU32;
-        u32   materialId  = kInvalidU32;
-        Mat4d relWorld    = Mat4d::identity();
+        u32   branchIndex      = 0u;
+        u32   meshIndex        = kInvalidU32;
+        u64   meshSlotRev      = 0u;
+        u64   meshProvenanceId = 0u;
+        u32   materialId       = kInvalidU32;
+        Mat4d relWorld         = Mat4d::identity();
     };
     struct CsgEvalCacheEntry {
         u64                        cadGenRev   = 0;

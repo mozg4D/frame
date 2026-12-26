@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-pVyqajkPSfUksbqfIBngSrueuUyqK9MS122A8gH9hiU=">
-<meta name="frame-version" content="2026 26 dec 04:40">
+<meta name="frame-wasm" content="sha256-h+QHHdJ6VCw+ec8GTJMZbmo9v71ohDdFK74ABqeZQiE=">
+<meta name="frame-version" content="2026 26 dec 05:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -2813,13 +2813,18 @@ async function handleRun(data) {
     const mB = masks && masks[1] ? masks[1] : null;
     const pMA = mA && mA.length ? alloc(mA) : 0; if (pMA) finishAllocs.push(pMA);
     const pMB = mB && mB.length ? alloc(mB) : 0; if (pMB) finishAllocs.push(pMB);
-    const cp = data.cagePoints instanceof Float32Array ? data.cagePoints : null;
+    const isF64Cage = data.cagePoints instanceof Float64Array;
+    const useF64Finish = isF64Cage && typeof ex.frame_wasm_boolean_finish_f64 === 'function';
+    const cp = isF64Cage
+      ? (useF64Finish ? data.cagePoints : Float32Array.from(data.cagePoints))
+      : (data.cagePoints instanceof Float32Array ? data.cagePoints : null);
     const cl = data.cageLines instanceof Uint32Array ? data.cageLines : null;
     const pCP = cp && cp.length ? alloc(cp) : 0; if (pCP) finishAllocs.push(pCP);
     const pCL = cl && cl.length ? alloc(cl) : 0; if (pCL) finishAllocs.push(pCL);
     const sToFinish = sess;
     sess = 0;
-    resH = ex.frame_wasm_boolean_finish(
+    const finishFn = useF64Finish ? ex.frame_wasm_boolean_finish_f64 : ex.frame_wasm_boolean_finish;
+    resH = finishFn(
       sToFinish,
       pMA, mA ? mA.length >>> 0 : 0,
       pMB, mB ? mB.length >>> 0 : 0,
@@ -45831,7 +45836,7 @@ window.frameEngine=(()=>{
           return list;
         }
         const partsA = await operand(operands[0]), partsB = await operand(operands[1]),
-          cageP = Float32Array.from(cagePoints), cageL = Uint32Array.from(cageLines),
+          cageP = Float64Array.from(cagePoints), cageL = Uint32Array.from(cageLines),
           transfers = [
           ...new Set([...partsA, ...partsB].flatMap(p =>
                 [p.positions.buffer, p.indices.buffer, p.faceMaterials.buffer]))
@@ -45847,7 +45852,9 @@ window.frameEngine=(()=>{
         if (result.indices.length)
           await installSplineSurface(n,
           {
-            vertices: result.positions, indices: result.indices, nativeExact: true,
+            vertices: result.positions, indices: result.indices,
+            localOrigin: result.report?.localOrigin || null,
+            nativeExact: true,
             tasks: new Uint8Array(0), packets: new Float32Array(0), report: result.report
           },
           valid
@@ -45861,13 +45868,14 @@ window.frameEngine=(()=>{
             splineDisplayLookup.delete(previous);
             splineDisplays.delete(hash);
           }
-          const K = FrameSpline.K(), display = K.createSplineData();
+          const K = FrameSpline.K(), display = K.createSplineData(), lo = result.report?.localOrigin;
+          const ox = lo ? lo[0] : 0, oy = lo ? lo[1] : 0, oz = lo ? lo[2] : 0;
           // Preserve every split endpoint from the final mesh; GPU marking stays exact.
           for (let i = 0; i < result.displayEdges.length; i += 2) {
             const a = result.displayEdges[i] * 3, b = result.displayEdges[i + 1] * 3,
               q = K.addSplineSequence(display, false),
-              u = K.addSplineVertex(display, Array.from(result.positions.subarray(a, a + 3))),
-              v = K.addSplineVertex(display, Array.from(result.positions.subarray(b, b + 3)));
+              u = K.addSplineVertex(display, [result.positions[a] + ox, result.positions[a + 1] + oy, result.positions[a + 2] + oz]),
+              v = K.addSplineVertex(display, [result.positions[b] + ox, result.positions[b + 1] + oy, result.positions[b + 2] + oz]);
             K.addSplineSegment(display, q, u, v);
           }
           if(Object.keys(display.segments).length){if(await setSplineDisplay(hash,display,true,valid)===false)return null;splineDisplays.get(hash).booleanSeamOnly=!cageLines.length;}

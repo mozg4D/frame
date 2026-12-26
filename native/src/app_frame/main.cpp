@@ -1825,10 +1825,24 @@ int main(int argc, char** argv) {
         return !outMeshIndices.empty();
     };
 
+    auto ensureUniqueMeshSlotForEdit = [&](EntityId owner, u32& mIdx) -> u32 {
+        if (!owner.isValid() || !scene.isAlive(owner) || mIdx >= assets.canonical.size()) return mIdx;
+        if (!scene.isMeshSlotShared(owner, mIdx, /*includeCustomLeases=*/false)) return mIdx;
+        const u32 oldIdx = mIdx;
+        CanonicalMesh copy = assets.canonical[oldIdx];
+        copy.provenanceId = nextCanonicalMeshProvenanceId();
+        const u32 newIdx = assets.addMesh(std::move(copy));
+        scene.setMeshIndex(owner, newIdx, assets.spheres[newIdx]);
+        if (compSel.meshIndex == oldIdx) compSel.meshIndex = newIdx;
+        mIdx = newIdx;
+        return newIdx;
+    };
+
     auto performMeshRetopo = [&](bool isotropic) {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) { statusBanner = "Select a mesh for Retopology"; return; }
-        if (isMorphTopologyLocked(scene.selectedEntity())) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
+        const EntityId sel = scene.selectedEntity();
+        if (isMorphTopologyLocked(sel)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
         CanonicalMesh out{};
@@ -1847,6 +1861,7 @@ int main(int argc, char** argv) {
         if (ok) {
             const size_t beforeT = before.indices.size() / 3;
             const size_t afterT  = out.indices.size() / 3;
+            ensureUniqueMeshSlotForEdit(sel, mIdx);
             assets.canonical[mIdx] = std::move(out);
             commitMeshMutationWithUndo(mIdx, std::move(before),
                                        isotropic ? "Isotropic Remesh" : (selFacesOnly ? "Retopo Selected Faces" : "QEM Retopology"),
@@ -1859,11 +1874,13 @@ int main(int argc, char** argv) {
     auto performMeshSubdivide = [&]() {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) return;
-        if (isMorphTopologyLocked(scene.selectedEntity())) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
+        const EntityId sel = scene.selectedEntity();
+        if (isMorphTopologyLocked(sel)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
         CanonicalMesh before = assets.canonical[mIdx];
         CanonicalMesh out{};
         if (cad::subdivideMesh(before, 1u, true, out)) {
             const size_t afterT = out.indices.size() / 3;
+            ensureUniqueMeshSlotForEdit(sel, mIdx);
             assets.canonical[mIdx] = std::move(out);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Loop Subdivide");
             statusBanner = "Subdivided -> " + std::to_string(afterT) + " tris";
@@ -1873,8 +1890,12 @@ int main(int argc, char** argv) {
     auto performMeshTaubinSmooth = [&]() {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) return;
+        const EntityId sel = scene.selectedEntity();
         CanonicalMesh before = assets.canonical[mIdx];
-        if (cad::smoothMeshTaubin(assets.canonical[mIdx], 3u)) {
+        CanonicalMesh working = before;
+        if (cad::smoothMeshTaubin(working, 3u)) {
+            ensureUniqueMeshSlotForEdit(sel, mIdx);
+            assets.canonical[mIdx] = std::move(working);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Taubin Smooth");
             statusBanner = "Applied Taubin volume-preserving smooth";
         }
@@ -1883,13 +1904,14 @@ int main(int argc, char** argv) {
     auto performMeshSlicePlane = [&]() {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) return;
-        if (isMorphTopologyLocked(scene.selectedEntity())) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
-        auto& mesh = assets.canonical[mIdx];
+        const EntityId sel = scene.selectedEntity();
+        if (isMorphTopologyLocked(sel)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
+        CanonicalMesh before = assets.canonical[mIdx];
         CanonicalMesh out{};
-        const Vec3f c = mesh.bounds.center();
-        if (cad::sliceMeshWithPlane(mesh, c, {0.0f, 1.0f, 0.0f}, true, true, out) == cad::PlaneSliceResult::Sliced) {
-            CanonicalMesh before = std::move(mesh);
-            mesh = std::move(out);
+        const Vec3f c = before.bounds.center();
+        if (cad::sliceMeshWithPlane(before, c, {0.0f, 1.0f, 0.0f}, true, true, out) == cad::PlaneSliceResult::Sliced) {
+            ensureUniqueMeshSlotForEdit(sel, mIdx);
+            assets.canonical[mIdx] = std::move(out);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Plane Slice");
             statusBanner = "Sliced mesh with capped cross-section";
         }
@@ -1898,9 +1920,13 @@ int main(int argc, char** argv) {
     auto performUvProjection = [&](uv_tools::UvProjectionKind kind) {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) { statusBanner = "Select a mesh to unwrap UVs"; return; }
+        const EntityId sel = scene.selectedEntity();
         CanonicalMesh before = assets.canonical[mIdx];
-        if (uv_tools::applyUvProjection(assets.canonical[mIdx], kind)) {
-            const auto diag = uv_tools::computeUvDiagnostics(assets.canonical[mIdx]);
+        CanonicalMesh working = before;
+        if (uv_tools::applyUvProjection(working, kind)) {
+            const auto diag = uv_tools::computeUvDiagnostics(working);
+            ensureUniqueMeshSlotForEdit(sel, mIdx);
+            assets.canonical[mIdx] = std::move(working);
             commitMeshMutationWithUndo(mIdx, std::move(before), std::string("UV ") + uv_tools::uvProjectionLabel(kind));
             statusBanner = std::string("UV ") + uv_tools::uvProjectionLabel(kind) + ": " +
                            std::to_string(diag.islandCount) + " islands (" +
@@ -4097,12 +4123,26 @@ int main(int argc, char** argv) {
                     if (!imp.importedCamera) frameAllPanes(scene, panes);
                     return {true, "Opened base64 HASH (" + std::to_string(imp.importedEntities) + " entities)"};
                 }
-                const auto tmpPath = std::filesystem::temp_directory_path() /
-                                     ("frame_desktop_open_" + scene.allocateFreshGuid().toHex() + ext);
-                struct TempGuard {
-                    std::filesystem::path path;
-                    ~TempGuard() { std::error_code ec; std::filesystem::remove(path, ec); }
-                } guard{tmpPath};
+                std::string safeExt;
+                for (char c : ext) {
+                    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.') safeExt.push_back(c);
+                }
+                if (safeExt.empty() || safeExt.front() != '.' || safeExt.size() == 1u ||
+                    safeExt.find("..") != std::string::npos) {
+                    safeExt = ".bin";
+                }
+                std::error_code tmpEc;
+                const auto baseTmp = std::filesystem::temp_directory_path(tmpEc);
+                if (tmpEc) return {false, "Failed to locate temporary directory"};
+                const auto stagingDir = baseTmp / ("frame_desktop_open_" + scene.allocateFreshGuid().toHex());
+                if (!std::filesystem::create_directories(stagingDir, tmpEc) || tmpEc) {
+                    return {false, "Failed to create isolated staging directory"};
+                }
+                struct TempDirGuard {
+                    std::filesystem::path dir;
+                    ~TempDirGuard() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+                } guard{stagingDir};
+                const auto tmpPath = stagingDir / ("import" + safeExt);
                 {
                     std::ofstream ofs(tmpPath, std::ios::binary);
                     if (!ofs.is_open()) return {false, "Failed to stage base64 import"};
@@ -4202,12 +4242,61 @@ int main(int argc, char** argv) {
             if (strict && !warns.empty()) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
-            if (const auto* p = editor::CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
-                return {exportSceneFile(pathFromUtf8(*p)), statusBanner};
+            const auto* filterIds = editor::CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool hasFilter  = (filterIds && !filterIds->empty());
+            const bool createOnly = editor::CommandBus::getArg<bool>(args, "createOnly") ? *editor::CommandBus::getArg<bool>(args, "createOnly") : false;
+            const auto* p         = editor::CommandBus::getArg<std::string>(args, "path");
+            if (p && !p->empty()) {
+                const std::filesystem::path outPath = pathFromUtf8(*p);
+                if (!hasFilter && !createOnly) {
+                    return {exportSceneFile(outPath), statusBanner};
+                }
+                std::string ext = lowerExtension(outPath);
+                if (ext != ".hash") return {false, "Save path must end in .hash"};
+                if (createOnly) {
+                    std::error_code ec;
+                    if (std::filesystem::exists(outPath, ec)) {
+                        return {false, "FILE_EXISTS: File already exists and createOnly is true: " + *p};
+                    }
+                }
+                if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(".hash");
+                std::vector<u8> bytes;
+                if (hasFilter) {
+                    SceneStore subset;
+                    std::string subErr;
+                    if (!editor::buildSubsetSceneForIds(scene, *filterIds, subset, subErr)) {
+                        return {false, subErr};
+                    }
+                    if (!hash::exportSceneToHash(subset, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
+                        return {false, "HASH subset export failed"};
+                    }
+                } else {
+                    if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
+                        return {false, "HASH export failed"};
+                    }
+                }
+                std::string ioErr;
+                if (!editor::writeBytesToFile(outPath, bytes, createOnly, ioErr)) {
+                    return {false, ioErr + ": " + *p};
+                }
+                if (!hasFilter) {
+                    currentFilePath = outPath;
+                    recordRootFileStamp(outPath);
+                }
+                return {true, "Saved " + *p + " (" + std::to_string(bytes.size()) + " B)"};
             }
             if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(".hash");
             std::vector<u8> bytes;
-            if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
+            if (hasFilter) {
+                SceneStore subset;
+                std::string subErr;
+                if (!editor::buildSubsetSceneForIds(scene, *filterIds, subset, subErr)) {
+                    return {false, subErr};
+                }
+                if (!hash::exportSceneToHash(subset, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
+                    return {false, "HASH subset export failed"};
+                }
+            } else if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
                 return {false, "HASH export failed"};
             }
             const bool inc = editor::CommandBus::getArg<bool>(args, "includeData") ? *editor::CommandBus::getArg<bool>(args, "includeData") : false;
@@ -4332,6 +4421,24 @@ int main(int argc, char** argv) {
                         created.empty() ? EntityId::invalid() : created[0]};
             }
         }
+        // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
+        // nested generators have fresh meshes ready (C-142).
+        scene.evaluateHierarchy(jobs);
+        if (scene.hasCadGenerators()) {
+            std::vector<u32> reb;
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : reb) {
+                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                }
+                gpuMeshesDirty = true;
+                scene.evaluateHierarchy(jobs);
+            }
+        }
         const auto baked = scene.bakeGeneratorToEntities(target, true);
         if (baked.empty()) return {false, "Selected entity is not an active generator"};
         while (assets.meshlets.size() < assets.canonical.size()) {
@@ -4414,8 +4521,17 @@ int main(int argc, char** argv) {
         });
     cmdBus.registerCommand({"scene.file.reload", "Reload active root file and external FileInstances from disk",
         {{"baseVersion", editor::ArgType::String, true}, {"version", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
             if (currentFilePath.empty()) return {false, "No open file to reload"};
+            const std::string& reqBase = *editor::CommandBus::getArg<std::string>(args, "baseVersion");
+            const std::string& reqVer  = *editor::CommandBus::getArg<std::string>(args, "version");
+            fileInstanceMgr.pollProjectChanges(scene, currentFilePath);
+            if (reqBase != fileInstanceMgr.rootBaseSignature()) {
+                return {false, "CONFLICT: Stale baseVersion token; reread scene.file before reloading"};
+            }
+            if (reqVer != fileInstanceMgr.rootDiskSignature()) {
+                return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
+            }
             return {loadSceneFile(currentFilePath, false), statusBanner};
         });
     cmdBus.registerCommand({"scene.file.sync", "Synchronize root document and external FileInstances with disk",
@@ -4427,6 +4543,7 @@ int main(int argc, char** argv) {
             const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
             fileInstanceMgr.setRootScenePath(currentFilePath);
             fileInstanceMgr.pollProjectChanges(scene, currentFilePath);
+            const bool localDirtyBeforeSync = fileInstanceMgr.isLocalDirty(scene);
             if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, verify, extChanged, &statusBanner, &changedParts)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
@@ -4437,7 +4554,12 @@ int main(int argc, char** argv) {
                 gpuMeshesDirty = true;
                 notifyFileInstanceUpdate(changedParts);
             }
-            if (!currentFilePath.empty() && rootFileExternalDirty) {
+            fileInstanceMgr.clearModifiedPartsAfterSync(scene, currentFilePath);
+            if (!localDirtyBeforeSync) fileInstanceMgr.refreshLocalSavedRev(scene);
+            if (!currentFilePath.empty() && (rootFileExternalDirty || fileInstanceMgr.isRootExternalDirty())) {
+                if (localDirtyBeforeSync) {
+                    return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
+                }
                 const bool ok = loadSceneFile(currentFilePath, false);
                 return {ok, statusBanner};
             }
@@ -4619,6 +4741,48 @@ int main(int argc, char** argv) {
                     return {false, "Invalid selection mode: " + *m};
                 }
             }
+            if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
+                std::string lc = *crd;
+                for (char& ch : lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lc != "world" && lc != "object") {
+                    return {false, "Invalid coordinate space: " + *crd};
+                }
+            }
+            const auto* focArg = editor::CommandBus::getArg<std::string>(args, "focus");
+            const bool hasFocus = (focArg && !focArg->empty());
+            const auto* focSelArg = editor::CommandBus::getArg<bool>(args, "focusSelection");
+            const bool wantFocusSel = (focSelArg && *focSelArg);
+            if (hasFocus && wantFocusSel) {
+                return {false, "Specify either focus or focusSelection, not both"};
+            }
+            EntityId focusTarget = EntityId::invalid();
+            if (hasFocus) {
+                if (auto g = Guid128::fromHex(*focArg)) focusTarget = scene.findByGuid(*g);
+                if (!focusTarget.isValid()) {
+                    char* ep = nullptr;
+                    const unsigned long raw = std::strtoul(focArg->c_str(), &ep, 10);
+                    if (ep && ep != focArg->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
+                        focusTarget = EntityId{static_cast<u32>(raw)};
+                    }
+                }
+                if (!focusTarget.isValid()) {
+                    for (u32 i = 0; i < scene.count(); ++i) {
+                        if (scene.names()[i] == *focArg) { focusTarget = scene.entityIds()[i]; break; }
+                    }
+                }
+                if (!focusTarget.isValid()) {
+                    return {false, "Unknown focus target: " + *focArg};
+                }
+            }
+            if (hasFocus || wantFocusSel) {
+                const auto* idxArg = editor::CommandBus::getArg<i64>(args, "index");
+                const bool targetDetached = idxArg ? (*idxArg >= 4) : (findDetachedWindow(activeViewportWindowId) != nullptr);
+                const u32 targetViewIdx = idxArg ? static_cast<u32>(*idxArg) : activePaneIdx;
+                if (!targetDetached && targetViewIdx == 0u &&
+                    scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
+                    return {false, "Camera navigation is owned by animation"};
+                }
+            }
             std::optional<u8> parsedShadingCode;
             if (const auto* s = editor::CommandBus::getArg<std::string>(args, "shading")) {
                 std::string ls = *s;
@@ -4691,8 +4855,14 @@ int main(int argc, char** argv) {
                 if (lc == "world")       gizmo.setCoordSpace(editor::CoordSpace::World);
                 else if (lc == "object") gizmo.setCoordSpace(editor::CoordSpace::Object);
             }
-            if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) gizmo.setSnapEnabled(*sn);
-            if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) gizmo.setQuantizeEnabled(*qn);
+            if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) {
+                gizmo.setSnapEnabled(*sn);
+                if (*sn) gizmo.setQuantizeEnabled(false);
+            }
+            if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) {
+                gizmo.setQuantizeEnabled(*qn);
+                if (*qn) gizmo.setSnapEnabled(false);
+            }
             if (const auto* pv = editor::CommandBus::getArg<bool>(args, "pivot")) gizmo.setPivotEdit(*pv);
             if (const auto* uv = editor::CommandBus::getArg<bool>(args, "uv")) {
                 if (!(*uv)) {
@@ -4713,44 +4883,33 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (const auto* foc = editor::CommandBus::getArg<std::string>(args, "focus"); foc && !foc->empty()) {
-                EntityId target = EntityId::invalid();
-                if (auto g = Guid128::fromHex(*foc)) target = scene.findByGuid(*g);
-                if (!target.isValid()) {
-                    char* ep = nullptr;
-                    const unsigned long raw = std::strtoul(foc->c_str(), &ep, 10);
-                    if (ep && ep != foc->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
-                        target = EntityId{static_cast<u32>(raw)};
+            if (hasFocus) {
+                scene.evaluateHierarchy(jobs);
+                Aabb3f box{};
+                const u32 sl = scene.toDense(focusTarget);
+                const Mat4d wm = scene.placedEntityWorld(focusTarget, scene.worldTransforms()[sl]);
+                const u32 mi = scene.meshIndices()[sl];
+                if (mi < assets.canonical.size() && !assets.canonical[mi].positions.empty()) {
+                    for (const Vec3f& pt : assets.canonical[mi].positions) {
+                        box.expand(wm.transformPoint({pt.x, pt.y, pt.z}).toFloat());
                     }
+                } else if (mi != kInvalidU32) {
+                    const BoundingSphere4f sp = scene.localSpheres()[sl];
+                    const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
+                    const f32 r = std::max(sp.r, 0.05f);
+                    box.expand({c.x - r, c.y - r, c.z - r});
+                    box.expand({c.x + r, c.y + r, c.z + r});
+                } else {
+                    const Vec3f c = wm.translationVec().toFloat();
+                    const f32 r = 0.05f;
+                    box.expand({c.x - r, c.y - r, c.z - r});
+                    box.expand({c.x + r, c.y + r, c.z + r});
                 }
-                if (!target.isValid()) {
-                    for (u32 i = 0; i < scene.count(); ++i) {
-                        if (scene.names()[i] == *foc) { target = scene.entityIds()[i]; break; }
-                    }
+                if (box.min.x <= box.max.x) {
+                    const Vec3f c = box.center();
+                    targetCam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
                 }
-                if (target.isValid()) {
-                    scene.evaluateHierarchy(jobs);
-                    Aabb3f box{};
-                    const u32 sl = scene.toDense(target);
-                    const Mat4d& wm = scene.worldTransforms()[sl];
-                    const u32 mi = scene.meshIndices()[sl];
-                    if (mi < assets.canonical.size() && !assets.canonical[mi].positions.empty()) {
-                        for (const Vec3f& pt : assets.canonical[mi].positions) {
-                            box.expand(wm.transformPoint({pt.x, pt.y, pt.z}).toFloat());
-                        }
-                    } else {
-                        const BoundingSphere4f sp = scene.localSpheres()[sl];
-                        const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
-                        const f32 r = std::max(sp.r, 0.05f);
-                        box.expand({c.x - r, c.y - r, c.z - r});
-                        box.expand({c.x + r, c.y + r, c.z + r});
-                    }
-                    if (box.min.x <= box.max.x) {
-                        const Vec3f c = box.center();
-                        targetCam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
-                    }
-                }
-            } else if (const auto* f = editor::CommandBus::getArg<bool>(args, "focusSelection"); f && *f) {
+            } else if (wantFocusSel) {
                 frameSelectionOrScene(scene, targetCam);
             }
             const u32 vpW = std::max(activeDw && activeDw->win ? activeDw->win->width() : mainWin.width(), 1u);
@@ -5398,6 +5557,9 @@ int main(int argc, char** argv) {
         {{"action", editor::ArgType::String, true}, {"id", editor::ArgType::EntityId, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const std::string& act = *editor::CommandBus::getArg<std::string>(args, "action");
+            if (act != "open" && act != "focus" && act != "close" && act != "status" && act != "inspect") {
+                return {false, "Invalid uv.window action: " + act};
+            }
             if (const auto* eid = editor::CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
                 scene.selectSingle(*eid);
             }
@@ -5405,8 +5567,6 @@ int main(int argc, char** argv) {
                 openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
             } else if (act == "close") {
                 closeToolWindow(ui::StandaloneToolKind::UvEditor);
-            } else if (act != "status" && act != "inspect") {
-                return {false, "Invalid uv.window action: " + act};
             }
             return {true, "{\"open\":" + std::string(isToolWindowOpen(ui::StandaloneToolKind::UvEditor) ? "true" : "false") + "}"};
         });

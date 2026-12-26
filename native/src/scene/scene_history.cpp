@@ -895,7 +895,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                     depthOrderDirty_      = true;
                     allTransformsDirty_   = true;
                     fullGpuUploadPending_ = true;
-                    ++structureRevision_;
+                    ++structureRevision_; ++cadStructureRevision_;
                     ++transformRevision_;
                 }
             } else {

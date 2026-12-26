@@ -4904,7 +4904,7 @@ bool partsBoundsOverlap(std::span<const RawPart> parts) {
     return false;
 }
 
-FlatRawMesh nativeOperandParts(std::span<const RawPart> parts) {
+FlatRawMesh nativeOperandPartsOrigin(std::span<const RawPart> parts, const std::array<f64, 3>* origin) {
     FlatRawMesh out{};
     size_t totalVerts = 0, totalIdx = 0;
     for (const auto& p : parts) {
@@ -4915,6 +4915,9 @@ FlatRawMesh nativeOperandParts(std::span<const RawPart> parts) {
     out.indices.resize(totalIdx);
     out.faceMaterials.assign(totalIdx / 3, 0u);
 
+    const f64 ox = origin ? (*origin)[0] : 0.0;
+    const f64 oy = origin ? (*origin)[1] : 0.0;
+    const f64 oz = origin ? (*origin)[2] : 0.0;
     u32 vertex = 0;
     size_t corner = 0;
     for (const auto& p : parts) {
@@ -4923,9 +4926,15 @@ FlatRawMesh nativeOperandParts(std::span<const RawPart> parts) {
         if (p.hasMatrix) {
             for (size_t i = 0; i < nFloats; i += 3) {
                 const f64 x = p.positions[i], y = p.positions[i + 1], z = p.positions[i + 2];
-                out.positions[static_cast<size_t>(vertex) * 3 + i] = static_cast<f32>(m[0] * x + m[4] * y + m[8] * z + m[12]);
-                out.positions[static_cast<size_t>(vertex) * 3 + i + 1] = static_cast<f32>(m[1] * x + m[5] * y + m[9] * z + m[13]);
-                out.positions[static_cast<size_t>(vertex) * 3 + i + 2] = static_cast<f32>(m[2] * x + m[6] * y + m[10] * z + m[14]);
+                out.positions[static_cast<size_t>(vertex) * 3 + i]     = static_cast<f32>((m[0] * x + m[4] * y + m[8] * z + m[12]) - ox);
+                out.positions[static_cast<size_t>(vertex) * 3 + i + 1] = static_cast<f32>((m[1] * x + m[5] * y + m[9] * z + m[13]) - oy);
+                out.positions[static_cast<size_t>(vertex) * 3 + i + 2] = static_cast<f32>((m[2] * x + m[6] * y + m[10] * z + m[14]) - oz);
+            }
+        } else if (origin && nFloats > 0) {
+            for (size_t i = 0; i < nFloats; i += 3) {
+                out.positions[static_cast<size_t>(vertex) * 3 + i]     = static_cast<f32>(static_cast<f64>(p.positions[i]) - ox);
+                out.positions[static_cast<size_t>(vertex) * 3 + i + 1] = static_cast<f32>(static_cast<f64>(p.positions[i + 1]) - oy);
+                out.positions[static_cast<size_t>(vertex) * 3 + i + 2] = static_cast<f32>(static_cast<f64>(p.positions[i + 2]) - oz);
             }
         } else if (nFloats > 0) {
             std::memcpy(out.positions.data() + static_cast<size_t>(vertex) * 3, p.positions, nFloats * sizeof(f32));
@@ -4947,13 +4956,17 @@ FlatRawMesh nativeOperandParts(std::span<const RawPart> parts) {
     return out;
 }
 
-FlatRawMesh resolveOperandParts(std::span<const RawPart> parts) {
-    if (parts.size() < 2 || !partsBoundsOverlap(parts)) return nativeOperandParts(parts);
+FlatRawMesh nativeOperandParts(std::span<const RawPart> parts) {
+    return nativeOperandPartsOrigin(parts, nullptr);
+}
+
+FlatRawMesh resolveOperandPartsOrigin(std::span<const RawPart> parts, const std::array<f64, 3>* origin) {
+    if (parts.size() < 2 || !partsBoundsOverlap(parts)) return nativeOperandPartsOrigin(parts, origin);
     const size_t n = parts.size();
     std::vector<FlatRawMesh> items(n);
     std::vector<PartBox> boxes(n);
     for (size_t i = 0; i < n; ++i) {
-        items[i] = nativeOperandParts(parts.subspan(i, 1));
+        items[i] = nativeOperandPartsOrigin(parts.subspan(i, 1), origin);
         boxes[i] = operandPartBox(parts[i]);
     }
     std::vector<u8> seen(n, 0);
@@ -4990,11 +5003,11 @@ FlatRawMesh resolveOperandParts(std::span<const RawPart> parts) {
 
             const BooleanResult res = evaluateBoolean3D(Op::Union, std::span<const RawPart>(&pA, 1), std::span<const RawPart>(&pB, 1));
             if (!res.ok || !res.report.topologyValid || res.report.ambiguous) {
-                return nativeOperandParts(parts);
+                return nativeOperandPartsOrigin(parts, origin);
             }
             const bool expectsClosed = !res.report.preflightA.boundaryEdges && !res.report.preflightB.boundaryEdges;
             if (res.report.postTransfer.nonManifoldEdges || (expectsClosed && !res.report.postTransfer.topologyValid)) {
-                return nativeOperandParts(parts);
+                return nativeOperandPartsOrigin(parts, origin);
             }
             acc.positions = res.positions;
             acc.indices = res.indices;
@@ -5028,6 +5041,10 @@ FlatRawMesh resolveOperandParts(std::span<const RawPart> parts) {
     return out;
 }
 
+FlatRawMesh resolveOperandParts(std::span<const RawPart> parts) {
+    return resolveOperandPartsOrigin(parts, nullptr);
+}
+
 GridBoxesResult computeBooleanGridBoxes(const PreparedMesh& A, const PreparedMesh& B) {
     GridBoxesResult res{};
     res.frame = computePairFrame(A, B);
@@ -5052,8 +5069,43 @@ bool beginBooleanSession(Op op,
     session.op = op;
     outError.clear();
 
-    const bool usePreA = (!prepreparedA.empty() && !partsBoundsOverlap(partsA));
-    const bool usePreB = (!prepreparedB.empty() && !partsBoundsOverlap(partsB));
+    // Floating Origin rebase: prevent Float32 vertex collapse when small operands sit far from origin.
+    f64 bMin[3] = {1e308, 1e308, 1e308};
+    f64 bMax[3] = {-1e308, -1e308, -1e308};
+    bool anyPt = false;
+    auto scanParts = [&](std::span<const RawPart> parts) {
+        for (const auto& p : parts) {
+            const auto& m = p.matrix;
+            const size_t nFloats = static_cast<size_t>(p.vertexCount) * 3;
+            for (size_t i = 0; i + 2 < nFloats; i += 3) {
+                const f64 x = p.positions[i], y = p.positions[i + 1], z = p.positions[i + 2];
+                const f64 wx = p.hasMatrix ? (m[0] * x + m[4] * y + m[8] * z + m[12]) : x;
+                const f64 wy = p.hasMatrix ? (m[1] * x + m[5] * y + m[9] * z + m[13]) : y;
+                const f64 wz = p.hasMatrix ? (m[2] * x + m[6] * y + m[10] * z + m[14]) : z;
+                if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+                bMin[0] = std::min(bMin[0], wx); bMax[0] = std::max(bMax[0], wx);
+                bMin[1] = std::min(bMin[1], wy); bMax[1] = std::max(bMax[1], wy);
+                bMin[2] = std::min(bMin[2], wz); bMax[2] = std::max(bMax[2], wz);
+                anyPt = true;
+            }
+        }
+    };
+    scanParts(partsA);
+    scanParts(partsB);
+    if (anyPt) {
+        const f64 ext = std::max({bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]});
+        const f64 maxAbs = std::max({std::abs(bMin[0]), std::abs(bMax[0]),
+                                     std::abs(bMin[1]), std::abs(bMax[1]),
+                                     std::abs(bMin[2]), std::abs(bMax[2])});
+        if (ext > 0.0 && maxAbs * 1.1920928955078125e-7 > ext * 1e-4) {
+            session.hasLocalOrigin = true;
+            session.localOrigin = {0.5 * (bMin[0] + bMax[0]), 0.5 * (bMin[1] + bMax[1]), 0.5 * (bMin[2] + bMax[2])};
+        }
+    }
+    const std::array<f64, 3>* originPtr = session.hasLocalOrigin ? &session.localOrigin : nullptr;
+
+    const bool usePreA = (!session.hasLocalOrigin && !prepreparedA.empty() && !partsBoundsOverlap(partsA));
+    const bool usePreB = (!session.hasLocalOrigin && !prepreparedB.empty() && !partsBoundsOverlap(partsB));
 
     auto countFaces = [](std::span<const RawPart> parts) -> u32 {
         u32 total = 0;
@@ -5063,11 +5115,11 @@ bool beginBooleanSession(Op op,
 
     FlatRawMesh rawA, rawB;
     if (!usePreA) {
-        rawA = resolveOperandParts(partsA);
+        rawA = resolveOperandPartsOrigin(partsA, originPtr);
         if (!validateRawMesh(rawA, "Operand A", outError)) return false;
     }
     if (!usePreB) {
-        rawB = resolveOperandParts(partsB);
+        rawB = resolveOperandPartsOrigin(partsB, originPtr);
         if (!validateRawMesh(rawB, "Operand B", outError)) return false;
     }
 
@@ -5087,7 +5139,7 @@ bool beginBooleanSession(Op op,
                 deserializedA = true;
                 return true;
             }
-            rawA = resolveOperandParts(partsA);
+            rawA = resolveOperandPartsOrigin(partsA, originPtr);
             if (!validateRawMesh(rawA, "Operand A", outError)) return false;
             refA = refineBooleanOperand(rawA, facesB);
         }
@@ -5108,7 +5160,7 @@ bool beginBooleanSession(Op op,
                 deserializedB = true;
                 return true;
             }
-            rawB = resolveOperandParts(partsB);
+            rawB = resolveOperandPartsOrigin(partsB, originPtr);
             if (!validateRawMesh(rawB, "Operand B", outError)) return false;
             refB = refineBooleanOperand(rawB, facesA);
         }
@@ -5190,7 +5242,8 @@ bool beginBooleanSession(Op op,
 BooleanResult finishBooleanSession(EvaluateSession& session,
                                    const GpuFilterInput* gpuFilter,
                                    std::span<const f32> cagePoints,
-                                   std::span<const u32> cageLines) {
+                                   std::span<const u32> cageLines,
+                                   std::span<const f64> cagePointsF64) {
     BooleanResult result{};
     const f64 started = nowMs();
 
@@ -5355,12 +5408,38 @@ BooleanResult finishBooleanSession(EvaluateSession& session,
     result.indices = std::move(cleaned.indices);
     result.faceMaterials = std::move(cleaned.triangleMaterials);
     result.triangleSources = std::move(cleaned.triangleSources);
+    result.hasLocalOrigin = session.hasLocalOrigin;
+    result.localOrigin = session.localOrigin;
+    rep.hasLocalOrigin = session.hasLocalOrigin;
+    rep.localOrigin = session.localOrigin;
 
     if (rep.trusted && !result.indices.empty()) {
         const f64 tDisp0 = nowMs();
+        std::vector<f32> shiftedCage;
+        std::span<const f32> dispCagePts = cagePoints;
+        if (!cagePointsF64.empty()) {
+            shiftedCage.resize(cagePointsF64.size());
+            const f64 ox = session.hasLocalOrigin ? session.localOrigin[0] : 0.0;
+            const f64 oy = session.hasLocalOrigin ? session.localOrigin[1] : 0.0;
+            const f64 oz = session.hasLocalOrigin ? session.localOrigin[2] : 0.0;
+            for (size_t ci = 0; ci + 2 < cagePointsF64.size(); ci += 3) {
+                shiftedCage[ci + 0] = static_cast<f32>(cagePointsF64[ci + 0] - ox);
+                shiftedCage[ci + 1] = static_cast<f32>(cagePointsF64[ci + 1] - oy);
+                shiftedCage[ci + 2] = static_cast<f32>(cagePointsF64[ci + 2] - oz);
+            }
+            dispCagePts = shiftedCage;
+        } else if (session.hasLocalOrigin && !cagePoints.empty()) {
+            shiftedCage.resize(cagePoints.size());
+            for (size_t ci = 0; ci + 2 < cagePoints.size(); ci += 3) {
+                shiftedCage[ci + 0] = static_cast<f32>(static_cast<f64>(cagePoints[ci + 0]) - session.localOrigin[0]);
+                shiftedCage[ci + 1] = static_cast<f32>(static_cast<f64>(cagePoints[ci + 1]) - session.localOrigin[1]);
+                shiftedCage[ci + 2] = static_cast<f32>(static_cast<f64>(cagePoints[ci + 2]) - session.localOrigin[2]);
+            }
+            dispCagePts = shiftedCage;
+        }
         const std::vector<u32>* rcPtr = cleaned.check.repeatCorners.empty() ? nullptr : &cleaned.check.repeatCorners;
         result.displayEdges = booleanDisplayEdges(result.positions, result.indices,
-                                                  cagePoints, cageLines,
+                                                  dispCagePts, cageLines,
                                                   result.seamPositions, result.seamIndices, rcPtr);
         rep.displayEdgeMs = nowMs() - tDisp0;
     }
