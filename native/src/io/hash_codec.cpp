@@ -1666,6 +1666,22 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                                 }
                             }
                         }
+                    } else if (ar.kind == "schema") {
+                        if (const FrameValue* f = pv->findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
+                        else ar.format = "json-schema";
+                        if (pv->findKey("definition")) {
+                            encodeFrameValue(*pv, ar.rawDataValue);
+                        } else if (const FrameValue* d = pv->findKey("data")) {
+                            encodeFrameValue(*d, ar.rawDataValue);
+                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
+                        }
+                    } else if (ar.kind == "binding") {
+                        if (pv->findKey("target")) {
+                            encodeFrameValue(*pv, ar.rawDataValue);
+                        } else if (const FrameValue* d = pv->findKey("data")) {
+                            encodeFrameValue(*d, ar.rawDataValue);
+                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
+                        }
                     } else {
                         if (const FrameValue* f = pv->findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
                         if (const FrameValue* t = pv->findKey("text"); t && t->kind == FrameValue::Kind::String) ar.payload = t->strVal;
@@ -1732,7 +1748,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
         FrameValue rv{}; rv.kind = FrameValue::Kind::Object;
         rv.objectVal.emplace_back("id", makeStr(rid));
         rv.objectVal.emplace_back("revision", makeDbl(static_cast<f64>(ar.revision)));
-        rv.objectVal.emplace_back("name", makeStr(ar.name.empty() ? rid : ar.name));
+        rv.objectVal.emplace_back("name", makeStr(ar.name));
         const std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
                                         ? ar.kind : std::string("opaque");
         rv.objectVal.emplace_back("kind", makeStr(kindStr));
@@ -1812,6 +1828,19 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                                          ? ar.format : std::string("text");
             pv.objectVal.emplace_back("language", makeStr(lang));
             pv.objectVal.emplace_back("text", makeStr(ar.payload));
+        } else if (kindStr == "schema" || kindStr == "binding") {
+            FrameValue dataVal{};
+            if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal) && dataVal.kind == FrameValue::Kind::Object) {
+                pv = std::move(dataVal);
+            } else {
+                pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
+                pv.objectVal.emplace_back("version", makeDbl(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
+                if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal)) {
+                    pv.objectVal.emplace_back("data", std::move(dataVal));
+                } else {
+                    pv.objectVal.emplace_back("data", makeStr(ar.payload));
+                }
+            }
         } else {
             pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
             pv.objectVal.emplace_back("version", makeDbl(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));

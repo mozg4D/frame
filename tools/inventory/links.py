@@ -282,6 +282,24 @@ def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
                 scrubStandalone=impl in pc, wasmScrubStandalone=impl in web)
 
 
+def require_fields_links(pc, web, objects, functions, exports, refs):
+    """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
+    abis = ('frame_wasm_field_validate_text_v1',
+            'frame_wasm_field_write_preflight_v1',
+            'frame_wasm_field_native_options_v1')
+    consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
+    if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp'} - objects
+            or consumer not in pc
+            or not set(abis) <= (functions & set(exports) & refs)):
+        raise ValueError('Missing portable fields contract link evidence')
+    return dict(desktop=consumer,
+                wasmExports=list(abis),
+                classifyStandalone='frame::editor::fields::classifyField' in pc,
+                batchStandalone='frame::editor::fields::validateWriteBatch' in pc,
+                nameStandalone='frame::editor::fields::validateNativeNameUtf8' in pc,
+                wasmBatchStandalone='frame::editor::fields::validateWriteBatch' in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -400,6 +418,7 @@ def link_report(registry, sources, desktop, wasm_dir):
     project_links = require_project_links(pc, web, objects, functions, exports, refs)
     rescale_links = require_rescale_links(pc, web, objects, functions, exports, refs)
     scrub_links = require_numeric_scrub_links(pc, web, objects, functions, exports, refs)
+    fields_links = require_fields_links(pc, web, objects, functions, exports, refs)
     if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -448,6 +467,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                  positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
+                   fieldsContract=fields_links,
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),

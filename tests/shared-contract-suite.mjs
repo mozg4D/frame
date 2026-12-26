@@ -529,6 +529,179 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     const fresh=await call('fields.readBatch',{reads}),invalid=fresh.items.map((s,i)=>({...reads[i],value:i?-4:'Must not change',epoch:s.epoch,revision:s.revision}));
     await rejected('fields.write',{writes:invalid});check('invalid later batch item rolls back earlier item',(await call('fields.read',reads[0])).value==='A');
   });
+  add('fields/matrix-eligibility-and-access','fields',async()=>{
+    const cases=[
+      ['cube','param:diameter',42,'unsupported'],
+      ['cylinder','param:size x',42,'unsupported'],
+      ['cylinder','param:diameter',42,'read-only'],
+      ['cube','param:size x',42,'read-write'],
+    ];
+    for(const [type,field,value,expected] of cases){
+      await call('scene.new');
+      const owner=(await call('scene.create',{type,name:'probe'})).hash;
+      const list=await call('fields.list',{owner});
+      const entry=list.fields.find(f=>(f.id??f.field)===field);
+      const beforeName=await call('fields.read',{owner,field:'name'});
+      if(expected==='unsupported'){
+        check(type+' '+field+' is absent from fields.list',!entry,list.fields);
+        await rejected('fields.read',{owner,field});
+        await rejected('fields.write',{writes:[
+          {owner,field:'name',value:'changed',epoch:beforeName.epoch,revision:beforeName.revision},
+          {owner,field,value,epoch:beforeName.epoch,revision:beforeName.revision}
+        ]});
+        const afterName=await call('fields.read',{owner,field:'name'});
+        check(type+' '+field+' mixed write preserves name and revision',afterName.value==='probe'&&afterName.revision===beforeName.revision,afterName);
+      }else if(expected==='read-only'){
+        check(type+' '+field+' is listed read-only',!!entry&&entry.access==='read-only'&&entry.phase==='current'&&entry.revision===null,entry);
+        const obs=await call('fields.read',{owner,field});
+        check(type+' '+field+' is readable with availability available',obs.availability==='available'&&obs.access==='read-only'&&obs.revision===null,obs);
+        await rejected('fields.write',{writes:[
+          {owner,field:'name',value:'changed',epoch:beforeName.epoch,revision:beforeName.revision},
+          {owner,field,value,epoch:beforeName.epoch,revision:beforeName.revision}
+        ]});
+        const afterName=await call('fields.read',{owner,field:'name'});
+        check(type+' '+field+' mixed write preserves name and revision',afterName.value==='probe'&&afterName.revision===beforeName.revision,afterName);
+      }else{
+        check(type+' '+field+' is listed read-write',!!entry&&entry.access==='read-write'&&entry.phase==='authoring'&&entry.unit==='mm'&&entry.minimum===0,entry);
+        const beforeParam=await call('fields.read',{owner,field});
+        await call('fields.write',{writes:[
+          {owner,field:'name',value:'changed',epoch:beforeName.epoch,revision:beforeName.revision},
+          {owner,field,value,epoch:beforeParam.epoch,revision:beforeParam.revision}
+        ]});
+        check('cube mixed write commits name and size x',(await call('fields.read',{owner,field:'name'})).value==='changed'&&(await call('fields.read',{owner,field})).value===42);
+        await history('undo');
+        check('one Undo restores cube mixed write',(await call('fields.read',{owner,field:'name'})).value==='probe'&&(await call('fields.read',{owner,field})).value===100);
+        await history('redo');
+        check('Redo restores cube mixed write',(await call('fields.read',{owner,field:'name'})).value==='changed'&&(await call('fields.read',{owner,field})).value===42);
+        const zeroTok=await call('fields.read',{owner,field});
+        await call('fields.write',{writes:[{owner,field,value:0,epoch:zeroTok.epoch,revision:zeroTok.revision}]});
+        check('cube param:size x accepts lower bound 0',(await call('fields.read',{owner,field})).value===0);
+      }
+    }
+    await call('scene.new');
+    const grp=(await create('group','Grp')).hash,tgt=(await call('scene.create',{type:'target',name:'Tgt'})).hash,spl=(await call('scene.create',{type:'spline',name:'Spl'})).hash;
+    const grpFields=(await call('fields.list',{owner:grp})).fields.map(f=>f.id??f.field).sort();
+    const tgtFields=(await call('fields.list',{owner:tgt})).fields.map(f=>f.id??f.field).sort();
+    const splFields=(await call('fields.list',{owner:spl})).fields;
+    check('group lists only name and visible',stringify(grpFields)===stringify(['name','visible']),grpFields);
+    check('target lists only name and visible (no param:object)',stringify(tgtFields)===stringify(['name','visible']),tgtFields);
+    check('spline lists param:angle approximation as read-only',splFields.some(f=>(f.id??f.field)==='param:angle approximation'&&f.access==='read-only'),splFields);
+  });
+  add('fields/name-utf16-boundaries-and-roundtrip','fields',async()=>{
+    const accepted=[
+      ['ascii-4095','a'.repeat(4095)],
+      ['ascii-4096','a'.repeat(4096)],
+      ['cyr-2048','\u0416'.repeat(2048)],
+      ['cyr-2049','\u0416'.repeat(2049)],
+      ['cyr-4096','\u0416'.repeat(4096)],
+      ['astral-1025','\u{1f600}'.repeat(1025)],
+      ['astral-2048','\u{1f600}'.repeat(2048)],
+      ['combining','e\u0301'],
+    ];
+    const rejectedNames=[
+      ['ascii-4097','a'.repeat(4097)],
+      ['cyr-4097','\u0416'.repeat(4097)],
+      ['astral-2049','\u{1f600}'.repeat(2049)],
+      ['ascii-4095-plus-astral','a'.repeat(4095)+'\u{1f600}'],
+      ['embedded-nul','a\0b'],
+    ];
+    const owner=(await create('cube','probe')).hash;
+    check('name descriptor reports maxLength 4096',(await call('fields.read',{owner,field:'name'})).maxLength===4096);
+    for(const [label,value] of accepted){
+      const before=await call('fields.read',{owner,field:'name'});
+      await call('fields.write',{writes:[{owner,field:'name',value,epoch:before.epoch,revision:before.revision}]});
+      const after=await call('fields.read',{owner,field:'name'});
+      check(label+' stored verbatim',after.value===value,{label,len:after.value?.length});
+      await history('undo');
+      check(label+' Undo restores prior name',(await call('fields.read',{owner,field:'name'})).value===before.value);
+      await history('redo');
+      check(label+' Redo restores exact name',(await call('fields.read',{owner,field:'name'})).value===value);
+    }
+    const stable=await call('fields.read',{owner,field:'name'});
+    for(const [label,value] of rejectedNames){
+      await rejected('fields.write',{writes:[{owner,field:'name',value,epoch:stable.epoch,revision:stable.revision}]});
+      const after=await call('fields.read',{owner,field:'name'});
+      check(label+' rejected without mutation',after.value===stable.value&&after.revision===stable.revision);
+    }
+    for(const [label,value] of [['cyr-2049','\u0416'.repeat(2049)],['astral-1025','\u{1f600}'.repeat(1025)],['combining','e\u0301']]){
+      await call('scene.new');
+      const id=(await create('cube','probe')).hash;
+      const before=await call('fields.read',{owner:id,field:'name'}),szBefore=await call('fields.read',{owner:id,field:'param:size x'});
+      await call('fields.write',{writes:[
+        {owner:id,field:'name',value,epoch:before.epoch,revision:before.revision},
+        {owner:id,field:'param:size x',value:73.5,epoch:szBefore.epoch,revision:szBefore.revision}
+      ]});
+      await roundtrip('base64');
+      const reopened=await call('fields.read',{owner:id,field:'name'}),reopenedSz=await call('fields.read',{owner:id,field:'param:size x'});
+      check(label+' survives HASH reopen verbatim',reopened.value===value&&reopenedSz.value===73.5);
+      await rejected('fields.write',{writes:[{owner:id,field:'name',value:'stale',epoch:before.epoch,revision:before.revision}]});
+    }
+  });
+  add('fields/rejections-preserve-redo-selection-playhead-and-readbatch-order','fields',async()=>{
+    const a=(await create('cube','OwnerA')).hash,b=(await create('cube','OwnerB')).hash;
+    await call('animation.key',{id:a,path:'param:size x',frame:0,value:100,interpolation:'hard'});
+    await call('animation.key',{id:a,path:'param:size x',frame:10,value:150,interpolation:'hard'});
+    await call('animation.seek',{frame:10});
+    const initB=await call('fields.read',{owner:b,field:'name'});
+    await call('fields.write',{writes:[{owner:b,field:'name',value:'RedoTarget',epoch:initB.epoch,revision:initB.revision}]});
+    await history('undo');
+    await call('scene.select',{ids:[b]});
+    const beforeStatus=await call('edit.history',{action:'status'});
+    const beforeSel=(await inspect()).selection.objects;
+    const beforeAnim=(await call('animation.inspect')).currentFrame;
+    const nameB=await call('fields.read',{owner:b,field:'name'});
+    const animA=await call('fields.read',{owner:a,field:'param:size x'});
+    check('animated cube param:size x is read-only with animated-field reason',animA.access==='read-only'&&animA.phase==='current'&&animA.revision===null&&animA.writeUnavailable==='animated-field',animA);
+    const badBatches=[
+      [{owner:b,field:'name',value:'No1',epoch:nameB.epoch,revision:nameB.revision},{owner:b,field:'param:size x',value:-5,epoch:nameB.epoch,revision:nameB.revision}],
+      [{owner:b,field:'name',value:'Dup1',epoch:nameB.epoch,revision:nameB.revision},{owner:b,field:'name',value:'Dup2',epoch:nameB.epoch,revision:nameB.revision}],
+      [{owner:b,field:'name',value:'Stale',epoch:nameB.epoch,revision:nameB.revision+1}],
+      [{owner:b,field:'name',value:'BadEpoch',epoch:'0'.repeat(32),revision:nameB.revision}],
+      [{owner:b,field:'name',value:'AnimMix',epoch:nameB.epoch,revision:nameB.revision},{owner:a,field:'param:size x',value:200,epoch:animA.epoch,revision:0}],
+    ];
+    for(const writes of badBatches)await rejected('fields.write',{writes});
+    await call('fields.write',{writes:[{owner:b,field:'name',value:'OwnerB',epoch:nameB.epoch,revision:nameB.revision}]});
+    const afterStatus=await call('edit.history',{action:'status'});
+    check('rejections and no-op preserve Undo/Redo depths',afterStatus.undoDepth===beforeStatus.undoDepth&&afterStatus.redoDepth===beforeStatus.redoDepth&&afterStatus.redoDepth>=1,{beforeStatus,afterStatus});
+    check('rejections and no-op preserve selection and playhead',stringify((await inspect()).selection.objects)===stringify(beforeSel)&&(await call('animation.inspect')).currentFrame===beforeAnim);
+    check('rejections and no-op preserve name and revision',(await call('fields.read',{owner:b,field:'name'})).value==='OwnerB'&&(await call('fields.read',{owner:b,field:'name'})).revision===nameB.revision);
+    await history('redo');
+    check('pre-existing Redo still replays exactly',(await call('fields.read',{owner:b,field:'name'})).value==='RedoTarget');
+    await history('undo');
+    const preUndo=await call('fields.read',{owner:b,field:'name'});
+    await call('fields.write',{writes:[{owner:b,field:'name',value:'ChangedB',epoch:preUndo.epoch,revision:preUndo.revision}]});
+    await history('undo');
+    await rejected('fields.write',{writes:[{owner:b,field:'name',value:'StaleAfterUndo',epoch:preUndo.epoch,revision:preUndo.revision}]});
+    const missing='f'.repeat(32);
+    const batchBefore=await call('fields.read',{owner:b,field:'name'});
+    const batch=await call('fields.readBatch',{reads:[
+      {owner:b,field:'param:size x'},
+      {owner:missing,field:'name'},
+      {owner:b,field:'param:diameter'},
+      {owner:b,field:'param:size x'},
+    ]});
+    check('readBatch preserves order, duplicates and per-item availability',
+      stringify(batch.items.map(it=>it.availability))===stringify(['available','missing-owner','unsupported-field','available'])&&
+      batch.items[0].value===100&&batch.items[3].value===100,batch);
+    check('readBatch does not mutate or bump revision',(await call('fields.read',{owner:b,field:'name'})).revision===batchBefore.revision);
+    await rejected('fields.readBatch',{reads:[{owner:b,field:'name'}],epoch:'0'.repeat(32)});
+    const mb=await call('fields.readBatch',{reads:[{owner:b,field:'name'},{owner:b,field:'param:size y'},{owner:a,field:'name'}]});
+    await call('fields.write',{writes:[
+      {owner:b,field:'name',value:'MultiB',epoch:mb.items[0].epoch,revision:mb.items[0].revision},
+      {owner:b,field:'param:size y',value:123,epoch:mb.items[1].epoch,revision:mb.items[1].revision},
+      {owner:a,field:'name',value:'MultiA',epoch:mb.items[2].epoch,revision:mb.items[2].revision},
+    ]});
+    await history('undo');
+    check('multi-owner multi-field write restores in one Undo',
+      (await call('fields.read',{owner:b,field:'name'})).value==='OwnerB'&&
+      (await call('fields.read',{owner:b,field:'param:size y'})).value===100&&
+      (await call('fields.read',{owner:a,field:'name'})).value==='OwnerA');
+    await history('redo');
+    check('multi-owner multi-field write redoes cleanly',
+      (await call('fields.read',{owner:b,field:'name'})).value==='MultiB'&&
+      (await call('fields.read',{owner:b,field:'param:size y'})).value===123&&
+      (await call('fields.read',{owner:a,field:'name'})).value==='MultiA');
+  });
 
   for(const ownerKind of ['scene','object']){
     add('author-data/CAS-history/'+ownerKind,'author-data',async()=>{

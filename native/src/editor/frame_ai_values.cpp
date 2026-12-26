@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/fields_contract.hpp"
 #include <bit>
 #include <cstring>
 
@@ -283,25 +284,7 @@ std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityI
 }
 
 std::optional<size_t> wellFormedUtf16Length(std::string_view text) {
-    size_t units = 0;
-    for (size_t i = 0; i < text.size();) {
-        const u8 first = static_cast<u8>(text[i++]);
-        if (first < 0x80u) { ++units; continue; }
-        size_t count = 0; u32 cp = 0; u32 minimum = 0;
-        if (first >= 0xC2u && first <= 0xDFu) { count = 1; cp = first & 0x1Fu; minimum = 0x80u; }
-        else if (first >= 0xE0u && first <= 0xEFu) { count = 2; cp = first & 0x0Fu; minimum = 0x800u; }
-        else if (first >= 0xF0u && first <= 0xF4u) { count = 3; cp = first & 7u; minimum = 0x10000u; }
-        else return std::nullopt;
-        if (count > text.size() - i) return std::nullopt;
-        for (size_t j = 0; j < count; ++j) {
-            const u8 next = static_cast<u8>(text[i++]);
-            if ((next & 0xC0u) != 0x80u) return std::nullopt;
-            cp = (cp << 6) | (next & 0x3Fu);
-        }
-        if (cp < minimum || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return std::nullopt;
-        units += cp >= 0x10000u ? 2u : 1u;
-    }
-    return units;
+    return fields::utf16LengthUtf8(text);
 }
 
 bool authorId(std::string_view id) {
@@ -353,8 +336,8 @@ bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& 
     const auto* payload = item.get("payload");
     if (!jsonKeys(item, {"id", "revision", "name", "kind", "refs", "payload"}) ||
         !id || id->kind != MiniJson::Kind::String || !authorId(id->sVal) ||
-        (revision && (revision->kind != MiniJson::Kind::Number || revision->nVal < 0 ||
-         revision->nVal >= 9007199254740991.0 || std::trunc(revision->nVal) != revision->nVal)) ||
+        !revision || revision->kind != MiniJson::Kind::Number || revision->nVal < 0 ||
+        revision->nVal >= 9007199254740991.0 || std::trunc(revision->nVal) != revision->nVal ||
         !name || name->kind != MiniJson::Kind::String || wellFormedUtf16Length(name->sVal).value_or(257u) > 256u ||
         !kind || kind->kind != MiniJson::Kind::String || !refs || refs->kind != MiniJson::Kind::Array ||
         refs->arr.size() > 256u || !payload || payload->kind != MiniJson::Kind::Object) {
@@ -362,7 +345,7 @@ bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& 
         return false;
     }
     record.id = id->sVal; record.name = name->sVal; record.kind = kind->sVal;
-    record.revision = revision ? static_cast<u64>(revision->nVal) : 0u;
+    record.revision = static_cast<u64>(revision->nVal);
     for (const auto& ref : refs->arr) {
         const auto* rk = ref.get("kind"); const auto* owner = ref.get("owner");
         const auto* rid = ref.get("id"); const auto* field = ref.get("field");
