@@ -2,6 +2,32 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3r Desktop handler parity, COW, U4 dirty scoping, `CA-01..05` and distant `Boolean` Float64 rebase
+
+[Measured pair](https://github.com/mozg4D/frame/tree/a9eb6ced8614c0dca3f114e68b07089a1b0686bc) · [Evidence](evidence/U3r.json)
+
+On top of `U3q` (`e0eaf793` / `6c3e09e9`), `U3r` closed all five C3 Section 7 & 8 clusters plus all Section 9d/9e pre-ship catches, kept strictly **0 compiler warnings** across all 4 builds (`build-pair`, `build-inventory`, `build-inventory --trace`, `build_cpu.py`), and shipped the full 28-key `native/evidence/U3r.json`:
+
+- **Shadowed desktop handler parity (`main.cpp`, `frame_ai_bridge.hpp`, `frame_ai_tools.cpp`, `frame_ai_views.cpp`):** Fixed `C-144` in `scene.open` with an isolated RAII temp subdirectory and sanitized extension; extracted shared `frame::editor::buildSubsetSceneForIds` / `writeBytesToFile` so desktop `scene.saveAs` honors `ids` subset export and atomic `createOnly`; fixed `C-142` in `scene.convert` by evaluating hierarchy + CAD generators prior to bake; added `baseVersion`/`version` CAS checks in `scene.file.reload` and local-dirty `CONFLICT` guard in `scene.file.sync`; hardened `view.set` validation (`coordinates`, `focus` vs `focusSelection`, animation camera lock, `snap`/`quantize` mutual exclusion, `placedEntityWorld`, `mi != kInvalidU32` on `localSpheres`); and validated `uv.window` `action` before selection.
+- **Desktop COW (`main.cpp`):** Added `ensureUniqueMeshSlotForEdit` (cloning shared slots with fresh `nextCanonicalMeshProvenanceId()` only after candidate mesh generation succeeds) across all 5 interactive ops (`Retopo`, `Subdivide`, `TaubinSmooth`, `SlicePlane`, `UvProjection`).
+- **Component transform & animation parity (`CA-01..05`):** `frame_ai_editing.cpp` now runs `recomputeCreaseNormalsPreservingUvs` + `recomputeBounds()` after component `transform.set`, and uses shear-free `Mat4d::polarDecomposeBasis(worldM)` for Object-space component bounds, rotation, and size (fixing non-uniform scale distortion); `animation.cpp` rejects non-finite values/frames and aligns scale floor `1e-4 -> 1e-9` with PWA.
+- **U4 dirty propagation scoping (`scene_store.{hpp,cpp}`, `scene_evaluation.cpp`, `scene_hierarchy.cpp`, `scene_history.cpp`, `scene_properties.cpp`):** Separated `cadStructureRevision_` from `structureRevision_` (rename no longer invalidates CAD/CSG); added `meshSlotRev_` (looked up via `find(curMi)`) + fresh provenance on `assignGeneratedMesh`; replaced 1-hop checks in `setLocalTransform`/`setLocalPivot` with visited-set BFS across ancestors and multi-hop `Instance` / `Group`-in-`Instance` chains; kept `lastCsgEvalCache_` persistent across `genOrStructDirty`; and added `lastParamSolidCache_` keyed on desc, `hadMesh`, material ID/validity, `materialTags`, `meshSlotRev_`, `hasAuthoredUv`, and `uvProjectionMatrix`.
+- **Shared both-hosts distant `+10 km` `Boolean` Float64 rebase (`boolean_kernel.hpp`, `boolean_csg.cpp`, `wasm_boolean_api.cpp`, `mesh_boolean.cpp`, `scene_evaluation.cpp`, `scene_hierarchy.cpp`, `index.html`):** Added IEEE-754 Floating Origin rebase (`maxAbs * 1.1920928955078125e-7 > ext * 1e-4`) stamping `localOrigin` across both Native and WASM (`buildReportJson` emits `localOrigin`), added `_frame_wasm_boolean_finish_f64` (`244 -> 245` total WASM exports; `242 -> 243` function exports) so PWA sends `Float64Array` `cagePoints` and subtracts `localOrigin` in Float64 before casting to Float32, wired `installSplineSurface` / `displayEdges` / multi-branch Boolean / bake, and fixed `SceneStore::applyConvertedSnapInPlace` to write `localTransforms_`/`localPivots_` + dirty flags.
+
+### Verification
+
+The measured build (`a9eb6ced8614c0dca3f114e68b07089a1b0686bc`, version `2026 26 dec 05:45`, core `722357f66db500cff797c5dcb269891562ffad2b425770a2c960a3d178559a84`, WASM `sha256-h+QHHdJ6VCw+ec8GTJMZbmo9v71ohDdFK74ABqeZQiE=`) passed all 4 builds with **0 compiler warnings**, `frame_core_tests.exe` (**44 suites, `509,410` assertions, `0` failures**), **`comprehensive.mjs --scope=cpu` (`69/69` stages, `516,151` checks)**, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (107), `performance-cpu.mjs` (344), `viewport-gizmo-cpu.mjs` (276), `replicas-instances-cpu.mjs` (115), `replicas-instances-browser.mjs --only=rescaleCloner` (41), `boolean-unite-browser.mjs --only=distantUnite,uniteGenerator` (165), `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated`, `document-hash.mjs`, `runtime-pair.mjs --inventory-only`, `test_inventory.py` (**16/16**), `tools/inventory/report.py --check` (`shared: 53`, `shadowed: 31`, `readOnlyHint: 0`, `problems: []`), and C3 probes: `c3_unite_consumers_extended_audit.cpp` (**16/16**, `U1X-01b` FIXED), `c3_u3_component_and_anim_audit.cpp` (**5/5**), `c3_u4_dirty_prop_audit.cpp` (**13/13**), `c3_u3_transform_roots_audit.cpp` (**5/5**), `c3_boolean_distant_wasm_audit.mjs` (**3/3**, `useF64=true distDispEdges=36`), `c3_u3_numeric_scrub_wasm_audit.mjs` (**6/6**), `c3_u3_numeric_scrub_pwa.mjs` (**8/8**), `c3_rescale_pwa_wasm_audit.mjs` (**28/28**), `c3_pwa_scene_create_cloner_audit.mjs` (**4/4**), `c3_pwa_unite_symmetry_audit.mjs` (**1/1**). Note: `c3_u3_numeric_scrub_audit.cpp` scored `7/8` (`NS-08` `dosMs=51.45ms` vs `<50.0ms` on untouched `numeric_scrub`; queued for `U3s`).
+
+| Artifact | Change from `e0eaf793` (`6c3e09e9` pair) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | +599 | +150 | +252 |
+| Service worker | 0 | 0 | -3 |
+| WASM | +7,578 | +3,493 | +1,987 |
+| Packaged EXE | +24,085 | +13,221 | — |
+| Standalone editor HTML | +4,860 | +3,278 | — |
+
+WASM exports: `244 -> 245` total (`242 -> 243` function exports, `+1` for `frame_wasm_boolean_finish_f64`). Native PE deltas: `.text +19,456 B`, `.rdata +1,024 B`, `.data +512 B`, `.pdata +512 B`, `overlay +2,581 B`.
+
 ## U3q Cloner transform-root parity, portable C++23/WASM numeric scrub, default-sphere & bake `localOrigin` fixes
 
 [Measured pair](https://github.com/mozg4D/frame/tree/6c3e09e908f4ccdfad58eadb08c987925f0a4819) · [Evidence](evidence/U3q.json)
