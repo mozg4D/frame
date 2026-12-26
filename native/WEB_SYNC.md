@@ -2,6 +2,36 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3s Distant `+10 km` spline generators Float64 rebase, Linux GCC 14 CI fix & `numeric_scrub` perf
+
+[Measured pair](https://github.com/mozg4D/frame/tree/65754021fa8644dba0ca6c209dc81766a7756b30) · [Evidence](evidence/U3s.json)
+
+On top of `U3r` (`31a9005f` / `a9eb6ced`), `U3s` fixed the `U3r` Linux GCC 14 CI compile error, restored full Float64 precision for all distant `+10 km` spline generators on both hosts (`DSG-00..08` + `PWA-DSG-00..05` + `TR-03`), incorporated all C3 Sections 10e/10f/10g catches, optimized `numeric_scrub` `NS-08` from `51.45 ms` to **`2.25 ms`** (with exact negative midpoint parity `NS-09` and zero WASM Ryu bloat), and kept strictly **0 compiler warnings** across all 4 builds (`build-pair`, `build-inventory`, `build-inventory --trace`, `build_cpu.py`):
+
+- **Linux GCC 14 CI fix (`native/src/scene/scene_evaluation.cpp`):** Added missing `#include <cstring>` for `std::memcpy` at line 771.
+- **Both-hosts distant `+10 km` spline generators (`DSG-00..08`, `PWA-DSG-00..05`):** Applied the exact IEEE-754 Floating Origin rebase (`maxAbsMm * 1.1920928955078125e-7 > max(extMm, 1e-3) * 1e-4`) across:
+  - Native planar `Extrude` (`spline_generators.{hpp,cpp}` `DirectExtrusionSurface::hasLocalOrigin`/`localOriginMm`, `buildExtrusionSurfaceFromPlan`, multi-source merge, `buildGeneratorCageMeters`).
+  - WASM/PWA wire protocol (`wasm_web_accel_api.cpp` `writeDirectSurface` flag bit `2` + 3 little-endian `f64`s only when rebased; `index.html` `unpackSpr1` decode).
+  - Native FastPatch DX12/CPU (`scene_evaluation.cpp` `evalPatch`, `applyExtrudeDefaultPivot` adding `m.localOrigin`, `updateSplinePatchAutoLodViews` using `placedEntityWorld(id, worldTransforms_[slot].metres())`).
+  - Native `bakeGeneratorToEntities` (`scene_hierarchy.cpp` pre-mutation finiteness validation, surviving direct child `T(-bakeOrigMm)` compensation in the same Undo entry, `after.meshIndex` lease).
+  - Native public API/tools `placedFrame` parity (`frame_ai_tools.cpp` `formatCanonicalEntityJson` / `scene.inspect`, `frame_ai_views.cpp` `belt.route`, `frame_ai_editing.cpp` `mesh.edit` `lineCut`).
+  - PWA FastPatch (`index.html` `fastPatchComputeOrigin`, `packFastPatchControls`, `packIncidentControls`, `fastPatchPackFlat`, `relocatePatchCells` origin-mismatch guard, `fastPatchSourceAccuracy` global bounds, `writeFastPatchBounds`/`applyFastPatchExactBounds`/`updateFastPatchInPlace` `meshWorldMatrix` + `syncReplicas()`/`syncPoseWorld()` on `originChanged`, `objectPivot` for `extrude` adding `mesh.localOrigin`).
+- **`numeric_scrub` `NS-08`/`NS-09` (`native/src/editor/numeric_scrub.cpp`):** Kept `std::snprintf("%.12g")` under `#if defined(__EMSCRIPTEN__)` (preserving the `-103 KiB` WASM Ryu saving) and used `std::to_chars(..., std::chars_format::general, 12)` on native (`#else`, exact symmetric JS `toPrecision(12)` rounding, no UCRT lock), plus `10000LL` single-event step cap and `if (state.value == prevVal) break;` saturation early exit (`dosMs: 51.45 ms -> 2.25 ms`).
+
+### Verification
+
+The measured build (`65754021fa8644dba0ca6c209dc81766a7756b30`, version `2026 26 dec 07:15`, core `9d707aaaa2c3e5ab1474d7bb2b325e172526604fc1abdd7eaa3970814a3a74d3`, WASM `sha256-9xU8kVx/CXru3VZVE01EifhVUUjkF+SXefT32/n4s3s=`) passed all 4 builds with **0 compiler warnings**, `frame_core_tests.exe` (**44 suites, `509,416` assertions, `0` failures**, moving the new `U3s` test block into a `noinline` helper), **`comprehensive.mjs --scope=cpu` (`69/69` stages, `516,157` checks)**, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (107), `performance-cpu.mjs` (344), `viewport-gizmo-cpu.mjs` (276), `replicas-instances-cpu.mjs` (115), `replicas-instances-browser.mjs --only=rescaleCloner` (41), `boolean-unite-browser.mjs --only=distantUnite,uniteGenerator,distantSplineGen` (**169 checks**), `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated`, `document-hash.mjs`, `runtime-pair.mjs --inventory-only`, `test_inventory.py` (**16/16**), `tools/inventory/report.py --check` (`shared: 53`, `shadowed: 31`, `readOnlyHint: 0`, `problems: []`), and C3/scratch probes: `c3_distant_spline_generators_audit` copy (**9/9**, `DSG-00..08`, `sibDrift=0.0000mm`, `runtimeLodScale=1.0000`), `c3_distant_spline_wasm_audit.mjs` (**6/6**, `PWA-DSG-00..05`), `c3_u3_numeric_scrub_audit.cpp` (**9/9**, `NS-08 dosMs=2.25ms`, `NS-09` PASS), `tr03_check` (`formatCanonicalEntityJson` `minX=10000000.0000 spanX=0.4000`), `c3_unite_consumers_extended_audit.cpp` (**16/16**), `c3_u3_component_and_anim_audit.cpp` (**5/5**), `c3_u4_dirty_prop_audit.cpp` (**13/13**), `c3_u3_transform_roots_audit.cpp` (**5/5**), `c3_mesh_spline_hash_invariants_audit.cpp` (**8/8**), `c3_boolean_distant_wasm_audit.mjs` (**3/3**), `c3_u3_numeric_scrub_wasm_audit.mjs` (**6/6**), `c3_u3_numeric_scrub_pwa.mjs` (**8/8**), `c3_rescale_pwa_wasm_audit.mjs` (**28/28**), `c3_pwa_scene_create_cloner_audit.mjs` (**4/4**), `c3_pwa_unite_symmetry_audit.mjs` (**1/1**).
+
+| Artifact | Change from `31a9005f` (`a9eb6ced` pair) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | +2,795 | +761 | +467 |
+| Service worker | 0 | 0 | +1 |
+| WASM | +3,078 | +1,107 | +218 |
+| Packaged EXE | +133,780 | +59,429 | — |
+| Standalone editor HTML | +2,495 | +1,914 | — |
+
+WASM exports unchanged: `245` total (`243` function exports). Native PE deltas: `.text +12,288 B`, `.rdata +119,808 B` (native-only `std::to_chars` Ryu table), `.data 0`, `.pdata 0`, `overlay +1,684 B`.
+
 ## U3r Desktop handler parity, COW, U4 dirty scoping, `CA-01..05` and distant `Boolean` Float64 rebase
 
 [Measured pair](https://github.com/mozg4D/frame/tree/a9eb6ced8614c0dca3f114e68b07089a1b0686bc) · [Evidence](evidence/U3r.json)
