@@ -459,7 +459,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
     const bool genOrStructDirty =
         (lastCadEvalGenRev_ != cadGeneratorRevision_) ||
-        (lastCadEvalStructRev_ != structureRevision_);
+        (lastCadEvalStructRev_ != cadStructureRevision_);
     const bool transformOnlyCsgDirty =
         !genOrStructDirty &&
         (!booleanParams_.empty() || !uniteParams_.empty()) &&
@@ -472,9 +472,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
     if (genOrStructDirty) {
         lastCadEvalGenRev_       = cadGeneratorRevision_;
-        lastCadEvalStructRev_    = structureRevision_;
+        lastCadEvalStructRev_    = cadStructureRevision_;
         lastCadEvalTransformRev_ = transformRevision_;
-        lastCsgEvalCache_.clear();
     } else if (transformOnlyCsgDirty) {
         lastCadEvalTransformRev_ = transformRevision_;
     }
@@ -483,6 +482,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32) return;
         applyMaterialTagsToMesh(id, generated);
+        generated.provenanceId = nextCanonicalMeshProvenanceId();
         u32 mIdx = meshIndices_[slot];
         if (mIdx != kInvalidU32 && mIdx < meshes.size() &&
             meshes[mIdx].hasCustomUvProjection && !generated.hasCustomUvProjection) {
@@ -511,6 +511,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             meshes[mIdx] = std::move(generated);
         }
         assignMeshIndexSlot(slot, mIdx);
+        ++meshSlotRev_[mIdx];
         if (meshes[mIdx].hasLocalOrigin()) {
             entityMeshLocalOrigin_[id.raw] = meshes[mIdx].localOrigin;
         } else if (!entityMeshLocalOrigin_.empty()) {
@@ -695,7 +696,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         meshes.push_back(meshes[curMi]);
         assignMeshIndexSlot(slot, newMi);
         localSpheres_[slot] = meshes[newMi].sphere;
-        ++structureRevision_;
+        ++structureRevision_; ++cadStructureRevision_;
         fullGpuUploadPending_ = true;
         return newMi;
     };
@@ -725,6 +726,60 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
         if (k == EntityKind::ParamSolid && (flags_[i] & kEntityEnabled)) {
             if (const auto* pd = paramSolidDesc(id)) {
+                auto exactEq = [](const parametric::ExactMmEntry& a, const parametric::ExactMmEntry& b) {
+                    return a.set == b.set && a.mm == b.mm && a.scene == b.scene;
+                };
+                auto descEq = [&](const parametric::ParamSolidDesc& a, const parametric::ParamSolidDesc& b) {
+                    return a.shape == b.shape &&
+                           a.sizeX == b.sizeX && a.sizeY == b.sizeY && a.sizeZ == b.sizeZ &&
+                           a.diameter == b.diameter && a.outerDiameter == b.outerDiameter &&
+                           a.innerDiameter == b.innerDiameter && a.height == b.height &&
+                           a.totalHeight == b.totalHeight && a.approxAngleDeg == b.approxAngleDeg &&
+                           a.hardwareType == b.hardwareType && a.hardwareSize == b.hardwareSize &&
+                           a.boltLength == b.boltLength && a.unitScale == b.unitScale &&
+                           exactEq(a.exactSizeX, b.exactSizeX) && exactEq(a.exactSizeY, b.exactSizeY) &&
+                           exactEq(a.exactSizeZ, b.exactSizeZ) && exactEq(a.exactDiameter, b.exactDiameter) &&
+                           exactEq(a.exactOuterDiameter, b.exactOuterDiameter) && exactEq(a.exactInnerDiameter, b.exactInnerDiameter) &&
+                           exactEq(a.exactHeight, b.exactHeight) && exactEq(a.exactTotalHeight, b.exactTotalHeight) &&
+                           exactEq(a.exactBoltLength, b.exactBoltLength);
+                };
+                const bool hadMesh = (meshIndices_[i] != kInvalidU32);
+                auto computeParamSolidSig = [&]() -> u64 {
+                    u64 sig = 14695981039346656037ull;
+                    auto mix64 = [&](u64 v) { sig ^= v; sig *= 1099511628211ull; };
+                    mix64(static_cast<u64>(materialIds_[i]));
+                    mix64(materialIds_[i] < materials_.size() ? 1ull : 0ull);
+                    if (const auto* tags = materialTags(id); tags && !tags->empty()) {
+                        mix64(tags->size());
+                        for (const auto& tg : *tags) {
+                            mix64(tg.tagUid.lo); mix64(tg.tagUid.hi);
+                            mix64(tg.materialId);
+                            mix64(tg.faceIndices.size());
+                            for (u32 fi : tg.faceIndices) mix64(fi);
+                        }
+                    }
+                    const u32 curMi = meshIndices_[i];
+                    mix64(static_cast<u64>(curMi));
+                    const auto revIt = (curMi != kInvalidU32) ? meshSlotRev_.find(curMi) : meshSlotRev_.end();
+                    mix64(revIt != meshSlotRev_.end() ? revIt->second : 0ull);
+                    const bool authoredUv = (curMi < meshes.size() && meshes[curMi].hasAuthoredUv);
+                    mix64(authoredUv ? 1ull : 0ull);
+                    if (authoredUv && meshes[curMi].hasCustomUvProjection) {
+                        mix64(1ull);
+                        for (double v : meshes[curMi].uvProjectionMatrix.m) {
+                            u64 bits = 0;
+                            std::memcpy(&bits, &v, sizeof(bits));
+                            mix64(bits);
+                        }
+                    }
+                    return sig;
+                };
+                const u64 curMatSig = computeParamSolidSig();
+                if (auto pcIt = lastParamSolidCache_.find(id.raw);
+                    pcIt != lastParamSolidCache_.end() && pcIt->second.hadMesh == hadMesh &&
+                    pcIt->second.matSig == curMatSig && descEq(pcIt->second.desc, *pd)) {
+                    continue;
+                }
                 SplineCageData cage{};
                 CanonicalMesh cm{};
                 SplinePatchOptions opts{};
@@ -750,9 +805,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         cm.hasAuthoredUv = false;
                     }
                     assignGeneratedMesh(id, std::move(cm));
+                    lastParamSolidCache_[id.raw] = {*pd, meshIndices_[i] != kInvalidU32, computeParamSolidSig()};
                 } else {
                     resolvedSplineSummaries_.erase(id.raw);
                     clearGeneratedMesh(id);
+                    lastParamSolidCache_[id.raw] = {*pd, false, computeParamSolidSig()};
                 }
             }
         } else if (k == EntityKind::ParamSpline) {
@@ -1076,8 +1133,12 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     // Keep Surface Cloner mesh span fresh after Pass 0/1 potential reallocations of `meshes`!
     surfaceClonerMeshes_ = meshes;
 
+    auto slotRevOf = [&](u32 mi) -> u64 {
+        auto it = meshSlotRev_.find(mi);
+        return it != meshSlotRev_.end() ? it->second : 0u;
+    };
     auto csgCacheMatches = [](const CsgEvalCacheEntry& a, const CsgEvalCacheEntry& b) -> bool {
-        if (a.cadGenRev != b.cadGenRev || a.structRev != b.structRev || a.matRev != b.matRev ||
+        if (a.matRev != b.matRev ||
             a.kind != b.kind || a.boolOp != b.boolOp || a.hadMesh != b.hadMesh ||
             a.operands.size() != b.operands.size()) {
             return false;
@@ -1093,7 +1154,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         for (size_t oi = 0; oi < a.operands.size(); ++oi) {
             const auto& oa = a.operands[oi];
             const auto& ob = b.operands[oi];
-            if (oa.branchIndex != ob.branchIndex || oa.meshIndex != ob.meshIndex || oa.materialId != ob.materialId) {
+            if (oa.branchIndex != ob.branchIndex || oa.meshIndex != ob.meshIndex ||
+                oa.meshSlotRev != ob.meshSlotRev || oa.meshProvenanceId != ob.meshProvenanceId ||
+                oa.materialId != ob.materialId) {
                 return false;
             }
             for (int k = 0; k < 16; ++k) {
@@ -1167,7 +1230,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
                             const Mat4d& relW = o.world;
                             bd.srcs.push_back({&meshes[o.meshIndex], relW, o.materialId});
-                            sig.operands.push_back({branchIdx, o.meshIndex, o.materialId, relW});
+                            sig.operands.push_back({branchIdx, o.meshIndex, slotRevOf(o.meshIndex), meshes[o.meshIndex].provenanceId, o.materialId, relW});
                         }
                     }
                     if (!bd.srcs.empty()) {
@@ -1185,7 +1248,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                 }
             }
-            if (!genOrStructDirty && splineBranches.empty()) {
+            if (splineBranches.empty()) {
                 if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
                     continue;
                 }
@@ -1415,7 +1478,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         }
                         return true;
                     }
-                    const cad::BooleanPart accPart{&acc, Mat4d::identity(), accMat};
+                    const cad::BooleanPart accPart{&acc, acc.placedFrame(Mat4d::identity()), accMat};
                     const auto partsNext = makeParts(rhs);
                     CanonicalMesh next{};
                     cad::BooleanEvalMeta meta{};
@@ -1513,13 +1576,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
                     const Mat4d& relW = o.world;
                     uOps.push_back({&meshes[o.meshIndex], relW, o.materialId});
-                    sig.operands.push_back({0u, o.meshIndex, o.materialId, relW});
+                    sig.operands.push_back({0u, o.meshIndex, slotRevOf(o.meshIndex), meshes[o.meshIndex].provenanceId, o.materialId, relW});
                 }
             }
-            if (!genOrStructDirty) {
-                if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
-                    continue;
-                }
+            if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
+                continue;
             }
             if (!uOps.empty()) {
                 CanonicalMesh cm{};
@@ -1787,7 +1848,7 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
                 canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[curMi]);
                 assignMeshIndexSlot(sl, targetMi);
                 localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
-                ++structureRevision_;
+                ++structureRevision_; ++cadStructureRevision_;
                 fullGpuUploadPending_ = true;
             }
             mt->evaluatePolygon((*canonicalMeshesMut_)[targetMi]);

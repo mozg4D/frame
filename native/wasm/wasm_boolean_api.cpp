@@ -181,6 +181,10 @@ std::string buildReportJson(const BooleanResult& res) {
     if (r.trusted && !res.indices.empty()) {
         s += ",\"displayEdgeMilliseconds\":" + fmtNum(r.displayEdgeMs);
     }
+    if (res.hasLocalOrigin) {
+        s += ",\"localOrigin\":[" + fmtNum(res.localOrigin[0]) + "," +
+             fmtNum(res.localOrigin[1]) + "," + fmtNum(res.localOrigin[2]) + "]";
+    }
     s += "}";
     return s;
 }
@@ -281,12 +285,13 @@ FRAME_WASM_EXPORT void frame_wasm_boolean_session_free(uint32_t handle) {
     gSessions.erase(handle);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
+uint32_t finishBooleanWasmImpl(
     uint32_t sessionHandle,
     const uint32_t* maskA, uint32_t maskAWords,
     const uint32_t* maskB, uint32_t maskBWords,
     uint32_t readbackBytes, double filterMs,
-    const float* cagePoints, uint32_t cagePointFloats,
+    const float* cagePointsF32, uint32_t cagePointFloats,
+    const double* cagePointsF64, uint32_t cagePointDoubles,
     const uint32_t* cageLines, uint32_t cageLineUints) {
     setLastError("");
     auto it = gSessions.find(sessionHandle);
@@ -305,7 +310,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
         setLastError("GPU filter mask B out of bounds");
         return 0u;
     }
-    if (cagePointFloats > 0u && (!cagePoints || !readableRange(cagePoints, cagePointFloats, sizeof(f32), alignof(f32)))) {
+    if (cagePointFloats > 0u && (!cagePointsF32 || !readableRange(cagePointsF32, cagePointFloats, sizeof(f32), alignof(f32)))) {
+        setLastError("Cage points out of bounds");
+        return 0u;
+    }
+    if (cagePointDoubles > 0u && (!cagePointsF64 || !readableRange(cagePointsF64, cagePointDoubles, sizeof(f64), alignof(f64)))) {
         setLastError("Cage points out of bounds");
         return 0u;
     }
@@ -333,8 +342,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
     resSlot->result = finishBooleanSession(
         sessionSlot->session,
         filterPtr,
-        std::span<const f32>(cagePoints, cagePointFloats),
-        std::span<const u32>(cageLines, cageLineUints));
+        std::span<const f32>(cagePointsF32, cagePointFloats),
+        std::span<const u32>(cageLines, cageLineUints),
+        std::span<const f64>(cagePointsF64, cagePointDoubles));
     if (!resSlot->result.ok) {
         setLastError(resSlot->result.error.empty() ? "Boolean evaluation failed" : resSlot->result.error);
         return 0u;
@@ -362,6 +372,34 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
     const uint32_t handle = gNextBoolHandle++;
     gResults.emplace(handle, std::move(resSlot));
     return handle;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
+    uint32_t sessionHandle,
+    const uint32_t* maskA, uint32_t maskAWords,
+    const uint32_t* maskB, uint32_t maskBWords,
+    uint32_t readbackBytes, double filterMs,
+    const float* cagePoints, uint32_t cagePointFloats,
+    const uint32_t* cageLines, uint32_t cageLineUints) {
+    return finishBooleanWasmImpl(sessionHandle, maskA, maskAWords, maskB, maskBWords,
+                                 readbackBytes, filterMs,
+                                 cagePoints, cagePointFloats,
+                                 nullptr, 0u,
+                                 cageLines, cageLineUints);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish_f64(
+    uint32_t sessionHandle,
+    const uint32_t* maskA, uint32_t maskAWords,
+    const uint32_t* maskB, uint32_t maskBWords,
+    uint32_t readbackBytes, double filterMs,
+    const double* cagePoints, uint32_t cagePointDoubles,
+    const uint32_t* cageLines, uint32_t cageLineUints) {
+    return finishBooleanWasmImpl(sessionHandle, maskA, maskAWords, maskB, maskBWords,
+                                 readbackBytes, filterMs,
+                                 nullptr, 0u,
+                                 cagePoints, cagePointDoubles,
+                                 cageLines, cageLineUints);
 }
 
 FRAME_WASM_EXPORT const WasmBooleanResultHeader* frame_wasm_boolean_result_header(uint32_t handle) {

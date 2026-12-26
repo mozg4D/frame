@@ -77,9 +77,9 @@ void setPsrValue(PsrEval& pe, const Mat4d& local, AnimChannelKind channel, f64 v
     case AnimChannelKind::RotX: pe.rotDeg.x = value; break;
     case AnimChannelKind::RotY: pe.rotDeg.y = value; break;
     case AnimChannelKind::RotZ: pe.rotDeg.z = value; break;
-    case AnimChannelKind::SclX: pe.scl.x = std::max(value, 1e-4); break;
-    case AnimChannelKind::SclY: pe.scl.y = std::max(value, 1e-4); break;
-    case AnimChannelKind::SclZ: pe.scl.z = std::max(value, 1e-4); break;
+    case AnimChannelKind::SclX: pe.scl.x = std::max(value, 1e-9); break;
+    case AnimChannelKind::SclY: pe.scl.y = std::max(value, 1e-9); break;
+    case AnimChannelKind::SclZ: pe.scl.z = std::max(value, 1e-9); break;
     default: break;
     }
 }
@@ -1006,6 +1006,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
 
         const u8 bit = static_cast<u8>(tr.channel);
         if (bit <= 8u) {
+            if (!std::isfinite(val)) continue;
             auto& pe = psrByEntityRaw[eid.raw];
             setPsrValue(pe, scene.localTransforms()[scene.toDense(eid)], tr.channel, val);
         }
@@ -1015,7 +1016,9 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
         const auto& local = scene.localFrames()[scene.toDense(eid)];
-        scene.setLocalTransform(eid, local.withComponents(applyPsrValues(local.metres(), pe), pe.mask, (pe.mask & 0x1f8u) != 0));
+        const SceneFrame nextLocal = local.withComponents(applyPsrValues(local.metres(), pe), pe.mask, (pe.mask & 0x1f8u) != 0);
+        if (!nextLocal.finite()) continue;
+        scene.setLocalTransform(eid, nextLocal);
         anyMutated = true;
     }
 

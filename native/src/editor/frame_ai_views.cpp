@@ -254,16 +254,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 for (EntityId eid : targets) {
                     if (!eid.isValid() || !scene.isAlive(eid)) continue;
                     const u32 sl = scene.toDense(eid);
-                    const Mat4d& wm = scene.worldTransforms()[sl];
+                    const Mat4d wm = scene.placedEntityWorld(eid, scene.worldTransforms()[sl]);
                     const u32 mi = scene.meshIndices()[sl];
                     if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
                         for (const Vec3f& p : (*meshes)[mi].positions) {
                             box.expand(wm.transformPoint({p.x, p.y, p.z}).toFloat());
                         }
-                    } else {
+                    } else if (mi != kInvalidU32) {
                         const BoundingSphere4f sp = scene.localSpheres()[sl];
                         const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
                         const f32 r = std::max(sp.r, 0.05f);
+                        box.expand({c.x - r, c.y - r, c.z - r});
+                        box.expand({c.x + r, c.y + r, c.z + r});
+                    } else {
+                        const Vec3f c = wm.translationVec().toFloat();
+                        const f32 r = 0.05f;
                         box.expand({c.x - r, c.y - r, c.z - r});
                         box.expand({c.x + r, c.y + r, c.z + r});
                     }

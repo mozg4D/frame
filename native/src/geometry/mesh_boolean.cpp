@@ -38,6 +38,7 @@ struct PreparedNativeOperand {
 
 bool prepareNativeOperand(const CanonicalMesh& src,
                           const Mat4d& xform,
+                          const Vec3d& origin,
                           u32 baseMatId,
                           std::vector<u32>& combinedPalette,
                           std::unordered_map<u32, u16>& matToSlot,
@@ -65,7 +66,7 @@ bool prepareNativeOperand(const CanonicalMesh& src,
 
     out.positions.resize(vc * 3);
     for (size_t v = 0; v < vc; ++v) {
-        const Vec3d tp = xform.transformPoint({src.positions[v].x, src.positions[v].y, src.positions[v].z});
+        const Vec3d tp = xform.transformPoint({src.positions[v].x, src.positions[v].y, src.positions[v].z}) - origin;
         if (!finitePublicationPosition(tp)) return false;
         out.positions[v * 3 + 0] = static_cast<f32>(tp.x);
         out.positions[v * 3 + 1] = static_cast<f32>(tp.y);
@@ -193,6 +194,37 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     }
     outMesh.creaseAngleDeg = creaseDeg;
 
+    Vec3d bMin{1e308, 1e308, 1e308};
+    Vec3d bMax{-1e308, -1e308, -1e308};
+    bool anyPt = false;
+    auto scanSide = [&](std::span<const BooleanPart> srcParts) {
+        for (const auto& bp : srcParts) {
+            if (!bp.mesh || bp.mesh->positions.empty() || bp.mesh->indices.empty()) continue;
+            for (const Vec3f& p : bp.mesh->positions) {
+                const Vec3d tp = bp.xform.transformPoint({p.x, p.y, p.z});
+                if (!std::isfinite(tp.x) || !std::isfinite(tp.y) || !std::isfinite(tp.z)) continue;
+                bMin.x = std::min(bMin.x, tp.x); bMax.x = std::max(bMax.x, tp.x);
+                bMin.y = std::min(bMin.y, tp.y); bMax.y = std::max(bMax.y, tp.y);
+                bMin.z = std::min(bMin.z, tp.z); bMax.z = std::max(bMax.z, tp.z);
+                anyPt = true;
+            }
+        }
+    };
+    scanSide(partsA);
+    scanSide(partsB);
+    Vec3d localOrigin{0.0, 0.0, 0.0};
+    bool needRebase = false;
+    if (anyPt) {
+        const f64 ext = std::max({bMax.x - bMin.x, bMax.y - bMin.y, bMax.z - bMin.z});
+        const f64 maxAbs = std::max({std::abs(bMin.x), std::abs(bMax.x),
+                                     std::abs(bMin.y), std::abs(bMax.y),
+                                     std::abs(bMin.z), std::abs(bMax.z)});
+        if (ext > 0.0 && maxAbs * 1.1920928955078125e-7 > ext * 1e-4) {
+            localOrigin = (bMin + bMax) * 0.5;
+            needRebase = true;
+        }
+    }
+
     std::vector<u32> combinedPalette;
     std::unordered_map<u32, u16> matToSlot;
     std::vector<f32> cagePoints;
@@ -213,7 +245,7 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
         for (const auto& bp : srcParts) {
             if (!bp.mesh || bp.mesh->positions.empty() || bp.mesh->indices.empty()) continue;
             PreparedNativeOperand opData{};
-            if (!prepareNativeOperand(*bp.mesh, bp.xform, bp.baseMat, combinedPalette, matToSlot, cagePoints, cageLines, opData)) {
+            if (!prepareNativeOperand(*bp.mesh, bp.xform, localOrigin, bp.baseMat, combinedPalette, matToSlot, cagePoints, cageLines, opData)) {
                 return false;
             }
             if (bp.mesh->hasAuthoredUv) preservedUv = true;
@@ -360,6 +392,11 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     outMesh.creaseAngleDeg = creaseDeg;
     outMesh.computeCreaseNormals(preservedUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
     outMesh.hasAuthoredUv = preservedUv;
+    if (needRebase) {
+        outMesh.localOrigin = localOrigin;
+    } else if (res.hasLocalOrigin) {
+        outMesh.localOrigin = {res.localOrigin[0], res.localOrigin[1], res.localOrigin[2]};
+    }
     outMesh.recomputeBounds();
 
     auto finite3 = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };

@@ -283,6 +283,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_boolean_session_header
     _frame_wasm_boolean_session_free
     _frame_wasm_boolean_finish
+    _frame_wasm_boolean_finish_f64
     _frame_wasm_boolean_result_header
     _frame_wasm_boolean_result_free
     _frame_wasm_boolean_planar

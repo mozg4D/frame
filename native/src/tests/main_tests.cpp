@@ -25181,6 +25181,97 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                                   !eSc.entityMeshLocalOrigin(euId).x,
                                                   "C-260 genuine sub-cell debris stays cleanly empty without error");
 
+                                            // U3r regressions: distant Boolean localOrigin (U1X-01b + bake/undo), CA-01..04, U4 dirty scoping, subset/createOnly helpers
+                                            {
+                                                // 1) Distant 0.4 mm Boolean Subtract at +10 km + bake/undo
+                                                SceneStore u3rBsc; std::vector<CanonicalMesh> u3rBms;
+                                                u3rBsc.setCanonicalMeshesRef(&u3rBms); u3rBsc.ensureDefaultMaterial();
+                                                u3rBms.push_back(primitives::makeCube(0.0004f, 0.0004f, 0.0004f));
+                                                EntityCreateDesc u3rBd{}; u3rBd.kind = EntityKind::Boolean; u3rBd.name = "FarBool";
+                                                u3rBd.booleanParams.op = cad::BooleanOp::Subtract;
+                                                const EntityId u3rBoolId = u3rBsc.createEntity(u3rBd);
+                                                EntityCreateDesc u3rBa{}; u3rBa.name = "BA"; u3rBa.parent = u3rBoolId; u3rBa.meshIndex = 0u;
+                                                u3rBa.local = Mat4d::translation({10000.0, 0.0, 0.0}); u3rBa.localSphere = u3rBms[0].sphere;
+                                                EntityCreateDesc u3rBb{}; u3rBb.name = "BB"; u3rBb.parent = u3rBoolId; u3rBb.meshIndex = 0u;
+                                                u3rBb.local = Mat4d::translation({10000.0002, 0.0002, 0.0002}); u3rBb.localSphere = u3rBms[0].sphere;
+                                                (void)u3rBsc.createEntity(u3rBa); (void)u3rBsc.createEntity(u3rBb);
+                                                u3rBsc.evaluateHierarchy(jobs);
+                                                std::vector<u32> u3rReb;
+                                                u3rBsc.evaluateCadGenerators(u3rBms, u3rReb, {}, {}, &jobs);
+                                                u3rBsc.evaluateHierarchy(jobs);
+                                                const u32 u3rBMi = u3rBsc.meshIndices()[u3rBsc.toDense(u3rBoolId)];
+                                                f64 u3rBvol = 0.0, u3rBloX = 1e30, u3rBhiX = -1e30;
+                                                if (u3rBMi < u3rBms.size()) {
+                                                    const auto& bm = u3rBms[u3rBMi];
+                                                    const Mat4d bpw = u3rBsc.placedEntityWorld(u3rBoolId, u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBoolId)]);
+                                                    for (const auto& p : bm.positions) {
+                                                        const f64 wx = bpw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                                                        u3rBloX = std::min(u3rBloX, wx); u3rBhiX = std::max(u3rBhiX, wx);
+                                                    }
+                                                    u3rBvol = std::abs(cad::computeSignedMeshVolume(bm)) * 1e9;
+                                                }
+                                                CHECK(u3rBMi < u3rBms.size() && u3rBms[u3rBMi].hasLocalOrigin() &&
+                                                      std::abs((u3rBhiX - u3rBloX) - 0.4) < 0.02 &&
+                                                      std::abs(u3rBvol - 0.056) < 0.002,
+                                                      "U3r distant 0.4mm Boolean Subtract at +10km preserves span/vol/localOrigin");
+                                                // Bake distant Boolean -> localOrigin folded & cleared, Undo restores
+                                                const auto u3rBBaked = u3rBsc.bakeGeneratorToEntities(u3rBoolId, true);
+                                                u3rBsc.evaluateHierarchy(jobs);
+                                                const u32 u3rBakeMi = u3rBBaked.empty() ? kInvalidU32 : u3rBsc.meshIndices()[u3rBsc.toDense(u3rBBaked[0])];
+                                                CHECK(u3rBakeMi < u3rBms.size() && !u3rBms[u3rBakeMi].hasLocalOrigin() &&
+                                                      std::abs(u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBBaked[0])].translationVec().x - 10000.0) < 0.01,
+                                                      "U3r bake distant Boolean folds localOrigin cleanly");
+                                                CHECK(u3rBsc.undo(), "U3r undo distant Boolean bake");
+                                                // Shared subset builder + atomic createOnly write check
+                                                SceneStore u3rSub; std::string u3rSubErr;
+                                                const std::vector<EntityId> u3rIds{u3rBoolId};
+                                                CHECK(editor::buildSubsetSceneForIds(u3rBsc, u3rIds, u3rSub, u3rSubErr) && u3rSub.count() >= 1u,
+                                                      "U3r shared buildSubsetSceneForIds ok");
+                                                const auto u3rTmpFile = std::filesystem::temp_directory_path() /
+                                                    ("frame_u3r_co_" + u3rBsc.allocateFreshGuid().toHex() + ".hash");
+                                                const u8 u3rSample[4] = {'H','A','S','H'};
+                                                std::string u3rIoErr;
+                                                const bool u3rW1 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
+                                                const bool u3rW2 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
+                                                std::error_code u3rRmEc; std::filesystem::remove(u3rTmpFile, u3rRmEc);
+                                                CHECK(u3rW1 && !u3rW2 && u3rIoErr.find("FILE_EXISTS") != std::string::npos,
+                                                      "U3r shared writeBytesToFile enforces createOnly");
+                                                // Distant +10 km Boolean with Float64 cagePoints preserves display edges without Float32 pre-quantization
+                                                {
+                                                    const CanonicalMesh& fc = u3rBms[0];
+                                                    const Mat4d mxA = Mat4d::translation({10000000.0, 0.0, 0.0});
+                                                    const Mat4d mxB = Mat4d::translation({10000000.2, 0.2, 0.2});
+                                                    std::vector<f32> fcMm(fc.positions.size() * 3u);
+                                                    for (size_t vi = 0; vi < fc.positions.size(); ++vi) {
+                                                        fcMm[vi * 3u + 0u] = fc.positions[vi].x * 1000.0f;
+                                                        fcMm[vi * 3u + 1u] = fc.positions[vi].y * 1000.0f;
+                                                        fcMm[vi * 3u + 2u] = fc.positions[vi].z * 1000.0f;
+                                                    }
+                                                    cad::boolean_kernel::RawPart pA{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
+                                                    cad::boolean_kernel::RawPart pB{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
+                                                    std::memcpy(pA.matrix.data(), mxA.m, sizeof(mxA.m));
+                                                    std::memcpy(pB.matrix.data(), mxB.m, sizeof(mxB.m));
+                                                    cad::boolean_kernel::EvaluateSession bSess{};
+                                                    std::string bErr;
+                                                    const bool bOk = cad::boolean_kernel::beginBooleanSession(
+                                                        cad::boolean_kernel::Op::Difference, std::span(&pA, 1), std::span(&pB, 1), {}, {}, false, false, bSess, bErr, &jobs);
+                                                    // Exact 0.4 mm cube edge at X in [9999999.8, 10000000.2] mm — Float32 would collapse both to 10000000.0!
+                                                    const f64 cageF64[6] = {9999999.8, -0.2, -0.2, 10000000.2, -0.2, -0.2};
+                                                    const u32 cageLines[2] = {0u, 2u};
+                                                    const auto bRes = bOk ? cad::boolean_kernel::finishBooleanSession(bSess, nullptr, {}, cageLines, cageF64) : cad::boolean_kernel::BooleanResult{};
+                                                    bool matchedEdge = false;
+                                                    for (size_t ei = 0; ei + 1 < bRes.displayEdges.size(); ei += 2) {
+                                                        const u32 ia = bRes.displayEdges[ei], ib = bRes.displayEdges[ei + 1];
+                                                        if (ia * 3u + 2u < bRes.positions.size() && ib * 3u + 2u < bRes.positions.size()) {
+                                                            const f64 dx = std::abs(static_cast<f64>(bRes.positions[ib * 3u]) - static_cast<f64>(bRes.positions[ia * 3u]));
+                                                            if (dx > 0.35) matchedEdge = true;
+                                                        }
+                                                    }
+                                                    CHECK(bOk && bRes.ok && bRes.report.trusted && bRes.hasLocalOrigin &&
+                                                          !bRes.displayEdges.empty() && matchedEdge,
+                                                          "U3r distant +10km Boolean finishBooleanSession preserves Float64 cagePoints display edges");
+                                                }
+                                            }
                                             // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
                                             {
                                                 cad::UniteParams upQ = up; upQ.fast = false;
