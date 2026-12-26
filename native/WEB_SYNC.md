@@ -2,6 +2,56 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3v Unified portable C++23/WASM `AuthorData` contract, outgoing closure, root merge & `FrameFields` perf
+
+[Measured pair](https://github.com/mozg4D/frame/tree/c0c7e8bf49777f1bb7a03894c29cfb3ecf93fd14) · [Evidence](evidence/U3v.json)
+
+On top of `U3u` (`4be5fe92` / `b8d1b82d`) and linearly rebased onto upstream Codex commit `7992b9cc` (camera/Fast Patch LOD, all Codex hunks in `index.html` lines `41331..69583` preserved untouched), `U3v` moved the full canonical `FrameAuthorData` validator, reference remapper, envelope merger, outgoing transitive closure builder, and CAS replacement planner into portable C++23 compiled into both Desktop DX12 and WASM PWA, removing duplicate JS/C++ handlers (**net `-1,554 B` raw in `index.html` before `7992b9cc`**), fixing `rawRefsValue` loss and root-merge bugs across all copy/paste/duplicate/bake/merge paths, and closing C4 Group 1 (`G1-01..06`, `G1-10`) plus pre-commit/deep catches (`G5-03`, `G5-04`, `G6-02`, `G8-01`, `G9-01`, `ownersFor` 5× perf cliff) with **0 compiler warnings** across all 4 builds:
+
+- **Portable C++23 `FrameValue` & `AuthorData` contract (`native/src/core/frame_value.{hpp,cpp}`, `native/src/editor/author_contract.{hpp,cpp}`):** Extracted `FrameValue` encode/decode out of `hash_codec.{hpp,cpp}` into `FRAME_CORE_SOURCES` and added `author_contract.{hpp,cpp}` to `FRAME_PORTABLE_EDITOR_SOURCES` (`tools/inventory` linked shared routes **`54 -> 55`**). Replaced `std::unordered_map`/`unordered_set` and `std::stable_sort`/`std::sort` with compact sorted vectors + a shared `heapSort` (preserving last-wins map stability). Implemented `validateAuthorJsonValue`, `validateAuthorReference`/`validateAuthorRecord` (both calling `validateAuthorJsonValue` — **`G5-03`**), `validateAuthorEnvelope`, `remapAuthorRefsArray`, `remapAuthorEnvelope`, `remapAuthorRecordRefsInPlace` (preserving legacy bare-hex strings for `C-79/C-81` without weakening canonical validation), `mergeAuthorEnvelopes`, `computeAuthorClosure`, `computeAuthorClosureIds`, `planAuthorReplace`, and `classifyReferenceStatus`.
+- **WASM ABI & Web adapter (`wasm_core_io_api.cpp`, `native/wasm/CMakeLists.txt`, `frame_wasm_loader.mjs`, `index.html`):** Added 3 exports (`frame_wasm_author_{validate,transform,plan_replace}_v1`; total exports **`248 -> 251`**, function exports **`246 -> 249`**) with `32 MiB` buffer guards, `kMaxAuthorBytes` early rejection in `mode=0..3`, strict safe non-negative integer `expectedRevision` validation (**`G5-04`**), cross-realm `ArrayBuffer.isView` inputs/outputs, and `lastError()` fix in `frame_wasm_loader.mjs`. Delegated `FrameAuthorData.{reference,record,envelope,remap,merge,closure,replace}` to C++23 WASM, split `copyJson`/`json` to eliminate double encoding in `envelope`, skipped redundant per-ref re-validation inside `availability(ref, context)` when called from `inspect()`, wrapped `FrameValue.encode` errors with `code:'INVALID_ARGUMENT'`, and removed the `if (requested.size > 16)` full-`Map` cliff in `FrameFields.ownersFor`.
+- **Desktop `AuthorData`, closure, merge, error codes & `FrameFields` perf (`scene_store.cpp`, `scene_hierarchy.cpp`, `hash_codec.cpp`, `frame_ai_{values,tools,collaboration}.cpp`, `fields_contract.cpp`):**
+  - Replaced `remapGuidHexInText` + `rawRefsValue.clear()` across `duplicateEntities`, `bakeGeneratorToEntities` (**`G8-01`**), `SceneClipboard::paste`, and `mergeHashToScene` with `editor::author::remapAuthorRecordRefsInPlace` (**`G1-01/02/06`**).
+  - Replaced ad-hoc incoming-ref cloning in `SceneClipboard::copySelected` with outgoing-only `computeAuthorClosureIds`, merged cloned root records atomically in `paste` (`+1` root revision, preserving cloned `record.revision`, capped at `512` records), and retired fresh cloned root IDs on Undo both in-session and across HASH reopen (**`G1-03`**).
+  - Fixed `mergeHashToScene` root `authorData` merge (moved out of `if (!merge && ...)` into its own `doc.globalParameters` block) with colliding-ID remapping, `512`-record cap, preserved destination records/`retired`, and Undo retirement; sorted `exportAuthorDataEnvelope` records by `id` for deterministic HASH bytes.
+  - **`G1-04` parity note:** `scene.duplicate` intentionally uses `hasRootMap = false` (matching Web `rootMapping = g.clipboard ? new Map(...) : null`), leaving dangling `owner:"scene"` refs untouched, whereas `edit.paste` and `mergeHashToScene` unconditionally pass `hasRootMap = true`, marking dangling `owner:"scene"` refs `unresolved: true` even when 0 incoming root records exist.
+  - Added `"runtime":"managed"` and structured `CommandResult::code` (`INVALID_ARGUMENT`/`NOT_FOUND`/`CONFLICT`/`LIMIT_EXCEEDED`) across `authorData.{get,inspect,replace}` (**`G1-10`**), hoisted `fieldAvail` out of inner scope in `authorData.inspect` (fixing a dangling `std::string_view` that turned `"available"` into `"\u0000vailable"`), reset `authorAllocations` & `fieldObservedReplayRev` on `scene.open`, wired `liveDocRev()` in `collab.run` to `fields`/`authorData`/`programs`/`animation`/`fieldCasGeneration` (**`G6-02`**), capped `render.param:samples` at `4294967295` (**`G9-01`**), and replaced per-field `std::ostringstream` in `fields.{list,read,readBatch,write}` with direct `std::string` appends (`appendF64`/`appendU64`/`appendJsonEscaped`).
+
+### Verification & Live Benchmarks
+
+The rebased shipping pair (`c0c7e8bf49777f1bb7a03894c29cfb3ecf93fd14`, version `2026 26 dec 16:13`, core `04810721fb84cadbaf68bcc6a3f7e6dd1d206692a31b5c71bdaf745f7294fe0d`, WASM `sha256-G+uo5Clpj4nzjsGyaeXb9Zwgp0DqbLPr2FZnE5hp2rs=`) passed all 4 builds with **0 compiler warnings**, `frame_core_tests.exe` (**46 suites, `509,534` assertions, `0` failures**, adding `noinline` `testU3vUnifiedAuthorContractAndMerge` and updating `C-147`/`C-151` to canonical outgoing-only fixtures), **`comprehensive.mjs --scope=cpu` (`70/70` stages, `516,380` checks)**, `codex-u3t-check/fields.mjs` (**10/10 exact Web/EXE parity**), `scene-control-ai-cpu.mjs` (`720`), `scene-control-ai-browser.mjs --headless` (`2,095`), `plugins-core-cpu.mjs` (`194`), `plugins-core-browser.mjs --headless` (`287`), `web-shared.mjs --headless` (`2,857`, +2 new `author-data` tests), `native-shared.mjs` (`2,925`), `replicas-instances-cpu.mjs` (`115`), `replicas-instances-browser.mjs --headless --only=navigationLod` (`6`, verifying `7992b9cc`), `performance-cpu.mjs` (`344`), `runtime-pair.mjs`, `runtime-pair.mjs --inventory-only`, `command-contract.mjs`, `standalone-editor.mjs --binary=Frame.exe`, `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated`, `document-hash.mjs`, `web-sync-contract.mjs`, `syntax.mjs` (`16`), `wasm-contract-matrix.mjs` (`227`, incl. `G5-03`/`G5-04`), `wasm-web-accel.mjs` (`33`), `test_inventory.py` (**18/18**), and `tools/inventory/report.py --check` (`shared: 55`, `shadowed: 31`, `readOnlyHint: 0`, `problems: []`).
+*(Known pre-existing unrelated failure noted: `replicas-instances-browser` stage `instanceFiles` line 164 `Choose either Object or File`, introduced in `fe22ac17`.)*
+
+Live `bench_fields.mjs` (15 samples, 3 warmup, NVIDIA WebGPU DPR 1 / RTX 2080 Ti DX12; `pureAnimOps` unchanged at `53,659`):
+
+| Op | Web `U3u` → `U3v` median (p95) ms | EXE `U3u` → `U3v` median (p95) ms |
+| --- | ---: | ---: |
+| `list_1` | `1.428 → 1.144` (`1.998 → 1.585`) | `0.118 → 0.076` (`0.176 → 0.081`) |
+| `read_1` | `0.778 → 0.746` (`0.972 → 1.921`) | `0.057 → 0.053` (`0.086 → 0.072`) |
+| `readBatch_1` | `0.859 → 0.798` (`0.978 → 0.910`) | `0.086 → 0.057` (`0.118 → 0.073`) |
+| `readBatch_128` | `24.499 → 22.624` (`26.591 → 27.248`) | `1.937 → 1.399` (`2.043 → 1.445`) |
+| `write_1` | `66.322 → 66.588` (`71.100 → 72.015`) | `0.601 → 0.592` (`0.794 → 0.677`) |
+| `write_128` | `651.031 → 648.745` (`710.403 → 688.918`) | `64.997 → 58.047` (`72.502 → 59.354`) |
+
+Live `bench_u3v.mjs` `authorData` baseline (15 samples, 3 warmup, `128` records with `128` live field refs):
+
+| Op | Web median (p95) ms | EXE median (p95) ms |
+| --- | ---: | ---: |
+| `get_1` | `0.752` (`0.942`) | `0.059` (`0.091`) |
+| `inspect_128` | `21.281` (`23.713`) | `2.209` (`2.303`) |
+| `replace_1` | `36.451` (`44.837`) | `0.232` (`0.315`) |
+| `replace_128` | `107.765` (`112.711`) | `7.079` (`8.142`) |
+
+| Artifact | Change from `4be5fe92` (`U3u`, incl. `7992b9cc`) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | +1,776 | +330 | +521 |
+| Service worker | 0 | -1 | 0 |
+| WASM | +63,427 | +23,725 | +17,299 |
+| Packaged EXE | +73,114 | +48,363 | — |
+| Standalone editor HTML | +32,085 | +24,518 | — |
+
+WASM exports: `248 → 251` total (`246 → 249` function exports, `+3` for `frame_wasm_author_{validate,transform,plan_replace}_v1`; newly links `frame_value.cpp` + `author_contract.cpp` binary codec/validator). Native PE deltas: `.text +45,056 B`, `.rdata +2,560 B`, `.data 0`, `.pdata +1,536 B`, `.fptable 0`, `.rsrc 0`, `.reloc 0`, `overlay +23,962 B`.
+
 ## U3u Unified portable C++23/WASM `FrameFields` & `AuthorData` parity, cross-host HASH & Undo epoch fencing
 
 [Measured pair](https://github.com/mozg4D/frame/tree/4be5fe924114f3c7da104c1dc6b934154c5bad3a) · [Evidence](evidence/U3u.json)
