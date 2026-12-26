@@ -1142,28 +1142,40 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     }
     if (totalInputTris == 0u || totalInputTris > std::numeric_limits<u32>::max()) return false;
 
-    std::vector<std::vector<Vec3d>> worldVertsMm(operands.size());
     Vec3d bboxMinMm{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
     Vec3d bboxMaxMm{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
     for (size_t oi = 0u; oi < operands.size(); ++oi) {
         const auto& op = operands[oi];
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
         const auto& pos = op.mesh->positions;
-        worldVertsMm[oi].resize(pos.size());
         for (size_t i = 0; i < pos.size(); ++i) {
             const Vec3d p = op.relativeTransform.transformPoint({pos[i].x, pos[i].y, pos[i].z}) * kMetersToMm;
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
-            worldVertsMm[oi][i] = p;
             bboxMinMm.x = std::min(bboxMinMm.x, p.x); bboxMaxMm.x = std::max(bboxMaxMm.x, p.x);
             bboxMinMm.y = std::min(bboxMinMm.y, p.y); bboxMaxMm.y = std::max(bboxMaxMm.y, p.y);
             bboxMinMm.z = std::min(bboxMinMm.z, p.z); bboxMaxMm.z = std::max(bboxMaxMm.z, p.z);
         }
     }
-    const Vec3d rebaseOriginMm{
-        bboxMinMm.x * 0.5 + bboxMaxMm.x * 0.5,
-        bboxMinMm.y * 0.5 + bboxMaxMm.y * 0.5,
-        bboxMinMm.z * 0.5 + bboxMaxMm.z * 0.5,
-    };
+    const f64 extentMm = std::max({
+        bboxMaxMm.x - bboxMinMm.x,
+        bboxMaxMm.y - bboxMinMm.y,
+        bboxMaxMm.z - bboxMinMm.z,
+    });
+    const f64 approxCellMm = extentMm / static_cast<f64>(resolution);
+    const f64 maxAbsMm = std::max({
+        std::abs(bboxMinMm.x), std::abs(bboxMaxMm.x),
+        std::abs(bboxMinMm.y), std::abs(bboxMaxMm.y),
+        std::abs(bboxMinMm.z), std::abs(bboxMaxMm.z),
+    });
+    const bool needsRebase = std::isfinite(approxCellMm) && approxCellMm > 0.0 &&
+        (maxAbsMm * 1.1920928955078125e-7 > approxCellMm * 1e-3);
+    const Vec3d rebaseOriginMm = needsRebase
+        ? Vec3d{
+            bboxMinMm.x * 0.5 + bboxMaxMm.x * 0.5,
+            bboxMinMm.y * 0.5 + bboxMaxMm.y * 0.5,
+            bboxMinMm.z * 0.5 + bboxMaxMm.z * 0.5,
+        }
+        : Vec3d{0.0, 0.0, 0.0};
     if (!std::isfinite(rebaseOriginMm.x) || !std::isfinite(rebaseOriginMm.y) || !std::isfinite(rebaseOriginMm.z)) {
         return false;
     }
@@ -1177,9 +1189,15 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         const auto& pos = op.mesh->positions;
         const auto& idx = op.mesh->indices;
         const bool flipped = op.relativeTransform.determinant3x3() < 0.0;
+        const Vec3d tShiftedMm = op.relativeTransform.translationVec() * kMetersToMm - rebaseOriginMm;
+        if (!std::isfinite(tShiftedMm.x) || !std::isfinite(tShiftedMm.y) || !std::isfinite(tShiftedMm.z)) return false;
         std::vector<unite_kernel::V> transformed(pos.size());
         for (size_t i = 0; i < pos.size(); ++i) {
-            const Vec3d localMm = worldVertsMm[oi][i] - rebaseOriginMm;
+            const Vec3d localMm = op.relativeTransform.transformVector({
+                static_cast<f64>(pos[i].x) * kMetersToMm,
+                static_cast<f64>(pos[i].y) * kMetersToMm,
+                static_cast<f64>(pos[i].z) * kMetersToMm,
+            }) + tShiftedMm;
             const f32 mx = static_cast<f32>(localMm.x);
             const f32 my = static_cast<f32>(localMm.y);
             const f32 mz = static_cast<f32>(localMm.z);
@@ -1194,7 +1212,6 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             soup[outCursor++] = transformed[flipped ? i1 : i2];
         }
     }
-    worldVertsMm.clear();
 
     // 2. Shared C++23 unite_kernel::prepare (shell orientation, nesting levels, sub-cell debris drop).
     std::vector<u32> levels(inputFaces, 0u);
@@ -1383,14 +1400,47 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
 
     if (nv == 0u || ni == 0u) return true;
 
-    // 6. Restore Floating Origin in Float64 mm -> Native meters & build CanonicalMesh.
-    outMesh.positions.resize(nv);
+    // 6. Keep centered Float32 vertices + Float64 localOrigin whenever restoring rebaseOriginMm
+    //    into Float32 would quantize beyond 1e-3 * cellSize (C-260 / C90-03).
+    f64 outLo[3] = {std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+    f64 outHi[3] = {-outLo[0], -outLo[1], -outLo[2]};
     for (u32 i = 0u; i < nv; ++i) {
-        outMesh.positions[i] = {
-            static_cast<f32>((static_cast<f64>(vertsMm[3u * i])      + rebaseOriginMm.x) * kMmToMeters),
-            static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 1u]) + rebaseOriginMm.y) * kMmToMeters),
-            static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 2u]) + rebaseOriginMm.z) * kMmToMeters),
-        };
+        for (int k = 0; k < 3; ++k) {
+            const f64 v = static_cast<f64>(vertsMm[3u * i + static_cast<u32>(k)]);
+            outLo[k] = std::min(outLo[k], v);
+            outHi[k] = std::max(outHi[k], v);
+        }
+    }
+    const f64 hx = std::max(std::abs(outLo[0]), std::abs(outHi[0]));
+    const f64 hy = std::max(std::abs(outLo[1]), std::abs(outHi[1]));
+    const f64 hz = std::max(std::abs(outLo[2]), std::abs(outHi[2]));
+    const f64 maxRebasedCoordMm = std::max({
+        std::abs(rebaseOriginMm.x) + hx,
+        std::abs(rebaseOriginMm.y) + hy,
+        std::abs(rebaseOriginMm.z) + hz,
+    });
+    const bool hasOrigin = (rebaseOriginMm.x != 0.0 || rebaseOriginMm.y != 0.0 || rebaseOriginMm.z != 0.0);
+    const bool useFloat64Origin = hasOrigin && (maxRebasedCoordMm * 1.1920928955078125e-7 > cellSize * 1e-3);
+
+    outMesh.positions.resize(nv);
+    if (useFloat64Origin) {
+        for (u32 i = 0u; i < nv; ++i) {
+            outMesh.positions[i] = {
+                static_cast<f32>(static_cast<f64>(vertsMm[3u * i])      * kMmToMeters),
+                static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 1u]) * kMmToMeters),
+                static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 2u]) * kMmToMeters),
+            };
+        }
+        outMesh.localOrigin = rebaseOriginMm * kMmToMeters;
+    } else {
+        for (u32 i = 0u; i < nv; ++i) {
+            outMesh.positions[i] = {
+                static_cast<f32>((static_cast<f64>(vertsMm[3u * i])      + rebaseOriginMm.x) * kMmToMeters),
+                static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 1u]) + rebaseOriginMm.y) * kMmToMeters),
+                static_cast<f32>((static_cast<f64>(vertsMm[3u * i + 2u]) + rebaseOriginMm.z) * kMmToMeters),
+            };
+        }
+        outMesh.localOrigin = {0.0, 0.0, 0.0};
     }
     outMesh.indices = std::move(idxs);
     outMesh.creaseAngleDeg = 44.0f;

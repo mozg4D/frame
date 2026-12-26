@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 from contracts import command_union, differences
-from links import has_lto_parent_helper, pe_text, require_orient_links, require_project_links, verify_exe_image, verify_wasm_symbols
+from links import (has_lto_parent_helper, pe_text, require_orient_links, require_project_links,
+                   require_rescale_links, verify_exe_image, verify_wasm_symbols)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -216,6 +217,22 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(has_lto_parent_helper(good.replace(':ungroup.cpp.obj', ':other.cpp.obj')))
         self.assertFalse(has_lto_parent_helper(good.replace('UParentChange@23@@', 'UOther@23@@')))
         self.assertFalse(has_lto_parent_helper(good.replace('??changeParent@editor@frame@@', '??other@editor@frame@@')))
+
+    def test_rescale_link_proof_requires_objects_symbol_and_wasm_export(self):
+        pc = {'frame::SceneStore::rescaleSelectedOrScene'}
+        objects = {'rescale.cpp', 'scene_hierarchy.cpp'}
+        functions = {'frame_wasm_plan_rescale_v1'}
+        exports = ['frame_wasm_plan_rescale_v1']
+        refs = {'frame_wasm_plan_rescale_v1'}
+        proof = require_rescale_links(pc, set(), objects, functions, exports, refs)
+        self.assertEqual(proof['implementation'], 'frame::editor::planRescale')
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_plan_rescale_v1')
+        with self.assertRaises(ValueError):
+            require_rescale_links(set(), set(), objects, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_rescale_links(pc, set(), {'scene_hierarchy.cpp'}, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_rescale_links(pc, set(), objects, set(), exports, refs)
 
 
 if __name__ == '__main__':

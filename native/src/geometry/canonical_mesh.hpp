@@ -150,7 +150,30 @@ struct CanonicalMesh {
 
     Aabb3f           bounds{};
     BoundingSphere4f sphere{};
+    Vec3d            localOrigin{0.0, 0.0, 0.0}; // Optional Float64 local-space offset (scene metres)
     u64              provenanceId = nextCanonicalMeshProvenanceId();
+
+    bool hasLocalOrigin() const noexcept {
+        return localOrigin.x != 0.0 || localOrigin.y != 0.0 || localOrigin.z != 0.0;
+    }
+    Mat4d placedFrame(const Mat4d& ownerFrame) const noexcept {
+        if (!hasLocalOrigin()) return ownerFrame;
+        Mat4d out = ownerFrame;
+        const Vec3d shift = ownerFrame.transformVector(localOrigin);
+        out.m[12] += shift.x;
+        out.m[13] += shift.y;
+        out.m[14] += shift.z;
+        return out;
+    }
+    Mat4d placedFrameMm(const Mat4d& ownerFrameMm) const noexcept {
+        if (!hasLocalOrigin()) return ownerFrameMm;
+        Mat4d out = ownerFrameMm;
+        const Vec3d shift = ownerFrameMm.transformVector(localOrigin * 1000.0);
+        out.m[12] += shift.x;
+        out.m[13] += shift.y;
+        out.m[14] += shift.z;
+        return out;
+    }
 
     void recomputeBounds();
     void computeSmoothNormals();

@@ -620,7 +620,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             return;
                         }
                         const u32 mi = scene.meshIndices()[sl];
-                        const Mat4d& w = scene.worldTransforms()[sl];
+                        const Mat4d w = scene.placedEntityWorld(nid, scene.worldTransforms()[sl]);
                         if (!foundOcc && meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
                             appendMesh(nid, mi, w);
                         } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
@@ -1532,19 +1532,24 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 : countCanonicalLogicalVertices(cm);
 
             std::ostringstream oss;
-            oss.precision(9);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
+            const Vec3d originMm = cm.localOrigin * 1000.0;
             oss << "{\"id\":" << jsonEscapeStr(scene.guids()[sl].toHex())
                 << ",\"vertices\":" << vc
                 << ",\"vertexCount\":" << vc
                 << ",\"triangles\":" << tc
                 << ",\"triangleCount\":" << tc
-                << ",\"bounds\":{\"min\":[" << (cm.bounds.min.x * 1000.0f) << "," << (cm.bounds.min.y * 1000.0f) << "," << (cm.bounds.min.z * 1000.0f) << "]"
-                << ",\"max\":[" << (cm.bounds.max.x * 1000.0f) << "," << (cm.bounds.max.y * 1000.0f) << "," << (cm.bounds.max.z * 1000.0f) << "]}";
+                << ",\"bounds\":{\"min\":[" << (static_cast<f64>(cm.bounds.min.x) * 1000.0 + originMm.x)
+                << "," << (static_cast<f64>(cm.bounds.min.y) * 1000.0 + originMm.y)
+                << "," << (static_cast<f64>(cm.bounds.min.z) * 1000.0 + originMm.z) << "]"
+                << ",\"max\":[" << (static_cast<f64>(cm.bounds.max.x) * 1000.0 + originMm.x)
+                << "," << (static_cast<f64>(cm.bounds.max.y) * 1000.0 + originMm.y)
+                << "," << (static_cast<f64>(cm.bounds.max.z) * 1000.0 + originMm.z) << "]}";
             if (wantGeom) {
                 f64 signedVolMm3 = 0.0;
                 if (allFinite && indicesValid && tc > 0 && vc > 0) {
                     const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
-                    const Vec3d orig = volOrig ? *volOrig
+                    const Vec3d orig = volOrig ? (*volOrig - originMm)
                                                : Vec3d{posMm[0], posMm[1], posMm[2]};
                     for (u32 f = 0; f < tc; ++f) {
                         const u32 ia = logIdx[f * 3 + 0], ib = logIdx[f * 3 + 1], ic = logIdx[f * 3 + 2];

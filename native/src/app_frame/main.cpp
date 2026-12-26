@@ -2410,12 +2410,32 @@ int main(int argc, char** argv) {
             statusBanner = "Could not convert mesh to Spline Patch";
             return;
         }
+        SceneFrame patchLocal = scene.localFrames()[slot];
+        SceneFrame patchPivot = scene.pivotFrames()[slot];
+        if (assets.canonical[mIdx].hasLocalOrigin()) {
+            const Vec3d origMm = assets.canonical[mIdx].localOrigin * 1000.0;
+            Mat4d localMm = patchLocal.millimetres();
+            const Vec3d shiftMm = localMm.transformVector(origMm);
+            localMm.m[12] += shiftMm.x;
+            localMm.m[13] += shiftMm.y;
+            localMm.m[14] += shiftMm.z;
+            patchLocal = SceneFrame::fromMm(localMm);
+            Mat4d pivotMm = patchPivot.millimetres();
+            pivotMm.m[12] -= origMm.x;
+            pivotMm.m[13] -= origMm.y;
+            pivotMm.m[14] -= origMm.z;
+            patchPivot = SceneFrame::fromMm(pivotMm);
+            if (!patchLocal.finite() || !patchPivot.finite()) {
+                statusBanner = "Could not convert mesh with non-finite local origin";
+                return;
+            }
+        }
         EntityCreateDesc d{};
         d.name               = scene.names()[slot] + "_Patch";
         d.kind               = EntityKind::SplinePatch;
         d.parent             = scene.parentOf(sel);
-        d.local              = scene.localFrames()[slot];
-        d.pivot              = scene.pivotFrames()[slot];
+        d.local              = patchLocal;
+        d.pivot              = patchPivot;
         d.materialId         = scene.materialIds()[slot];
         d.colorRgba8         = scene.colors()[slot];
         d.splineData.cage    = std::move(cage);

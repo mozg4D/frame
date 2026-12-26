@@ -379,7 +379,7 @@ EntityId pickEdgeOnOrWireMeshEntity(const SceneStore& scene,
             for (u32 i = 0; i < n; ++i) {
                 if (!scene.isSlotVisibleEffective(i)) continue;
                 if (mIdxs[i] == kInvalidU32) continue;
-                testMeshInstance(ids[i], mIdxs[i], worlds[i], {});
+                testMeshInstance(ids[i], mIdxs[i], scene.placedEntityWorld(ids[i], worlds[i]), {});
             }
         }
     }

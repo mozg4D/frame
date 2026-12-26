@@ -257,6 +257,19 @@ def require_project_links(pc, web, objects, functions, exports, refs):
                 wasmProjectStandalone=impl in web)
 
 
+def require_rescale_links(pc, web, objects, functions, exports, refs):
+    """Verify shared portable C++23 Rescale planner linkage across Desktop and WASM."""
+    impl = 'frame::editor::planRescale'
+    consumer = 'frame::SceneStore::rescaleSelectedOrScene'
+    abi = 'frame_wasm_plan_rescale_v1'
+    if ({'rescale.cpp', 'scene_hierarchy.cpp'} - objects
+            or (impl not in pc and consumer not in pc)
+            or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable rescale link evidence')
+    return dict(desktop=consumer, implementation=impl, wasmExport=abi,
+                rescaleStandalone=impl in pc, wasmRescaleStandalone=impl in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -361,6 +374,7 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     orient_links = require_orient_links(pc, web, objects, functions, exports, refs)
     project_links = require_project_links(pc, web, objects, functions, exports, refs)
+    rescale_links = require_rescale_links(pc, web, objects, functions, exports, refs)
     if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -405,6 +419,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
+                   rescale=rescale_links,
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),

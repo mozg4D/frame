@@ -133,13 +133,14 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
         for (u32 i = 0; i < n; ++i) {
             if (!scene.isSlotVisibleEffective(i)) continue;
             if (mIdxs[i] == kInvalidU32) continue;
+            const Mat4d placedW = scene.placedEntityWorld(ids[i], worlds[i]);
             const BoundingSphere4f& ls = spheres[i];
-            const Vec3d wc = worlds[i].transformPoint({ls.x, ls.y, ls.z});
-            const f64 wr = static_cast<f64>(ls.r) * worlds[i].maxAxisScale();
+            const Vec3d wc = placedW.transformPoint({ls.x, ls.y, ls.z});
+            const f64 wr = static_cast<f64>(ls.r) * placedW.maxAxisScale();
             f64 t = 0.0;
             if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
                 const bool transp = isMatTransparent(matIds[i], matTypes[i], colors[i]);
-                cands.push_back({ids[i], i + 1u, mIdxs[i], worlds[i], t, transp, {}});
+                cands.push_back({ids[i], i + 1u, mIdxs[i], placedW, t, transp, {}});
             }
         }
     }

@@ -55,7 +55,9 @@ void SceneStore::freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen)
             frozen.push_back(guids_[slot]);
             groupPivots_[slot] = true;
         }
-        for (auto child : childSlotsOf(slot)) hierarchyWork_.push_back(child);
+        if (kinds_[slot] != EntityKind::Cloner) {
+            for (auto child : childSlotsOf(slot)) hierarchyWork_.push_back(child);
+        }
     }
     frozenGroupRoot_ = owner;
     frozenGroupRevision_ = structureRevision_;

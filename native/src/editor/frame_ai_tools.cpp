@@ -137,7 +137,9 @@ struct SceneInspection {
                 row.min = {mm.x, mm.y, mm.z};
                 row.max[0] = camera.worldPerPixelAt(p, height) * 1000.0;
             } else if (row.parent != kInvalidU32) {
-                includeMesh(row, scene.meshIndices()[slot], world);
+                const u32 mi = scene.meshIndices()[slot];
+                const Mat4d placedW = (meshes && mi < meshes->size()) ? (*meshes)[mi].placedFrame(world) : world;
+                includeMesh(row, mi, placedW);
                 if (!row.geometry) {
                     const auto* sd = scene.splineData(scene.entityIds()[slot]);
                     if (sd && !sd->cage.vertices.empty())
@@ -2686,7 +2688,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
 
             const u32 baseSl = scene.toDense(list[0]);
-            const Mat4d baseInv = Mat4d::inverseAffine(scene.worldTransforms()[baseSl]);
+            const Mat4d baseW = scene.placedEntityWorld(list[0], scene.worldTransforms()[baseSl]);
+            const Mat4d baseInv = Mat4d::inverseAffine(baseW);
             std::vector<mesh_edit::ConnectSource> srcs;
             std::vector<EntityId> consumedIds;
             std::unordered_set<u32> consumedSet;
@@ -2695,21 +2698,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const u32 sl = scene.toDense(id);
                 const u32 mi = scene.meshIndices()[sl];
                 if (mi >= meshes->size()) continue;
-                srcs.push_back({&(*meshes)[mi], Mat4d::mulAffine(baseInv, scene.worldTransforms()[sl]), scene.effectiveMaterialId(id)});
+                const Mat4d srcW = scene.placedEntityWorld(id, scene.worldTransforms()[sl]);
+                srcs.push_back({&(*meshes)[mi], Mat4d::mulAffine(baseInv, srcW), scene.effectiveMaterialId(id)});
                 consumedIds.push_back(id);
             }
             if (srcs.size() < 2) return {false, "Need at least 2 meshes to connect"};
+            const EntityId basePar = scene.parentOf(list[0]);
+            const EntityId baseTfPar = scene.transformParentOf(list[0]);
+            const Mat4d baseLocal = baseTfPar.isValid()
+                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(baseTfPar)]), baseW)
+                : baseW;
+            if (!SceneFrame(baseLocal).finite()) return {false, "Connected transform is not finite"};
             CanonicalMesh combined{};
             if (!mesh_edit::connectMeshes(srcs, combined)) return {false, "Connect failed"};
             combined.name = scene.names()[baseSl] + "_Connected";
             const u32 newMi = static_cast<u32>(meshes->size());
             const BoundingSphere4f sph = combined.sphere;
             meshes->push_back(std::move(combined));
-            const EntityId basePar = scene.parentOf(list[0]);
-            const EntityId baseTfPar = scene.transformParentOf(list[0]);
-            const Mat4d baseLocal = baseTfPar.isValid()
-                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(baseTfPar)]), scene.worldTransforms()[baseSl])
-                : scene.worldTransforms()[baseSl];
             EntityCreateDesc d{};
             d.name = (*meshes)[newMi].name;
             d.kind = EntityKind::Mesh;

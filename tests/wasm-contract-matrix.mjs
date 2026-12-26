@@ -669,6 +669,39 @@ export async function wasmContractMatrix() {
     assert.equal(place(end-264,7,1,0),0);
     assert.equal(place(end-264,0,1,2),0);
     assert.equal(replay(end-144,2),0);
+    const rescale=api.exports.frame_wasm_plan_rescale_v1;
+    for(const [p,n,f] of [[0,1,10],[end-129,1,10],[end-124,1,10],[end-128,0,10],[end-128,0xffffffff,10],
+      [end-128,1,0],[end-128,1,-10],[end-128,1,1],[end-128,1,NaN],[end-128,1,Infinity]])
+      assert.equal(rescale(p,n,f),0);
+    {
+      const rp=api.exports.frame_wasm_alloc(384);
+      try{
+        const ru=new Uint32Array(api.memory.buffer,rp,96),rf=new Float64Array(api.memory.buffer,rp,48);
+        const setRow=(i,txP,sel,tx,pv)=>{
+          ru[i*32]=txP>>>0;ru[i*32+1]=sel?1:0;
+          rf.set([1,0,0,0,1,0,0,0,1,tx,0,0],i*16+1);
+          rf[i*16+13]=pv;rf[i*16+14]=0;rf[i*16+15]=0;
+        };
+        // Cycle detection (0 <-> 1)
+        setRow(0,1,true,0,0);setRow(1,0,false,0,0);
+        assert.equal(rescale(rp,2,10),0);
+        // Invalid flag bit
+        setRow(0,0xffffffff,false,0,0);ru[1]=2;
+        assert.equal(rescale(rp,1,10),0);
+        // R07 analog: G(0) selected, D(1) independent (txParent=none, Cloner stopped) selected, pivot 10mm
+        setRow(0,0xffffffff,true,0,0);
+        setRow(1,0xffffffff,true,50,10);
+        assert.equal(rescale(rp,2,10),2);
+        assert.equal(ru[1]&256,256);assert.equal(ru[33]&256,256);
+        assert.equal(rf[1+0],10);assert.equal(rf[17+0],10);
+        assert.equal(rf[17+9],-40);
+        // R15a descendant overflow: P(0) scale 1e155 selected, K(1) child of P scale 1e153
+        setRow(0,0xffffffff,true,0,0);rf[1]=1e155;rf[5]=1e155;rf[9]=1e155;
+        setRow(1,0,false,0,0);rf[17]=1e153;rf[21]=1e153;rf[25]=1e153;
+        assert.equal(rescale(rp,2,10),0);
+        assert.equal(rf[1],1e155);
+      }finally{api.exports.frame_wasm_free(rp);}
+    }
     const change=api.exports.frame_wasm_change_parent_v1,order=api.exports.frame_wasm_order_selection_v1;
     for(const [ptr,m,n] of [[0,1,0],[end-208,0,1],[end-209,1,0],[end-200,1,0],
       [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])

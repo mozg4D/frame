@@ -494,9 +494,10 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
                     const Mat4d& w = worlds[ds];
                     const u32 mi = mIdxs[ds];
                     if (cMeshes && mi < cMeshes->size() && !(*cMeshes)[mi].positions.empty()) {
+                        const Mat4d mw = scene.placedEntityWorld(desc, w);
                         const Aabb3f& b = (*cMeshes)[mi].bounds;
                         for (int c = 0; c < 8; ++c) {
-                            pushPt(w.transformPoint({
+                            pushPt(mw.transformPoint({
                                 (c & 1) ? b.max.x : b.min.x,
                                 (c & 2) ? b.max.y : b.min.y,
                                 (c & 4) ? b.max.z : b.min.z
@@ -507,8 +508,9 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
                     } else {
                         const BoundingSphere4f& ls = spheres[ds];
                         if (ls.r > 1e-6f) {
-                            const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-                            const f64 wr = static_cast<f64>(ls.r) * w.maxAxisScale();
+                            const Mat4d mw = (mi != kInvalidU32) ? scene.placedEntityWorld(desc, w) : w;
+                            const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
+                            const f64 wr = static_cast<f64>(ls.r) * mw.maxAxisScale();
                             pushPt({wc.x - wr, wc.y - wr, wc.z - wr});
                             pushPt({wc.x + wr, wc.y + wr, wc.z + wr});
                         }
@@ -522,8 +524,9 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
                 const Mat4d& w = worlds[s];
                 const BoundingSphere4f& ls = spheres[s];
                 if (ls.r > 1e-6f) {
-                    const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-                    const f64 wr = static_cast<f64>(ls.r) * w.maxAxisScale();
+                    const Mat4d mw = scene.placedEntityWorld(id, w);
+                    const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
+                    const f64 wr = static_cast<f64>(ls.r) * mw.maxAxisScale();
                     pushPt({wc.x - wr, wc.y - wr, wc.z - wr});
                     pushPt({wc.x + wr, wc.y + wr, wc.z + wr});
                 } else {
@@ -776,11 +779,12 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         if (meshes.empty()) continue;
         const u32 mi = mIdxs[i];
         if (mi == kInvalidU32 || mi >= meshes.size() || meshes[mi].positions.empty()) continue;
-        const Vec3d sc = w.transformPoint({sphs[i].x, sphs[i].y, sphs[i].z});
-        const f64   wr = std::max<f64>(static_cast<f64>(sphs[i].r) * w.maxAxisScale(), 1e-4);
+        const Mat4d mw = scene.placedEntityWorld(ids[i], w);
+        const Vec3d sc = mw.transformPoint({sphs[i].x, sphs[i].y, sphs[i].z});
+        const f64   wr = std::max<f64>(static_cast<f64>(sphs[i].r) * mw.maxAxisScale(), 1e-4);
         f64 nearT = 0.0;
         if (!sphereHitsCone(sc, wr, nearT)) continue;
-        meshCands.push_back({ids[i].raw, ids[i].raw, mi, w, Mat4d::inverseAffine(w), nearT, isMatOpaque(matIds[i], matTypes[i], colors[i])});
+        meshCands.push_back({ids[i].raw, ids[i].raw, mi, mw, Mat4d::inverseAffine(mw), nearT, isMatOpaque(matIds[i], matTypes[i], colors[i])});
     }
 
     // 3. Also broad-phase ALL generator occurrences (Instance / Symmetry / Cloner — zero 4096 cap!)
@@ -1556,6 +1560,8 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
             const Mat4d dispW = symOccActive_ ? Mat4d::mulAffine(symSourceToOcc_, scene.worldTransforms()[ds]) : scene.worldTransforms()[ds];
             const u32 mi = scene.meshIndices()[ds];
             if (!meshes.empty() && mi < meshes.size() && !meshes[mi].positions.empty()) {
+                const Mat4d meshW = scene.placedEntityWorld(desc, scene.worldTransforms()[ds]);
+                const Mat4d meshDispW = symOccActive_ ? Mat4d::mulAffine(symSourceToOcc_, meshW) : meshW;
                 const Aabb3f& b = meshes[mi].bounds;
                 restMaxAbs = std::max({restMaxAbs,
                                        static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
@@ -1567,7 +1573,7 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
                         (c & 2) ? b.max.y : b.min.y,
                         (c & 4) ? b.max.z : b.min.z
                     };
-                    accumBoundPt(dispW.transformPoint(lp));
+                    accumBoundPt(meshDispW.transformPoint(lp));
                 }
             } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
                 for (const auto& v : sd->cage.vertices) {

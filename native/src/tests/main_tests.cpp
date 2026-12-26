@@ -3548,6 +3548,153 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     CHECK(ovfRej && afterR.finite() && afterR == beforeR,
                           "C-118 rescaleSelectedOrScene rejects Inf/NaN overflow before mutation");
 
+                    // Slice 2 Rescale Cloner matrix (R01..R08, R10..R15b, freezeGroupPivots, selectedRoots isolation, HASH)
+                    {
+                        auto mkCodex = [&](SceneStore& rs, std::vector<CanonicalMesh>& rms, EntityId& g, EntityId& c, EntityId& d) {
+                            rms.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+                            EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G"; g = rs.createEntity(gd);
+                            EntityCreateDesc cd{}; cd.kind = EntityKind::Cloner; cd.name = "C"; cd.parent = g;
+                            cd.clonerParams.mode = ClonerMode::Radial; cd.clonerParams.radialOrObjectCount = 3u;
+                            c = rs.createEntity(cd);
+                            EntityCreateDesc dd{}; dd.kind = EntityKind::Mesh; dd.name = "D"; dd.parent = c; dd.meshIndex = 0u;
+                            dd.local = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0})); dd.localSphere = rms[0].sphere;
+                            d = rs.createEntity(dd);
+                        };
+                        struct RCase { int mask; f64 gx, cx, dx, dMm; };
+                        const RCase cases[] = {
+                            {0, 10, 10, 10, 500}, {1, 10, 10, 1, 50}, {2, 1, 10, 1, 50}, {4, 1, 1, 10, 50},
+                            {3, 10, 10, 1, 50},   {6, 1, 10, 10, 50}, {5, 10, 10, 10, 50}, {7, 10, 10, 10, 50},
+                        };
+                        for (const auto& tc : cases) {
+                            SceneStore rs; std::vector<CanonicalMesh> rms; rs.setCanonicalMeshesRef(&rms);
+                            EntityId g, c, d; mkCodex(rs, rms, g, c, d);
+                            rs.clearSelection();
+                            if (tc.mask & 1) rs.setSelected(g, true);
+                            if (tc.mask & 2) rs.setSelected(c, true);
+                            if (tc.mask & 4) rs.setSelected(d, true);
+                            rs.evaluateHierarchy(jobs);
+                            const u32 ud0 = rs.undoDepth();
+                            CHECK(rs.rescaleSelectedOrScene(10.0, true), "R01..R08 x10 ok");
+                            rs.evaluateHierarchy(jobs);
+                            const auto wg = rs.worldFrames()[rs.toDense(g)].millimetres();
+                            const auto wc = rs.worldFrames()[rs.toDense(c)].millimetres();
+                            const auto wd = rs.worldFrames()[rs.toDense(d)].millimetres();
+                            CHECK(wg.m[0] == tc.gx && wc.m[0] == tc.cx && wd.m[0] == tc.dx && wd.m[12] == tc.dMm &&
+                                  rs.undoDepth() == ud0 + 1u,
+                                  "R01..R08 exact G/C/D scale & D.x with 1 Undo commit");
+                            CHECK(rs.undo(), "R01..R08 undo");
+                            rs.evaluateHierarchy(jobs);
+                            CHECK(rs.worldFrames()[rs.toDense(d)].millimetres().m[0] == 1.0 &&
+                                  rs.worldFrames()[rs.toDense(d)].millimetres().m[12] == 50.0,
+                                  "R01..R08 undo restores D");
+                            CHECK(rs.redo(), "R01..R08 redo");
+                            rs.evaluateHierarchy(jobs);
+                            CHECK(rs.worldFrames()[rs.toDense(d)].millimetres().m[0] == tc.dx &&
+                                  rs.worldFrames()[rs.toDense(d)].millimetres().m[12] == tc.dMm,
+                                  "R01..R08 redo matches");
+                            CHECK(rs.rescaleSelectedOrScene(0.1, true), "R01..R08 /10 ok");
+                            rs.evaluateHierarchy(jobs);
+                            CHECK(std::abs(rs.worldFrames()[rs.toDense(g)].millimetres().m[0] - 1.0) < 1e-12 &&
+                                  std::abs(rs.worldFrames()[rs.toDense(c)].millimetres().m[0] - 1.0) < 1e-12 &&
+                                  std::abs(rs.worldFrames()[rs.toDense(d)].millimetres().m[0] - 1.0) < 1e-12 &&
+                                  std::abs(rs.worldFrames()[rs.toDense(d)].millimetres().m[12] - 50.0) < 1e-9,
+                                  "R01..R08 /10 round-trips cleanly");
+                        }
+                        // R11 nested Cloners + freezeGroupPivots boundary + selectedRoots() structural isolation
+                        {
+                            SceneStore ns; std::vector<CanonicalMesh> nms; ns.setCanonicalMeshesRef(&nms);
+                            nms.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+                            EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G"; const EntityId g = ns.createEntity(gd);
+                            EntityCreateDesc c1d{}; c1d.kind = EntityKind::Cloner; c1d.name = "C1"; c1d.parent = g; const EntityId c1 = ns.createEntity(c1d);
+                            EntityCreateDesc g2d{}; g2d.kind = EntityKind::Group; g2d.name = "G2"; g2d.parent = c1; const EntityId g2 = ns.createEntity(g2d);
+                            EntityCreateDesc c2d{}; c2d.kind = EntityKind::Cloner; c2d.name = "C2"; c2d.parent = g2; const EntityId c2 = ns.createEntity(c2d);
+                            EntityCreateDesc d2d{}; d2d.kind = EntityKind::Mesh; d2d.name = "D2"; d2d.parent = c2; d2d.meshIndex = 0u; const EntityId d2 = ns.createEntity(d2d);
+                            EntityCreateDesc e2d{}; e2d.kind = EntityKind::Mesh; e2d.name = "E2"; e2d.parent = d2; e2d.meshIndex = 0u; const EntityId e2 = ns.createEntity(e2d);
+                            ns.clearSelection(); ns.setSelected(g, true); ns.setSelected(g2, true); ns.setSelected(e2, true);
+                            CHECK(ns.selectedRoots().size() == 1u && ns.selectedRoots()[0] == g, "selectedRoots stays structural");
+                            CHECK(ns.rescaleSelectedOrScene(10.0, true), "R11 x10 ok");
+                            ns.evaluateHierarchy(jobs);
+                            CHECK(ns.worldFrames()[ns.toDense(g)].millimetres().m[0] == 10.0 &&
+                                  ns.worldFrames()[ns.toDense(g2)].millimetres().m[0] == 10.0 &&
+                                  ns.worldFrames()[ns.toDense(d2)].millimetres().m[0] == 1.0 &&
+                                  ns.worldFrames()[ns.toDense(e2)].millimetres().m[0] == 10.0,
+                                  "R11 nested Cloners scale independent roots");
+                            // freezeGroupPivots must NOT freeze G2 when only G is rescaled
+                            SceneStore fs; EntityCreateDesc fgd{}; fgd.kind = EntityKind::Group; fgd.name = "G"; const EntityId fg = fs.createEntity(fgd);
+                            EntityCreateDesc fcd{}; fcd.kind = EntityKind::Cloner; fcd.name = "C"; fcd.parent = fg; const EntityId fc = fs.createEntity(fcd);
+                            EntityCreateDesc fg2d{}; fg2d.kind = EntityKind::Group; fg2d.name = "G2"; fg2d.parent = fc; const EntityId fg2 = fs.createEntity(fg2d);
+                            fs.selectSingle(fg);
+                            CHECK(fs.rescaleSelectedOrScene(10.0, true), "freezeGroupPivots rescale G");
+                            CHECK(!fs.hasGroupPivot(fs.toDense(fg2)), "freezeGroupPivots stops at Cloner boundary");
+                        }
+                        // R12 mirrored/sheared G + nonzero pivot on D + R13 2^50mm precision + HASH round-trip
+                        {
+                            SceneStore rs; std::vector<CanonicalMesh> rms; rs.setCanonicalMeshesRef(&rms);
+                            EntityId g, c, d; mkCodex(rs, rms, g, c, d);
+                            Mat4d gm = Mat4d::identity(); gm.m[0] = -2.0; gm.m[4] = 1.0; gm.m[5] = 3.0; gm.m[12] = 100.0; gm.m[13] = 200.0;
+                            rs.setLocalTransform(g, SceneFrame::fromMm(gm));
+                            rs.setLocalPivot(c, SceneFrame::fromMm(Mat4d::translation({3.0, 4.0, 0.0})));
+                            rs.setLocalPivot(d, SceneFrame::fromMm(Mat4d::translation({10.0, -5.0, 2.0})));
+                            rs.clearSelection(); rs.setSelected(c, true); rs.setSelected(d, true);
+                            CHECK(rs.rescaleSelectedOrScene(10.0, true), "R12 x10 ok");
+                            rs.evaluateHierarchy(jobs);
+                            CHECK(std::abs(rs.worldFrames()[rs.toDense(d)].millimetres().m[12] - (-40.0)) < 1e-9 &&
+                                  rs.worldFrames()[rs.toDense(c)].millimetres().m[0] == -20.0,
+                                  "R12 mirrored/sheared + nonzero pivot exact");
+                            // R13: 2^50 mm translation with 0.25 mm pivot
+                            const f64 bigT = std::ldexp(1.0, 50);
+                            rs.setLocalTransform(d, SceneFrame::fromMm(Mat4d::translation({bigT, 0.0, 0.0})));
+                            rs.setLocalPivot(d, SceneFrame::fromMm(Mat4d::translation({0.25, 0.0, 0.0})));
+                            rs.clearSelection(); rs.setSelected(g, true); rs.setSelected(d, true);
+                            CHECK(rs.rescaleSelectedOrScene(10.0, true), "R13 x10 ok");
+                            CHECK(rs.localFrames()[rs.toDense(d)].millimetres().m[12] == bigT - 2.25, "R13 x10 bit-exact");
+                            CHECK(rs.undo() && rs.rescaleSelectedOrScene(0.1, true), "R13 /10 ok");
+                            CHECK(rs.localFrames()[rs.toDense(d)].millimetres().m[12] == bigT + 0.225, "R13 /10 bit-exact");
+                        }
+                        // R15a / R15b: invalid final descendant or unselected huge parent rejects with Redo preserved
+                        {
+                            SceneStore os; EntityCreateDesc pd{}; pd.kind = EntityKind::Group; pd.name = "P"; const EntityId p = os.createEntity(pd);
+                            EntityCreateDesc kd{}; kd.kind = EntityKind::Group; kd.name = "K"; kd.parent = p; const EntityId k = os.createEntity(kd);
+                            Mat4d pm = Mat4d::identity(); pm.m[0] = pm.m[5] = pm.m[10] = 1e155;
+                            Mat4d km = Mat4d::identity(); km.m[0] = km.m[5] = km.m[10] = 1e153;
+                            os.setLocalTransform(p, SceneFrame::fromMm(pm));
+                            os.setLocalTransform(k, SceneFrame::fromMm(km));
+                            EntityCreateDesc sd{}; sd.kind = EntityKind::Group; sd.name = "S"; const EntityId s = os.createEntity(sd);
+                            CHECK(os.setObjectPositionMm(s, 0u, 12.0, false, true), "R15 setup edit");
+                            CHECK(os.undo() && os.redoDepth() == 1u, "R15 setup pending Redo");
+                            os.selectSingle(p);
+                            CHECK(!os.rescaleSelectedOrScene(10.0, true) && os.redoDepth() == 1u &&
+                                  os.localFrames()[os.toDense(p)].millimetres().m[0] == 1e155,
+                                  "R15a descendant world overflow rejects and preserves Redo");
+                            pm = Mat4d::identity(); pm.m[0] = pm.m[5] = pm.m[10] = 1e308;
+                            km = Mat4d::identity(); km.m[0] = km.m[5] = km.m[10] = 0.5;
+                            os.setLocalTransform(p, SceneFrame::fromMm(pm));
+                            os.setLocalTransform(k, SceneFrame::fromMm(km));
+                            os.selectSingle(k);
+                            CHECK(!os.rescaleSelectedOrScene(10.0, true) && os.redoDepth() == 1u &&
+                                  os.localFrames()[os.toDense(k)].millimetres().m[0] == 0.5,
+                                  "R15b unselected huge parent rejects and preserves Redo");
+                            // R15c: unselected intermediate X between selected A and B must still expand unselected sibling Y (1e153)
+                            SceneStore cs;
+                            EntityCreateDesc ad{}; ad.kind = EntityKind::Group; ad.name = "A"; const EntityId a = cs.createEntity(ad);
+                            EntityCreateDesc xd{}; xd.kind = EntityKind::Group; xd.name = "X"; xd.parent = a; const EntityId x = cs.createEntity(xd);
+                            EntityCreateDesc bd{}; bd.kind = EntityKind::Group; bd.name = "B"; bd.parent = x; const EntityId b = cs.createEntity(bd);
+                            EntityCreateDesc yd{}; yd.kind = EntityKind::Group; yd.name = "Y"; yd.parent = x; const EntityId y = cs.createEntity(yd);
+                            Mat4d am = Mat4d::identity(); am.m[0] = 1e155;
+                            Mat4d ym = Mat4d::identity(); ym.m[0] = 1e153;
+                            cs.setLocalTransform(a, SceneFrame::fromMm(am));
+                            cs.setLocalTransform(y, SceneFrame::fromMm(ym));
+                            EntityCreateDesc sd3{}; sd3.kind = EntityKind::Group; sd3.name = "S3"; const EntityId s3 = cs.createEntity(sd3);
+                            CHECK(cs.setObjectPositionMm(s3, 0u, 12.0, false, true), "R15c setup edit");
+                            CHECK(cs.undo() && cs.redoDepth() == 1u, "R15c setup pending Redo");
+                            const EntityId abSel[2] = {a, b};
+                            cs.setSelection(abSel);
+                            CHECK(!cs.rescaleSelectedOrScene(10.0, true) && cs.redoDepth() == 1u &&
+                                  cs.localFrames()[cs.toDense(a)].millimetres().m[0] == 1e155,
+                                  "R15c unselected sibling Y beneath intermediate X rejects and preserves Redo");
+                        }
+                    }
+
                     // C-119 & C-120: material.assign({faces}) & material.remove preserve direct palette on Undo & bump meshPaletteRevision
                     SceneStore scM; std::vector<CanonicalMesh> msM; scM.setCanonicalMeshesRef(&msM);
                     scM.ensureDefaultMaterial();
@@ -24569,16 +24716,404 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                         unite_kernel::end_surface(sNan);
                                         CHECK(st[1] == 0u, "C-258 finish_surface safely handles OOB/NaN pitch");
 
-                                        // C-260: Floating Origin rebase preserves 0.4 mm cube at 1 km & 2 mm at 10 km
+                                        // C-260 / C90-03: Floating Origin localOrigin preserves 0.4 mm & 2 mm cubes at 1 km & +/-10 km (X & Y)
                                         cad::UniteParams up{}; up.resolution = 32u; up.smoothing = 0.0; up.optimize = 0u; up.fast = true;
-                                        CanonicalMesh cube04 = primitives::makeCube(0.0004f, 0.0004f, 0.0004f);
-                                        CanonicalMesh out1km{};
-                                        cad::UniteOperand op1km{&cube04, Mat4d::translation({1000.0, 0.0, 0.0}), kInvalidU32};
-                                        const bool ok1km = cad::computeMeshUnite(std::span(&op1km, 1), up, out1km, &jobs, nullptr);
-                                        const f64 span1kmMm = ok1km && !out1km.positions.empty()
-                                            ? (static_cast<f64>(out1km.bounds.max.x) - static_cast<f64>(out1km.bounds.min.x)) * 1000.0 : 0.0;
-                                        CHECK(ok1km && out1km.indices.size() >= 36u && std::abs(span1kmMm - 0.4) < 0.15,
-                                              "C-260 computeMeshUnite rebases Floating Origin for distant parts");
+                                        auto checkMeshQualityMm = [](const CanonicalMesh& m, const Vec3d& expectedCenterM,
+                                                                     f64& outSpanX, f64& outSpanY, f64& outSpanZ,
+                                                                     Vec3d& outCenterMm, f64& outVolMm3, u32& outDeg) {
+                                            const Vec3d origMm = m.localOrigin * 1000.0;
+                                            f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+                                            for (const auto& p : m.positions) {
+                                                const f64 v[3] = {static_cast<f64>(p.x) * 1000.0 + origMm.x,
+                                                                  static_cast<f64>(p.y) * 1000.0 + origMm.y,
+                                                                  static_cast<f64>(p.z) * 1000.0 + origMm.z};
+                                                for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+                                            }
+                                            outSpanX = hi[0] - lo[0]; outSpanY = hi[1] - lo[1]; outSpanZ = hi[2] - lo[2];
+                                            outCenterMm = {(lo[0] + hi[0]) * 0.5 - expectedCenterM.x * 1000.0,
+                                                           (lo[1] + hi[1]) * 0.5 - expectedCenterM.y * 1000.0,
+                                                           (lo[2] + hi[2]) * 0.5 - expectedCenterM.z * 1000.0};
+                                            outDeg = 0u;
+                                            f64 vol6 = 0.0;
+                                            const Vec3d v0 = m.positions.empty() ? Vec3d{} : Vec3d{m.positions[0].x, m.positions[0].y, m.positions[0].z};
+                                            for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+                                                const auto& pa = m.positions[m.indices[i]];
+                                                const auto& pb = m.positions[m.indices[i + 1]];
+                                                const auto& pc = m.positions[m.indices[i + 2]];
+                                                const Vec3d a = Vec3d{pa.x, pa.y, pa.z} - v0;
+                                                const Vec3d b = Vec3d{pb.x, pb.y, pb.z} - v0;
+                                                const Vec3d c = Vec3d{pc.x, pc.y, pc.z} - v0;
+                                                const Vec3d cr = cross(b - a, c - a);
+                                                if (length(cr) <= 1e-18) ++outDeg;
+                                                vol6 += dot(a, cross(b, c));
+                                            }
+                                            outVolMm3 = (vol6 / 6.0) * 1e9;
+                                            bool normalsOk = m.normals.size() == m.positions.size();
+                                            for (const auto& n : m.normals) {
+                                                const f64 nl = std::sqrt(static_cast<f64>(n.x) * n.x + static_cast<f64>(n.y) * n.y + static_cast<f64>(n.z) * n.z);
+                                                if (!std::isfinite(nl) || std::abs(nl - 1.0) > 1e-2) { normalsOk = false; break; }
+                                            }
+                                            CHECK(normalsOk, "C-260 finite unit normals");
+                                        };
+                                        for (f32 side : {0.0004f, 0.002f}) {
+                                            const f64 sideMm = static_cast<f64>(side) * 1000.0;
+                                            CanonicalMesh cubeS = primitives::makeCube(side, side, side);
+                                            CanonicalMesh origM{};
+                                            cad::UniteOperand op0{&cubeS, Mat4d::identity(), kInvalidU32};
+                                            CHECK(cad::computeMeshUnite(std::span(&op0, 1), up, origM, &jobs, nullptr), "C-260 origin control");
+                                            f64 oSx = 0, oSy = 0, oSz = 0, oVol = 0; Vec3d oCtr{}; u32 oDeg = 0;
+                                            checkMeshQualityMm(origM, {0, 0, 0}, oSx, oSy, oSz, oCtr, oVol, oDeg);
+                                            CHECK(!origM.hasLocalOrigin() && oDeg == 0u, "C-260 origin control stays un-rebased and clean");
+                                            for (Vec3d off : {Vec3d{1000.0, 0.0, 0.0}, Vec3d{10000.0, 0.0, 0.0},
+                                                              Vec3d{-10000.0, 0.0, 0.0}, Vec3d{0.0, 10000.0, 0.0}}) {
+                                                CanonicalMesh outD{};
+                                                cad::UniteOperand opD{&cubeS, Mat4d::translation(off), kInvalidU32};
+                                                const bool okD = cad::computeMeshUnite(std::span(&opD, 1), up, outD, &jobs, nullptr);
+                                                f64 sx = 0, sy = 0, sz = 0, vol = 0; Vec3d ctr{}; u32 deg = 0;
+                                                if (okD) checkMeshQualityMm(outD, off, sx, sy, sz, ctr, vol, deg);
+                                                CHECK(okD && outD.indices.size() == origM.indices.size() && deg == 0u &&
+                                                      std::abs(sx - oSx) < 0.05 && std::abs(sy - oSy) < 0.05 && std::abs(sz - oSz) < 0.05 &&
+                                                      std::abs(sx - sideMm) < 0.05 &&
+                                                      std::abs(ctr.x) < 1e-3 && std::abs(ctr.y) < 1e-3 && std::abs(ctr.z) < 1e-3 &&
+                                                      std::abs(vol - oVol) <= 0.02 * std::abs(oVol),
+                                                      "C-260/C90-03 computeMeshUnite preserves 0.4mm/2mm span, center, volume at 1km & +/-10km X/Y");
+                                                if (side < 0.001f) {
+                                                    CHECK(outD.hasLocalOrigin(), "C-260 thin distant Unite activates Float64 localOrigin");
+                                                }
+                                            }
+                                        }
+                                        // SceneStore end-to-end: distant operand, pick, Instance, nested Unite, Bake Undo/Redo, GLB, HASH, genuine empty
+                                        {
+                                            CanonicalMesh cube04 = primitives::makeCube(0.0004f, 0.0004f, 0.0004f);
+                                            SceneStore uSc; std::vector<CanonicalMesh> uMs;
+                                            uSc.setCanonicalMeshesRef(&uMs); uSc.ensureDefaultMaterial();
+                                            uMs.push_back(cube04);
+                                            EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "U"; ud.uniteParams = up;
+                                            const EntityId uId = uSc.createEntity(ud);
+                                            EntityCreateDesc dd{}; dd.name = "D"; dd.parent = uId; dd.meshIndex = 0u;
+                                            dd.local = Mat4d::translation({10000.0, 0.0, 0.0}); dd.localSphere = uMs[0].sphere;
+                                            const EntityId dId = uSc.createEntity(dd);
+                                            uSc.evaluateHierarchy(jobs);
+                                            std::vector<u32> rebuilt;
+                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+                                            uSc.evaluateHierarchy(jobs);
+                                            CHECK(uSc.worldTransforms()[uSc.toDense(uId)].translationVec().x == 0.0 &&
+                                                  uSc.worldTransforms()[uSc.toDense(dId)].translationVec().x == 10000.0,
+                                                  "C-260 authored Unite owner and operand frames remain stable");
+                                            const u32 uMi = uSc.meshIndices()[uSc.toDense(uId)];
+                                            CHECK(uMi < uMs.size() && uMs[uMi].indices.size() == 1056u * 3u, "C-260 SceneStore Unite built 1056 tris");
+                                            std::vector<EvaluatedOccurrence> occs;
+                                            CHECK(uSc.collectEvaluatedOccurrences(occs, false), "C-260 collectEvaluatedOccurrences ok");
+                                            auto checkOccBoundsMm = [&](const EvaluatedOccurrence& occ, Vec3d wantCenterM) -> bool {
+                                                if (occ.meshIndex >= uMs.size()) return false;
+                                                const auto& m = uMs[occ.meshIndex];
+                                                f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+                                                for (const auto& p : m.positions) {
+                                                    const Vec3d w = occ.world.transformPoint({p.x, p.y, p.z}) * 1000.0;
+                                                    lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
+                                                    lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
+                                                    lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
+                                                }
+                                                const Vec3d c{(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5};
+                                                return std::abs((hi[0] - lo[0]) - 0.4) < 0.05 &&
+                                                       std::abs(c.x - wantCenterM.x * 1000.0) < 1e-2 &&
+                                                       std::abs(c.y - wantCenterM.y * 1000.0) < 1e-2 &&
+                                                       std::abs(c.z - wantCenterM.z * 1000.0) < 1e-2;
+                                            };
+                                            bool foundU = false;
+                                            for (const auto& o : occs) if (o.ownerId == uId) foundU = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+                                            CHECK(foundU, "C-260 SceneStore occurrence world span 0.4mm at +10km");
+                                            const auto farHits = editor::rayPickAllEntities(uSc, uMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+                                            const auto zeroHits = editor::rayPickAllEntities(uSc, uMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+                                            CHECK(!farHits.empty() && farHits[0].id == uId && zeroHits.empty(),
+                                                  "C-260 rayPickAllEntities hits distant Unite at +10km and misses origin");
+                                            // Instance of distant Unite (offset applied ONCE)
+                                            EntityCreateDesc instD{}; instD.kind = EntityKind::Instance; instD.name = "IU";
+                                            instD.instanceParams.sourceGuid = uSc.guids()[uSc.toDense(uId)];
+                                            instD.local = Mat4d::translation({0.0, 1.0, 0.0});
+                                            const EntityId instId = uSc.createEntity(instD);
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            bool foundIU = false;
+                                            for (const auto& o : occs) if (o.ownerId == instId) foundIU = checkOccBoundsMm(o, {10000.0, 1.0, 0.0});
+                                            CHECK(foundIU, "C-260 Instance of distant Unite applies localOrigin exactly once");
+                                            uSc.destroyEntity(instId);
+                                            // Nested Unite inside Unite (offset applied ONCE)
+                                            EntityCreateDesc u2D{}; u2D.kind = EntityKind::Unite; u2D.name = "U2"; u2D.uniteParams = up;
+                                            const EntityId u2Id = uSc.createEntity(u2D);
+                                            uSc.reparentEntity(uId, u2Id, true);
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            bool foundU2 = false;
+                                            for (const auto& o : occs) if (o.ownerId == u2Id) foundU2 = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+                                            CHECK(foundU2, "C-260 nested Unite applies localOrigin exactly once");
+                                            uSc.reparentEntity(uId, EntityId::invalid(), true);
+                                            uSc.destroyEntity(u2Id);
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+                                            uSc.evaluateHierarchy(jobs);
+                                            // GLB export + re-import round trip
+                                            std::vector<u8> glbBytes;
+                                            CHECK(io::exportSceneToGlbBytes(uSc, uMs, glbBytes), "C-260 GLB export ok");
+                                            SceneStore glbSc; std::vector<CanonicalMesh> glbMs; io::MeshImportResult glbRes{};
+                                            CHECK(io::importGlbBytes(glbBytes, "u.glb", glbSc, glbMs, jobs, glbRes), "C-260 GLB re-import ok");
+                                            glbSc.evaluateHierarchy(jobs);
+                                            bool glbOk = false;
+                                            for (u32 gsi = 0; gsi < glbSc.count(); ++gsi) {
+                                                const u32 mi = glbSc.meshIndices()[gsi];
+                                                if (mi >= glbMs.size()) continue;
+                                                const Mat4d w = glbSc.worldTransforms()[gsi];
+                                                const auto& m = glbMs[mi];
+                                                f64 loX = 1e30, hiX = -1e30;
+                                                for (const auto& p : m.positions) {
+                                                    const f64 x = w.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                                                    loX = std::min(loX, x); hiX = std::max(hiX, x);
+                                                }
+                                                glbOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2;
+                                            }
+                                            CHECK(glbOk, "C-260 GLB round-trip preserves 0.4mm span at +10km");
+                                            // HASH export + re-import + re-evaluate
+                                            std::vector<u8> hBytes;
+                                            CHECK(hash::exportSceneToHash(uSc, uMs, hBytes, 1000.0, true), "C-260 HASH export ok");
+                                            hash::HashDocument hDoc{}; hash::HashImportResult hRes{};
+                                            SceneStore uhSc; std::vector<CanonicalMesh> hMs;
+                                            uhSc.setCanonicalMeshesRef(&hMs);
+                                            CHECK(hash::decodeHashBytes(hBytes, hDoc) && hash::importHashToScene(hDoc, uhSc, hMs, jobs, hRes, 0.001),
+                                                  "C-260 HASH import ok");
+                                            uhSc.evaluateHierarchy(jobs);
+                                            uhSc.evaluateCadGenerators(hMs, rebuilt, {}, {}, &jobs);
+                                            uhSc.evaluateHierarchy(jobs);
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            std::vector<EvaluatedOccurrence> hOccs;
+                                            uhSc.collectEvaluatedOccurrences(hOccs, false);
+                                            bool hashOk = false;
+                                            for (const auto& o : hOccs) {
+                                                if (o.meshIndex >= hMs.size()) continue;
+                                                const auto& m = hMs[o.meshIndex];
+                                                f64 loX = 1e30, hiX = -1e30;
+                                                for (const auto& p : m.positions) {
+                                                    const f64 x = o.world.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                                                    loX = std::min(loX, x); hiX = std::max(hiX, x);
+                                                }
+                                                hashOk |= (m.indices.size() == 1056u * 3u && std::abs((hiX - loX) - 0.4) < 0.05 &&
+                                                           std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2);
+                                            }
+                                            CHECK(hashOk, "C-260 HASH reopen preserves distant Unite");
+                                            // Make Editable (bake) + Undo + Redo
+                                            const auto baked = uSc.bakeGeneratorToEntities(uId, true);
+                                            CHECK(baked.size() == 1u, "C-260 bakeGeneratorToEntities ok");
+                                            uSc.evaluateHierarchy(jobs);
+                                            const u32 bMi = uSc.meshIndices()[uSc.toDense(baked[0])];
+                                            CHECK(bMi < uMs.size() && !uMs[bMi].hasLocalOrigin() &&
+                                                  std::abs(uSc.worldTransforms()[uSc.toDense(baked[0])].translationVec().x - 10000.0) < 1e-6,
+                                                  "C-260 baked Unite folds localOrigin into entity local frame");
+                                            const Guid128 bakedGuid = uSc.guids()[uSc.toDense(baked[0])];
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            bool bakeOk = false, undoOk = false, redoOk = false;
+                                            for (const auto& o : occs) if (o.ownerId == baked[0]) bakeOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+                                            CHECK(uSc.undo(), "C-260 Undo bake ok");
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            for (const auto& o : occs) if (o.ownerId == uId) undoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+                                            CHECK(uSc.redo(), "C-260 Redo bake ok");
+                                            uSc.evaluateHierarchy(jobs);
+                                            uSc.collectEvaluatedOccurrences(occs, false);
+                                            const EntityId bakedRedo = uSc.findByGuid(bakedGuid);
+                                            for (const auto& o : occs) if (bakedRedo.isValid() && o.ownerId == bakedRedo) redoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+                                            CHECK(bakeOk, "C-260 Bake preserves 0.4mm span at +10km");
+                                            CHECK(undoOk, "C-260 Undo bake preserves 0.4mm span at +10km");
+                                            CHECK(redoOk, "C-260 Redo bake preserves 0.4mm span at +10km");
+                                            // Genuine empty sub-cell debris control
+                                            SceneStore eSc; std::vector<CanonicalMesh> eMs;
+                                            eSc.setCanonicalMeshesRef(&eMs); eSc.ensureDefaultMaterial();
+                                            eMs.push_back(cube04);
+                                            EntityCreateDesc eu{}; eu.kind = EntityKind::Unite; eu.name = "EU"; eu.uniteParams = up;
+                                            const EntityId euId = eSc.createEntity(eu);
+                                            EntityCreateDesc ed0{}; ed0.name = "E0"; ed0.parent = euId; ed0.meshIndex = 0u; ed0.localSphere = eMs[0].sphere;
+                                            EntityCreateDesc ed1{}; ed1.name = "E1"; ed1.parent = euId; ed1.meshIndex = 0u; ed1.localSphere = eMs[0].sphere;
+                                            ed1.local = Mat4d::translation({10000.0, 0.0, 0.0});
+                                            eSc.createEntity(ed0); eSc.createEntity(ed1);
+                                            eSc.evaluateHierarchy(jobs);
+                                            eSc.evaluateCadGenerators(eMs, rebuilt, {}, {}, &jobs);
+                                            CHECK(eSc.meshIndices()[eSc.toDense(euId)] == kInvalidU32 &&
+                                                  eSc.entityError(euId) == nullptr &&
+                                                  !eSc.entityMeshLocalOrigin(euId).x,
+                                                  "C-260 genuine sub-cell debris stays cleanly empty without error");
+
+                                            // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
+                                            {
+                                                cad::UniteParams upQ = up; upQ.fast = false;
+                                                CanonicalMesh q0{}, q10{};
+                                                cad::UniteOperand qo0{&cube04, Mat4d::identity(), kInvalidU32};
+                                                cad::UniteOperand qo10{&cube04, Mat4d::translation({10000.0, 0.0, 0.0}), kInvalidU32};
+                                                CHECK(cad::computeMeshUnite(std::span(&qo0, 1), upQ, q0, &jobs, nullptr) &&
+                                                      cad::computeMeshUnite(std::span(&qo10, 1), upQ, q10, &jobs, nullptr),
+                                                      "U1-QUALITY-RELAX-10KM build ok");
+                                                f64 qs0x=0,qs0y=0,qs0z=0,qv0=0, qs1x=0,qs1y=0,qs1z=0,qv1=0;
+                                                Vec3d qc0{}, qc1{}; u32 qd0=0, qd1=0;
+                                                checkMeshQualityMm(q0, {0,0,0}, qs0x,qs0y,qs0z,qc0,qv0,qd0);
+                                                checkMeshQualityMm(q10, {10000,0,0}, qs1x,qs1y,qs1z,qc1,qv1,qd1);
+                                                CHECK(q10.indices.size() == q0.indices.size() && qd1 == 0u &&
+                                                      std::abs(qs1x - qs0x) < 0.005 && std::abs(qc1.x) < 0.005 &&
+                                                      std::abs(qv1 - qv0) <= 0.01 * std::abs(qv0),
+                                                      "U1-QUALITY-RELAX-10KM matches origin control");
+                                            }
+                                            for (f64 dxM : {0.0003, 0.0010}) {
+                                                CanonicalMesh s0{}, s10{};
+                                                cad::UniteOperand ops0[2] = {{&cube04, Mat4d::identity(), kInvalidU32}, {&cube04, Mat4d::translation({dxM, 0, 0}), kInvalidU32}};
+                                                cad::UniteOperand ops10[2] = {{&cube04, Mat4d::translation({10000, 0, 0}), kInvalidU32}, {&cube04, Mat4d::translation({10000 + dxM, 0, 0}), kInvalidU32}};
+                                                CHECK(cad::computeMeshUnite(ops0, up, s0, &jobs, nullptr) &&
+                                                      cad::computeMeshUnite(ops10, up, s10, &jobs, nullptr),
+                                                      "U1-SIBLING-10KM build ok");
+                                                f64 sx0=0,sy0=0,sz0=0,v0=0, sx1=0,sy1=0,sz1=0,v1=0;
+                                                Vec3d c0{}, c1{}; u32 dg0=0, dg1=0;
+                                                checkMeshQualityMm(s0, {dxM * 0.5, 0, 0}, sx0,sy0,sz0,c0,v0,dg0);
+                                                checkMeshQualityMm(s10, {10000 + dxM * 0.5, 0, 0}, sx1,sy1,sz1,c1,v1,dg1);
+                                                CHECK(s10.indices.size() == s0.indices.size() && dg1 == 0u &&
+                                                      std::abs(sx1 - sx0) < 0.005 && std::abs(c1.x) < 0.005 &&
+                                                      std::abs(v1 - v0) <= 0.01 * std::abs(v0),
+                                                      "U1-SIBLING-OVERLAP/DISJOINT-10KM matches origin control");
+                                            }
+                                            {
+                                                SceneStore pSc; std::vector<CanonicalMesh> pMs;
+                                                pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
+                                                pMs.push_back(cube04);
+                                                EntityCreateDesc pD{}; pD.kind = EntityKind::Group; pD.name = "P";
+                                                pD.local = SceneFrame::fromMm(Mat4d::translation({6e6, -3e6, 0.0}));
+                                                const EntityId pId = pSc.createEntity(pD);
+                                                EntityCreateDesc puD{}; puD.kind = EntityKind::Unite; puD.name = "U"; puD.parent = pId; puD.uniteParams = up;
+                                                const EntityId puId = pSc.createEntity(puD);
+                                                EntityCreateDesc pdD{}; pdD.name = "D"; pdD.parent = puId; pdD.meshIndex = 0u; pdD.localSphere = pMs[0].sphere;
+                                                pdD.local = SceneFrame::fromMm(Mat4d::translation({4e6, 1.3e7, 0.0}));
+                                                const EntityId pdId = pSc.createEntity(pdD);
+                                                pSc.evaluateHierarchy(jobs);
+                                                pSc.evaluateCadGenerators(pMs, rebuilt, {}, {}, &jobs);
+                                                pSc.evaluateHierarchy(jobs);
+                                                pSc.setLocalTransform(pId, SceneFrame::fromMm(Mat4d::translation({7e6, -1e6, 0.0})));
+                                                pSc.evaluateHierarchy(jobs);
+                                                std::vector<EvaluatedOccurrence> pOccs;
+                                                pSc.collectEvaluatedOccurrences(pOccs, false);
+                                                bool movedOk = false;
+                                                for (const auto& o : pOccs) {
+                                                    if (o.ownerId != puId || o.meshIndex >= pMs.size()) continue;
+                                                    const auto& m = pMs[o.meshIndex];
+                                                    f64 lo[3] = {1e30,1e30,1e30}, hi[3] = {-1e30,-1e30,-1e30};
+                                                    for (const auto& pt : m.positions) {
+                                                        const Vec3d w = o.world.transformPoint({pt.x, pt.y, pt.z}) * 1000.0;
+                                                        lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
+                                                        lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
+                                                        lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
+                                                    }
+                                                    movedOk = std::abs((hi[0]-lo[0])-0.4) < 0.005 && std::abs((hi[1]-lo[1])-0.4) < 0.005 &&
+                                                              std::abs((lo[0]+hi[0])*0.5 - 1.1e7) < 0.005 && std::abs((lo[1]+hi[1])*0.5 - 1.2e7) < 0.005;
+                                                }
+                                                pSc.setEnabled(puId, false);
+                                                pSc.collectEvaluatedOccurrences(pOccs, false);
+                                                bool dSurvived = false;
+                                                for (const auto& o : pOccs) if (o.ownerId == pdId) dSurvived = true;
+                                                CHECK(movedOk && dSurvived, "U1-MOVED-PARENT-10KM tracks parent move and disable preserves operand D");
+                                            }
+                                            // C3-DELTA Section 4 regressions: Undo Delete (createEntity localOrigin), TransformGizmo computeFrame + vertex snap, scene.connect
+                                            {
+                                                SceneStore udSc; std::vector<CanonicalMesh> udMs;
+                                                udSc.setCanonicalMeshesRef(&udMs); udSc.ensureDefaultMaterial();
+                                                udMs.push_back(cube04);
+                                                EntityCreateDesc udU{}; udU.kind = EntityKind::Unite; udU.name = "UDU"; udU.uniteParams = up;
+                                                const EntityId udUId = udSc.createEntity(udU);
+                                                const Guid128 udUGuid = udSc.guids()[udSc.toDense(udUId)];
+                                                EntityCreateDesc udD{}; udD.name = "UDD"; udD.parent = udUId; udD.meshIndex = 0u; udD.localSphere = udMs[0].sphere;
+                                                udD.local = Mat4d::translation({10000.0, 0.0, 0.0});
+                                                udSc.createEntity(udD);
+                                                udSc.evaluateHierarchy(jobs);
+                                                udSc.evaluateCadGenerators(udMs, rebuilt, {}, {}, &jobs);
+                                                udSc.evaluateHierarchy(jobs);
+                                                const std::vector<EntityId> toDel{udUId};
+                                                udSc.deleteEntitiesWithUndo(toDel);
+                                                CHECK(!udSc.findByGuid(udUGuid).isValid(), "C-260 deleteEntitiesWithUndo removes distant Unite");
+                                                CHECK(udSc.undo(), "C-260 Undo delete distant Unite ok");
+                                                udSc.evaluateHierarchy(jobs);
+                                                const EntityId restoredU = udSc.findByGuid(udUGuid);
+                                                CHECK(restoredU.isValid() && std::abs(udSc.entityMeshLocalOrigin(restoredU).x - 10000.0) < 1e-3,
+                                                      "C-260 Undo delete restores entityMeshLocalOrigin_ without CAD rebuild");
+                                                std::vector<EvaluatedOccurrence> udOccs;
+                                                udSc.collectEvaluatedOccurrences(udOccs, false);
+                                                bool udOccOk = false;
+                                                for (const auto& o : udOccs) {
+                                                    if (o.ownerId != restoredU || o.meshIndex >= udMs.size()) continue;
+                                                    const auto& m = udMs[o.meshIndex];
+                                                    f64 loX = 1e30, hiX = -1e30;
+                                                    for (const auto& pt : m.positions) {
+                                                        const f64 x = o.world.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
+                                                        loX = std::min(loX, x); hiX = std::max(hiX, x);
+                                                    }
+                                                    udOccOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 1e7) < 1e-2;
+                                                }
+                                                const auto udHits = editor::rayPickAllEntities(udSc, udMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+                                                const auto udMiss = editor::rayPickAllEntities(udSc, udMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+                                                CHECK(udOccOk && !udHits.empty() && udHits[0].id == restoredU && udMiss.empty(),
+                                                      "C-260 Undo delete keeps distant Unite at +10km for occurrences and ray pick");
+
+                                                // TransformGizmo::computeFrame on {restoredU (+10km), originCube (0)}
+                                                EntityCreateDesc originBox{}; originBox.name = "OriginBox"; originBox.kind = EntityKind::Mesh;
+                                                originBox.meshIndex = 0u; originBox.localSphere = udMs[0].sphere;
+                                                const EntityId originId = udSc.createEntity(originBox);
+                                                udSc.evaluateHierarchy(jobs);
+                                                const EntityId pairSel[2] = {restoredU, originId};
+                                                udSc.setSelection(pairSel);
+                                                editor::TransformGizmo gizU{};
+                                                Vec3d pivU{}; Mat4d basU{};
+                                                CHECK(gizU.computeFrame(udSc, pivU, basU) && std::abs(pivU.x - 5000.0) < 1.0,
+                                                      "C-260 TransformGizmo::computeFrame includes distant Unite localOrigin");
+
+                                                // TransformGizmo vertex snap onto distant Unite corner
+                                                EntityCreateDesc snapCube{}; snapCube.name = "SnapSrc"; snapCube.kind = EntityKind::Mesh;
+                                                snapCube.meshIndex = 0u; snapCube.localSphere = udMs[0].sphere;
+                                                snapCube.local = Mat4d::translation({10000.001, 0.0, 0.0});
+                                                const EntityId snapId = udSc.createEntity(snapCube);
+                                                udSc.evaluateHierarchy(jobs);
+                                                udSc.selectSingle(snapId);
+                                                ViewportCamera snapCam;
+                                                snapCam.setTargetAndAngles({10000.0005, 0.0, 0.0}, 0.0, 0.0, 0.01);
+                                                snapCam.updateMatrices(800.0f / 600.0f, {10000.0005, 0.0, 0.0});
+                                                const u32 udUMi = udSc.meshIndices()[udSc.toDense(restoredU)];
+                                                const Mat4d udUW = udSc.placedEntityWorld(restoredU, udSc.worldTransforms()[udSc.toDense(restoredU)]);
+                                                Vec2f cornerPx{};
+                                                const Vec3d cornerW = udUW.transformPoint({udMs[udUMi].positions[0].x, udMs[udUMi].positions[0].y, udMs[udUMi].positions[0].z});
+                                                const bool projOk = snapCam.projectWorldToScreen(cornerW, 800, 600, cornerPx, nullptr);
+                                                gizU.setSnapEnabled(true);
+                                                const bool dragStarted = gizU.beginDrag(udSc, snapCam, 800, 600, 1.0f, 400.0f, 300.0f, false, udMs, editor::GizmoPart::MoveX);
+                                                if (dragStarted && projOk) {
+                                                    gizU.updateDrag(udSc, snapCam, 800, 600, cornerPx.x, cornerPx.y, false, udMs);
+                                                }
+                                                const bool snapOk = dragStarted && projOk && gizU.hasActiveSnapTarget() &&
+                                                                    std::abs(gizU.activeSnapWorld().x - 10000.0) < 0.01;
+                                                if (dragStarted) gizU.cancelDrag(udSc);
+                                                CHECK(snapOk, "C-260 TransformGizmo vertex snap hits distant Unite at +10km");
+
+                                                // scene.connect multi-mesh with distant Unite + nearby cube at +10km + 1mm
+                                                editor::CommandBus cbU;
+                                                editor::registerCoreSceneCommands(cbU, udSc, nullptr, &udMs);
+                                                const auto connResU = cbU.dispatch("scene.connect", {{"ids", std::vector<EntityId>{restoredU, snapId}}});
+                                                udSc.evaluateHierarchy(jobs);
+                                                bool connBoundsOk = false;
+                                                if (connResU.ok && connResU.affectedEntity.isValid()) {
+                                                    const u32 cSlot = udSc.toDense(connResU.affectedEntity);
+                                                    const u32 cMi = udSc.meshIndices()[cSlot];
+                                                    if (cMi < udMs.size() && !udMs[cMi].positions.empty()) {
+                                                        const Mat4d cW = udSc.placedEntityWorld(connResU.affectedEntity, udSc.worldTransforms()[cSlot]);
+                                                        f64 loX = 1e30, hiX = -1e30;
+                                                        for (const auto& pt : udMs[cMi].positions) {
+                                                            const f64 x = cW.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
+                                                            loX = std::min(loX, x); hiX = std::max(hiX, x);
+                                                        }
+                                                        connBoundsOk = loX > 9999999.5 && hiX < 10000001.5 && std::abs((hiX - loX) - 1.4) < 0.1;
+                                                    }
+                                                }
+                                                CHECK(connResU.ok && connBoundsOk, "C-260 scene.connect preserves distant Unite world placement");
+                                            }
+                                        }
 
                                         // C-262: spline_primitives rejects overflow/NaN/negative inputs
                                         spline_primitives::ProfileParams pg{}; pg.teeth = 20.0; pg.moduleMm = 1e308;

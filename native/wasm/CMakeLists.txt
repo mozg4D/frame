@@ -179,6 +179,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_inspect_groups_v1
     _frame_wasm_position_v1
     _frame_wasm_replay_position_v1
+    _frame_wasm_plan_rescale_v1
     _frame_wasm_history_order_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
