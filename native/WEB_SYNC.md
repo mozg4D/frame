@@ -2,6 +2,31 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3t Complete desktop COW, subdivide UV seams & `localOrigin`, distant viewport framing/component parity & portable `createOnly`
+
+[Measured pair](https://github.com/mozg4D/frame/tree/c5cc63cc79ebd63ca97ef1be75bcf4a692d03b12) · [Evidence](evidence/U3t.json)
+
+On top of `U3s` (`a8b63dcc` / `65754021`), `U3t` closed the remaining desktop COW gaps across all 17 interactive polygon/UV/drag/crease sites in `main.cpp`, preserved UV seam splits and `localOrigin` across retopology (`RT-02`), restored Float64 precision for distant `+10 km` viewport framing and `placedFrame`/`placedEntityWorld` component overlays/gizmo drags, switched Windows atomic `createOnly` to portable `_wsopen_s` + `_fdopen` (`TR-01`), kept **`0 B` raw WASM growth** (`5,455,213 B`), and passed all 4 builds with **0 compiler warnings**:
+
+- **Complete desktop COW (`native/src/app_frame/main.cpp`):** Moved `ensureUniqueMeshSlotForEdit` earlier, added `commitUvMeshEditWithCow` and `beginComponentDragWithCow`, and guarded all remaining `commitMeshMutationWithUndo` and `beginComponentDragEx` sites (`Extrude`, `Delete`, `LineCut`, `InsertVertex`, `CloseHole` ×3, `Bridge` ×5, `RemoveUV`, HUD `ApplyComponentCoordDelta`, `ApplyMeshCreaseAngle` external-share map preserving internal shared slots, 4 component gizmo drags, 2 UV editor commits) so sibling entities sharing a mesh slot are never mutated in place.
+- **Retopology UV seam & `localOrigin` preservation (`native/src/geometry/retopology.cpp`):** Removed the logical-vertex UV collapse in `subdivideMesh` (`RT-02`), emitting per-triangle corner/midpoint UVs into `cornerUvs` so `computeCreaseNormals(cornerUvs)` preserves UV chart splits cleanly across Flat lv=1/2 and Loop lv=1; preserved `localOrigin` across `retopologizeQem`, `retopologizeSelectedFaces`, `isotropicRemesh`, `subdivideMesh`, and `sliceMeshWithPlane`.
+- **Distant `+10 km` viewport framing & component parity (`viewport_tools.hpp`, `viewport_bounds.cpp`, `viewport_picking.cpp`, `transform_gizmo.cpp`, `main.cpp`):** Added Float64 `computeSelectionOrSceneBoundsD` (avoiding `Aabb3f` sub-mm collapse at 10 km), wired `frameSelectionOrScene` and `frameAllPanes` directly through it, and applied `placedFrame`/`placedEntityWorld` in `pickMeshComponentScreen`, `buildComponentOverlay`, `appendSplineAndMotionOverlays`, `beginComponentDrag`/`beginComponentDragEx`, `executeMeshLineCutSegment`, `ApplyComponentCoordDelta`, and all 4 `computeComponentFrame` calls.
+- **Portable Windows atomic `createOnly` (`native/src/editor/frame_ai_tools.cpp`):** Switched `#ifdef _WIN32` in `writeBytesToFile` from `_wfopen_s(..., L"wbx")` to `_wsopen_s(..., _O_WRONLY|_O_CREAT|_O_EXCL|_O_BINARY, _SH_DENYNO, _S_IREAD|_S_IWRITE)` + `_fdopen(fd, "wb")` with `_close(fd)` error cleanup (`TR-01`).
+
+### Verification
+
+The measured build (`c5cc63cc79ebd63ca97ef1be75bcf4a692d03b12`, version `2026 26 dec 08:05`, core `8d08132d8b61c350bee17820e42641ab1427406bc0e46308f1075695e407557d`, WASM `sha256-mytLCUsTNnqiT0qHVb7r1U48x0QHcMXcWar071nsozs=`) passed all 4 builds (`build-pair`, `build-inventory`, `build-inventory --trace`, `build_cpu.py`) with **0 compiler warnings**, `frame_core_tests.exe` (**44 suites, `509,424` assertions, `0` failures**, adding `noinline` `testU3tRetopoViewportAndTools`), **`comprehensive.mjs --scope=cpu` (`69/69` stages, `516,165` checks)**, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (107), `performance-cpu.mjs` (344), `viewport-gizmo-cpu.mjs` (276), `replicas-instances-cpu.mjs` (115), `replicas-instances-browser.mjs --only=rescaleCloner` (41), `boolean-unite-browser.mjs --only=distantUnite,uniteGenerator,distantSplineGen` (**169 checks**), `ungroup-trace.mjs`, `document-hub.mjs --trace-input --isolated`, `document-hub.mjs --isolated`, `document-hash.mjs`, `runtime-pair.mjs --inventory-only`, `test_inventory.py` (**16/16**), `tools/inventory/report.py --check` (`shared: 53`, `shadowed: 31`, `readOnlyHint: 0`, `problems: []`), all 7 C3 WASM/PWA suites (**56/56 PASS**), all 7 C3 C++ audit suites (**57/57 PASS**), and scratch `RT-02`/`TR-01`/`TR-03` (`inUvArea=2.4000 outUvArea=2.4000 verts=54 uvs=54`, `createOnly1=1 createOnly2=0 preserved=1`, `minX=10000000.0000 maxX=10000000.4000`).
+
+| Artifact | Change from `65754021` (`a8b63dcc` receipt) in bytes | Change in gzip 9 | Change in Brotli 11 |
+| --- | ---: | ---: | ---: |
+| Hosted HTML | 0 | -2 | +245 |
+| Service worker | 0 | -1 | 0 |
+| WASM | 0 | +1 | +329 |
+| Packaged EXE | +8,190 | +4,954 | — |
+| Standalone editor HTML | -4 | +15 | — |
+
+WASM exports unchanged: `245` total (`243` function exports). Native PE deltas: `.text +7,680 B`, `.rdata +512 B`, `.data -512 B`, `.pdata +512 B`, `.fptable 0`, `.rsrc 0`, `.reloc 0`, `overlay -2 B`.
+
 ## U3s Distant `+10 km` spline generators Float64 rebase, Linux GCC 14 CI fix & `numeric_scrub` perf
 
 [Measured pair](https://github.com/mozg4D/frame/tree/65754021fa8644dba0ca6c209dc81766a7756b30) · [Evidence](evidence/U3s.json)
