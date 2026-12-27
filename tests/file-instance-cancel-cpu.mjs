@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {authorRuntime,fragment} from './scene-data-runtime.mjs';
 
 const cancel = fragment('    async function cancelObjectCopy(g){','    function commitObjectCopy(g){');
-const unpack = fragment('    async function unpackInstance(owner){','    async function bakeCloner(n){');
+const unpack = fragment('    async function unpackInstance(owner, copies){','    async function bakeCloner(n){');
 const phases = ['before copy','partial','no meshes','after copy','stale failure',
   'switch before','switch copy','switch structure','switch flush','success'];
 
@@ -105,7 +105,7 @@ for (const phase of batches) {
   const authorData = envelope(record(2,shared ? [{kind:'record',owner:'scene',id:id(1)}] : []));
   const source = {type:'group',nativeHash:id(4),authorData};
   const env = {
-    globalThis:{frameAtomicPending:()=>batch}, FrameAuthorData:data, FrameHash:{K:{parameters:0}},
+    globalThis:{frameAtomicPending:()=>batch,frameHistorySequence:()=>commits}, FrameAuthorData:data, FrameHash:{K:{parameters:0}},
     FrameFileSources:{flush(){},state:()=>({})}, FrameSpline:{flush(){},request(){}},
     replicaQueue:Promise.resolve(), snapshot:()=>({}), objectReference:()=>source,
     poseObjects:()=>[{hash:id(4),type:0,authoring:{authorData}},{hash:id(5),type:0}],
@@ -123,7 +123,7 @@ for (const phase of batches) {
       const merged = incoming ? data.merge(data.root(),incoming,g.copyMapping,new Map([[id(1),mapped]])) : data.root();
       data.reserveObjects(g.copySpecs,merged)();
       nodes.push({nativeHash:hash,authorData});
-      data.setRoot(merged);
+      g.authorInverse = data.setRoot(merged);
       g.authorPublished = true;
       copies.push(hash);
     }

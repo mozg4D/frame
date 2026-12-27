@@ -9,6 +9,7 @@
 // --ledger leaves one document identity free before localizing several owners.
 // --ledger-rollback admits the file, cancels a batch and spends all spare identities.
 // --shared-rollback checks two object instances that reference a shared scene record.
+// --group-rollback fails the last of three conversions in one Connect command.
 // --unresolved checks that an inert reference cannot pull a host object into the copy.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
@@ -203,7 +204,8 @@ async function exercise(call, install) {
   }
   if (option('read')) return reopen(JSON.parse(await readFile(option('read'),'utf8')));
   await call('scene.new');
-  if (process.argv.includes('--shared-rollback')) {
+  const grouped = process.argv.includes('--group-rollback');
+  if (grouped || process.argv.includes('--shared-rollback')) {
     const source = await create('group','Root consumer');
     await replace('scene',[record(retiredId,'Previously retired')]);
     await replace('scene',[record(rootId,'Shared root')]);
@@ -216,18 +218,26 @@ async function exercise(call, install) {
       assert.equal(added.length,1);
       links.push(added[0].hash);
     }
+    const unbound = grouped ? await create('instance','No source',{params:{object:''}}) : null;
+    if (grouped) await call('scene.select',{ids:[source]});
     await call('scene.update',{id:links[0],name:'Pending rename'});
     await history('undo');
     const prior = await data('scene'), consumer = await data(source), before = await depths();
     const originalOwners = (await objects()).map(o=>o.hash).sort();
     assert.deepEqual(prior.retired,[retiredId]);
-    const receipt = await call('api.batch',{atomic:true,commands:[
-      ...links.map(id=>({name:'scene.convert',args:{id}})),
-      {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
-    ]});
-    compare('Both localizations completed',receipt.results?.map(r=>r.ok),[true,true,false]);
-    compare('Failure follows two localizations',receipt.failedIndex,2);
-    compare('Complete rollback',receipt.rolledBack,true);
+    if (grouped) {
+      const before = (await call('scene.inspect')).selection;
+      await assert.rejects(call('scene.connect',{ids:[...links,unbound]}),e=>!/busy/i.test(e.message));
+      compare('Failed Connect keeps the previous focus',(await call('scene.inspect')).selection,before);
+    } else {
+      const receipt = await call('api.batch',{atomic:true,commands:[
+        ...links.map(id=>({name:'scene.convert',args:{id}})),
+        {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
+      ]});
+      compare('Both localizations completed',receipt.results?.map(r=>r.ok),[true,true,false]);
+      compare('Failure follows two localizations',receipt.failedIndex,2);
+      compare('Complete rollback',receipt.rolledBack,true);
+    }
     compare('No roots or tombstones leaked',await data('scene'),prior);
     compare('Source retains its reference',await data(source),consumer);
     const rows = await objects();

@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-o2MskquHf8SFRpHK/I1rKVzMuhmC7AikuDDBjQOl4Vw=">
-<meta name="frame-version" content="2026 27 dec 18:36">
+<meta name="frame-version" content="2026 27 dec 19:23">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13982,6 +13982,25 @@ const FrameAuthorData=(()=>{
      }
    };
  }
+ // A copy can belong to a metadata action, a UI checkpoint or a single
+ // Connect of several placements. Retain no meshes or gesture state here.
+ function commitCopies({authorInverse, rollbackAuthor:discard, copyBefore}, sequence, batch) {
+   if (authorInverse) {
+     if (batch && sequence === undefined) (batch.inverses ??= []).push(authorInverse);
+     else authorInverse.sequence = sequence;
+   }
+   if (!batch || !discard) return;
+   const rollbacks = batch.authorRollbacks ??= [];
+   if (authorInverse && !batch.copyRoot) {
+     const prior = copyBefore.authorData, token = documentToken;
+     batch.copyRoot = true;
+     rollbacks.push(() => {
+       if (token !== documentToken) return;
+       discard(true);
+       setRoot(prior);
+     });
+   } else rollbacks.push(discard);
+ }
  function history(value, current, namespace = 'scene') {
    const target = envelope(value), previous = envelope(current),
      live = new Set(target?.records.map(r => r.id) || []),
@@ -14153,7 +14172,7 @@ const FrameAuthorData=(()=>{
      reserveNodes,
      reserveObjects,
      preflightDocument,
-     provisionalCopies,
+     provisionalCopies, commitCopies,
      restoreRoot(value) {
        setRoot(history(value, root())); },
      preflightObjects(value, current) {
@@ -19427,26 +19446,37 @@ function commitHierarchy(op,ids){
   return result;
 }
 async function connectObjects(targets = [...selected].map(node)) {
-  const before = snapshot();
+  const before = snapshot(), token = FrameAuthorData.documentToken, copies = {};
   frameHistoryPins.add(before);
-  let complete = false;
   frameBatchDepth++;
   frameUITransaction++;
+  let complete = false;
   try {
-    const result = await connectObjectsNow(targets);
+    const result = await connectObjectsNow(targets, copies);
+    if (token !== FrameAuthorData.documentToken) throw new DOMException('Scene changed', 'AbortError');
     complete = true;
     return result;
   } catch (error) {
-    restore(before);
+    if (token === FrameAuthorData.documentToken) {
+      restore(before);
+      if (copies.authorRollbacks) for (const discard of copies.authorRollbacks.reverse()) discard();
+    }
     throw error;
   } finally {
     frameBatchDepth--;
     frameUITransaction--;
-    if (complete) checkpoint(before);
-    frameHistoryPins.delete(before);
+    try {
+      if (complete) {
+        checkpoint(before);
+        if (copies.inverses) for (const entry of copies.inverses) entry.sequence = window.frameHistorySequence(true);
+        const batch = window.frameAtomicPending?.();
+        if (batch && copies.authorRollbacks)
+          for (const discard of copies.authorRollbacks) (batch.authorRollbacks ??= []).push(discard);
+      }
+    } finally { frameHistoryPins.delete(before); }
   }
 }
-async function connectObjectsNow(targets){
+async function connectObjectsNow(targets, copies){
   await FrameSpline.flush();
   const requested = new Set(targets.filter(Boolean).map(n => n.id)),
     original = targets.filter(n => {
@@ -19457,11 +19487,11 @@ async function connectObjectsNow(targets){
     }), groups = new Map(), converted = [];
   for(const n of original){
     if (n.type === 'instance') {
-      converted.push(await frameEngine.unpackInstance(n));
+      converted.push(await frameEngine.unpackInstance(n, copies));
       continue;
     }
     if (['group', 'cloner', 'symmetry'].includes(n.type)) {
-      const result = await frameEngine.connectReplicas(n);
+      const result = await frameEngine.connectReplicas(n, copies);
       if (result.type === 'mesh') {
         if (!groups.has('mesh')) groups.set('mesh', []);
         groups.get('mesh').push(result);
@@ -57340,12 +57370,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
         };
       releaseRedo();
       action.sequence = ++transformSequence;
-      if (g.authorInverse) g.authorInverse.sequence = action.sequence;
+      FrameAuthorData.commitCopies(g, action.sequence, window.frameAtomicPending?.());
       metaUndo.push(action);
       g.copyCommitted = true;
       trimMetadataHistory();
-      const batch = window.frameAtomicPending?.();
-      if (batch && g.rollbackAuthor) (batch.authorRollbacks ??= []).push(g.rollbackAuthor);
     }
     function materialHistoryReferences() {
       return new Set([...metaUndo, ...metaRedo].flatMap(a =>
@@ -63524,7 +63552,7 @@ state.pending = false; }
       FrameAuthorData.retireFileOwners(dead);nodes=nodes.filter(n=>!ids.has(n.id));for(const n of dead){FrameSpline.states.delete(n.id);frameChannels.delete(n.id);removeSpline(n.nativeHash);}
       const retired=scene.meshes.filter(m=>hashes.has(m.hashId));scene.meshes=scene.meshes.filter(m=>!hashes.has(m.hashId));for(const mesh of retired)disposeMesh(mesh);frameSyncEngineVisibility();renderTree();
     }
-    async function unpackInstance(owner){
+    async function unpackInstance(owner, copies){
       const space = scene;
       const guard = () => {
         if (!space || scene !== space) throw new DOMException('Scene changed', 'AbortError');
@@ -63542,10 +63570,9 @@ state.pending = false; }
       };
       const source = editableSource(owner);
       if (!source) throw Error(owner.fileError || 'Instance source is missing');
-      const before = snapshot(), ownerHash = owner.nativeHash, sourceHash = source.nativeHash,
+      const before = copies ? null : snapshot(), ownerHash = owner.nativeHash, sourceHash = source.nativeHash,
         objects = poseObjects(),
-        byHash = new Map(objects.map(o => [o.hash, o])), wanted = new Set(), queue = [sourceHash],
-        dependencyRoots = new Set();
+        byHash = new Map(objects.map(o => [o.hash, o])), wanted = new Set(), queue = [sourceHash];
       while (queue.length) {
         const hash = queue.shift();
         for (const id of objectDescendants(hash, objects)) {
@@ -63555,10 +63582,7 @@ state.pending = false; }
           if (n?.type === 'instance') {
             const ref = editableSource(n);
             if (!ref) throw Error(n.fileError || 'Nested Instance source is missing');
-            if (!wanted.has(ref.nativeHash)) {
-              dependencyRoots.add(ref.nativeHash);
-              queue.push(ref.nativeHash);
-            }
+            if (!wanted.has(ref.nativeHash)) queue.push(ref.nativeHash);
           }
           for (const record of n?.authorData?.records || [])
             for (const ref of record.refs || [])
@@ -63604,23 +63628,10 @@ state.pending = false; }
         FrameSpline.request();
         await FrameSpline.flush();
         guard();
-        checkpoint(before);
-        // This path uses a UI checkpoint, so commitObjectCopy cannot register
-        // the provisional owners for a later failure in the same batch.
-        const batch = globalThis.frameAtomicPending?.();
-        if (batch && g.rollbackAuthor) {
-          const discard = g.rollbackAuthor, rollbacks = batch.authorRollbacks ??= [];
-          if (g.authorPublished && data?.records.length && !batch.instanceRootRollback) {
-            // Undo retains copied root IDs as retired. Restore just the first
-            // pre-merge root after all later copies have been discarded.
-            const prior = g.copyBefore.authorData, token = FrameAuthorData.documentToken;
-            batch.instanceRootRollback = true;
-            rollbacks.push(() => {
-              if (token !== FrameAuthorData.documentToken) return;
-              discard(true);
-              FrameAuthorData.setRoot(prior);
-            });
-          } else rollbacks.push(discard);
+        if (copies) FrameAuthorData.commitCopies(g, undefined, copies);
+        else {
+          checkpoint(before);
+          FrameAuthorData.commitCopies(g, globalThis.frameHistorySequence?.(true), globalThis.frameAtomicPending?.());
         }
         return frameNodeByHash(ownerHash);
       } catch (error) {
@@ -63761,12 +63772,12 @@ state.pending = false; }
       }catch(error){restore(before);throw error;}
     }
 
-    async function connectReplicas(n){
+    async function connectReplicas(n, copies){
       await FrameSpline.flush();await replicaQueue;syncReplicas();frameSyncMaterials();
       const {surfaces,curves}=evaluatedGeometry(n);
       if (!surfaces.length || curves.length) {
         await bakeCloner(n);
-        const result = await connectObjectsNow(children(n.id));
+        const result = await connectObjectsNow(children(n.id), copies);
         if (result.length === 1) {
           const child = result[0];
           child.parent = n.parent;
@@ -66705,7 +66716,7 @@ state.pending = false; }
         );
         const g = {
           copyBefore: { objects: before.objects, selection: before.selection, frames: before.frames },
-          copyCreated: created
+          copyCreated: created, rollbackAuthor
         };
         g.copyBefore.authorData = before.authorData;
         const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData,
@@ -76836,7 +76847,7 @@ return splinePipelinePromise;
                 n.type
               )))
             fail('UNSUPPORTED', 'Choose convertible geometry');
-          await choose(ns);
+          if (!ns.some(n => n.type === 'instance')) await choose(ns);
           const out = await connectObjects(ns);
           await settle();
           return { objects: describeMany(out) };
@@ -76849,7 +76860,6 @@ return splinePipelinePromise;
         async a => {
           const n = resolve(a.id);
           if (n.type === 'instance') {
-            await choose([n]);
             const local = await unpackInstance(n);
             await settle();
             return { ...describe(local), children: describeMany(children(local.id)) };
