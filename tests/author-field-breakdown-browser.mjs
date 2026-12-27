@@ -115,10 +115,13 @@ function profileSummary({nodes, samples, timeDeltas}) {
     'frameSyncEngineVisibility', 'frameComputeEffectiveVisibility', 'frameAuthoring',
     'syncNativeObjects', 'installNativeRecords', 'reserveObjects', 'reservationPlan',
     'setVisibility', 'syncReplicas', 'drawGizmo', 'syncActiveCameraAutoStart',
+    'syncPoseWorld', 'frameTargetRows', 'updateSceneBounds', 'objectDescendants',
+    'objectBoundsUnion', 'objectSelectionBounds', 'nodeBounds', 'worldPerPixel',
+    'objectWorld', 'cloudBounds', 'pluginBounds', 'splineBounds', 'replicaAuthoringIndexes',
     'frameSyncMaterials', 'settle', 'flush', 'read', 'write', 'bounded',
     '(garbage collector)', '(idle)', '(program)'
   ]);
-  const parent = new Map(), names = new Map(), tally = {};
+  const parent = new Map(), names = new Map(), tally = {}, underSyncReplicas = {};
   for (const {id, children, callFrame: {functionName, url}} of nodes) {
     for (const child of children || []) parent.set(child, id);
     if (focus.has(functionName)) names.set(id, functionName);
@@ -129,13 +132,15 @@ function profileSummary({nodes, samples, timeDeltas}) {
     for (let id = sample; id !== undefined; id = parent.get(id)) {
       const key = names.get(id);
       if (!key || seen.has(key)) continue;
+      if (key === 'syncReplicas')
+        for (const label of seen) underSyncReplicas[label] = (underSyncReplicas[label] || 0) + 1;
       seen.add(key);
       const row = tally[key] ??= {self: 0, inclusive: 0};
       row.inclusive++;
       if (id === sample) row.self++;
     }
   }
-  return {totalSamples: samples.length, maxIntervalUs: Math.max(...timeDeltas), tally};
+  return {totalSamples: samples.length, maxIntervalUs: Math.max(...timeDeltas), tally, underSyncReplicas};
 }
 
 async function sampledPass(page, run) {
@@ -192,8 +197,171 @@ export async function authorFieldBreakdown(page) {
   return {checks};
 }
 
+// Record no source locations or raw traces. Measure the native reads and tree
+// replacement on an independent fixture with the normal call path intact.
+function installLayoutMarks(start) {
+  const key = Symbol.for('Frame.B2.layout'), prefix = 'F27B2.';
+  if (!start) {
+    const {rows, restore} = window[key];
+    restore();
+    return rows;
+  }
+  const undo = [], rows = [], marks = [];
+  let row;
+  function mark(id) {
+    const name = prefix + id;
+    performance.mark(name);
+    marks.push(name);
+  }
+  function event({detail}) {
+    if (detail.name !== 'fields.write') return;
+    if (detail.state === 'start') {
+      row = {id: String(rows.length), reads: [], sets: [], widths: []};
+      rows.push(row);
+      mark(row.id + '.start');
+    } else if (row) {
+      mark(row.id + '.end');
+      row = null;
+    }
+  }
+  function hook(target, property, op, list) {
+    let host = target, descriptor;
+    while (host && !(descriptor = Object.getOwnPropertyDescriptor(host, property)))
+      host = Object.getPrototypeOf(host);
+    const fn = descriptor?.[op];
+    if (typeof fn !== 'function' || host === target && !descriptor.configurable)
+      throw Error('Cannot measure ' + property);
+    Object.defineProperty(target, property, {...descriptor, configurable: true, [op]: function(...args) {
+      if (!row) return Reflect.apply(fn, this, args);
+      const item = {id: row.id + '.' + list + row[list].length};
+      row[list].push(item);
+      mark(item.id + '.start');
+      const t = performance.now();
+      try { return Reflect.apply(fn, this, args); }
+      finally {
+        item.ms = performance.now() - t;
+        mark(item.id + '.end');
+        if (list !== 'sets') {
+          const stack = new Error().stack || '';
+          item.stack = ['worldPerPixel', 'nodeBounds', 'objectSelectionBounds', 'objectBoundsUnion',
+            'syncPoseWorld', 'syncReplicas', 'syncNativeObjects', 'drawGizmo', 'frameSyncEngineVisibility',
+            'frameBrowserMounted', 'renderTree', 'frameReadHierarchy', 'renderAttributes', 'syncHUD']
+            .filter(name => stack.includes(name + ' ('));
+        }
+      }
+    }});
+    undo.push(() => host === target ? Object.defineProperty(target, property, descriptor) : delete target[property]);
+  }
+  function restore() {
+    for (const f of undo.reverse()) f();
+    for (const name of marks) performance.clearMarks(name);
+    delete window[key];
+  }
+  try {
+    window[key] = {rows, restore};
+    window.addEventListener('frame-ai-call', event);
+    undo.push(() => window.removeEventListener('frame-ai-call', event));
+    hook(HTMLCanvasElement.prototype, 'clientHeight', 'get', 'reads');
+    hook(document.getElementById('obInner'), 'innerHTML', 'set', 'sets');
+    hook(document.getElementById('obScroll'), 'clientWidth', 'get', 'widths');
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
+
+function layoutSummary(events, rows, {samples, warmup}) {
+  const stride = samples + warmup + 1;
+  assert.equal(rows.length, 2 * stride);
+  const recorded = rows.slice(stride + warmup, stride + warmup + samples);
+  const marks = new Map(events.filter(e => e.name.startsWith('F27B2.')).map(e => [e.name.slice(6), e]));
+  const work = events.filter(e => e.name === 'Layout' || e.name === 'UpdateLayoutTree');
+  const interval = id => {
+    const a = marks.get(id + '.start'), b = marks.get(id + '.end');
+    assert.ok(a && b && b.ts >= a.ts && a.tid === b.tid && a.pid === b.pid, 'Missing timeline interval ' + id);
+    return work.filter(e => a.tid === e.tid && a.pid === e.pid && a.ts <= e.ts && e.ts + e.dur <= b.ts);
+  };
+  const summarizeWork = groups => Object.fromEntries(['Layout', 'UpdateLayoutTree'].map(name => {
+    const ms = groups.map(group => group.reduce((n, e) => n + (e.name === name ? e.dur / 1000 : 0), 0));
+    return [name, {...summarize(ms), totalMs: ms.reduce((s, x) => s + x, 0),
+      count: groups.flat().filter(e => e.name === name).length}];
+  }));
+  const summary = {call: summarizeWork(recorded.map(r => interval(r.id)))};
+  for (const [label, part] of [['canvasHeight', 'reads'], ['treeWidth', 'widths'], ['treeHTML', 'sets']]) {
+    const items = recorded.flatMap(r => r[part]);
+    const stacks = {};
+    for (const {stack} of items) if (stack) {
+      const label = stack.join(' <- ') || 'other';
+      stacks[label] = (stacks[label] || 0) + 1;
+    }
+    summary[label] = {
+      count: items.length, stacks,
+      ms: summarize(recorded.map(r => r[part].reduce((sum, item) => sum + item.ms, 0))),
+      ...summarizeWork(recorded.map(r => r[part].flatMap(item => interval(item.id))))
+    };
+  }
+  return summary;
+}
+
+async function layoutPass(page, run, options) {
+  const cdp = await page.context().newCDPSession(page);
+  const events = [];
+  cdp.on('Tracing.dataCollected', ({value}) => {
+    for (const {name, pid, tid, ts, dur, ph} of value)
+      if (name?.startsWith('F27B2.') || ph === 'X' && (name === 'Layout' || name === 'UpdateLayoutTree'))
+        events.push({name, pid, tid, ts, dur});
+  });
+  try {
+    await cdp.send('Tracing.start', {categories: 'blink.user_timing,devtools.timeline', transferMode: 'ReportEvents'});
+    let rows;
+    try {
+      await page.evaluate(installLayoutMarks, true);
+      try { await run(); }
+      finally { rows = await page.evaluate(installLayoutMarks, false); }
+    } finally {
+      const ended = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
+      await cdp.send('Tracing.end');
+      const {dataLossOccurred} = await ended;
+      assert.ok(!dataLossOccurred, 'Lost layout trace events');
+    }
+    return layoutSummary(events, rows, options);
+  } finally { await cdp.detach(); }
+}
+
+export async function authorFieldLayout(page) {
+  assert.equal(await page.evaluate(() => devicePixelRatio), 1);
+  const options = {family: 'fields', size: 128, samples: 20, warmup: 3, clean: true};
+  const checks = [{name: '128 field layout controls', pass: true, options, viewport: page.viewportSize(),
+    browser: page.context().browser().version(), core: await page.evaluate(() => frameWasm.coreSourceId)}];
+  for (const selected of [true, false]) {
+    const label = selected ? 'Selected group' : 'No selection';
+    console.log(label, 'independent completion, layout and V8 passes');
+    const prepare = async () => {
+      const preparedOwners = await page.evaluate(measureAuthorFields, {...options, setupOnly: true});
+      const ids = selected ? [preparedOwners.at(-1)] : [];
+      assert.deepEqual(await page.evaluate(async ids => {
+        await frameAI.call('scene.select', {ids});
+        return (await frameAI.call('scene.inspect')).selection.objects;
+      }, ids), ids);
+      return () => page.evaluate(measureAuthorFields, {...options, preparedOwners});
+    };
+    const run = await prepare();
+    for (const row of await run()) {
+      console.log(label, row.name, 'ordinary p50/p95/max ms', row.ms.p50, row.ms.p95, row.ms.max);
+      checks.push({...row, name: label + ' ' + row.name});
+    }
+    const layout = await layoutPass(page, await prepare(), options);
+    console.log(label, 'layout inside measured edits', JSON.stringify(layout));
+    checks.push({name: label + ' layout', pass: true, layout});
+    const cpu = await sampledPass(page, await prepare());
+    checks.push({...cpu, name: label + ' ' + cpu.name});
+  }
+  return {checks};
+}
+
 if (isMainModule(import.meta.url)) {
   await runBrowserSuite('author-field-breakdown-browser', [
-    {id: 'authorFieldBreakdown', run: authorFieldBreakdown}
+    {id: 'authorFieldBreakdown', run: authorFieldBreakdown},
+    {id: 'authorFieldLayout', run: authorFieldLayout}
   ], {cli: true, headless: true});
 }
