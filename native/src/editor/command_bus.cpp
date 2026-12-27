@@ -300,7 +300,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "No entities provided to duplicate"};
             for (EntityId id : ids) if (!scene.isAlive(id)) return {false, "Entity not alive"};
-            const auto created = scene.duplicateEntities(ids, true);
+            std::string authorError;
+            const auto created = scene.duplicateEntities(ids, true, &authorError);
+            if (created.empty() && !authorError.empty()) return {false, std::move(authorError), {}, "LIMIT_EXCEEDED"};
             if (created.empty()) return {false, "Duplicate failed"};
             return {true, "Duplicated " + std::to_string(created.size()) + " root(s)", created[0]};
         });

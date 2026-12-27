@@ -818,7 +818,10 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
             if (!reparentEntity(m, newParent, true, false)) {
                 for (EntityId rm : moving) {
                     if (isAlive(rm)) {
-                        for (EntityId sub : subtreeOf(rm)) destroyEntity(sub);
+                        for (EntityId sub : subtreeOf(rm)) {
+                            authorData_.discardOwner(guids_[handles_.toDense(sub)]);
+                            destroyEntity(sub);
+                        }
                     }
                 }
                 return false;
@@ -1667,7 +1670,38 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     return creates ? 1u : static_cast<u32>(groups.size());
 }
 
-std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo) {
+// Stage the complete author transfer before cloning any geometry or publishing a row.
+// A new namespace inherits the records and tombstones, but not the source's Undo path.
+static bool prepareAuthorCopies(const AuthorDataStore& store, std::span<EntitySnapshot> copies,
+                                const std::unordered_map<Guid128, Guid128, Guid128Hash>& remap,
+                                std::string* authorError = nullptr) {
+    using namespace editor::author;
+    if (store.empty()) return true;
+    std::vector<const AuthorEnvelope*> added;
+    for (const auto& copy : copies)
+        if (copy.hasAuthorData) added.push_back(&copy.authorEnvelope);
+    if (added.empty()) return true;
+    std::string unused;
+    auto& error = authorError ? *authorError : unused;
+    if (preflightAuthorLedger(store, {}, nullptr, added, error) != AuthorStatus::Ok) return false;
+    StringMap owners;
+    owners.reserve(remap.size());
+    for (const auto& [from, to] : remap) owners.emplace_back(from.toHex(), to.toHex());
+    sortStringMap(owners);
+    for (auto& copy : copies) {
+        if (!copy.hasAuthorData) continue;
+        auto& envelope = copy.authorEnvelope;
+        envelope.replayLimit = kInvalidU32;
+        for (auto& [_, rec] : envelope.records)
+            remapAuthorRecordRefsInPlace(rec, owners, {}, false);
+        if (validateAuthorCapacity(envelope, error) != AuthorStatus::Ok) return false;
+    }
+    return true;
+}
+
+std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo,
+                                                     std::string* authorError) {
+    if (authorError) authorError->clear();
     std::vector<EntityId> newRoots;
     if (rootIds.empty()) return newRoots;
 
@@ -1711,13 +1745,9 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
     if (snaps.empty()) return newRoots;
 
     std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
-    std::unordered_map<std::string, std::string> hexRemap;
     remap.reserve(snaps.size());
-    for (const auto& s : snaps) {
-        const Guid128 fresh = allocateFreshGuid();
-        remap.emplace(s.guid, fresh);
-        hexRemap.emplace(s.guid.toHex(), fresh.toHex());
-    }
+    for (const auto& s : snaps) remap.emplace(s.guid, allocateFreshGuid());
+    if (!prepareAuthorCopies(authorData_, snaps, remap, authorError)) return newRoots;
 
     std::unordered_set<Guid128, Guid128Hash> rootGuidSet;
     for (EntityId id : normalizedRoots) {
@@ -1727,11 +1757,11 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
     HistoryEntry hist{};
     hist.label = "Duplicate";
 
-    for (const auto& orig : snaps) {
-        EntitySnapshot copy = orig;
-        copy.guid = remap[orig.guid];
+    for (auto& copy : snaps) {
+        const Guid128 original = copy.guid;
+        copy.guid = remap[original];
         copy.siblingOrder = kInvalidSiblingOrder;
-        if (auto it = remap.find(orig.parentGuid); it != remap.end()) {
+        if (auto it = remap.find(copy.parentGuid); it != remap.end()) {
             copy.parentGuid = it->second;
         }
         if (copy.hasInstance && copy.instanceParams.sourceGuid.isValid()) {
@@ -1752,16 +1782,6 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         if (copy.hasPhysicsTag) {
             for (auto& cg : copy.physicsTag.colliderEntityGuids) {
                 if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
-            }
-        }
-        if (copy.hasAuthorData) {
-            editor::author::StringMap ownerMap;
-            ownerMap.reserve(hexRemap.size());
-            for (const auto& [oldHex, newHex] : hexRemap) ownerMap.emplace_back(oldHex, newHex);
-            editor::author::sortStringMap(ownerMap);
-            for (auto& [rid, rec] : copy.authorEnvelope.records) {
-                (void)rid;
-                editor::author::remapAuthorRecordRefsInPlace(rec, ownerMap, {}, false);
             }
         }
         for (auto& tg : copy.materialTags) {
@@ -1789,7 +1809,7 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         }
         const EntityId nid = restoreEntitySnapshot(copy);
         if (nid.isValid()) {
-            if (rootGuidSet.contains(orig.guid)) newRoots.push_back(nid);
+            if (rootGuidSet.contains(original)) newRoots.push_back(nid);
             if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(nid)});
         }
     }
@@ -3403,18 +3423,16 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     HistoryEntry hist{};
                     hist.label = "Make Editable";
                     EntityId clonedRoot = EntityId::invalid();
-                    std::unordered_map<std::string, std::string> hexRemap;
-                    hexRemap.reserve(remap.size());
-                    for (const auto& [oldG, newG] : remap) hexRemap.emplace(oldG.toHex(), newG.toHex());
+                    if (!prepareAuthorCopies(authorData_, snaps, remap)) return baked;
 
                     for (size_t si = 0; si < snaps.size(); ++si) {
-                        EntitySnapshot copy = snaps[si];
-                        copy.guid = remap[snaps[si].guid];
+                        auto& copy = snaps[si];
+                        copy.guid = remap[copy.guid];
                         copy.siblingOrder = kInvalidSiblingOrder;
                         if (si == 0) {
                             copy.parentGuid = (gpSlot != kInvalidU32) ? guids_[gpSlot] : Guid128{};
                             copy.local      = clonedRootLocal;
-                        } else if (auto it = remap.find(snaps[si].parentGuid); it != remap.end()) {
+                        } else if (auto it = remap.find(copy.parentGuid); it != remap.end()) {
                             copy.parentGuid = it->second;
                         }
                         if (copy.hasInstance && copy.instanceParams.sourceGuid.isValid()) {
@@ -3435,16 +3453,6 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                         if (copy.hasPhysicsTag) {
                             for (auto& cg : copy.physicsTag.colliderEntityGuids) {
                                 if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
-                            }
-                        }
-                        if (copy.hasAuthorData) {
-                            editor::author::StringMap ownerMap;
-                            ownerMap.reserve(hexRemap.size());
-                            for (const auto& [oldHex, newHex] : hexRemap) ownerMap.emplace_back(oldHex, newHex);
-                            editor::author::sortStringMap(ownerMap);
-                            for (auto& [rid, rec] : copy.authorEnvelope.records) {
-                                (void)rid;
-                                editor::author::remapAuthorRecordRefsInPlace(rec, ownerMap, {}, false);
                             }
                         }
                         for (auto& tg : copy.materialTags) tg.tagUid = allocateFreshGuid();

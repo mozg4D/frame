@@ -1213,6 +1213,8 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                     !saveGroupPayload(*snap, handles_.toDense(id), true))) restored = false;
                 else {
                     if (isUndo && create != nullptr) {
+                        // Atomic rollback removes unpublished copies. Regular Undo keeps their IDs.
+                        if (atomic_.active && snap->hasAuthorData) authorData_.discardOwner(snap->guid);
                         const u32 slot = handles_.toDense(id);
                         if (!atomic_.active) {
                             create->prunedPlantMaterials.clear();

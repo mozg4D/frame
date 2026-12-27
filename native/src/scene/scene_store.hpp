@@ -1096,7 +1096,8 @@ public:
     EntityId              groupSelected(const std::string& name = editor::defaultGroupName, bool recordUndo = true);
     u32                   ungroup(std::span<const EntityId> ids, bool recordUndo = true);
     u32                   ungroupSelected(bool recordUndo = true) { return ungroup(selectedEntities(), recordUndo); }
-    std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
+    std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true,
+                                            std::string* authorError = nullptr);
     bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false);
     bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
     bool                  autoPivotSelected(bool recordUndo = true,

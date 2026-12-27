@@ -1,7 +1,7 @@
 #pragma once
 
 #include "editor/author_contract.hpp"
-#include "scene/scene_data.hpp"
+#include "scene/scene_store.hpp"
 
 namespace frame::tests {
 
@@ -87,6 +87,59 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     check(store.reservedIds() == 61440 && store.reservedOwners() == 15 &&
           preflightAuthorLedger(store, owner, &after, {}, error) == AuthorStatus::Ok,
           "Cancelling an unpublished owner releases only that provisional allocation");
+}
+
+inline void authorCopyCapacity(void (*check)(bool, const char*)) {
+    SceneStore scene;
+    EntityCreateDesc d{};
+    d.kind = EntityKind::Group;
+    d.name = "Parent";
+    const EntityId parent = scene.createEntity(d);
+    d.parent = parent;
+    d.name = "Child";
+    const EntityId child = scene.createEntity(d);
+    scene.selectSingle(parent);
+    const EntityId roots[] = {parent};
+    auto& store = scene.authorData();
+    AuthorEnvelope one;
+    one.retired.insert(Guid128{1, 3}.toHex());
+    for (u64 i = 1; i <= 4092; ++i) {
+        const Guid128 deleted{i, 2};
+        store.restoreEnvelope(deleted, one);
+        store.eraseOwner(deleted);
+    }
+    one.replayLimit = 1;
+    for (EntityId id : {parent, child}) store.restoreEnvelope(scene.guids()[scene.toDense(id)], one);
+
+    if (!scene.beginAtomicBatch(1)) return check(false, "Begin provisional Duplicate");
+    const auto staged = scene.duplicateEntities(roots);
+    const bool rolledBack = scene.rollbackAtomicBatch();
+    check(staged.size() == 1 && rolledBack && scene.count() == 2 && scene.selectedEntity() == parent &&
+          store.reservedOwners() == 4094 && !scene.undoDepth(),
+          "Atomic rollback releases both unpublished owners and preserves selection");
+
+    const auto created = scene.duplicateEntities(roots);
+    if (created.size() != 1) return check(false, "Duplicate with two free namespaces");
+    const Guid128 copy = scene.guids()[scene.toDense(created.front())];
+    check(scene.count() == 4 && store.reservedOwners() == 4096 && store.find(copy) &&
+          store.find(copy)->replayLimit == kInvalidU32 && store.find(copy)->retired == one.retired,
+          "Duplicate preserves tombstones but starts an independent history");
+    check(scene.undo() && scene.count() == 2 && scene.selectedEntity() == parent &&
+          store.reservedOwners() == 4096 && !store.find(copy) && store.hasReservations(copy),
+          "Undo of a committed Duplicate preserves both reservations");
+    const auto generation = store.globalCasGeneration();
+    std::string error;
+    check(scene.duplicateEntities(roots, true, &error).empty() && !error.empty() &&
+          scene.count() == 2 && scene.selectedEntity() == parent &&
+          generation == store.globalCasGeneration() && !scene.undoDepth() && scene.redoDepth() == 1,
+          "Rejected Duplicate leaves pending Redo, owners and selection unchanged");
+    check(scene.redo() && scene.count() == 4 && scene.selectedEntity() == scene.findByGuid(copy) &&
+          store.reservedOwners() == 4096 && store.find(copy) && store.find(copy)->retired == one.retired,
+          "Redo reuses the original owner pair without double charging");
+    const EntityId restored[] = {scene.findByGuid(copy)};
+    check(scene.deleteEntitiesWithUndo(restored, true) && !store.find(copy) && store.hasReservations(copy) &&
+          scene.undo() && store.find(copy) && store.reservedIds() == 4096,
+          "Delete and Undo restore a retired-only hierarchy at the exact ledger boundary");
 }
 
 } // namespace frame::tests
