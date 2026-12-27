@@ -288,12 +288,24 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 // Binary HASH File Reader & Writer
 // ============================================================================
 
+namespace {
+AuthorEnvelope decodeAuthorDataEnvelope(const FrameValue& adVal, SceneControlProgramStore* programs);
+FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env);
+} // namespace
+
 static bool validateHashAuthorData(const std::optional<FrameValue>& parameters, std::string* outError) {
     const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
     // FrameAuthorData.envelope treats null and undefined as absent.
     if (!data || data->kind == FrameValue::Kind::Null || data->kind == FrameValue::Kind::Undefined) return true;
     std::string error;
-    if (editor::author::validateHashAuthorEnvelope(*data, error)) return true;
+    if (editor::author::validateHashAuthorEnvelope(*data, error)) {
+        // Native record maps acquire typed payloads, names and refs on save.
+        // Check the actual saved shape and its expanded budget before Open.
+        const auto* records = data->findKey("records");
+        if (records->kind != FrameValue::Kind::Object) return true;
+        const auto saved = exportAuthorDataEnvelope(decodeAuthorDataEnvelope(*data, nullptr));
+        if (editor::author::validateHashAuthorEnvelope(saved, error)) return true;
+    }
     if (outError) *outError = std::move(error);
     return false;
 }
