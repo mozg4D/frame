@@ -236,15 +236,17 @@ void retainedParameterHandlerCoverage(CoverageChecks& c) {
     // These callbacks execute after command registration has returned. Their
     // captured mesh-vector pointer must retain its value for the scene lifetime.
     for (const f64 angle : {-10.0, 0.0, 44.0, 61.25, 180.0, 200.0}) {
-        const f32 before = meshes[0].creaseAngleDeg;
+        const f64 before = meshes[0].creaseAngleDeg;
         const u32 depth = scene.undoDepth();
         editor::CommandArgs args;
         args["id"] = id;
         args["params"] = std::string("{\"crease angle\":") + std::to_string(angle) + "}";
         const auto result = bus.dispatch("scene.update", args);
-        const f32 expected = static_cast<f32>(std::clamp(angle, 0.0, 180.0));
-        if (!c.expect(result.ok, "retained parameter callback accepts finite crease " + std::to_string(angle))) continue;
-        c.expect(meshes[0].creaseAngleDeg == expected, "crease parameter is clamped to the documented range");
+        const bool valid = angle >= 0.0 && angle <= 180.0;
+        const f64 expected = valid ? angle : before;
+        if (!c.expect(valid ? result.ok : (!result.ok && result.code && std::strcmp(result.code, "INVALID_ARGUMENT") == 0),
+                      "retained parameter callback follows declared crease range " + std::to_string(angle))) continue;
+        c.expect(meshes[0].creaseAngleDeg == expected, "crease parameter is exact or retained upon refusal");
         c.expect(meshes[0].indices.size() == originalIndices, "crease changes do not add or delete triangles");
         c.expect(meshes[0].bounds.min.x == bounds.min.x && meshes[0].bounds.max.x == bounds.max.x &&
                      meshes[0].bounds.min.y == bounds.min.y && meshes[0].bounds.max.y == bounds.max.y &&

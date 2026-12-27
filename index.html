@@ -14370,13 +14370,27 @@ const FrameFields=(()=>{
    return fields && typeof fields === 'object' && !Array.isArray(fields) ?
      { type, fields, plugin: FramePlugins.owner({ type }) }: null;
  }
+ // Sizes come from the same cached WASM catalog used by scene.create.
+ // Only known built-in families can populate this map. Never expose its arrays.
+ const hardwareSizes = new Map();
  function descriptor(n,field,observation=context()){
   if(Object.hasOwn(specs,field))return {...specs[field],value:n[field],epoch:observation.epoch,revision:FrameAuthorData.generation,availability:'available'};
   const unavailable={epoch:observation.epoch,observedFrame:observation.observedFrame,revision:null,availability:'unsupported-field',schemaAvailable:false};
   if(typeof field!=='string'||!field.startsWith('param:')||!globalThis.frameWasm.validateFieldText(1,field))return unavailable;
   const key=field.slice(6),source=schema(n);if(!key||key==='object'||!source)return unavailable;
   const definition=data(source.fields,key);let type,choices;
-  if (Array.isArray(definition)) {
+  if (key === 'size' && !source.plugin && ['bolt','nut','washer'].includes(source.type)) {
+    const authored = data(data(n,'params'),'type');
+    const family = data(source.fields,'type')?.includes(authored) ? authored : '';
+    const id = source.type + ':' + family;
+    let sizes = hardwareSizes.get(id);
+    if (!sizes) {
+      sizes = FrameSpline.K().catalogue(source.type,{type:family}).sizes;
+      hardwareSizes.set(id,sizes);
+    }
+    choices = sizes.slice();
+    type = 'string';
+  } else if (Array.isArray(definition)) {
     if (!definition.length || definition.length > limits.enum)
       return unavailable;
     choices = [];
@@ -75014,6 +75028,7 @@ return splinePipelinePromise;
         commandInputs['scene.create'],
         false,
         async a => {
+        if (a.name !== undefined) FrameFields.validate('name', a.name);
         await FramePlugins.ensureType(a.type);
         if (!FramePlugins.owner({ type: a.type }) && ![
             ...FrameSpline.supported, 'car', 'tree', 'human', 'group', 'target', 'infinite', 'render',

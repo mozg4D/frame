@@ -23247,6 +23247,17 @@ static void testU3uSharedFieldsContract() {
     CHECK(!classifyField("cube", "param:angle approximation").supported, "cube rejects angle approximation");
     CHECK(classifyField("cube", "param:size x").isReadWrite, "cube size x is RW");
     CHECK(!classifyField("cylinder", "param:size x").supported, "cylinder rejects param:size x");
+    for (const auto& [name, shape] : {std::pair{"nut", SplineShapeType::Nut}, std::pair{"washer", SplineShapeType::Washer},
+                                     std::pair{"bolt", SplineShapeType::Bolt}}) {
+        const auto size = classifyField(name, "param:size");
+        for (const auto& family : parametric::hardwareTypesForShape(shape)) {
+            std::vector<std::string> choices;
+            CHECK(size.spec && size.access == FieldAccess::ReadOnly &&
+                  resolveParamChoices(name, *size.spec, family, choices) &&
+                  choices == parametric::hardwareSizesForType(shape, family),
+                  "F27 hardware size choices follow the selected family without enabling writes");
+        }
+    }
     const auto cylDiam = classifyField("cylinder", "param:diameter");
     CHECK(cylDiam.supported && !cylDiam.isReadWrite && cylDiam.phase == FieldPhase::Current, "cylinder diameter is RO");
     CHECK(!classifyField("target", "param:object").supported && !classifyField("cloner", "param:object").supported &&
@@ -26572,21 +26583,32 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                     const auto ruAi = busAi.dispatch("scene.create", {{"type", std::string("unite")}});
                                     const auto rlAi = busAi.dispatch("scene.create", {{"type", std::string("plant")}});
                                     const auto ryAi = busAi.dispatch("scene.create", {{"type", std::string("polyhedron")}});
-                                    busAi.dispatch("scene.update", {{"id", rpAi.affectedEntity}, {"params", std::string("{\"subdivision\":3000000000}")}});
-                                    busAi.dispatch("scene.update", {{"id", ruAi.affectedEntity}, {"params", std::string("{\"resolution\":3000000000,\"optimize\":3000000000}")}});
-                                    busAi.dispatch("scene.update", {{"id", rlAi.affectedEntity}, {"params", std::string("{\"trunks\":3000000000}")}});
+                                    const auto patchBefore = scAi.splinePatchParams(rpAi.affectedEntity)->subdiv;
+                                    const auto uniteBefore = *scAi.uniteParams(ruAi.affectedEntity);
+                                    const auto trunksBefore = scAi.plantParams(rlAi.affectedEntity)->trunks;
+                                    const auto cadBefore = scAi.cadGeneratorRevision();
+                                    const auto depthBefore = scAi.undoDepth();
+                                    auto rejectRange = [&](EntityId id, std::string params) {
+                                        const auto r = busAi.dispatch("scene.update", {{"id", id}, {"params", std::move(params)}});
+                                        return !r.ok && r.code && std::string_view(r.code) == "INVALID_ARGUMENT";
+                                    };
+                                    CHECK(rejectRange(rpAi.affectedEntity, R"({"subdivision":3000000000})") &&
+                                          rejectRange(ruAi.affectedEntity, R"({"resolution":3000000000,"optimize":3000000000})") &&
+                                          rejectRange(rlAi.affectedEntity, R"({"trunks":3000000000})") &&
+                                          scAi.splinePatchParams(rpAi.affectedEntity)->subdiv == patchBefore &&
+                                          scAi.uniteParams(ruAi.affectedEntity)->resolution == uniteBefore.resolution &&
+                                          scAi.uniteParams(ruAi.affectedEntity)->optimize == uniteBefore.optimize &&
+                                          scAi.plantParams(rlAi.affectedEntity)->trunks == trunksBefore &&
+                                          scAi.cadGeneratorRevision() == cadBefore && scAi.undoDepth() == depthBefore,
+                                          "C-249 G25-02 scene.update rejects declared integer overflow before CAD and history");
                                     busAi.dispatch("scene.update", {{"id", ryAi.affectedEntity}, {"params", std::string("{\"faces\":3000000000}")}});
                                     CanonicalMesh uCubeAi = primitives::makeCube(1.0f, 1.0f, 1.0f), uOutAi{};
                                     cad::UniteOperand uOpsAi[1] = {{&uCubeAi, Mat4d::identity(), 0u}};
                                     cad::UniteParams uP2048{}; uP2048.resolution = 2048u; uP2048.fast = true;
                                     CHECK(!cad::computeMeshUnite(uOpsAi, uP2048, uOutAi, nullptr, nullptr),
                                           "CPU Unite rejects 2048^3 voxel grid DoS cleanly without hanging");
-                                    CHECK(scAi.splinePatchParams(rpAi.affectedEntity)->subdiv == 256u &&
-                                          scAi.uniteParams(ruAi.affectedEntity)->resolution == 2048u &&
-                                          scAi.uniteParams(ruAi.affectedEntity)->optimize == 100u &&
-                                          scAi.plantParams(rlAi.affectedEntity)->trunks == 8u &&
-                                          scAi.paramSplineDesc(ryAi.affectedEntity)->faces == 256u,
-                                          "C-249 scene.update clamps huge integer params without 32-bit wrap");
+                                    CHECK(scAi.paramSplineDesc(ryAi.affectedEntity)->faces == 256u,
+                                          "C-249 undeclared faces range keeps generator clamp without 32-bit wrap");
 
                                     EntityCreateDesc carAi{}; carAi.name = "CarAi"; carAi.kind = EntityKind::StockAsset;
                                     carAi.stockAssetParams.kind = "car"; carAi.stockAssetParams.preset = "blue";

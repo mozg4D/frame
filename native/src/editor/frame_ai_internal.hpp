@@ -127,9 +127,7 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 bool& outAllFinite,
                                 bool& outIndicesValid);
 
-bool extractTopLevelJsonKeys(std::string_view json, std::vector<std::string>& outKeys);
-
-bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj, std::string& outErr);
+bool validateCanonicalParams(std::string_view typeName, const SimpleJson& params, std::string& outErr);
 
 std::vector<f64> parseFlatNumbers(std::string_view text);
 

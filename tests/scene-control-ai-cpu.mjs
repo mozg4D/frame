@@ -370,7 +370,7 @@ function harness(html){
  ${extractFunction(html,'frameGroupJournal')}\n${extractFunction(html,'frameProjectGroups')}
  ${handlerSource}
  return {call:async a=>{validate(inputSchema,a);return handler(JSON.parse(JSON.stringify(a)));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
- return Function('kernel','FrameHash',code)(kernel,nativeCodec);
+ return Function('kernel','FrameHash','FrameFields',code)(kernel,nativeCodec,authorRuntime().FrameFields);
 }
 
 async function sceneCreateNameCPUChecks(){
@@ -402,6 +402,7 @@ async function sceneCreateNameCPUChecks(){
   for(const [label,args]of [
    ['null name',{type:'nut',name:null}],['number name',{type:'nut',name:7}],['boolean name',{type:'nut',name:false}],
    ['object name',{type:'nut',name:{}}],['array name',{type:'nut',name:[]}],['overlong name',{type:'nut',name:'N'.repeat(4097)}],
+   ['embedded NUL',{type:'nut',name:'A\0B'}],['unpaired surrogate',{type:'nut',name:'\ud800'}],
    ['unknown argument',{type:'nut',name:'Nut',unexpected:true}],['null parameters',{type:'nut',name:'Nut',params:null}],
    ['missing type',{name:'Nut'}],['unknown parameter',{type:'nut',name:'Nut',params:{unexpected:1}}],
    ['invalid family',{type:'nut',name:'Nut',params:{type:'unknown'}}],['invalid size type',{type:'nut',name:'Nut',params:{size:10}}]

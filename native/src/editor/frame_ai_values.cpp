@@ -609,200 +609,90 @@ bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& o
     return false;
 }
 
-bool extractTopLevelJsonKeys(std::string_view json, std::vector<std::string>& outKeys) {
-    outKeys.clear();
-    size_t i = 0;
-    auto skipWs = [&]() { while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i]))) ++i; };
-    skipWs();
-    if (i >= json.size() || json[i] != '{') return false;
-    ++i;
-    int depth = 1;
-    bool inStr = false;
-    while (i < json.size() && depth > 0) {
-        skipWs();
-        if (i >= json.size()) return false;
-        if (depth == 1) {
-            if (json[i] == '}') return true;
-            if (json[i] == ',') { ++i; continue; }
-            if (json[i] != '"') return false;
-            ++i;
-            std::string key;
-            while (i < json.size() && json[i] != '"') {
-                if (json[i] == '\\' && i + 1 < json.size()) { ++i; key.push_back(json[i++]); }
-                else key.push_back(json[i++]);
-            }
-            if (i >= json.size() || json[i] != '"') return false;
-            ++i;
-            outKeys.push_back(std::move(key));
-            skipWs();
-            if (i >= json.size() || json[i] != ':') return false;
-            ++i;
-            // Skip value until top-level ',' or '}'
-            while (i < json.size()) {
-                const char c = json[i];
-                if (inStr) {
-                    if (c == '\\' && i + 1 < json.size()) { i += 2; continue; }
-                    if (c == '"') inStr = false;
-                    ++i;
-                } else {
-                    if (c == '"') { inStr = true; ++i; }
-                    else if (c == '{' || c == '[') { ++depth; ++i; }
-                    else if (c == '}' || c == ']') {
-                        --depth;
-                        if (depth == 0) return true;
-                        ++i;
-                    } else if (c == ',' && depth == 1) {
-                        ++i;
-                        break;
-                    } else {
-                        ++i;
-                    }
-                }
-            }
-        } else {
-            ++i;
-        }
-    }
-    return depth == 0;
+// Keep the existing desktop spellings at the command boundary. A canonical
+// key always takes its kind and constraints from the portable fields catalog.
+static std::string_view sceneParamType(std::string_view type) {
+    if (type == "splinepatch" || type == "patch" || type == "spline patch") return "spline_patch";
+    if (type == "camera") return "render";
+    if (type == "plant") return "tree";
+    if (type == "ngon") return "polyhedron";
+    if (type == "arc" || type == "hole") return "spline";
+    if (type == "fileinstance" || type == "file_instance") return "instance";
+    if (type == "light" || type == "pointlight" || type == "sunlight" || type == "point light" ||
+        type == "directional light" || type == "point") return "infinite";
+    return type;
 }
 
-bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj, std::string& outErr) {
-    if (pj.empty()) return true;
-    std::vector<std::string> keys;
-    if (!extractTopLevelJsonKeys(pj, keys)) {
-        outErr = "params must be a valid JSON object";
-        return false;
-    }
-    if (keys.empty()) return true;
-    const std::string t = toLowerCopy(typeName);
-    static const std::unordered_set<std::string> kAllowedCommon = {
-        "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedSolid = {
-        "size x", "size y", "size z", "sizeX", "sizeY", "sizeZ", "width", "depth", "height",
-        "cylinder height", "total height", "diameter", "outer diameter", "inner diameter",
-        "outerDiameter", "innerDiameter", "length", "angle approximation", "type", "size",
-        "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedSpline = {
-        "side 1", "side 2", "diameter", "faces", "text", "text height", "height",
-        "start diameter", "end diameter", "pitch", "turns", "teeth", "module",
-        "bore diameter", "profile", "angle approximation", "font", "spacing", "align"
-    };
-    static const std::unordered_set<std::string> kAllowedPatch = {
-        "mode", "subdivision", "subdiv", "auto lod", "fsubdivision", "fast surface",
-        "angle approximation", "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedExtrude = {
-        "offset", "start cap", "end cap", "start fillet", "end fillet",
-        "start fillet type", "end fillet type"
-    };
-    static const std::unordered_set<std::string> kAllowedLathe = {
-        "angle"
-    };
-    static const std::unordered_set<std::string> kAllowedSweep = {
-        "movement"
-    };
-    static const std::unordered_set<std::string> kAllowedBoolean = {
-        "op", "operation", "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedUnite = {
-        "resolution", "smoothing", "optimize", "fast", "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedSymmetry = {
-        "X", "Y", "Z", "x", "y", "z", "offset", "weld", "Morph symmetry", "morph symmetry"
-    };
-    static const std::unordered_set<std::string> kAllowedCloner = {
-        "type", "mode", "count", "count x", "count y", "count z",
-        "spacing x", "spacing y", "spacing z", "radius", "angle", "object",
-        "seed", "uniform scale", "distribution", "random position x", "random position y", "random position z",
-        "random rotation x", "random rotation y", "random rotation z",
-        "random angle x", "random angle y", "random angle z",
-        "random scale x", "random scale y", "random scale z", "align", "step", "offset"
-    };
-    static const std::unordered_set<std::string> kAllowedInstance = {"object", "file", "path"};
-    static const std::unordered_set<std::string> kAllowedTarget   = {"object"};
-    static const std::unordered_set<std::string> kAllowedCamera   = {
-        "resolution x", "resolution y", "samples", "renderer", "realtime", "realtime during navigation",
-        "navigation realtime", "environment", "environment image", "fov"
-    };
-    static const std::unordered_set<std::string> kAllowedLight    = {
-        "intensity", "angular size", "point", "temperature", "temperature K", "temperature k",
-        "radius", "helper", "show helper", "color"
-    };
-    static const std::unordered_set<std::string> kAllowedPlant    = {
-        "type", "preset", "height", "trunks", "spread", "conifer shape", "branching", "crookedness",
-        "trunk thickness", "growth", "day of year", "twig thickness", "leaf density", "density",
-        "leaf slenderness", "seed", "detail", "crease angle", "creaseAngle"
-    };
-    static const std::unordered_set<std::string> kAllowedStock    = {
-        "color preset", "preset", "type", "pose", "crease angle", "creaseAngle"
-    };
-    const std::unordered_set<std::string>* allowed = &kAllowedCommon;
-    if (t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" || t == "capsule" ||
-        t == "nut" || t == "washer" || t == "bolt" || t == "plane" || t == "torus" || t == "cone" || t == "beveledbox") {
-        allowed = &kAllowedSolid;
-    } else if (t == "square" || t == "circle" || t == "polyhedron" || t == "ngon" || t == "text" ||
-               t == "helix" || t == "gear" || t == "pulley" || t == "spline" || t == "arc" || t == "hole") {
-        allowed = &kAllowedSpline;
-    } else if (t == "spline_patch" || t == "splinepatch" || t == "patch" || t == "spline patch") {
-        allowed = &kAllowedPatch;
-    } else if (t == "extrude")  allowed = &kAllowedExtrude;
-    else if (t == "lathe")      allowed = &kAllowedLathe;
-    else if (t == "sweep")      allowed = &kAllowedSweep;
-    else if (t == "boolean")    allowed = &kAllowedBoolean;
-    else if (t == "unite")      allowed = &kAllowedUnite;
-    else if (t == "symmetry")   allowed = &kAllowedSymmetry;
-    else if (t == "cloner")     allowed = &kAllowedCloner;
-    else if (t == "instance" || t == "fileinstance" || t == "file_instance") allowed = &kAllowedInstance;
-    else if (t == "target")     allowed = &kAllowedTarget;
-    else if (t == "camera" || t == "render") allowed = &kAllowedCamera;
-    else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" ||
-             t == "point light" || t == "directional light") allowed = &kAllowedLight;
-    else if (t == "plant" || t == "tree") allowed = &kAllowedPlant;
-    else if (t == "car" || t == "human" || t == "stock" || t == "stockasset") allowed = &kAllowedStock;
+static const fields::NativeParamSpec* sceneParam(std::string_view type, std::string_view key) {
+    using namespace fields;
+    if (const auto* spec = findNativeParam(type, key)) return spec;
 
-    for (const std::string& k : keys) {
-        if (!allowed->count(k)) {
-            outErr = "Unknown parameter '" + k + "' for type '" + std::string(typeName) + "'";
+    static constexpr NativeParamSpec number{"", "", ValueKind::Number};
+    static constexpr NativeParamSpec boolean{"", "", ValueKind::Boolean};
+    static constexpr NativeParamSpec text{"", "", ValueKind::String};
+    if (key == "object" && (type == "instance" || type == "cloner" || type == "target")) return &text;
+    if (key == "creaseAngle") return findNativeParam(type, "crease angle");
+    if (type == "cube") {
+        if (key == "sizeX" || key == "width") return findNativeParam(type, "size x");
+        if (key == "sizeY") return findNativeParam(type, "size y");
+        if (key == "sizeZ" || key == "depth") return findNativeParam(type, "size z");
+    } else if (type == "tube") {
+        if (key == "outerDiameter" || key == "innerDiameter") return &number;
+    } else if (type == "capsule" && key == "height") return &number;
+    else if (type == "text" && (key == "text height" || key == "height")) return &number;
+    else if (type == "spline_patch" && key == "subdiv") return findNativeParam(type, "subdivision");
+    else if (type == "boolean" && key == "operation") return findNativeParam(type, "op");
+    else if (type == "symmetry") {
+        if (key == "offset") return &number;
+        if (key == "weld" || key == "morph symmetry" || key == "x" || key == "y" || key == "z") return &boolean;
+    } else if (type == "cloner") {
+        if (key == "distribution" || key == "mode") return &text;
+        if (key == "random rotation x" || key == "random rotation y" || key == "random rotation z") return &number;
+    } else if (type == "instance" && key == "path") return &text;
+    else if (type == "render") {
+        if (key == "fov") return &number;
+        if (key == "navigation realtime") return &boolean;
+    } else if (type == "infinite") {
+        if (key == "temperature" || key == "temperature k" || key == "radius") return &number;
+        if (key == "point" || key == "show helper" || key == "helper") return &boolean;
+    } else if (type == "tree" && key == "density") return findNativeParam(type, "leaf density");
+    else if ((type == "tree" || type == "human") && key == "preset") return findNativeParam(type, "type");
+    else if (type == "car" && key == "preset") return findNativeParam(type, "color preset");
+    else if (type == "plane" && (key == "sizeX" || key == "sizeZ")) return &number;
+    return nullptr;
+}
+
+bool validateCanonicalParams(std::string_view typeName, const SimpleJson& params, std::string& outErr) {
+    using namespace fields;
+    const auto type = sceneParamType(typeName);
+    for (const auto& [key, value] : params.o) {
+        const auto* spec = sceneParam(type, key);
+        if (!spec) {
+            outErr = "Unknown " + std::string(typeName) + " parameter: " + key;
             return false;
         }
-    }
-    if (t == "extrude" || t == "lathe" || t == "sweep") {
-        SimpleJson obj{};
-        if (!parseSimpleJson(pj, obj) || obj.k != SimpleJson::K::Obj) {
-            outErr = "Generator params must be an object";
-            return false;
-        }
-        for (const auto& [key, value] : obj.o) {
-            bool ok = false;
-            if (key == "movement") ok = value.k == SimpleJson::K::Str && (value.s == "tangent" || value.s == "parallel");
-            else if (key == "start cap" || key == "end cap") ok = value.k == SimpleJson::K::Bool;
-            else if (key == "start fillet type" || key == "end fillet type")
-                ok = value.k == SimpleJson::K::Str && (value.s == "round" || value.s == "flat");
-            else ok = value.k == SimpleJson::K::Num && std::isfinite(value.n);
-            if (!ok) {
-                outErr = "Invalid generator parameter '" + key + "'";
+        if (spec->kind == ValueKind::Number && value.k == SimpleJson::K::Num) {
+            const auto flags = spec->flags;
+            if (validateNumericValue(flags & kFieldHasMin, spec->minVal, flags & kFieldHasMax,
+                                     spec->maxVal, flags & kFieldIsInteger, value.n) != FieldStatus::Ok) {
+                outErr = "Parameter outside declared range: " + key;
                 return false;
             }
-        }
-    }
-    if (t == "boolean") {
-        SimpleJson obj{};
-        if (parseSimpleJson(pj, obj) && obj.k == SimpleJson::K::Obj) {
-            const SimpleJson* opV = obj.find("op");
-            if (!opV) opV = obj.find("operation");
-            if (opV) {
-                if (opV->k != SimpleJson::K::Str) {
-                    outErr = "Boolean op must be one of union|subtract|intersect";
-                    return false;
-                }
-                const std::string lo = toLowerCopy(opV->s);
-                if (lo != "union" && lo != "subtract" && lo != "intersect") {
-                    outErr = "Invalid boolean operation '" + opV->s + "' (expected union|subtract|intersect)";
-                    return false;
-                }
+        } else if (spec->kind == ValueKind::Boolean && value.k == SimpleJson::K::Bool) {
+            continue;
+        } else if ((spec->kind == ValueKind::String || spec->kind == ValueKind::Enum) &&
+                   value.k == SimpleJson::K::Str && validateParamStringUtf8(value.s)) {
+            // Hardware size depends on the final family. Its catalog also
+            // checks the type and bolt length together before publication.
+            if ((!spec->staticChoices.empty() && !std::ranges::contains(spec->staticChoices, value.s)) ||
+                ((spec->flags & kFieldDynCarPreset) != 0u &&
+                 !std::ranges::contains(parametric::carPaintPresets(), value.s, &parametric::CarPaintPreset::name))) {
+                outErr = "Invalid choice for " + key;
+                return false;
             }
+        } else {
+            outErr = "Invalid parameter " + key;
+            return false;
         }
     }
     return true;

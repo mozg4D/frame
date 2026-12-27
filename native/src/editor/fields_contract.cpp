@@ -19,7 +19,6 @@ bool isSafeIntegerDouble(f64 v) {
     return std::isfinite(v) && std::trunc(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0;
 }
 
-constexpr SV kHardwareSizes[]  = {"M6", "M3", "M4", "M5", "M8", "M10", "M12", "M16"};
 constexpr SV kPulleyProfiles[] = {"GT2", "GT3", "GT5", "H3M", "H5M"};
 constexpr SV kPatchModes[]     = {"cad", "organic"};
 constexpr SV kFilletTypes[]    = {"flat", "round"};
@@ -69,17 +68,17 @@ constexpr NativeParamSpec kCapsuleParams[] = {
 };
 constexpr NativeParamSpec kNutParams[] = {
     {"type",                "", ValueKind::Enum,   kFieldDynNutType, 0.0, 0.0, {}},
-    {"size",                "", ValueKind::Enum,   kFieldNone,       0.0, 0.0, kHardwareSizes},
+    {"size",                "", ValueKind::Enum,   kFieldDynHwSize,  0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone,       0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kWasherParams[] = {
     {"type",                "", ValueKind::Enum,   kFieldDynWasherType, 0.0, 0.0, {}},
-    {"size",                "", ValueKind::Enum,   kFieldNone,          0.0, 0.0, kHardwareSizes},
+    {"size",                "", ValueKind::Enum,   kFieldDynHwSize,     0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone,          0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kBoltParams[] = {
     {"type",                "", ValueKind::Enum,   kFieldDynBoltType, 0.0, 0.0, {}},
-    {"size",                "", ValueKind::Enum,   kFieldNone,        0.0, 0.0, kHardwareSizes},
+    {"size",                "", ValueKind::Enum,   kFieldDynHwSize,   0.0, 0.0, {}},
     {"length",              "", ValueKind::Number, kFieldNone,        0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone,        0.0, 0.0, {}},
 };
@@ -406,7 +405,6 @@ bool resolveParamChoices(SV typeName,
                          const NativeParamSpec& spec,
                          SV currentHardwareType,
                          std::vector<std::string>& outChoices) {
-    (void)typeName;
     outChoices.clear();
     if (spec.kind != ValueKind::Enum) return false;
     if (!spec.staticChoices.empty()) {
