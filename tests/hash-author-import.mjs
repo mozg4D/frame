@@ -289,6 +289,49 @@ export async function checkLegacy(api) {
   assert.deepEqual(accepted,[],'Legacy map must not silently discard data');
 }
 
+// A native legacy map can fit the reader yet expand to an invalid canonical
+// envelope when saved. Refuse it before replacement if it cannot round-trip.
+export async function checkLegacyRoundtrip(api) {
+  const open = base64 => api.call('scene.open',{name:'legacy.hash',base64});
+  const save = async () => (await api.call('scene.export',{includeData:true})).base64;
+  const get = owner => api.call('authorData.get',{owner});
+  const map = value => ({records:{'old-id':value}});
+  const good = {kind:'data',format:'x'.repeat(128),data:'  inert α\n'};
+  await api.call('scene.new',{});
+  await open(await base64(await fixture(map(good),local)));
+  const control = await save();
+  await open(control);
+  assert.deepEqual((await get('scene')).data.records[0].payload,{format:good.format,version:1,data:good.data});
+
+  // 4,194,178 UTF-16 bytes before conversion, 4,194,336 after (32 over).
+  const large = {kind:'opaque',format:'text',data:'x'.repeat(1048576-64)};
+  const cases = {
+    schema:map({kind:'schema',format:'json-schema',data:'{}'}),
+    binding:map({kind:'binding',data:'0'}),
+    format:map({...good,kind:'opaque',format:'x'.repeat(129)}),
+    expanded:{records:{'old-1':large,'old-2':large}}
+  };
+  const accepted = {};
+  for (const [label,env] of Object.entries(cases)) {
+    const before = [await get('scene'),await get(object)];
+    const input = await base64(await fixture(env,local));
+    try { await open(input); } catch (error) {
+      assert.ok(error.message);
+      assert.deepEqual([await get('scene'),await get(object)],before,label);
+      continue;
+    }
+    let stage = 'save';
+    try {
+      const serialized = await save();
+      stage = 'reopen';
+      await open(serialized);
+      accepted[label] = 'reopened';
+    } catch (error) { accepted[label] = stage+' failed: '+error.message; }
+    await open(control);
+  }
+  assert.deepEqual(accepted,{},'Do not admit a native map that cannot produce a valid canonical envelope');
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const localized = process.argv.find(a=>a.startsWith('--localized='));
   if (localized) {
@@ -301,9 +344,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const dir = resolve(process.argv.find(a=>a.startsWith('--dir='))?.slice(6) || '.');
     const failures = [];
     let incoming;
-    const probe = process.argv.includes('--legacy') ? checkLegacy :
+    const probe = process.argv.includes('--legacy-roundtrip') ? checkLegacyRoundtrip :
+      process.argv.includes('--legacy') ? checkLegacy :
       process.argv.includes('--subset') ? checkSubset : process.argv.includes('--identity') ? checkAuthorIdentity : null;
-    const hosts = probe === checkLegacy ? [desktopHost] : probe ? [webHost,desktopHost] : [webHost,desktopHost,webHost];
+    const hosts = [checkLegacy,checkLegacyRoundtrip].includes(probe) ? [desktopHost] :
+      probe ? [webHost,desktopHost] : [webHost,desktopHost,webHost];
     for (const host of hosts) {
       const api = await host(dir);
       try {
