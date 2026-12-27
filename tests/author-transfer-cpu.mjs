@@ -123,7 +123,7 @@ for (const spare of [9,10]) {
 // An owner has already reached the ledger when afterCopy or the final history
 // snapshot fails. The old Redo branch and both identity namespaces must survive.
 const transferSource = ['async function duplicateGizmoObjects(', 'function pasteSelection(',
-  'async function cancelObjectCopy(', 'function commitObjectCopy(', 'async function mergeFile(']
+  'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function commitObjectCopy(', 'async function mergeFile(']
   .map(name=>fragment(name)).join('\n');
 async function transferFault(paste, fault, populated = false) {
   const none = () => {}, resident = {hash:e,name:'Resident',type:0,matrix:[1],pivot:[2]};

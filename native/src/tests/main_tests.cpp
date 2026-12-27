@@ -183,6 +183,8 @@ static void printJsonStrings(const std::vector<std::string>& values, size_t star
         }                                                                             \
     } while (0)
 
+#include "tests/author_transfer_tests.hpp"
+
 static void testCoreMath() {
     std::printf("[Test] Core Math & Floating Origin ...\n");
     // 1. Float64 Floating Origin precision at 10,000 meters from world origin!
@@ -22978,6 +22980,7 @@ static void testU3vUnifiedAuthorContractAndMerge() {
     frame::tests::authorJsonNumbers(check);
     frame::tests::authorHistoryCapacity(check);
     frame::tests::authorCopyCapacity(check);
+    testAuthorTransfer();
     using namespace frame;
     auto makeBase64 = [](const std::vector<u8>& bytes) -> std::string {
         static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

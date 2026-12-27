@@ -13850,7 +13850,9 @@ const FrameAuthorData=(()=>{
  }
  function rememberLimit(namespace, revision, limit, sequence) {
    if (limit === undefined || sequence === 0) return;
-   replayLimits.set(namespace, { revision, limit, sequence, prior: replayAt(namespace, revision - 1) });
+   const entry = { revision, limit, sequence, prior: replayAt(namespace, revision - 1) };
+   replayLimits.set(namespace, entry);
+   return entry;
  }
  function retireReplayLimits(expired) {
    for (const [owner, head] of replayLimits) {
@@ -14016,15 +14018,17 @@ const FrameAuthorData=(()=>{
    reserveNodes(target, nodes, rootValue);
  }
  function root(){return envelope(readRoot());}
- function setRoot(value, sequence) {
+ function setRoot(value) {
    const next = envelope(value), publish = reservationPlan([['scene', next]], allocations, true);
    if (frameValueKey(next) !== frameValueKey(root())) writeRoot(next);
    publish();
+   let inverse;
    if (mergeLimits.has(value)) {
-     rememberLimit('scene', next.revision, mergeLimits.get(value), sequence);
+     inverse = rememberLimit('scene', next.revision, mergeLimits.get(value));
      mergeLimits.delete(value);
    }
    notify('records');
+   return inverse;
  }
  function owners(filter) {
    const index = new Map();
@@ -56905,7 +56909,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         g.frame = selectionFrame();
         g.scope = 'objects';
         if (g.clipboard) {
-          FrameAuthorData.setRoot(mergedAuthorData, transformSequence + 1);
+          g.authorInverse = FrameAuthorData.setRoot(mergedAuthorData);
           g.authorPublished = true;
         }
         return true;
@@ -57246,25 +57250,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }
           await selectionQueue;
           await editSerial;
-          const g = { space: scene, clipboard: nativeClipboard, pasteParent },
-            finishAuthoring = FrameAuthorData.begin();
-          try {
-            await duplicateGizmoObjects(g);
-            await FrameSpline.flush();
-            if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
-            commitObjectCopy(g);
-          } catch (error) {
-            if (g.copyCreated && !g.copyCommitted && g.space === scene) {
-              try { await cancelObjectCopy(g); }
-              catch (rollback) {
-                throw new AggregateError([error, rollback], 'Paste failed and rollback failed', { cause: error });
-              }
-            }
-            throw error;
-          } finally {
-            finishAuthoring();
-          }
-          return selectedRoots();
+          return publishObjectCopy({ space: scene, clipboard: nativeClipboard, pasteParent });
         });
       objectActionQueue = task.catch(() => {});
       return task;
@@ -57282,19 +57268,35 @@ fn occupied(p:vec2i,channel:u32)->bool{
           await selectionQueue;
           await editSerial;
           if (space !== scene) throw new DOMException('Scene changed', 'AbortError');
-          const g = { space, copySources, destination };
           if (!copySources && !objectSelection.length) return;
-          await duplicateGizmoObjects(g);
-          commitObjectCopy(g);
-          await FrameSpline.flush();
-          return selectedRoots();
+          return publishObjectCopy({ space, copySources, destination });
         });
       objectActionQueue = task.catch(() => {});
       return task;
     }
+    async function publishObjectCopy(g) {
+      const finishAuthoring = FrameAuthorData.begin();
+      try {
+        await duplicateGizmoObjects(g);
+        await FrameSpline.flush();
+        if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
+        commitObjectCopy(g);
+        return selectedRoots();
+      } catch (error) {
+        if (g.copyCreated && !g.copyCommitted && g.space === scene) {
+          try { await cancelObjectCopy(g); }
+          catch (rollback) {
+            throw new AggregateError([error, rollback], 'Copy failed and rollback failed', { cause: error });
+          }
+        }
+        throw error;
+      } finally {
+        finishAuthoring();
+      }
+    }
     async function cancelObjectCopy(g){
       const set = new Set(g.copyCreated);
-      if (g.clipboard) {
+      if (g.copyMapping) {
         // Spline evaluation can publish copied surfaces after the plugin hook.
         const owners = new Set(g.copyMapping.values());
         for (const mesh of scene.meshes) if (owners.has(mesh.hashId)) set.add(mesh);
@@ -57327,6 +57329,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         };
       releaseRedo();
       action.sequence = ++transformSequence;
+      if (g.authorInverse) g.authorInverse.sequence = action.sequence;
       metaUndo.push(action);
       g.copyCommitted = true;
       trimMetadataHistory();
@@ -66673,7 +66676,7 @@ state.pending = false; }
           authorMapping,
           rootMapping
         );
-        FrameAuthorData.setRoot(mergedAuthorData, transformSequence + 1);
+        g.authorInverse = FrameAuthorData.setRoot(mergedAuthorData);
         authorPublished = true;
         pendingCopy = g;
         commitObjectCopy(g);

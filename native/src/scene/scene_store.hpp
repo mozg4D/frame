@@ -706,6 +706,7 @@ struct AuthorTransfer {
 
 private:
     std::optional<AuthorEnvelope> root_;
+    u32 inverseLimit_ = kInvalidU32;
 };
 
 // Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)

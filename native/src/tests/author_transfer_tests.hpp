@@ -203,9 +203,10 @@ static void testAuthorTransfer() {
     for (bool interactive : {false, true}) {
         SceneStore scene;
         AuthorEnvelope base{}, incoming{};
-        base.replayLimit = 2;
         base.records.emplace(first, record(first, "Resident"));
-        scene.authorData().restoreEnvelope({}, std::move(base));
+        HistoryEntry older;
+        scene.publishAuthorChange(&older, {}, std::move(base), 2);
+        scene.commitHistory(std::move(older));
         constexpr size_t payloadBytes = 65536;
         auto& item = incoming.records.emplace(second, record(second, "Incoming")).first->second;
         item.payload.assign(payloadBytes, 'x');
@@ -214,18 +215,19 @@ static void testAuthorTransfer() {
         HistoryEntry history;
         plan.publishRoot(scene, interactive ? &history : nullptr);
         const auto* live = scene.authorData().find({});
-        CHECK(live && live->records.size() == 2 && live->replayLimit == 2,
+        CHECK(live && live->records.size() == 2 && scene.authorReplayLimit({}) == 2,
               "G15 both publication modes retain the active replay limit");
         AuthorTransfer extra;
         const auto excess = extra.prepare(scene, incoming);
         CHECK(excess.code && std::string_view(excess.code) == "LIMIT_EXCEEDED",
               "G15 the prior replay limit blocks a third identity after publication");
         if (!interactive) {
-            CHECK(!scene.undoDepth() && history.ops.empty(), "G15 silent author transfer has no inverse");
+            CHECK(scene.undoDepth() == 1 && history.ops.empty(), "G15 silent author transfer adds no inverse");
             continue;
         }
         const auto* op = history.ops.size() == 1 ? std::get_if<HistoryAuthorOp>(&history.ops.front()) : nullptr;
-        CHECK(op && op->hadEnvelope && op->alternate.records.size() == 1 && op->alternate.records.contains(first),
+        CHECK(op && op->hadEnvelope && op->alternate.records.size() == 1 && op->alternate.records.contains(first) &&
+              op->inverseLimit > scene.authorReplayLimit({}),
               "G15 only the displaced root belongs to transfer history");
         scene.commitHistory(std::move(history));
         const auto applied = scene.historyBytes();

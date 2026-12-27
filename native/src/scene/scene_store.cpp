@@ -150,6 +150,8 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
         const AuthorEnvelope empty{};
         const auto& before = current ? *current : empty;
         auto& after = root_.emplace(before);
+        if (!reindexAuthorRecords(after) || !reindexAuthorRecords(incoming, after.records.size()))
+            return {statusErrorCode(AuthorStatus::LimitExceeded), "Author record limit exceeded"};
         rootMap.reserve(incoming.records.size());
         for (auto& [id, record] : incoming.records) {
             // Legacy native IDs can carry untyped links. A new 32-hex root ID
@@ -176,7 +178,8 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
         for (const auto& [_, id] : rootMap)
             remapAuthorRecordRefsInPlace(after.records.at(id), ownerMap, rootMap, true);
         ++after.revision;
-        if (auto status = preflightAuthorTransition(before, after, error); status != AuthorStatus::Ok)
+        inverseLimit_ = scene.authorReplayLimit({});
+        if (auto status = preflightAuthorTransition(before, after, error, inverseLimit_); status != AuthorStatus::Ok)
             return {statusErrorCode(status), std::move(error)};
     }
     std::vector<const AuthorEnvelope*> added;
@@ -184,7 +187,6 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
     for (auto& [owner, envelope] : objects) {
         // New object ownership starts a new replay branch. The incoming
         // revisions, owner-local IDs and retired set remain authored data.
-        envelope.replayLimit = kInvalidU32;
         for (auto& [_, record] : envelope.records)
             remapAuthorRecordRefsInPlace(record, ownerMap, rootMap, true);
         if (auto status = validateAuthorCapacity(envelope, error); status != AuthorStatus::Ok)
@@ -197,7 +199,7 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
 }
 
 void AuthorTransfer::publishRoot(SceneStore& scene, HistoryEntry* history) {
-    if (root_) scene.publishAuthorChange(history, {}, std::move(*root_));
+    if (root_) scene.publishAuthorChange(history, {}, std::move(*root_), inverseLimit_);
 }
 
 SceneStore::TransferRows::TransferRows(const SceneStore& scene, size_t count) {
