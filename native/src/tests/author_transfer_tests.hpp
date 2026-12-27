@@ -106,10 +106,12 @@ static void testAuthorTransfer() {
         CHECK(snapshot(subset, doc), "G15-04 synthetic subset encodes and decodes");
         src.clear(); // Copy remains independent of the source document.
         for (const bool paste : {true, false}) {
-            const auto apply = [&](SceneStore& dst, std::vector<CanonicalMesh>& meshes) {
-                if (paste) return !clip.paste(dst).empty();
+            const auto apply = [&](SceneStore& dst, std::vector<CanonicalMesh>& meshes, AuthorTransferError& error) {
+                if (paste) return !clip.paste(dst, true, &error).empty();
                 hash::HashImportResult result{};
-                return hash::mergeHashToScene(doc, dst, meshes, jobs, result, 0.001, true);
+                const bool ok = hash::mergeHashToScene(doc, dst, meshes, jobs, result, 0.001, true);
+                error = std::move(result.authorError);
+                return ok;
             };
             struct Case { u32 live, retired; bool ok; };
             for (const auto test : {Case{511 - count, 0, true}, Case{512 - count, 0, true},
@@ -132,7 +134,10 @@ static void testAuthorTransfer() {
                 const auto generation = dst.authorData().globalCasGeneration();
                 const auto bytes = dst.historyBytes();
                 const auto materials = dst.materials().size();
-                const bool ok = apply(dst, meshes);
+                AuthorTransferError error;
+                const bool ok = apply(dst, meshes, error);
+                CHECK(test.ok ? !error.code : error.code && std::string_view(error.code) == "LIMIT_EXCEEDED",
+                      "G15 transfer reports typed capacity failure");
                 CHECK(ok == test.ok, paste ? "G15-03 Paste admission" : "G15-04 Merge admission");
                 const auto* after = dst.authorData().find({});
                 if (!test.ok) {
@@ -179,6 +184,15 @@ static void testAuthorTransfer() {
                 CHECK(dst.redo() && dst.orderedGuids() == mergedOrder &&
                       dst.captureSelection().ordered == mergedSelection.ordered && dst.authorData().get({}, a),
                       "G15 Redo restores exact owner and root IDs");
+                if (count == 1 && test.live == 510) {
+                    CHECK(apply(dst, meshes, error) && dst.undo() && dst.undo(), "G15 Undo two transfers");
+                    const auto* both = dst.authorData().find({});
+                    CHECK(both && both->retired.size() == 2 && both->retired.contains(a),
+                          "G15 older transfer Undo preserves the subsequent reservation");
+                    CHECK(dst.redo() && dst.authorData().find({})->retired.size() == 1 && dst.redo() &&
+                          dst.authorData().find({})->records.size() == 512,
+                          "G15 successive Redo restores live IDs in order");
+                }
                 if (test.live == 1 && test.retired == 4096 - count) {
                     hash::HashDocument again;
                     hash::HashImportResult ir{};

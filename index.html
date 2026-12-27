@@ -66418,7 +66418,7 @@ state.pending = false; }
           importedAuthorData = (plan.records.get(K.parameters)?.value || {}).authorData || null;
           authorMapping = new Map(plan.objects.map(o => [o.hash, mapping.get(o.hash)]));
           rootMapping = new Map((importedAuthorData?.records || []).map(r => [r.id, FrameHash.newId()]));
-          if (!options.fileSource)
+          const proposedRoot = options.fileSource ? FrameAuthorData.root() :
             FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData, authorMapping, rootMapping);
           if (!options.clipboard) {
             importedDocumentation = (plan.records.get(K.parameters)?.value || {}).documentation || '';
@@ -66456,7 +66456,7 @@ state.pending = false; }
                 })
             )
           };
-          FrameAuthorData.reserveObjects(specs,options.fileSource?FrameAuthorData.root():FrameAuthorData.merge(FrameAuthorData.root(),importedAuthorData,authorMapping,rootMapping));
+          FrameAuthorData.reserveObjects(specs, proposedRoot);
           for (let i = 0; i < plan.objects.length; i++) {
             const o = plan.objects[i];
             if (o.p) {

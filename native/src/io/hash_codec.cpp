@@ -1611,6 +1611,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
 
+    // Resolve identity collisions and admit all remapped author data before
+    // creating even the first texture, material, mesh or object.
+    AuthorTransfer author;
+    if (merge) {
+        for (const auto& object : doc.objects) {
+            if (scene.findByGuid(object.id).isValid())
+                author.owners.emplace(object.id, scene.allocateFreshGuid());
+            const auto* data = object.parameters ? object.parameters->findKey("authorData") : nullptr;
+            if (data && data->kind == FrameValue::Kind::Object)
+                author.objects.emplace(object.id, decodeAuthorDataEnvelope(*data, nullptr));
+        }
+        const auto* data = doc.globalParameters ? doc.globalParameters->findKey("authorData") : nullptr;
+        outResult.authorError = author.prepare(scene, data ? decodeAuthorDataEnvelope(*data, nullptr) : AuthorEnvelope{});
+        if (outResult.authorError.code) return false;
+    }
+
     // Atomic rollback watermarks for merge mode so any mid-import failure leaves live scene untouched (C-31).
     const size_t mergeMatsBefore   = merge ? scene.materials().size() : 0u;
     const size_t mergeTexBefore    = merge ? scene.textureAssets().size() : 0u;
@@ -1619,9 +1635,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
     const std::vector<PointDeformTrack> mergePointBefore    = merge ? scene.animation().pointTracks() : std::vector<PointDeformTrack>{};
     const TimelineState                 mergeTimelineBefore = merge ? scene.animation().timeline() : TimelineState{};
     const std::string                   mergeDocBefore      = merge ? scene.documentation().text() : std::string{};
-    const AuthorEnvelope*               mergeRootPtr0       = merge ? scene.authorData().find(Guid128{}) : nullptr;
-    const bool                          mergeRootHadBefore  = (mergeRootPtr0 != nullptr);
-    const AuthorEnvelope                mergeRootBefore     = mergeRootHadBefore ? *mergeRootPtr0 : AuthorEnvelope{};
     std::vector<EntityId>               mergeCreatedEntities;
     std::vector<Guid128>                mergeAddedTextureUids;
     std::vector<Guid128>                mergeAddedMaterialUids;
@@ -1640,8 +1653,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
         const std::vector<PointDeformTrack>& pointBefore;
         const TimelineState&                timelineBefore;
         const std::string&                  docBefore;
-        bool                                rootAuthorHadBefore;
-        const AuthorEnvelope&               rootAuthorBefore;
         ~MergeRollbackGuard() {
             if (!active || committed) return;
             for (auto it = createdEntities.rbegin(); it != createdEntities.rend(); ++it) {
@@ -1659,12 +1670,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
             scene.animation().pointTracksMut() = pointBefore;
             scene.animation().timeline()       = timelineBefore;
             if (scene.documentation().text() != docBefore) scene.documentation().setText(docBefore, false);
-            if (rootAuthorHadBefore) scene.authorData().restoreEnvelope(Guid128{}, rootAuthorBefore);
-            else scene.authorData().eraseOwner(Guid128{});
         }
     } mergeRollback{mergeCommitted, merge, scene, outMeshes, mergeMeshesBefore, mergeCreatedEntities,
                     mergeAddedMaterialUids, mergeAddedTextureUids, mergeAnimBefore, mergePointBefore,
-                    mergeTimelineBefore, mergeDocBefore, mergeRootHadBefore, mergeRootBefore};
+                    mergeTimelineBefore, mergeDocBefore};
 
     if (!merge) {
         scene.clear();
@@ -2047,7 +2056,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         // ordering. Explicit browser reordering still takes precedence later.
         if (!merge && idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
         desc.name        = obj.name;
-        desc.guid        = (merge && scene.findByGuid(obj.id).isValid()) ? scene.allocateFreshGuid() : obj.id;
+        desc.guid = obj.id;
+        if (const auto it = author.owners.find(obj.id); it != author.owners.end()) desc.guid = it->second;
         desc.local            = readFrame(obj.matrix);
         desc.pivot            = readFrame(obj.pivot);
         desc.hasExplicitPivot = obj.hasPivot;
@@ -3109,7 +3119,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (!mTags.empty()) scene.setMaterialTags(eid, std::move(mTags));
             }
             if (const FrameValue* adVal = obj.parameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
-                importAuthorDataEnvelope(*adVal, desc.guid, scene);
+                if (merge) scene.authorData().restoreEnvelope(desc.guid, std::move(author.objects.at(obj.id)));
+                else importAuthorDataEnvelope(*adVal, desc.guid, scene);
             }
             // Canonical web per-object parameters.animation (`[[path, framePackTrack], ...]`)
             // Preserves full Bezier tangents (tin/hin/tout/hout), per-axis modes (soft/hard/step) and auto flags!
@@ -3397,37 +3408,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     // 1. On HASH Merge with colliding GUIDs, remap internal cross-entity references
-    // (Target, Instance, Cloner, SplinePhysics colliders, AuthorData refsJson) to the freshly
-    // created merged GUIDs BEFORE cycle breaking, Undo snapshots, or evaluation! (C5-08, C-81)
-    std::unordered_map<std::string, std::string> mergeOwnerMap;
-    std::unordered_map<std::string, std::string> mergeRootIdMap;
-    if (merge && doc.globalParameters) {
-        if (const FrameValue* adVal = doc.globalParameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
-            if (const FrameValue* recsVal = adVal->findKey("records"); recsVal && recsVal->kind == FrameValue::Kind::Array) {
-                std::unordered_set<std::string> usedIds;
-                usedIds.reserve(recsVal->arrayVal.size());
-                for (const auto& rv : recsVal->arrayVal) {
-                    if (rv.kind != FrameValue::Kind::Object) continue;
-                    const FrameValue* idv = rv.findKey("id");
-                    if (!idv || idv->kind != FrameValue::Kind::String || idv->strVal.empty()) continue;
-                    std::string freshId;
-                    do {
-                        freshId = scene.allocateFreshGuid().toHex();
-                    } while (mergeRootBefore.records.contains(freshId) ||
-                             mergeRootBefore.retired.contains(freshId) ||
-                             usedIds.contains(freshId));
-                    usedIds.insert(freshId);
-                    mergeRootIdMap.emplace(idv->strVal, std::move(freshId));
-                }
-            }
-        }
-    }
+    // (Target, Instance, Cloner and SplinePhysics colliders) before cycle breaking.
+    // AuthorData references already used the same object map at admission.
     if (merge && !mergeCreatedEntities.empty()) {
-        for (const auto& [oldG, mappedEid] : entityByGuid) {
-            if (!scene.isAlive(mappedEid)) continue;
-            const Guid128 newG = scene.guids()[scene.toDense(mappedEid)];
-            if (newG != oldG) mergeOwnerMap.emplace(oldG.toHex(), newG.toHex());
-        }
         auto remapMergedGuid = [&](Guid128& g) -> bool {
             if (!g.isValid()) return false;
             auto it = entityByGuid.find(g);
@@ -3453,28 +3436,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (auto* pt = scene.physicsTag(eid)) {
                 for (Guid128& cg : pt->colliderEntityGuids) remapMergedGuid(cg);
-            }
-            {
-                const Guid128 eg = scene.guids()[scene.toDense(eid)];
-                if (const AuthorEnvelope* env = scene.authorData().find(eg); env && !env->records.empty()) {
-                    editor::author::StringMap sortedOwnerMap;
-                    sortedOwnerMap.reserve(mergeOwnerMap.size());
-                    for (const auto& [k, v] : mergeOwnerMap) sortedOwnerMap.emplace_back(k, v);
-                    editor::author::sortStringMap(sortedOwnerMap);
-                    editor::author::StringMap sortedRootMap;
-                    sortedRootMap.reserve(mergeRootIdMap.size());
-                    for (const auto& [k, v] : mergeRootIdMap) sortedRootMap.emplace_back(k, v);
-                    editor::author::sortStringMap(sortedRootMap);
-                    AuthorEnvelope updated = *env;
-                    bool adChanged = false;
-                    for (auto& [rid, rec] : updated.records) {
-                        (void)rid;
-                        if (editor::author::remapAuthorRecordRefsInPlace(rec, sortedOwnerMap, sortedRootMap, true)) {
-                            adChanged = true;
-                        }
-                    }
-                    if (adChanged) scene.authorData().restoreEnvelope(eg, std::move(updated));
-                }
             }
         }
     }
@@ -3922,42 +3883,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         }
     }
-    if (doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
-        if (const FrameValue* adVal = doc.globalParameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
-            if (!merge) {
-                importAuthorDataEnvelope(*adVal, K::zero, scene);
-            } else if (!mergeRootIdMap.empty()) {
-                const auto incEnv = decodeAuthorDataEnvelope(*adVal, nullptr);
-                if (!incEnv.records.empty()) {
-                    AuthorEnvelope mergedEnv = mergeRootBefore;
-                    mergedEnv.version = 1u;
-                    editor::author::StringMap sortedOwnerMap;
-                    sortedOwnerMap.reserve(mergeOwnerMap.size());
-                    for (const auto& [k, v] : mergeOwnerMap) sortedOwnerMap.emplace_back(k, v);
-                    editor::author::sortStringMap(sortedOwnerMap);
-                    editor::author::StringMap sortedRootMap;
-                    sortedRootMap.reserve(mergeRootIdMap.size());
-                    for (const auto& [k, v] : mergeRootIdMap) sortedRootMap.emplace_back(k, v);
-                    editor::author::sortStringMap(sortedRootMap);
-                    bool addedAny = false;
-                    for (const auto& [oldId, rec] : incEnv.records) {
-                        if (mergedEnv.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) break;
-                        const auto mit = mergeRootIdMap.find(oldId);
-                        if (mit == mergeRootIdMap.end()) continue;
-                        AuthorRecord cloned = rec;
-                        cloned.id = mit->second;
-                        editor::author::remapAuthorRecordRefsInPlace(cloned, sortedOwnerMap, sortedRootMap, true);
-                        if (mergedEnv.records.emplace(cloned.id, std::move(cloned)).second) {
-                            addedAny = true;
-                        }
-                    }
-                    if (addedAny) {
-                        mergedEnv.revision = mergeRootBefore.revision + 1u;
-                        scene.authorData().restoreEnvelope(K::zero, std::move(mergedEnv));
-                    }
-                }
-            }
-        }
+    if (!merge && doc.globalParameters) {
+        if (const auto* data = doc.globalParameters->findKey("authorData"))
+            importAuthorDataEnvelope(*data, K::zero, scene);
     }
     // Restore exact shading-alias -> logical-vertex provenance for creased PLA meshes (C20-02b)
     // without proximity welding.
@@ -3980,6 +3908,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         scene.evaluateHierarchy(jobs);
     }
 
+    if (merge) author.publishRoot(scene, recordUndo ? &mergeHist : nullptr);
+
     // Commit ONE complete Undo entry covering merged textures, materials, entities, animations, PLA & docs (C-31).
     if (merge && recordUndo) {
         std::vector<HistoryOp> prefixOps;
@@ -3993,40 +3923,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
         const auto mergePointAfter    = scene.animation().pointTracks();
         const auto mergeTimelineAfter = scene.animation().timeline();
         const std::string mergeDocAfter = scene.documentation().text();
-        const AuthorEnvelope* mergeRootAfterPtr = scene.authorData().find(Guid128{});
-        const bool rootAuthorChanged = (mergeRootAfterPtr != nullptr) &&
-                                       (!mergeRootHadBefore ||
-                                        mergeRootAfterPtr->revision != mergeRootBefore.revision ||
-                                        mergeRootAfterPtr->records.size() != mergeRootBefore.records.size());
-        const AuthorEnvelope mergeRootAfter = rootAuthorChanged ? *mergeRootAfterPtr : AuthorEnvelope{};
         const bool animChanged = (mergeAnimAfter.size() != mergeAnimBefore.size()) ||
                                  (mergePointAfter.size() != mergePointBefore.size()) ||
                                  (mergeTimelineAfter.startFrame != mergeTimelineBefore.startFrame) ||
                                  (mergeTimelineAfter.endFrame != mergeTimelineBefore.endFrame) ||
                                  (mergeTimelineAfter.currentFrame != mergeTimelineBefore.currentFrame);
         const bool docChanged  = (mergeDocAfter != mergeDocBefore);
-        if (!addedTexRecords.empty() || animChanged || docChanged || rootAuthorChanged) {
+        if (!addedTexRecords.empty() || animChanged || docChanged) {
             HistoryCustomOp auxOp{};
             u64 approx = 256u + mergeDocBefore.size() + mergeDocAfter.size();
             for (const auto& tr : addedTexRecords) approx += sizeof(TextureAssetRecord) + tr.path.size() + tr.encodedBytes.size();
             approx += (mergeAnimBefore.size() + mergeAnimAfter.size()) * 256u;
             approx += (mergePointBefore.size() + mergePointAfter.size()) * 512u;
-            if (rootAuthorChanged) approx += (mergeRootBefore.records.size() + mergeRootAfter.records.size()) * 512u;
             auxOp.approxBytes = approx;
             std::vector<Guid128> texUids = mergeAddedTextureUids;
-            AuthorEnvelope mergeRootUndo = mergeRootBefore;
-            bool restoreMergeRootUndo = mergeRootHadBefore;
-            if (rootAuthorChanged) {
-                mergeRootUndo.version = 1u;
-                for (const auto& [oldId, newId] : mergeRootIdMap) {
-                    (void)oldId;
-                    if (!mergeRootUndo.records.contains(newId)) mergeRootUndo.retired.insert(newId);
-                }
-                restoreMergeRootUndo = mergeRootHadBefore || !mergeRootUndo.retired.empty();
-            }
             auxOp.sceneUndoFn = [texUids = std::move(texUids), animChanged, mergeAnimBefore, mergePointBefore,
-                                 mergeTimelineBefore, docChanged, mergeDocBefore,
-                                 rootAuthorChanged, restoreMergeRootUndo, mergeRootUndo](SceneStore& self) {
+                                 mergeTimelineBefore, docChanged, mergeDocBefore](SceneStore& self) {
                 for (auto it = texUids.rbegin(); it != texUids.rend(); ++it) {
                     self.removeTextureAssetByGuid(*it);
                 }
@@ -4040,14 +3952,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (docChanged) {
                     self.documentation().setText(mergeDocBefore, false);
                 }
-                if (rootAuthorChanged) {
-                    if (restoreMergeRootUndo) self.authorData().restoreEnvelope(Guid128{}, mergeRootUndo);
-                    else self.authorData().eraseOwner(Guid128{});
-                }
             };
             auxOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords), animChanged, mergeAnimAfter,
-                                 mergePointAfter, mergeTimelineAfter, docChanged, mergeDocAfter,
-                                 rootAuthorChanged, mergeRootAfter](SceneStore& self) {
+                                 mergePointAfter, mergeTimelineAfter, docChanged, mergeDocAfter](SceneStore& self) {
                 for (const auto& rec : addedTexRecords) {
                     if (self.findTextureAssetByGuid(rec.uid) == kInvalidU32) {
                         self.addTextureAsset(rec);
@@ -4062,9 +3969,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
                 if (docChanged) {
                     self.documentation().setText(mergeDocAfter, false);
-                }
-                if (rootAuthorChanged) {
-                    self.authorData().restoreEnvelope(Guid128{}, mergeRootAfter);
                 }
             };
             prefixOps.push_back(std::move(auxOp));

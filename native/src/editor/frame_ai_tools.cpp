@@ -3265,6 +3265,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 hash::HashDocument doc{};
                 hash::HashImportResult ir{};
                 ok = hash::loadHashFile(fp, doc, &err) && hash::mergeHashToScene(doc, scene, mv, jobs, ir, 0.001, true);
+                if (ir.authorError.code)
+                    return {false, std::move(ir.authorError.message), EntityId::invalid(), ir.authorError.code};
             } else if (ext == ".stl") {
                 io::MeshImportResult ir{};
                 ok = io::loadStlFile(fp, scene, mv, jobs, ir, true, 0.001, &err);

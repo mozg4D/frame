@@ -136,12 +136,73 @@ Guid128 SceneStore::allocateFreshGuid() {
 // SceneClipboard
 // =============================================================================
 
+AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope incoming) {
+    using namespace editor::author;
+    if (objects.empty() && incoming.records.empty()) return {};
+    StringMap ownerMap, rootMap;
+    ownerMap.reserve(owners.size());
+    for (const auto& [from, to] : owners) ownerMap.emplace_back(from.toHex(), to.toHex());
+    sortStringMap(ownerMap);
+
+    std::string error;
+    if (!incoming.records.empty()) {
+        const auto* current = scene.authorData().find({});
+        const AuthorEnvelope empty{};
+        const auto& before = current ? *current : empty;
+        auto& after = root_.emplace(before);
+        rootMap.reserve(incoming.records.size());
+        for (auto& [id, record] : incoming.records) {
+            std::string fresh;
+            do {
+                fresh = scene.allocateFreshGuid().toHex();
+            } while (after.records.contains(fresh) || after.retired.contains(fresh) || incoming.records.contains(fresh));
+            rootMap.emplace_back(id, fresh);
+            record.id = fresh;
+            after.records.emplace(std::move(fresh), std::move(record));
+        }
+        sortStringMap(rootMap);
+        for (const auto& [_, id] : rootMap)
+            remapAuthorRecordRefsInPlace(after.records.at(id), ownerMap, rootMap, true);
+        ++after.revision;
+        if (auto status = preflightAuthorTransition(before, after, error); status != AuthorStatus::Ok)
+            return {statusErrorCode(status), std::move(error)};
+    }
+    for (auto& [owner, envelope] : objects) {
+        // New object ownership starts a new replay branch. The incoming
+        // revisions, owner-local IDs and retired set remain authored data.
+        envelope.replayLimit = kInvalidU32;
+        for (auto& [_, record] : envelope.records)
+            remapAuthorRecordRefsInPlace(record, ownerMap, rootMap, true);
+        if (auto status = validateAuthorCapacity(envelope, error); status != AuthorStatus::Ok)
+            return {statusErrorCode(status), std::move(error)};
+    }
+    return {};
+}
+
+void AuthorTransfer::publishRoot(SceneStore& scene, HistoryEntry* history) {
+    if (!root_) return;
+    if (history) {
+        const auto* before = scene.authorData().find({});
+        HistoryCustomOp op{};
+        op.approxBytes = 2u * sizeof(AuthorEnvelope) + store_detail::authorEnvelopeHeapBytes(*root_) +
+                         (before ? store_detail::authorEnvelopeHeapBytes(*before) : 0u);
+        op.sceneUndoFn = [prior = before ? *before : AuthorEnvelope{}](SceneStore& self) {
+            editor::author::restoreAuthorHistory(self.authorData(), {}, prior);
+        };
+        op.sceneRedoFn = [next = *root_](SceneStore& self) {
+            editor::author::restoreAuthorHistory(self.authorData(), {}, next);
+        };
+        history->ops.push_back(std::move(op));
+    }
+    scene.authorData().restoreEnvelope({}, std::move(*root_));
+}
+
 bool SceneClipboard::copySelected(const SceneStore& scene) {
     entries_.clear();
     frozenMeshes_.clear();
     frozenMaterials_.clear();
     frozenTextures_.clear();
-    frozenRootAuthorRecords_.clear();
+    frozenRoot_.records.clear();
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false;
 
@@ -235,10 +296,8 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             if (e.hasAuthorData) objEnvs.push_back(&e.authorEnvelope);
         }
         const std::vector<std::string> orderedIds = editor::author::computeAuthorClosureIds(*rootEnv, objEnvs);
-        frozenRootAuthorRecords_.reserve(orderedIds.size());
-        for (const auto& rid : orderedIds) {
-            frozenRootAuthorRecords_.push_back(rootEnv->records.at(rid));
-        }
+        frozenRoot_.records.reserve(orderedIds.size());
+        for (const auto& rid : orderedIds) frozenRoot_.records.emplace(rid, rootEnv->records.at(rid));
     }
     std::sort(frozenTextures_.begin(), frozenTextures_.end(), [&](const auto& a, const auto& b) {
         return scene.findTextureAssetByGuid(a.uid) < scene.findTextureAssetByGuid(b.uid);
@@ -246,18 +305,18 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     return !entries_.empty();
 }
 
-std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) const {
+std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, AuthorTransferError* error) const {
+    if (error) *error = {};
     std::vector<EntityId> newRoots;
     if (entries_.empty()) return newRoots;
 
     // Remap every captured GUID to a fresh GUID so multiple pastes produce independent hierarchies
-    std::unordered_map<Guid128, Guid128, Guid128Hash> guidRemap;
-    std::unordered_map<std::string, std::string> hexGuidRemap;
+    AuthorTransfer author;
+    auto& guidRemap = author.owners;
     guidRemap.reserve(entries_.size());
     for (const auto& e : entries_) {
-        const Guid128 fresh = scene.allocateFreshGuid();
-        guidRemap.emplace(e.guid, fresh);
-        hexGuidRemap.emplace(e.guid.toHex(), fresh.toHex());
+        guidRemap.emplace(e.guid, scene.allocateFreshGuid());
+        if (e.hasAuthorData) author.objects.emplace(e.guid, e.authorEnvelope);
     }
 
     // Reject pasting an Instance whose external source object is absent from the destination scene (AGENTS.md:227)
@@ -268,6 +327,11 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 return newRoots;
             }
         }
+    }
+
+    if (auto failure = author.prepare(scene, frozenRoot_); failure.code) {
+        if (error) *error = std::move(failure);
+        return {};
     }
 
     // Unite paste parenting rule (index.html:35446-35461):
@@ -462,37 +526,6 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         }
     }
 
-    // Pre-allocate canonical 32-hex IDs for cloned scene-root AuthorData records
-    // so both entity records and inter-record root refs remap in one pass (C-147).
-    std::unordered_map<std::string, std::string> rootIdRemap;
-    if (!frozenRootAuthorRecords_.empty()) {
-        const AuthorEnvelope* curRoot = scene.authorData().find(Guid128{});
-        std::unordered_set<std::string> usedRootIds;
-        usedRootIds.reserve(frozenRootAuthorRecords_.size());
-        for (const auto& rec : frozenRootAuthorRecords_) {
-            std::string freshId;
-            do {
-                freshId = scene.allocateFreshGuid().toHex();
-            } while ((curRoot && (curRoot->records.contains(freshId) || curRoot->retired.contains(freshId))) ||
-                     usedRootIds.contains(freshId));
-            usedRootIds.insert(freshId);
-            rootIdRemap.emplace(rec.id, std::move(freshId));
-        }
-    }
-
-    editor::author::StringMap ownerHexMap;
-    ownerHexMap.reserve(hexGuidRemap.size());
-    for (const auto& [oldHex, newHex] : hexGuidRemap) ownerHexMap.emplace_back(oldHex, newHex);
-    editor::author::sortStringMap(ownerHexMap);
-
-    editor::author::StringMap rootIdMapSorted;
-    rootIdMapSorted.reserve(rootIdRemap.size());
-    for (const auto& [oldId, newId] : rootIdRemap) rootIdMapSorted.emplace_back(oldId, newId);
-    editor::author::sortStringMap(rootIdMapSorted);
-
-    std::vector<EntityId> created;
-    created.reserve(entries_.size());
-
     for (const auto& orig : entries_) {
         EntitySnapshot copy = orig;
         copy.guid = guidRemap[orig.guid];
@@ -530,12 +563,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 if (auto it = guidRemap.find(cg); it != guidRemap.end()) cg = it->second;
             }
         }
-        if (copy.hasAuthorData) {
-            for (auto& [rid, rec] : copy.authorEnvelope.records) {
-                (void)rid;
-                editor::author::remapAuthorRecordRefsInPlace(rec, ownerHexMap, rootIdMapSorted, true);
-            }
-        }
+        if (copy.hasAuthorData) copy.authorEnvelope = std::move(author.objects.at(orig.guid));
         // Remap frozen material IDs and regenerate fresh unique MaterialFaceTag::tagUid values!
         if (copy.materialId != kInvalidU32) {
             if (auto mit = matIdRemap.find(copy.materialId); mit != matIdRemap.end()) {
@@ -603,7 +631,6 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         }
         const EntityId nid = scene.restoreEntitySnapshot(copy);
         if (nid.isValid()) {
-            created.push_back(nid);
             if (!orig.parentGuid.isValid()) newRoots.push_back(nid);
             if (recordUndo) {
                 hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
@@ -611,50 +638,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         }
     }
 
-    // Clone transitive root authorData closure atomically (+1 envelope revision,
-    // preserving cloned record revisions, retiring fresh IDs on Undo).
-    if (!frozenRootAuthorRecords_.empty()) {
-        const AuthorEnvelope* curRoot = scene.authorData().find(Guid128{});
-        const bool hadBeforeRoot = (curRoot != nullptr);
-        const AuthorEnvelope beforeRootEnv = hadBeforeRoot ? *curRoot : AuthorEnvelope{};
-        AuthorEnvelope mergedRoot = beforeRootEnv;
-        mergedRoot.version = 1u;
-        bool anyRootAdded = false;
-        for (const auto& rec : frozenRootAuthorRecords_) {
-            if (mergedRoot.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) break;
-            AuthorRecord cloned = rec;
-            cloned.id = rootIdRemap.at(rec.id);
-            cloned.revision = rec.revision;
-            editor::author::remapAuthorRecordRefsInPlace(cloned, ownerHexMap, rootIdMapSorted, true);
-            if (mergedRoot.records.emplace(cloned.id, std::move(cloned)).second) {
-                anyRootAdded = true;
-            }
-        }
-        if (anyRootAdded) {
-            mergedRoot.revision = beforeRootEnv.revision + 1u;
-            scene.authorData().restoreEnvelope(Guid128{}, mergedRoot);
-            if (recordUndo) {
-                AuthorEnvelope undoRootEnv = beforeRootEnv;
-                undoRootEnv.version = 1u;
-                for (const auto& [oldId, newId] : rootIdRemap) {
-                    (void)oldId;
-                    if (!undoRootEnv.records.contains(newId)) undoRootEnv.retired.insert(newId);
-                }
-                const bool restoreUndoEnv = hadBeforeRoot || !undoRootEnv.retired.empty();
-                HistoryCustomOp adOp{};
-                adOp.approxBytes = 256u + store_detail::authorEnvelopeHeapBytes(beforeRootEnv) +
-                                   store_detail::authorEnvelopeHeapBytes(mergedRoot);
-                adOp.sceneUndoFn = [restoreUndoEnv, undoRootEnv](SceneStore& self) {
-                    if (restoreUndoEnv) self.authorData().restoreEnvelope(Guid128{}, undoRootEnv);
-                    else self.authorData().eraseOwner(Guid128{});
-                };
-                adOp.sceneRedoFn = [mergedRoot](SceneStore& self) {
-                    self.authorData().restoreEnvelope(Guid128{}, mergedRoot);
-                };
-                hist.ops.push_back(std::move(adOp));
-            }
-        }
-    }
+    author.publishRoot(scene, recordUndo ? &hist : nullptr);
 
     if (!newRoots.empty()) {
         scene.setSelection(newRoots);

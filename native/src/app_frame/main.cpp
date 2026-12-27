@@ -1107,7 +1107,8 @@ int main(int argc, char** argv) {
     };
     loadRecentFiles();
 
-    auto loadSceneFile = [&](const std::filesystem::path& path, bool merge, bool recordMergeUndo = true) -> bool {
+    auto loadSceneFile = [&](const std::filesystem::path& path, bool merge, bool recordMergeUndo = true,
+                             const char** errorCode = nullptr) -> bool {
         scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
         const std::string pathUtf8 = pathToUtf8(path);
@@ -1124,7 +1125,8 @@ int main(int argc, char** argv) {
             hash::HashImportResult imp{};
             if (merge) {
                 if (!hash::mergeHashToScene(doc, scene, assets.canonical, jobs, imp, 0.001, recordMergeUndo)) {
-                    statusBanner = "Merge failed";
+                    if (errorCode) *errorCode = imp.authorError.code;
+                    statusBanner = imp.authorError.code ? std::move(imp.authorError.message) : "Merge failed";
                     return false;
                 }
                 scene.ensureDefaultMaterial();
@@ -4278,7 +4280,9 @@ int main(int argc, char** argv) {
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const auto& u = *editor::CommandBus::getArg<std::string>(args, "url");
             if (u.empty()) return {false, "url must not be empty"};
-            return {loadSceneFile(pathFromUtf8(u), true), statusBanner};
+            const char* code = nullptr;
+            const bool merged = loadSceneFile(pathFromUtf8(u), true, true, &code);
+            return {merged, statusBanner, EntityId::invalid(), code};
         });
     cmdBus.registerCommand({"scene.save", "Save current scene to active .hash file (or specified path)",
         {{"path", editor::ArgType::String, false}, {"strictMaterials", editor::ArgType::Bool, false}}},

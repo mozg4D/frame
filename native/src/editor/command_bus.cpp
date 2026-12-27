@@ -319,7 +319,9 @@ void registerCoreSceneCommands(CommandBus& bus,
         {"edit.paste", "Paste clipboard hierarchies into scene (one Undo)", {}},
         [&scene, clipboard](const CommandArgs&) -> CommandResult {
             if (!clipboard || clipboard->empty()) return {false, "Clipboard is empty"};
-            const auto pasted = clipboard->paste(scene, true);
+            AuthorTransferError error;
+            const auto pasted = clipboard->paste(scene, true, &error);
+            if (error.code) return {false, std::move(error.message), EntityId::invalid(), error.code};
             if (pasted.empty()) return {false, "Paste produced no nodes"};
             return {true, "Pasted " + std::to_string(pasted.size()) + " root(s)", pasted[0]};
         });

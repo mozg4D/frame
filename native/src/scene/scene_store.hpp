@@ -690,17 +690,36 @@ u64 snapshotHeapBytes(const EntitySnapshot& snap);
 
 class SceneStore;
 
+struct AuthorTransferError {
+    const char* code = nullptr;
+    std::string message;
+};
+
+// Paste and HASH Merge stage the same native envelopes before publishing
+// resources, entities, the root or a history entry. Only object GUIDs belong
+// in owners. Material, asset and tag identities use separate namespaces.
+struct AuthorTransfer {
+    std::unordered_map<Guid128, Guid128, Guid128Hash> owners;
+    std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> objects;
+    AuthorTransferError prepare(SceneStore& scene, AuthorEnvelope incoming);
+    void publishRoot(SceneStore& scene, HistoryEntry* history);
+
+private:
+    std::optional<AuthorEnvelope> root_;
+};
+
 // Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)
 class SceneClipboard {
 public:
     bool copySelected(const SceneStore& scene);
-    std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true) const;
+    std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true,
+                                AuthorTransferError* error = nullptr) const;
     void clear() {
         entries_.clear();
         frozenMeshes_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
-        frozenRootAuthorRecords_.clear();
+        frozenRoot_.records.clear();
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
@@ -710,7 +729,7 @@ private:
     std::unordered_map<u32, CanonicalMesh>   frozenMeshes_;
     std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
     std::vector<TextureAssetRecord>          frozenTextures_;
-    std::vector<AuthorRecord>                frozenRootAuthorRecords_;
+    AuthorEnvelope                           frozenRoot_;
 };
 
 class SceneStore {

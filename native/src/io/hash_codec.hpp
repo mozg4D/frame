@@ -218,6 +218,7 @@ struct HashImportResult {
     bool                  importedCamera     = false;
     std::vector<EntityId> rootEntities;
     Aabb3f                worldBounds{};
+    AuthorTransferError   authorError;
 };
 
 // Imports a decoded HashDocument into SceneStore + CanonicalMesh list (replaces current scene).
