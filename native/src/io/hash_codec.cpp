@@ -1176,8 +1176,8 @@ bool parseJsonAuthorStr(std::string_view sv, size_t& p, size_t end, std::string&
 }
 
 // Parse FrameAuthorData envelope (supports BOTH canonical web array-of-records + retired AND legacy native object-map!)
-void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneStore& scene) {
-    if (adVal.kind != FrameValue::Kind::Object) return;
+AuthorEnvelope decodeAuthorDataEnvelope(const FrameValue& adVal, SceneControlProgramStore* programs) {
+    if (adVal.kind != FrameValue::Kind::Object) return {};
     AuthorEnvelope env{};
     if (const FrameValue* vv = adVal.findKey("version")) env.version = static_cast<u32>(std::max<i64>(1, std::llround(vv->asNumber(1.0))));
     if (const FrameValue* rv = adVal.findKey("revision")) env.revision = static_cast<u64>(std::max<i64>(0, std::llround(rv->asNumber(0.0))));
@@ -1208,7 +1208,7 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                             if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
                             else if (d->kind == FrameValue::Kind::Object) {
                                 // Hydrate frame.scene-control opaque payload into SceneControlProgramStore if present!
-                                if (ar.format == "frame.scene-control") {
+                                if (programs && ar.format == "frame.scene-control") {
                                     SceneControlProgram prog{};
                                     prog.id = ar.id;
                                     prog.title = ar.name.empty() ? ar.id : ar.name;
@@ -1250,7 +1250,7 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                                     // without inventing a second empty program.
                                     const FrameValue* source = d->findKey("source");
                                     if (!prog.id.empty() && source && source->kind == FrameValue::Kind::String) {
-                                        scene.programs().set(std::move(prog));
+                                        programs->set(std::move(prog));
                                     }
                                 }
                             }
@@ -1321,6 +1321,11 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
             }
         }
     }
+    return env;
+}
+
+void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneStore& scene) {
+    auto env = decodeAuthorDataEnvelope(adVal, &scene.programs());
     if (!env.records.empty() || !env.retired.empty() || env.revision > 0) {
         scene.authorData().restoreEnvelope(ownerGuid, std::move(env));
     }
@@ -3922,9 +3927,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (!merge) {
                 importAuthorDataEnvelope(*adVal, K::zero, scene);
             } else if (!mergeRootIdMap.empty()) {
-                SceneStore tmpAdScene;
-                importAuthorDataEnvelope(*adVal, K::zero, tmpAdScene);
-                if (const AuthorEnvelope* incEnv = tmpAdScene.authorData().find(K::zero); incEnv && !incEnv->records.empty()) {
+                const auto incEnv = decodeAuthorDataEnvelope(*adVal, nullptr);
+                if (!incEnv.records.empty()) {
                     AuthorEnvelope mergedEnv = mergeRootBefore;
                     mergedEnv.version = 1u;
                     editor::author::StringMap sortedOwnerMap;
@@ -3936,7 +3940,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     for (const auto& [k, v] : mergeRootIdMap) sortedRootMap.emplace_back(k, v);
                     editor::author::sortStringMap(sortedRootMap);
                     bool addedAny = false;
-                    for (const auto& [oldId, rec] : incEnv->records) {
+                    for (const auto& [oldId, rec] : incEnv.records) {
                         if (mergedEnv.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) break;
                         const auto mit = mergeRootIdMap.find(oldId);
                         if (mit == mergeRootIdMap.end()) continue;
