@@ -24,6 +24,8 @@ if not exist "%EM_TOOLCHAIN%" (
 
 call "%EMSDK%\emsdk_env.bat" >nul 2>&1
 if errorlevel 1 exit /b 1
+rem emsdk_env clears EM_CACHE. Allow concurrent worktrees to isolate compiler output.
+if defined FRAME_EM_CACHE set "EM_CACHE=%FRAME_EM_CACHE%"
 
 "%CMAKE%" -S "%ROOT%\wasm" -B "%BDIR%" -G Ninja ^
   -DCMAKE_TOOLCHAIN_FILE="%EM_TOOLCHAIN%" ^
