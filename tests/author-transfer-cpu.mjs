@@ -34,6 +34,58 @@ for (const input of [root, retiredOnly]) {
 }
 assert.equal(data.merge(null, retiredOnly, new Map(), new Map()), null);
 assert.deepEqual(data.merge(root, retiredOnly, new Map(), new Map()), root);
+
+// A query can discover a resolved address after a prior unresolved mention.
+// Only its request is compacted. The actual records and their order stay authored.
+const query = data.closureQuery(root), repeated = Array(256).fill(ref(d));
+assert.equal(query([owner([{...ref(d),unresolved:true}])]), null);
+const liveLink = owner(repeated);
+assert.deepEqual(query([liveLink]), {...retiredOnly,retired:[d]});
+assert.deepEqual(query([owner([ref(b)])]), expected);
+assert.deepEqual(query([owner([])]), expected);
+assert.throws(()=>query([owner([],()=>{})]), /JSON|author data/i);
+assert.deepEqual(liveLink.authoring.authorData.records[0].refs, Array(256).fill(ref(d)));
+
+// Run the actual part adapter and record collector. Resolve each owner once,
+// including when the first selected child is reached again under its parent.
+const partSource = ['function objectDescendants(', 'function hashPartDependencies(',
+  'function clipboardRecords(', 'async function exportPartHash('].map(s=>fragment(s)).join('\n');
+async function subset(rows, ids, graph) {
+  const none = ()=>{}, resolved = [];
+  const nodes = rows.map(o=>({nativeHash:o.hash,type:'group',params:o.params || {}}));
+  const index = new Map(nodes.map(n=>[n.nativeHash,n]));
+  const native = {
+    nodes, scene:{records:new Map()}, materials:[], renderer:{device:{createCommandEncoder:()=>({finish:none}),queue:{submit:none}}},
+    FramePlugins:{flush:none,referenceField:(_,field)=>field==='declared'},
+    FrameMorph:{flush:none}, FrameSpline:{flush:none}, frameSyncEngineVisibility:none,
+    FrameHash:{K:{all:'ids',version:'version',parameters:'root',materials:'materials'},T:{},address:(h,f)=>h+':'+f},
+    FrameAuthorData:{root:()=>graph,closureQuery:data.closureQuery},
+    refs:values=>values.map(v=>index.get(v)), resolve:h=>{resolved.push(h);return index.get(h);},
+    objectReference:h=>index.get(h), poseRecordCache:{objects:rows}, poseObjects:()=>rows,
+    FM:{pack:h=>[h]},objectWorld:h=>h,frameSyncMaterials:none,nativeIOStart:none,nativeIOEnd:none,
+    clipboardBlob:clip=>clip.records
+  };
+  const run = new Function(...Object.keys(native),partSource+';return exportPartHash;')(...Object.values(native));
+  const result = await run(ids);
+  return {resolved,objects:result.get('ids').value,authorData:result.get('root')?.value.authorData};
+}
+const link = owner => ({kind:'object',owner}), absent = 'f'.repeat(32);
+const graph = {...root,records:[record(c,[link(e)]),record(b,[link(d),ref(a),{...link(absent),unresolved:true}]),record(a,[ref(b)])]};
+const rows = [
+  {hash:d,...owner([ref(c)])}, {hash:a,parent:b,...owner([ref(a),{...ref(c),unresolved:true}])},
+  {hash:absent}, {hash:e,params:{object:absent,file:'external',declared:a},...owner([link(a)])},
+  {hash:c,parent:b,authoring:{instanceCloud:[{source:b}]}}, {hash:b}
+];
+const baseline = structuredClone({rows,graph});
+assert.deepEqual(await subset(rows,[a,b,b],graph),{resolved:[a,b,c,d,e],objects:[d,a,e,c,b],authorData:graph});
+assert.deepEqual({rows,graph},baseline);
+const cycle = Array.from({length:1024},(_,i)=>({hash:String(i+1).padStart(32,'0')}));
+for (const [i,o] of cycle.entries()) o.params={object:cycle[(i+1)%cycle.length].hash};
+const selected = await subset(cycle,[cycle[0].hash],null);
+assert.deepEqual(selected.resolved,cycle.map(o=>o.hash));
+assert.deepEqual(selected.objects,selected.resolved);
+assert.equal(selected.authorData,undefined);
+
 // G15-03/04. Exercise both transfer plans up to their first expensive effect.
 const admitted = Error('Reached history capture'), scene = {meshes:[]};
 const remapAuthoring = new Function('FrameAuthorData','tagDefinitions','owner','referenceField',

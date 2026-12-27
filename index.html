@@ -13876,18 +13876,33 @@ const FrameAuthorData=(()=>{
      mergeLimits.set(res.value, res.replayLimit);
    return res.hasValue ? res.value : null;
  }
- function closure(root, objects) {
-   if (root === undefined || root === null) return null;
-   const req = {
-     root: json(root),
-     // Validate each owner separately. Only typed links can affect the closure.
-     objectEnvelopes: objects.map(o => o.authoring?.authorData).filter(Boolean).map(data =>
-       ({ records: json(data).records.map(({ refs }) => ({ refs })) }))
+ // Keep resolved and unresolved mentions distinct for the C++ traversal.
+ // The transient request needs at most two links per root identity.
+ function closureQuery(input) {
+   if (input == null) return () => null;
+   const root = json(input), pending = new Set(root.retired);
+   for (const r of root.records) pending.add(r.id);
+   const unresolved = new Set(pending), refs = [],
+     request = {root, objectEnvelopes:[{records:[{refs}]}]};
+   let result;
+   return (objects, start = 0) => {
+     const count = refs.length;
+     for (let i = start; i < objects.length; i++) {
+       const data = objects[i].authoring?.authorData;
+       if (!data) continue;
+       // Validate every owner, including those without new links.
+       for (const record of json(data).records)
+         for (const ref of record.refs || [])
+           if (ref?.owner === 'scene' && ref.kind === 'record' &&
+               (ref.unresolved === true ? unresolved : pending).delete(ref.id)) refs.push(ref);
+     }
+     if (result !== undefined && refs.length === count) return result;
+     const res = decodeWasm(globalThis.frameWasm.authorTransform(2, FrameValue.encode(request)));
+     if (!res.ok) error(res.error);
+     return result = res.hasValue ? res.value : null;
    };
-   const res = decodeWasm(globalThis.frameWasm.authorTransform(2, FrameValue.encode(req)));
-   if (!res.ok) error(res.error);
-   return res.hasValue ? res.value : null;
  }
+ function closure(root, objects) { return closureQuery(root)(objects); }
  let documentToken=crypto.randomUUID(),lifecycle=()=>{};const notify=reason=>{busy++;try{lifecycle(reason);}catch(error){console.error('Scene program lifecycle failed',error);}finally{busy--;}};
  let epoch=crypto.randomUUID(),generation=0,fileRevision=0,busy=0,documentReady=false,readRoot=()=>null,writeRoot=()=>error('Native scene not ready','NOT_READY');
  const empty=()=>({version:1,revision:0,records:[]});
@@ -14118,6 +14133,7 @@ const FrameAuthorData=(()=>{
      remap,
      merge,
      closure,
+     closureQuery,
      reference,
      get,
      replace,
@@ -44290,7 +44306,7 @@ window.frameEngine=(()=>{
       if(geometryChanged){geometryPoseEpoch++;measurementCache=null;}
       poseEpoch++;return geometryChanged;
     }
-    function objectDescendants(h, objects = poseObjects()) {
+    function objectDescendants(h, objects = poseObjects(), seen = new Set()) {
       let children = objects === poseRecordCache?.objects ? poseRecordCache.children : null;
       if (!children) {
         children = new Map();
@@ -44301,7 +44317,8 @@ window.frameEngine=(()=>{
         if (objects === poseRecordCache?.objects)
           poseRecordCache.children = children;
       }
-      const out = [h], seen = new Set(out);
+      const out = [h];
+      seen.add(h);
       for (let i = 0; i < out.length; i++)
         for (const hash of children.get(out[i]) || [])
         if (!seen.has(hash)) {
@@ -56909,7 +56926,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       else if(data?.kind==='ack')clipboardRequests.get(data.request)?.ack();else if(data?.kind==='reply')clipboardRequests.get(data.request)?.finish(data);
     };}catch{}
-    function clipboardRecords(clip,derivedStockTags=null){
+    function clipboardRecords(clip, derivedStockTags = null,
+      authorData = FrameAuthorData.closure(FrameAuthorData.root(), clip.objects)) {
       const {K,T}=FrameHash,records=new Map(),owned=clip.appearanceResources=[],encoder=renderer.device.createCommandEncoder(),put=(id,type,value)=>records.set(id,{id,type,value});
       const capture = record => {
         if (!record) return;
@@ -56924,10 +56942,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       };
       put(K.version, T.uint32, new Uint32Array([1]));
       put(K.all, T.ids, clip.objects.map(o => o.hash));
-      const authorData = FrameAuthorData.closure(FrameAuthorData.root(), clip.objects);
       if (authorData)
         put(K.parameters, T.value, { version: 1, frame: 0, total: 120, materials: [], authorData });
-      const materialIds = new Set(), tagIds = new Set();
+      const materialIds = new Set(), tagIds = new Set(), roots = new Set(clip.roots);
       for (const o of clip.objects) {
         for (const field of [
             'type', 'name', 'parent', 'flags', 'matrix', 'pivot', 'projection', 'light', 'spline',
@@ -56948,7 +56965,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             ])
             put(FrameHash.address(o.hash, field), type, { gpu: true, resource, count });
         }
-        if (clip.roots.includes(o.hash) && !o.tags?.some(t => t.kind === 'material') &&
+        if (roots.has(o.hash) && !o.tags?.some(t => t.kind === 'material') &&
             o.authoring?.library?.type !== 'tree' && materials[0]) {
           let parent = nativeValue(o.hash, 'parent')?.[0], inherited = [];
           while (parent && !inherited.length) {
@@ -77981,44 +77998,51 @@ return splinePipelinePromise;
         }
       );
       const exportTransfers=new Map(),exportIds=nonEmpty(str,10000);
-      async function exportPartHash(ids){
-        await FramePlugins.flush({author:true});await FrameMorph.flush();frameSyncEngineVisibility();await FrameSpline.flush();
-        const selectedNodes=refs(ids),all=poseObjects(),wanted=new Set(selectedNodes.flatMap(n=>objectDescendants(n.nativeHash))),rootData=FrameAuthorData.root();
-        // Include declared dependencies without baking native generators or rewriting source strings.
-        let changed = true;
-        while (changed) {
-          changed = false;
-          const objects = all.filter(o => wanted.has(o.hash)),
-            closure = FrameAuthorData.closure(rootData, objects), dependencies = [];
-          for (const o of objects) {
-            const n = resolve(o.hash), source = n.params.file ? null : objectReference(n.params.object, n);
-            if (source) dependencies.push(source.nativeHash);
+      function hashPartDependencies(ids, all) {
+        const selectedNodes = refs(ids), byHash = poseRecordCache?.byHash ?? new Map(all.map(o => [o.hash, o])),
+          wanted = new Set(), queue = [], visited = new Set(),
+          closure = FrameAuthorData.closureQuery(FrameAuthorData.root());
+        function enqueue(hash) {
+          if (wanted.has(hash) || !byHash.has(hash)) return;
+          for (const h of objectDescendants(hash, all, wanted)) queue.push(byHash.get(h));
+        }
+        function links(record) {
+          for (const ref of record.refs)
+            if (!ref.unresolved && ref.owner !== 'scene') enqueue(ref.owner);
+        }
+        for (const n of selectedNodes) enqueue(n.nativeHash);
+        // Each object and each reachable root record contributes dependencies once.
+        let cursor = 0, authorData = null;
+        while (cursor < queue.length) {
+          const start = cursor;
+          while (cursor < queue.length) {
+            const o = queue[cursor++], n = resolve(o.hash),
+              source = n.params.file ? null : objectReference(n.params.object, n);
+            if (source) enqueue(source.nativeHash);
             for (const [key, value] of Object.entries(n.params))
               if (FramePlugins.referenceField(n.type, key)) {
-              const ref = objectReference(value);
-              if (ref) dependencies.push(ref.nativeHash);
-            }
-            for (const row of o.authoring?.instanceCloud || [])
-              dependencies.push(row.source);
-            for (const record of o.authoring?.authorData?.records || [])
-              for (const ref of record.refs)
-              if (!ref.unresolved && ref.owner !== 'scene')
-              dependencies.push(ref.owner);
+                const ref = objectReference(value);
+                if (ref) enqueue(ref.nativeHash);
+              }
+            for (const row of o.authoring?.instanceCloud || []) enqueue(row.source);
+            for (const record of o.authoring?.authorData?.records || []) links(record);
           }
-          for (const record of closure?.records || [])
-            for (const ref of record.refs)
-            if (!ref.unresolved && ref.owner !== 'scene')
-            dependencies.push(ref.owner);
-          for (const hash of dependencies)
-            if (!wanted.has(hash) && all.some(o => o.hash === hash)) {
-            for (const h of objectDescendants(hash)) wanted.add(h);
-            changed = true;
+          authorData = closure(queue, start);
+          for (const record of authorData?.records || []) {
+            if (visited.has(record.id)) continue;
+            visited.add(record.id);
+            links(record);
           }
         }
+        return {wanted, authorData};
+      }
+      async function exportPartHash(ids){
+        await FramePlugins.flush({author:true});await FrameMorph.flush();frameSyncEngineVisibility();await FrameSpline.flush();
+        const all = poseObjects(), {wanted, authorData} = hashPartDependencies(ids, all);
         const invalid=nodes.find(n=>wanted.has(n.nativeHash)&&n.splineError);if(invalid)fail('NOT_READY',invalid.name+': '+invalid.splineError);
         const objects=structuredClone(all.filter(o=>wanted.has(o.hash))),roots=objects.filter(o=>!wanted.has(o.parent)).map(o=>o.hash),resources=new Map(),clip={gpu:renderer,objects,roots,resources};
         for (const o of objects) {
-          if (roots.includes(o.hash)) {
+          if (!wanted.has(o.parent)) {
             o.matrix = FM.pack(objectWorld(o.hash));
             o.parent = null;
           }
@@ -78038,7 +78062,8 @@ return splinePipelinePromise;
           }
         }
         frameSyncMaterials();nativeIOStart('Saving HASH…');try{const stock=nodes.filter(n=>wanted.has(n.nativeHash)&&['car','tree','human'].includes(n.type));
-          clip.records=clipboardRecords(clip,new Set(stock.flatMap(n=>n.tags.filter(t=>t.librarySlot).map(t=>t.uid))));
+          const derived = new Set(stock.flatMap(n => n.tags.filter(t => t.librarySlot).map(t => t.uid)));
+          clip.records = clipboardRecords(clip, derived, authorData);
           for (const n of stock) {
             clip.records.set(FrameHash.address(n.nativeHash, 'type'),
               nativeRecord(FrameHash.address(n.nativeHash, 'type'), FrameHash.T.bytes, new Uint8Array([0]))
