@@ -69,6 +69,7 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('NAV-14', WEB, 'pendingWheel.x=event.clientX', 'Pending tick uses the last cursor location for every input'),
     ('U3ae', WEB, 'const next=depth/factor', 'JS perspective cursor shift'),
     ('U3ae', WEB, 'function emptyGridPoint(', 'JS guide intersection'),
     ('U3ae', 'native/src/scene/viewport_camera.cpp', 'oldHalfH - newHalfH', 'Native independent Ortho translation'),
@@ -207,7 +208,7 @@ def architecture(rows, links, sources, index):
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
             + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)')
             + locate(sources, WEB, 'function encodeWireRaster(', 'fn shortRow(', 'fn rasterEdge(',
-                     'batch.draw(3,Math.ceil(row.edges/16))', 'fn wirePair(',
+                     'out.draw(3,Math.ceil(row.edges/16))', 'if(stable)target.bundle=out.finish()', 'fn wirePair(',
                      'function topologyGroups(', 'edgeKinds: edgeAdjacency', 'fn emitsEdge(')
             + locate(sources, 'render/visbuf_renderer.cpp', 'const bool isPureWireOrIso ='),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),

@@ -190,6 +190,27 @@ async function cameraAnimationNavigationChecks(html){
     assert.equal(e.writes(),pixels?1:0);assert.equal(e.state().wheelBusy,false);
   }
  });
+ await test('Pending wheel preserves cursor order and only groups adjacent picks',async()=>{
+  const e=fixture(html),serial=fixture(html),picks=[];
+  let finish;
+  e.pickWorldPoint=(x,y)=>{picks.push([x,y]);return picks.length===1?new Promise(r=>finish=r):[0,0,0];};
+  for(const [x,y,deltaY] of [[100,130,120],[100,130,120],[330,240,-60],[330,240,-60],[100,130,60]]){
+   await e.emit('canvas','wheel',{clientX:x,clientY:y,deltaMode:0,deltaY});
+   serial.zoomAt([0,0,0],x,y,serial.zoom*Math.exp(-deltaY*.0015));
+  }
+  assert.equal(picks.length,1);finish([0,0,0]);await new Promise(r=>setImmediate(r));
+  assert.deepEqual(picks,[[100,130],[330,240],[100,130]]);
+  for(const k of ['zoom','panX','panY'])assert.ok(Math.abs(e[k]-serial[k])<1e-12,k);
+  assert.equal(e.writes(),1);assert.equal(e.state().pendingWheel,null);assert.equal(e.state().wheelBusy,false);
+ });
+ await test('A cancelled wheel drops every queued ray and never publishes a late camera',async()=>{
+  const e=fixture(html),pose=e.pose();let finish,picks=0;
+  e.pickWorldPoint=()=>{picks++;return new Promise(r=>finish=r);};
+  for(const x of [70,150,70])await e.emit('canvas','wheel',{clientX:x,deltaMode:0,deltaY:125});
+  e.cancelCameraNavigation();finish([0,0,0]);await new Promise(r=>setImmediate(r));
+  assert.equal(picks,1);assert.equal(e.writes(),0);assert.equal(e.pose(),pose);
+  assert.equal(e.state().pendingWheel,null);assert.equal(e.state().wheelBusy,false);
+ });
  await test('Wheel starts its frame before the depth reply and uses the reserved frame exactly once',async()=>{
   const e=fixture(html);
   let finish,release,frames=0,draws=0;

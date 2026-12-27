@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-dFIT+7WMMFAueUKI8kgUxRUfAbpmftI/lUl+TS9NWjI=">
-<meta name="frame-version" content="2026 28 dec 01:25">
+<meta name="frame-version" content="2026 28 dec 01:58">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -55899,20 +55899,30 @@ fn occupied(p:vec2i,channel:u32)->bool{
       try{return await Promise.race([pick,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),16);})]);}
       finally{active=false;clearTimeout(timer);}
     }
+    // Tail of a circular FIFO. Clearing pendingWheel cancels the whole queue.
+    function takeWheel(){
+      const head=pendingWheel.next;
+      if(head===pendingWheel)pendingWheel=null;else pendingWheel.next=head.next;
+      head.next=null;
+      return head;
+    }
+    function sameWheelAnchor(job,x,y){
+      return job&&job.x===x&&job.y===y&&job.view===viewIndex&&job.generation===orbitGeneration;
+    }
     async function processWheel() {
       if(cameraNavigationOwned()){cancelCameraNavigation();return;}if(wheelBusy)return;const session=renderer,navigation={cancelled:false,changed:false};wheelNavigation=navigation;wheelBusy=true;
       try{
         while(pendingWheel&&renderer===session&&!navigation.cancelled){
-          const job=pendingWheel;pendingWheel=null;
-          const mesh=scene,generation=orbitGeneration;
+          const job=takeWheel(),mesh=scene;
+          if(job.view!==viewIndex||job.generation!==orbitGeneration)continue;
           // Reserve the frame while the GPU picks the depth under the cursor.
           const frame=frameViewKind(viewIndex)?null:new Promise(resolve=>FrameViewWindows.frame(resolve));
           const point=frame?await wheelSurfacePoint(job.x,job.y):null;
-          if(scene!==mesh||generation!==orbitGeneration||!frameViewVisible(viewIndex)||drag||navigation.cancelled)continue;
+          if(scene!==mesh||job.view!==viewIndex||job.generation!==orbitGeneration||!frameViewVisible(viewIndex)||drag||navigation.cancelled)continue;
           if(cameraNavigationOwned()){cancelCameraNavigation();break;}
           // Wheel ticks at the same anchor share the first surface readback.
           let delta=job.delta;
-          if(pendingWheel&&pendingWheel.x===job.x&&pendingWheel.y===job.y){delta+=pendingWheel.delta;pendingWheel=null;}
+          if(sameWheelAnchor(pendingWheel?.next,job.x,job.y))delta+=takeWheel().delta;
           if(!delta)continue;
           if(isPathTracedView(viewIndex)){lastWheelView=viewIndex;lastWheelActivityAt=performance.now();pathTracerPreemptForInput(viewIndex);}else lastWheelView=viewIndex;
           zoomAt(point||fallbackZoomPoint(job.x,job.y),job.x,job.y,zoom*Math.exp(-delta*(frameViewKind(viewIndex)?.004:.0015)),frame);navigation.changed=true;
@@ -62860,7 +62870,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
       // Limit individual ticks in pixels. A delayed pick must not truncate their sum.
       const unit=event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1;
       const delta=Math.max(-1000,Math.min(1000,event.deltaY*unit));if(!delta)return;
-      if(pendingWheel){pendingWheel.delta+=delta;pendingWheel.x=event.clientX;pendingWheel.y=event.clientY;}else pendingWheel={x:event.clientX,y:event.clientY,delta};
+      // Only consecutive ticks on the same cursor ray share a surface pick.
+      const x=event.clientX,y=event.clientY;
+      if(sameWheelAnchor(pendingWheel,x,y))pendingWheel.delta+=delta;
+      else{
+        const job={x,y,delta,view:viewIndex,generation:orbitGeneration,next:null};
+        job.next=pendingWheel?pendingWheel.next:job;
+        if(pendingWheel)pendingWheel.next=job;
+        pendingWheel=job;
+      }
       processWheel();
     },{passive:false});
     function viewportConnectedDoubleClick(event){
