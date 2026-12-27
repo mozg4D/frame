@@ -186,21 +186,7 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
 }
 
 void AuthorTransfer::publishRoot(SceneStore& scene, HistoryEntry* history) {
-    if (!root_) return;
-    if (history) {
-        const auto* before = scene.authorData().find({});
-        HistoryCustomOp op{};
-        op.approxBytes = 2u * sizeof(AuthorEnvelope) + store_detail::authorEnvelopeHeapBytes(*root_) +
-                         (before ? store_detail::authorEnvelopeHeapBytes(*before) : 0u);
-        op.sceneUndoFn = [prior = before ? *before : AuthorEnvelope{}](SceneStore& self) {
-            editor::author::restoreAuthorHistory(self.authorData(), {}, prior);
-        };
-        op.sceneRedoFn = [next = *root_](SceneStore& self) {
-            editor::author::restoreAuthorHistory(self.authorData(), {}, next);
-        };
-        history->ops.push_back(std::move(op));
-    }
-    scene.authorData().restoreEnvelope({}, std::move(*root_));
+    if (root_) scene.publishAuthorChange(history, {}, std::move(*root_));
 }
 
 SceneStore::TransferRows::TransferRows(const SceneStore& scene, size_t count) {
