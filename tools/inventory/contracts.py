@@ -303,6 +303,35 @@ def public_rows(scan, sources, registry):
              locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(),copied)')),
             'Visit each reachable root once. Ignore unresolved and incoming-only links. Protect referenced retired IDs.',
             'U3', 'shared')
+    # The four modes consume one UTF-16 buffer. No string encoding, epoch or resource
+    # lookup in the host counts as evidence of a shared decision.
+    doc_abi = 'native/wasm/wasm_core_io_api.cpp'
+    doc_api = 'editor/frame_ai_views.cpp'
+    doc_bridge = (locate(sources, WEB, 'ex.frame_wasm_doc_v1(') +
+                  locate(sources, doc_abi, 'frame_wasm_doc_v1('))
+    for name, route, fn, mode, why in (
+        ('docs.search', 'literal search', 'search', 1, 'Find non-overlapping UTF-16 matches and cap the result at 1000.'),
+        ('docs.replace', 'replacement guard', 'replacement', 0, 'Check expected content, surrogate boundaries and final length.'),
+        ('docs.inspect', 'reference scanner', 'references', 2, 'Report exact tokens, line numbers and invalid mentions.'),
+        ('scene.merge', 'reference scanner', 'references', 3, 'Remap incoming links without rewriting prose.'),
+        ('scene.merge', 'append policy', 'admission', 3, 'Include the divider when checking the combined text limit.'),
+    ):
+        caller = 'doc::' + fn + '('
+        abi_call = {2: 'doc::references(text)) {', 3: 'doc::references(text)) if (ref.id)'}[mode] if fn == 'references' else caller
+        host = (locate(sources, 'io/hash_codec.cpp', 'scene.documentation().mergeDocumentation(') +
+                locate(sources, 'scene/scene_data.hpp', caller) +
+                locate(sources, WEB, 'FrameDocumentation.merge(checkedText,') if mode == 3 else
+                locate(sources, doc_api, '"' + name + '"', caller) +
+                locate(sources, WEB, 'register(\'' + name + '\'', name + '('))
+        add(name, 'portable Scene Doc ' + route,
+            doc_bridge + host + locate(sources, 'scene/documentation.cpp', ' ' + fn + '(') +
+            locate(sources, WEB, 'globalThis.frameWasm.documentation(' + str(mode) + ',') +
+            locate(sources, doc_abi, abi_call),
+            why, 'U3', 'shared')
+    add('docs.replace', 'host document versions and publication',
+        locate(sources, WEB, 'return set(before.slice(0, start) + text + before.slice(end), version)') +
+        locate(sources, doc_api, 'if (staleDoc(args))', 'return writeDoc(std::move(updated))'),
+        'Reject stale versions without modifying document bytes or history.')
     add('authorData.replace', 'host author publication and replay',
         locate(sources, WEB, 'function replace(value, expected, records)', 'function checkpoint(before)', 'function frameUndoUI(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'commitAuthorEnvelope(guid,', 'auto commitAuthorEnvelope ='),

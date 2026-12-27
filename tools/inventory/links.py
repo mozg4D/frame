@@ -348,7 +348,21 @@ def author_merge_helper(line):
 
 def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_helper=False):
     """Check desktop decisions plus exported, referenced WASM adapters after LTO."""
+    # MSVC folds the two short guards into their callers. Report which
+    # supporting symbols survived, never count them as standalone guards.
+    folded_doc = {
+        'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
+        'docAppend': {'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'},
+    }
     decisions = {
+        'docSearch': ('frame::doc::search', 'frame::editor::ai_detail::registerViewAndDiagnostics',
+                      'frame_wasm_doc_v1', 'documentation.cpp'),
+        'docEdit': ('frame::doc::replacement', 'frame::editor::ai_detail::registerViewAndDiagnostics',
+                    'frame_wasm_doc_v1', 'documentation.cpp'),
+        'docRefs': ('frame::doc::references', 'frame::editor::ai_detail::registerViewAndDiagnostics',
+                    'frame_wasm_doc_v1', 'documentation.cpp'),
+        'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
+                      'frame_wasm_doc_v1', 'documentation.cpp'),
         'scopedRefs': ('frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
                        'frame_wasm_author_transform_v1', 'file_instance.cpp'),
         # Both linkers inline the pivot wrapper. Require the checked inverse on
@@ -376,10 +390,16 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
             for helper in ('remapAuthorRefsArray', 'orderAuthorRecordFields'):
                 if 'frame::editor::author::' + helper not in pc & web:
                     raise ValueError('Missing author merge component ' + helper)
-        if obj not in objects or (fn not in pc and not folded) or consumer not in pc or abi not in linked:
+        support = folded_doc.get(key) if fn not in pc else None
+        if (obj not in objects or consumer not in pc or abi not in linked or
+                (fn not in pc and not folded and not (support and support <= pc))):
             raise ValueError('Missing final transfer link for ' + key)
         proof[key] = dict(desktop=fn + ('::<usage check>' if folded else ''), caller=consumer,
                           wasmExport=abi, wasmStandalone=fn in web)
+        if key in folded_doc:
+            proof[key].update(desktopStandalone=fn in pc, supportingSymbols=sorted(support or ()))
+    if not proof['docRefs']['wasmStandalone']:
+        raise ValueError('Missing document parser shared by Web inspection and Merge')
     if not proof['instanceLocal']['wasmStandalone']:
         raise ValueError('Missing checked affine inverse in the Web module')
     return proof
@@ -428,6 +448,9 @@ def link_report(registry, sources, desktop, wasm_dir):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
         merge_helper = merge_helper or author_merge_helper(line)
+        if (' ?validSceneDocumentation@?A0x' in line and '@hash@frame@@' in line and
+                ' f ' in line and line.endswith(':hash_codec.cpp.obj')):
+            pc.add('frame::hash::validSceneDocumentation')
         m = re.match(r' \w+:\w+\s+\?(\w+(?:@\w+)*@frame)@@', line)
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))

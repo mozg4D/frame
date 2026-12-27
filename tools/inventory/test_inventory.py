@@ -328,19 +328,23 @@ class InventoryTests(unittest.TestCase):
             require_fields_links(pc, web, objects, set(abis[:2]), abis, set(abis))
 
     def test_transfer_paths_need_decisions_and_product_callers(self):
-        pc = {'frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
+        pc = {'frame::doc::search', 'frame::doc::references', 'frame::doc::replacement', 'frame::doc::admission',
+              'frame::editor::ai_detail::registerViewAndDiagnostics', 'frame::hash::importHashToScene',
+              'frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
               'frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
               'frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
               'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
               'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
-        objects = {'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp', 'scene_instances.cpp', 'scene_hierarchy.cpp'}
-        abi = {'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
-        web = {'frame::Mat4d::tryInverseAffine'}
-        with self.assertRaises(ValueError):
-            require_transfer_links(pc, set(), objects, abi, abi, abi)
+        objects = {'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp', 'scene_instances.cpp', 'scene_hierarchy.cpp'}
+        abi = {'frame_wasm_doc_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
+        web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
+        for missing in web:
+            with self.assertRaises(ValueError):
+                require_transfer_links(pc, web - {missing}, objects, abi, abi, abi)
         proof = require_transfer_links(pc, web, objects, abi, abi, abi)
         self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop',
+                                      'docSearch', 'docEdit', 'docRefs', 'docAppend',
                                       'scopedRefs', 'instanceSource', 'instanceLocal'})
         for missing in objects:
             with self.assertRaises(ValueError):
@@ -351,6 +355,19 @@ class InventoryTests(unittest.TestCase):
         for missing in abi:
             with self.assertRaises(ValueError):
                 require_transfer_links(pc, web, objects, abi, abi, abi - {missing})
+
+        # Exercise the same inlining as the Scene Doc Release build.
+        guards = {'frame::doc::admission', 'frame::doc::replacement'}
+        support = {'frame::hash::utf16Units', 'frame::SceneDocStore::setText',
+                   'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'}
+        linked = (pc - guards) | support
+        folded_docs = require_transfer_links(linked, web, objects, abi, abi, abi)
+        for key in ('docAppend', 'docEdit'):
+            self.assertFalse(folded_docs[key]['desktopStandalone'])
+            self.assertEqual(len(folded_docs[key]['supportingSymbols']), 2)
+        for missing in support:
+            with self.assertRaises(ValueError):
+                require_transfer_links(linked - {missing}, web, objects, abi, abi, abi)
 
         line = ' 0001:00617360 ??R<lambda_1>@?1??mergeAuthorEnvelopes@author@editor@frame@@UAuthorUsage@234@ f scene:author_contract.cpp.obj'
         self.assertTrue(author_merge_helper(line))

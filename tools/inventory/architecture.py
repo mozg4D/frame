@@ -27,11 +27,18 @@ DECISIONS = {
     'portable admission and transaction policy': 'commands',
     'portable fields contract': 'fieldsContract',
     'portable authorData contract': 'authorContract',
+    'portable Scene Doc literal search': 'docSearch',
+    'portable Scene Doc replacement guard': 'docEdit',
+    'portable Scene Doc reference scanner': 'docRefs',
+    'portable Scene Doc append policy': 'docAppend',
 }
 COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'docs.inspect': 'live reference lookup and host diagnostics',
+    'docs.search': 'text access, version tokens and match result assembly',
+    'docs.replace': 'host document versions and publication',
     'authorData.replace': 'host author publication and replay',
     'fields.write': 'host field classification and publication',
     'scene.group': 'group journals retained on each host',
@@ -48,6 +55,19 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('G19-01', WEB, 'const i = s.text.indexOf(query, at)', 'Browser literal document search and truncation loop'),
+    ('G19-01', 'native/src/editor/frame_ai_values.cpp', 'size_t utf8ByteOffsetToUtf16(',
+     'Native document match prefix recount'),
+    ('G12-02', WEB, 'const split = i => i > 0 && i < before.length',
+     'Browser document edit surrogate boundary test'),
+    ('G12-02', 'native/src/editor/frame_ai_values.cpp', 'bool utf16OffsetToUtf8Byte(',
+     'Desktop document edit range walker'),
+    ('G19-02', WEB, 'known.filter(n => n.nativeHash', 'Document reference scan through all objects per mention'),
+    ('G19-02', 'native/src/editor/frame_ai_views.cpp', 'auto startsWithObjectPrefix',
+     'Independent desktop inspection grammar'),
+    ('G19-02', WEB, 'const remapped = incoming.replace(', 'Browser import reference substitution expression'),
+    ('G19-02', 'native/src/scene/scene_data.hpp', 'auto isObjectPrefix', 'Desktop import reference grammar'),
+    ('G19-02', 'native/src/io/hash_codec.cpp', 'hexGuidRemap.reserve(', 'Second scene-wide map for imported text'),
     ('G22-02', 'native/src/scene/scene_hierarchy.cpp', 'static bool prepareAuthorCopies(',
      'Second desktop author copy planner'),
     ('G22-02', 'native/src/io/file_instance.cpp', 'scene.destroyEntity(instanceId)',

@@ -2,6 +2,39 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3z Scene Doc
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/e72984a354bc40f839501a460c16dd19cd471b4d) · [Evidence](evidence/U3z.json) · Source `905e0332` · `2026 27 dec 20:35` · Core `af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001`
+
+**Shared operations.** [Scene Doc](src/scene/documentation.cpp) searches literal, non-overlapping UTF-16 ranges, checks the original text and both edit boundaries, recognizes exact Object lines and accounts for the Merge divider. Both hosts cap search results at 1,000 and flag truncation only when another match exists. Desktop reuses the HASH tag 12 conversion for lone UTF-16 units. One call to `frame_wasm_doc_v1` supplies offsets without transferring object records. The browser counts each live ID once per inspection. Merge reuses the object table in each importer.
+
+**Data safety.** A new empty document invalidates earlier version tokens. Both hosts reject stale writes, invalid types and text beyond 1,048,576 UTF-16 units before replacing a scene. Only incoming reference tokens are remapped. Surrounding prose, whitespace and CRLF survive. A newer independent edit detaches document text from the Merge action for all subsequent Undo and Redo. Desktop history shares one pair of strings and charges no text for unrelated imports. Epochs, text storage, live lookups, local Undo and the actual history journals still belong to the hosts.
+
+**Verification.** With U3y runtime code the earlier probe reproduced five Web and nine desktop failures. The expanded [interchange test](../tests/documentation-interchange.mjs) passed 17 cases per shipping host and four return paths with independent decoding of edited saves. The real [popup](../tests/documentation-popup-replay.mjs) passed five history and draft cases. Native CPU suites passed 616 assertions, the WASM matrix 228, editor CPU tests 174, document API tests 10, HASH tests 22 and popup packaging 55. The U3y CI failure came from matching the spelling of a Merge initializer. Its replacement executes the real merge and checks the Undo action for retained appearance or rollback state. The paired build passed 183 author interchange cases, command contracts, standalone HTML and offline Player checks using WebGPU at DPR 1 and DX12. Physical Windows input, WebView2 and DPR 2 remain untested.
+
+**Request latency in milliseconds.** The [cost fixture](../tests/documentation-interchange.mjs) uses 1,024 groups and 1,024 valid Object lines. It searches a run of 262,144 characters for a 1,024-character sequence differing in the last character. Each cell gives the median and p95 for 24 calls across two isolated sessions, including automation transport. The run order was U3y, U3z, U3z, U3y. The old EXE returned an array. The new EXE matches the Web reply with a version, match ranges and a truncation flag.
+
+| Operation | U3y Web | U3z Web | U3y EXE | U3z EXE |
+| --- | ---: | ---: | ---: | ---: |
+| Inspect references | 192.573 / 217.688 | 33.127 / 35.639 | 3.509 / 4.006 | 3.870 / 3.978 |
+| Literal search | 4.560 / 5.884 | 3.562 / 5.027 | 9.857 / 10.980 | 1.421 / 1.495 |
+
+Desktop inspection took an extra 0.361 ms at the median. Check duplicate length and UTF-16 conversion passes before considering caching. These results describe this document workload.
+
+**Inventory and size.** The 22 reviewed shared decisions include four new ones. The inventory still records 15 partial commands, five independent algorithms and four required adapters. Nine removed paths bring the checked removal count to 24. Both link maps retain the reference parser. The desktop also retains the search function. For the inlined edit and Merge guards, the report records the original calls, contributing object, linked consumers, supporting symbols and the WASM export. The mapped desktop code and WASM bytes match the shipped pair.
+
+| Bytes | U3z | Change from U3y |
+| --- | ---: | ---: |
+| Inline JS | 3,964,485 | +1,592 |
+| Shared C++ | 5,391,292 | +4,484 |
+| Desktop C++ | 3,963,586 | −4,649 |
+| WASM adapter C++ | 512,070 | +2,072 |
+| C++ headers | 1,443,712 | −1,099 |
+| `index.html` | 4,202,846 | +1,592 |
+| `wasm/frame-core.wasm` | 5,550,341 | +4,912 |
+| `Frame.exe` | 24,576,425 | −701 |
+| `Frame.html` | 8,979,719 | +3,440 |
+
 ## U3y Instance localization
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/4827709a93c92868d3072529601971fc7efc674d) · [Evidence](evidence/U3y.json) · Source `ddedb34d` · `2026 27 dec 20:03` · Core `b0455d9103a2061fdc1756a7225fbac05359f7910ffe0b13a13ef745f3adc415`

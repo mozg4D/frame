@@ -1,0 +1,4413 @@
+{
+  "stage": "U3z",
+  "revision": "e72984a354bc40f839501a460c16dd19cd471b4d",
+  "coreSourceId": "af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 276,
+    "scopes": 17968,
+    "sites": {
+      "call": 131569,
+      "entry": 887,
+      "write": 59724,
+      "mutator": 32776,
+      "case": 1575,
+      "conditional": 82
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "ec8f25b4cff9f2743ddddce32d6acb65263e9b3e98444fe06d48361f2a6fc38b",
+    "sitesSHA256": "b90dae919a7a984adf722539fb6c35e5e7db6614ee3d5097c0b2fa4f628b865d"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 184,
+      "plugin": 18
+    },
+    "shadowed": 31,
+    "hub": 14,
+    "inputRoutes": 33,
+    "differences": {
+      "schema": 120,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 0
+    }
+  },
+  "links": {
+    "nativeMap": "c613a48ced1da2e008a1e8c8c65208874d0e9c82c5f7e81b517df7c735820e60",
+    "wasmMap": "3d53bc99f774c16649fae1f30dac7d2e1c4215d595f9eb741263afc80a813098",
+    "commands": {
+      "desktop": [
+        "frame::editor::BatchSymbols::validate",
+        "frame::editor::CommandService::step"
+      ],
+      "wasmExports": [
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_command_close_v1"
+      ]
+    },
+    "parentAssignment": {
+      "desktop": "frame::editor::changeParent",
+      "parentStandalone": false,
+      "parentHelper": true,
+      "publication": [
+        "frame::editor::parentTarget",
+        "frame::SceneStore::installParentFrame",
+        "frame::editor::writeGroupRow",
+        "frame::editor::writeOwnerPayload",
+        "frame::SceneStore::validTargetGraph",
+        "frame::SceneStore::updateTargetPlacement",
+        "frame::SceneStore::readTargetGraph",
+        "frame::SceneStore::evaluateHierarchy",
+        "frame::SceneStore::evaluatedFrame",
+        "frame::SceneStore::deleteEntitiesWithUndo"
+      ],
+      "validatorStandalone": false,
+      "wasmValidatorStandalone": false,
+      "orderStandalone": true,
+      "wasmOrderStandalone": false,
+      "freezeStandalone": true,
+      "wasmFreezeStandalone": false,
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "writeStandalone": false,
+      "wasmWriteStandalone": false,
+      "selection": "frame::editor::orderSelection",
+      "selectionStandalone": false,
+      "selectionSortHelper": true,
+      "wasmExports": [
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_target_orient"
+      ]
+    },
+    "cameraOrientation": {
+      "desktop": "frame::SceneStore::evaluatedFrame",
+      "implementation": "frame::orientTargetWorldFrame",
+      "wasmExport": "frame_wasm_target_orient",
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "pivotPreserveStandalone": true,
+      "wasmPivotPreserveStandalone": false
+    },
+    "pointProjection": {
+      "desktop": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "implementation": "frame::projectPointMm",
+      "wasmExport": "frame_wasm_project_point_v1",
+      "projectStandalone": false,
+      "camMethodStandalone": false,
+      "wasmProjectStandalone": false
+    },
+    "selection": {
+      "desktop": "frame::editor::orderSelection",
+      "wasmExports": [
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "focusStandalone": false,
+      "exchangeStandalone": true
+    },
+    "inspection": {
+      "desktop": "frame::editor::inspectGroups",
+      "wasmExport": "frame_wasm_inspect_groups_v1",
+      "wasmStandalone": false
+    },
+    "position": {
+      "desktop": "frame::editor::placePosition",
+      "positionStandalone": false,
+      "positionHelper": true,
+      "writeStandalone": false,
+      "wasmExports": [
+        "frame_wasm_position_v1",
+        "frame_wasm_replay_position_v1"
+      ]
+    },
+    "rescale": {
+      "desktop": "frame::SceneStore::rescaleSelectedOrScene",
+      "implementation": "frame::editor::planRescale",
+      "wasmExport": "frame_wasm_plan_rescale_v1",
+      "rescaleStandalone": true,
+      "wasmRescaleStandalone": false
+    },
+    "numericScrub": {
+      "desktop": "frame::editor::advanceNumericScrub",
+      "implementation": "frame::editor::advanceNumericScrub",
+      "wasmExport": "frame_wasm_numeric_scrub_step_v1",
+      "scrubStandalone": true,
+      "wasmScrubStandalone": false
+    },
+    "fieldsContract": {
+      "desktop": "frame::editor::ai_detail::registerCollaborationAndData",
+      "wasmExports": [
+        "frame_wasm_field_validate_text_v1",
+        "frame_wasm_field_write_preflight_v1",
+        "frame_wasm_field_native_options_v1"
+      ],
+      "classifyStandalone": false,
+      "batchStandalone": true,
+      "nameStandalone": true,
+      "wasmBatchStandalone": false
+    },
+    "authorContract": {
+      "desktop": "frame::editor::ai_detail::registerCollaborationAndData",
+      "wasmExports": [
+        "frame_wasm_author_validate_v1",
+        "frame_wasm_author_transform_v1",
+        "frame_wasm_author_plan_replace_v1"
+      ],
+      "planStandalone": true,
+      "remapStandalone": true,
+      "validateStandalone": false,
+      "wasmPlanStandalone": false
+    },
+    "docSearch": {
+      "desktop": "frame::doc::search",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false
+    },
+    "docEdit": {
+      "desktop": "frame::doc::replacement",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false,
+      "desktopStandalone": false,
+      "supportingSymbols": [
+        "frame::SceneDocStore::setText",
+        "frame::hash::utf16Units"
+      ]
+    },
+    "docRefs": {
+      "desktop": "frame::doc::references",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": true
+    },
+    "docAppend": {
+      "desktop": "frame::doc::admission",
+      "caller": "frame::hash::importHashToScene",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false,
+      "desktopStandalone": false,
+      "supportingSymbols": [
+        "frame::SceneDocStore::utf16CodeUnitCount",
+        "frame::hash::validSceneDocumentation"
+      ]
+    },
+    "scopedRefs": {
+      "desktop": "frame::editor::author::remapAuthorRefsArray",
+      "caller": "frame::io::FileInstanceManager::localizeFileInstance",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": true
+    },
+    "instanceLocal": {
+      "desktop": "frame::Mat4d::tryInverseAffine",
+      "caller": "frame::SceneStore::bakeGeneratorToEntities",
+      "wasmExport": "frame_wasm_instance_local_v1",
+      "wasmStandalone": true
+    },
+    "instanceSource": {
+      "desktop": "frame::InstanceParams::applySource",
+      "caller": "frame::editor::registerCanonicalFrameAiCommands",
+      "wasmExport": "frame_wasm_instance_source_v1",
+      "wasmStandalone": false
+    },
+    "authorMerge": {
+      "desktop": "frame::editor::author::mergeAuthorEnvelopes::<usage check>",
+      "caller": "frame::AuthorTransfer::prepare",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": false
+    },
+    "authorClosure": {
+      "desktop": "frame::editor::author::AuthorClosure::follow",
+      "caller": "frame::editor::author::AuthorClosure::include",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": true
+    },
+    "browserDrop": {
+      "desktop": "frame::editor::planDrop",
+      "caller": "frame::SceneStore::reparentOrReorderRootsWithUndo",
+      "wasmExport": "frame_wasm_move_rows_v1",
+      "wasmStandalone": true
+    },
+    "browserCopy": {
+      "desktop": "frame::editor::planDrop",
+      "caller": "frame::SceneStore::reparentOrReorderRootsWithUndo",
+      "wasmExport": "frame_wasm_copy_rows_v1",
+      "wasmStandalone": true
+    },
+    "rowOrder": {
+      "desktop": "frame::editor::writeRowOrder",
+      "wasmExport": "frame_wasm_write_row_order_v1",
+      "wasmStandalone": false
+    },
+    "hierarchyPlacement": {
+      "desktop": "frame::editor::placeHierarchy",
+      "wasmExport": "frame_wasm_place_hierarchy_v1",
+      "wasmStandalone": true
+    },
+    "ungroup": {
+      "desktop": "frame::editor::editHierarchy",
+      "wasmExport": "frame_wasm_edit_hierarchy_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "e410970598cc75d21f522b1f7e46722f58f133a19a3d2c688c8c4d7faba510fd",
+    "mappedText": "c3e99c3620835b66ce513e561d8d6fe445610655aac566fefc9ce8968f213d5b",
+    "shippedText": "c3e99c3620835b66ce513e561d8d6fe445610655aac566fefc9ce8968f213d5b",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 250,
+    "commonQualifiedNames": 158,
+    "editorNames": {
+      "desktop": 214,
+      "wasm": 15
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "architecture": {
+    "singleImplementation": {
+      "portable single-root position": {
+        "link": "position",
+        "callers": [
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/position.cpp",
+          "native/src/scene/scene_history.cpp"
+        ]
+      },
+      "portable rescale": {
+        "link": "rescale",
+        "callers": [
+          "edit.history"
+        ],
+        "commonUnits": [
+          "native/src/editor/rescale.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable numeric scrub": {
+        "link": "numericScrub",
+        "callers": [
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/numeric_scrub.cpp"
+        ]
+      },
+      "Point projection": {
+        "link": "pointProjection",
+        "callers": [
+          "view.project"
+        ],
+        "commonUnits": [
+          "native/src/core/pure_math.cpp",
+          "native/src/scene/viewport_camera.cpp"
+        ]
+      },
+      "portable object selection and focus": {
+        "link": "selection",
+        "callers": [
+          "scene.select"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable Browser row order": {
+        "link": "rowOrder",
+        "callers": [
+          "edit.history"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_history.cpp"
+        ]
+      },
+      "portable Browser drop": {
+        "link": "browserDrop",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable Browser copy placement": {
+        "link": "browserCopy",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable author root merge": {
+        "link": "authorMerge",
+        "callers": [
+          "edit.paste",
+          "scene.connect",
+          "scene.convert",
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp",
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_store.cpp"
+        ]
+      },
+      "portable outgoing record traversal": {
+        "link": "authorClosure",
+        "callers": [
+          "edit.copy",
+          "scene.connect",
+          "scene.convert",
+          "scene.export"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_store.cpp"
+        ]
+      },
+      "portable scoped author references": {
+        "link": "scopedRefs",
+        "callers": [
+          "scene.connect",
+          "scene.convert"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp"
+        ]
+      },
+      "portable Instance pivot cancellation": {
+        "link": "instanceLocal",
+        "callers": [
+          "scene.connect",
+          "scene.convert"
+        ],
+        "commonUnits": [
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_instances.cpp"
+        ]
+      },
+      "portable Instance source patch": {
+        "link": "instanceSource",
+        "callers": [
+          "scene.create",
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/scene/scene_instances.cpp"
+        ]
+      },
+      "portable group hierarchy edits": {
+        "link": "ungroup",
+        "callers": [
+          "scene.create",
+          "scene.group",
+          "scene.ungroup"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable parent assignment": {
+        "link": "parentAssignment",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable admission and transaction policy": {
+        "link": "commands",
+        "callers": [
+          "api.batch",
+          "edit.history",
+          "scene.connect",
+          "scene.convert",
+          "scene.create",
+          "scene.group",
+          "scene.inspect",
+          "scene.select",
+          "scene.ungroup",
+          "scene.update",
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/command_service.cpp"
+        ]
+      },
+      "portable fields contract": {
+        "link": "fieldsContract",
+        "callers": [
+          "fields.write"
+        ],
+        "commonUnits": [
+          "native/src/editor/fields_contract.cpp"
+        ]
+      },
+      "portable authorData contract": {
+        "link": "authorContract",
+        "callers": [
+          "authorData.replace"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp"
+        ]
+      },
+      "portable Scene Doc literal search": {
+        "link": "docSearch",
+        "callers": [
+          "docs.search"
+        ],
+        "commonUnits": [
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc replacement guard": {
+        "link": "docEdit",
+        "callers": [
+          "docs.replace"
+        ],
+        "commonUnits": [
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc reference scanner": {
+        "link": "docRefs",
+        "callers": [
+          "docs.inspect",
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc append policy": {
+        "link": "docAppend",
+        "callers": [
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/documentation.cpp"
+        ]
+      }
+    },
+    "partial": {
+      "docs.inspect": "live reference lookup and host diagnostics",
+      "docs.search": "text access, version tokens and match result assembly",
+      "docs.replace": "host document versions and publication",
+      "authorData.replace": "host author publication and replay",
+      "fields.write": "host field classification and publication",
+      "scene.group": "group journals retained on each host",
+      "edit.history": "separate UI, resource and desktop histories",
+      "edit.copy": "separate geometry capture and clipboard storage",
+      "edit.paste": "separate owner restoration and resource installation",
+      "scene.merge": "separate geometry, material and document publication",
+      "scene.export": "separate scene dependency discovery and HASH assembly",
+      "scene.create": "separate constructors, input resolution and placement",
+      "scene.update": "separate metadata writers and dependency checks",
+      "scene.convert": "separate Instance materialization and generator conversion",
+      "scene.connect": "separate editable conversion, grouping and resource lifetimes"
+    },
+    "separate": {
+      "Instance dependency check": [
+        {
+          "file": "index.html",
+          "line": 28413,
+          "via": "function dependencyValid("
+        },
+        {
+          "file": "native/src/scene/scene_hierarchy.cpp",
+          "line": 336,
+          "via": "bool SceneStore::isInstanceLinkValid("
+        }
+      ],
+      "Document identity ledger": [
+        {
+          "file": "index.html",
+          "line": 13923,
+          "via": "function reservationPlan("
+        },
+        {
+          "file": "native/src/editor/author_contract.cpp",
+          "line": 966,
+          "via": "AuthorStatus preflightAuthorLedger("
+        }
+      ],
+      "FrameValue wire codec": [
+        {
+          "file": "index.html",
+          "line": 8050,
+          "via": "function encode(input,replacer){"
+        },
+        {
+          "file": "index.html",
+          "line": 8149,
+          "via": "function decode(input,reviver,stringsOnly=false){"
+        },
+        {
+          "file": "native/src/core/frame_value.cpp",
+          "line": 369,
+          "via": "bool encodeFrameValue("
+        },
+        {
+          "file": "native/src/core/frame_value.cpp",
+          "line": 174,
+          "via": "bool decodeFrameValue("
+        }
+      ],
+      "Duplicate hierarchy materialization": [
+        {
+          "file": "index.html",
+          "line": 56825,
+          "via": "async function duplicateGizmoObjects("
+        },
+        {
+          "file": "native/src/scene/scene_hierarchy.cpp",
+          "line": 1551,
+          "via": "SceneStore::duplicateEntities("
+        }
+      ],
+      "Undo stack dispatch": [
+        {
+          "file": "index.html",
+          "line": 17587,
+          "via": "async function frameUndoUI("
+        },
+        {
+          "file": "native/src/scene/scene_history.cpp",
+          "line": 1097,
+          "via": "bool SceneStore::undo()"
+        }
+      ]
+    },
+    "adapters": {
+      "WebGPU device acquisition belongs to the browser": [
+        {
+          "file": "index.html",
+          "line": 53457,
+          "via": "navigator.gpu.requestAdapter("
+        }
+      ],
+      "The browser and desktop supply different file grants and paths": [
+        {
+          "file": "index.html",
+          "line": 23082,
+          "via": "function pickerTarget("
+        },
+        {
+          "file": "native/src/app_frame/main.cpp",
+          "line": 8493,
+          "via": "case ui::EditorHostEvent::LinkExternalInstanceFile:"
+        }
+      ],
+      "JS must reject accessors before reading user values": [
+        {
+          "file": "index.html",
+          "line": 13739,
+          "via": "function copyJson(input"
+        },
+        {
+          "file": "index.html",
+          "line": 13784,
+          "via": "Author data accessors and hidden properties"
+        }
+      ],
+      "The desktop owns the window and OS pointer messages": [
+        {
+          "file": "native/src/gpu/win32_window.cpp",
+          "line": 148,
+          "via": "PeekMessageW("
+        },
+        {
+          "file": "native/src/gpu/win32_window.cpp",
+          "line": 732,
+          "via": "case WM_POINTERDOWN:"
+        }
+      ]
+    },
+    "removed": {
+      "Browser literal document search and truncation loop": "G19-01",
+      "Native document match prefix recount": "G19-01",
+      "Browser document edit surrogate boundary test": "G12-02",
+      "Desktop document edit range walker": "G12-02",
+      "Document reference scan through all objects per mention": "G19-02",
+      "Independent desktop inspection grammar": "G19-02",
+      "Browser import reference substitution expression": "G19-02",
+      "Desktop import reference grammar": "G19-02",
+      "Second scene-wide map for imported text": "G19-02",
+      "Second desktop author copy planner": "G22-02",
+      "Placement destruction and reparenting during file localization": "G22-02",
+      "World transform round trip when unpacking an Instance": "G22-02",
+      "JSON fallback parser for stored author references": "G22-01",
+      "Second author record decoder": "G22-01",
+      "File-specific second pass over scoped references": "G22-01",
+      "Last field wins when editing an Instance": "G22-02",
+      "Conflicting Instance update check against the old source": "G22-02",
+      "Pre-engine copy of Browser nodes with duplicate native identities": "G21-01",
+      "Per-drop order replay callbacks": "G21-01",
+      "Standalone HASH reference JSON parser": "G15-04",
+      "API-only envelope decoder": "G15-04",
+      "Independent clipboard root traversal": "G7-03",
+      "Locale-dependent recursive author field sort": "G11-06",
+      "Separate ID sort in the native author getters and replace projection": "G11-06"
+    },
+    "sourceBytes": {
+      "applicationJs": 3964485,
+      "desktopCpp": 3963586,
+      "headers": 1443712,
+      "commonCpp": 5391292,
+      "wasmAdapterCpp": 512070
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 47081,
+  "byWork": {
+    "U6": 2874,
+    "U0–U2": 27,
+    "U10": 2634,
+    "U9": 2943,
+    "U4": 11642,
+    "U5": 3219,
+    "U8": 8819,
+    "U7": 4435,
+    "U2–U3": 147,
+    "U3": 9204,
+    "U2.2": 26,
+    "U2.3": 7,
+    "U2.1": 12,
+    "U2": 1092
+  },
+  "dispositions": {
+    "pending": 46919,
+    "shared": 77,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4202846,
+      "sha256": "248a7be2476202d1472c7b882b46cf3765b79ee6f8d666026f4ce5945c3e3aab"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "4c53f69b8fac46c87ad3f118271af38911d5c370a3a799025c2f24392f68065a"
+    },
+    "Frame.html": {
+      "bytes": 8979719,
+      "sha256": "4f16dcdbe19a8547d264b1fc7532fc82d2879a47dcd4919d56c2d83d70276a7e"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5550341,
+      "sha256": "73d0619c547b948b7ac02337e1cb007626cd1aa2592c784c63b5d1788fd47d9e"
+    },
+    "Frame.exe": {
+      "bytes": 24576425,
+      "sha256": "0581e93226db9a9f8aada3bd6fe6760fefba146dfab989db23767b8c6dab6a8b"
+    }
+  },
+  "reportSHA256": "b03ce78b7e9d5c5972aa5a6918c5c5461625c0e6bd759569ce3b35da6c2e8c09",
+  "problems": [],
+  "previous": "4827709a93c92868d3072529601971fc7efc674d",
+  "integrationBase": "6b0609bc2c0f20e14f4c28f440e32d9cf8787bd7",
+  "coreChangesThrough": "905e033275039feefd09c271bd81fae778dae873",
+  "indexSHA256": "248a7be2476202d1472c7b882b46cf3765b79ee6f8d666026f4ce5945c3e3aab",
+  "version": "2026 27 dec 20:35",
+  "scope": "G12-02, G19-01, G19-02 and G19-05. UTF-16 Scene Doc search and replacement preconditions, Object references, Merge admission, independent drafts, stale version rejection and invalid HASH input. Text storage, epochs, live scene lookups and local popup Undo remain host-owned.",
+  "commitsSincePrevious": [
+    "6b0609bc2c0f20e14f4c28f440e32d9cf8787bd7",
+    "83f75a10365ccd3a1b51a6427bd5ccff072d6ddc",
+    "ebe7ad7600682f5f11d2d891f80956cb5ad9d174",
+    "cc4e18606c6c1b04597ec44b7bbf57511d8c6851",
+    "8e9de4da723bbbb7c161fcf7988975727411b5ab",
+    "53db52ec0bf65f0debc4ca35408749bece55b692",
+    "905e033275039feefd09c271bd81fae778dae873",
+    "e72984a354bc40f839501a460c16dd19cd471b4d"
+  ],
+  "sizes": {
+    "f0c7990": {
+      "index.html": {
+        "bytes": 4073244,
+        "sha256": "3f642cbc56dab5350154cbd78b4a00dcc480ce7191bd944ebe6051cf642d3bdc",
+        "gzip9": 1053278,
+        "br11": 798135
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "9af40a7917bcc003d442767f7aa48dbfd9e5767986bef4961c1f7a0fb6e0fb26",
+        "gzip9": 2274,
+        "br11": 1928
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5288039,
+        "sha256": "89340ebf53979356f4d59cc34a90c1de0110d03ec9d1f79a09a8716589024225",
+        "gzip9": 1876765,
+        "br11": 1332607,
+        "exports": 213,
+        "functionExports": 211,
+        "frameExports": 207,
+        "functions": 2072
+      },
+      "Frame.exe": {
+        "bytes": 23310504,
+        "sha256": "afcd8a90462d53f9d00509bbcfbb94b74820eac17cf47a76bc3dfce320759aa9",
+        "gzip9": 16672402
+      }
+    },
+    "6b0609bc": {
+      "index.html": {
+        "bytes": 4201254,
+        "sha256": "2e62396165d79232b8cd0d06943047e328ec23ced41f628d2b9e81fe0503171b",
+        "gzip9": 1089569,
+        "br11": 826282
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "514313b7810a3ee5b43b993dc55039a09a595f38cec3200432e73dcdffe58305",
+        "gzip9": 2275,
+        "br11": 1930
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5545429,
+        "sha256": "03e92c5ac73ef3de85c4d9da010eccef9a68f1b59b7caa71ffa6cf6a963bd241",
+        "gzip9": 1956322,
+        "br11": 1392068,
+        "exports": 254,
+        "functionExports": 252,
+        "frameExports": 249,
+        "functions": 2237
+      },
+      "Frame.exe": {
+        "bytes": 24577126,
+        "sha256": "3630095fcf12d19f306bb59211b854ad86ed1129fd8cbb605e0c303a01956cd7",
+        "gzip9": 17329395
+      },
+      "Frame.html": {
+        "bytes": 8976279,
+        "sha256": "676a9844e4b40fc6bd9c33464790b4363bf0b17523129fd97710959dd52f168f",
+        "gzip9": 6760224
+      }
+    },
+    "candidate": {
+      "index.html": {
+        "bytes": 4202846,
+        "sha256": "248a7be2476202d1472c7b882b46cf3765b79ee6f8d666026f4ce5945c3e3aab",
+        "gzip9": 1089939,
+        "br11": 826679
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "4c53f69b8fac46c87ad3f118271af38911d5c370a3a799025c2f24392f68065a",
+        "gzip9": 2275,
+        "br11": 1930
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5550341,
+        "sha256": "73d0619c547b948b7ac02337e1cb007626cd1aa2592c784c63b5d1788fd47d9e",
+        "gzip9": 1958535,
+        "br11": 1393245,
+        "exports": 255,
+        "functionExports": 253,
+        "frameExports": 250,
+        "functions": 2239
+      },
+      "Frame.exe": {
+        "bytes": 24576425,
+        "sha256": "0581e93226db9a9f8aada3bd6fe6760fefba146dfab989db23767b8c6dab6a8b",
+        "gzip9": 17332556
+      },
+      "Frame.html": {
+        "bytes": 8979719,
+        "sha256": "4f16dcdbe19a8547d264b1fc7532fc82d2879a47dcd4919d56c2d83d70276a7e",
+        "gzip9": 6762949
+      }
+    },
+    "fromAccepted": {
+      "index.html": {
+        "bytes": 1592,
+        "gzip9": 370,
+        "br11": 397
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 0,
+        "br11": 0
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 4912,
+        "gzip9": 2213,
+        "br11": 1177,
+        "exports": 1,
+        "functionExports": 1,
+        "frameExports": 1,
+        "functions": 2
+      },
+      "Frame.exe": {
+        "bytes": -701,
+        "gzip9": 3161
+      },
+      "Frame.html": {
+        "bytes": 3440,
+        "gzip9": 2725
+      }
+    },
+    "fromOriginal": {
+      "index.html": {
+        "bytes": 129602,
+        "gzip9": 36661,
+        "br11": 28544
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 1,
+        "br11": 2
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 262302,
+        "gzip9": 81770,
+        "br11": 60638,
+        "exports": 42,
+        "functionExports": 42,
+        "frameExports": 43,
+        "functions": 167
+      },
+      "Frame.exe": {
+        "bytes": 1265921,
+        "gzip9": 660154
+      }
+    },
+    "compressionNode": "v24.19.0",
+    "columns": [
+      "before",
+      "after",
+      "delta"
+    ],
+    "codeVsPrevious": {
+      "physical": {
+        "PE .pdata": [
+          284160,
+          284672,
+          512
+        ],
+        "PE .rdata": [
+          1465856,
+          1466368,
+          512
+        ],
+        "PE .text": [
+          11150336,
+          11146240,
+          -4096
+        ],
+        "PE overlay": [
+          5922406,
+          5924777,
+          2371
+        ],
+        "WASM code": [
+          5315427,
+          5320194,
+          4767
+        ],
+        "WASM data": [
+          217218,
+          217340,
+          122
+        ],
+        "WASM export": [
+          8157,
+          8178,
+          21
+        ],
+        "WASM function": [
+          2325,
+          2327,
+          2
+        ]
+      },
+      "addedExports": [
+        "frame_wasm_doc_v1"
+      ],
+      "removedExports": [],
+      "largestDirectExportChanges": [
+        [
+          "frame_wasm_doc_v1",
+          [
+            null,
+            3041,
+            3041
+          ]
+        ]
+      ]
+    },
+    "codeVsOriginal": {
+      "physical": {
+        "PE .data": [
+          491520,
+          520704,
+          29184
+        ],
+        "PE .pdata": [
+          279552,
+          284672,
+          5120
+        ],
+        "PE .rdata": [
+          1290240,
+          1466368,
+          176128
+        ],
+        "PE .reloc": [
+          15360,
+          17408,
+          2048
+        ],
+        "PE .rsrc": [
+          5213696,
+          5214720,
+          1024
+        ],
+        "PE .text": [
+          10212352,
+          11146240,
+          933888
+        ],
+        "PE overlay": [
+          5806248,
+          5924777,
+          118529
+        ],
+        "WASM code": [
+          5076962,
+          5320194,
+          243232
+        ],
+        "WASM data": [
+          199922,
+          217340,
+          17418
+        ],
+        "WASM element": [
+          64,
+          66,
+          2
+        ],
+        "WASM export": [
+          6814,
+          8178,
+          1364
+        ],
+        "WASM function": [
+          2149,
+          2327,
+          178
+        ],
+        "WASM type": [
+          1927,
+          2035,
+          108
+        ]
+      },
+      "addedExports": [
+        "frame_wasm_author_plan_replace_v1",
+        "frame_wasm_author_transform_v1",
+        "frame_wasm_author_validate_v1",
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_boolean_finish_f64",
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_command_close_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_copy_rows_v1",
+        "frame_wasm_doc_v1",
+        "frame_wasm_edit_hierarchy_v1",
+        "frame_wasm_empty_perspective_v1",
+        "frame_wasm_field_native_options_v1",
+        "frame_wasm_field_validate_text_v1",
+        "frame_wasm_field_write_preflight_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_hash_layout_v1",
+        "frame_wasm_hash_owner_fields_v2",
+        "frame_wasm_hash_owners_v1",
+        "frame_wasm_hash_records_v1",
+        "frame_wasm_hash_write_units_v1",
+        "frame_wasm_history_order_v1",
+        "frame_wasm_inspect_groups_v1",
+        "frame_wasm_instance_local_v1",
+        "frame_wasm_instance_source_v1",
+        "frame_wasm_move_rows_v1",
+        "frame_wasm_numeric_scrub_step_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_place_hierarchy_v1",
+        "frame_wasm_plan_rescale_v1",
+        "frame_wasm_position_v1",
+        "frame_wasm_project_point_v1",
+        "frame_wasm_replay_position_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_valid_camera_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_row_order_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "removedExports": [],
+      "largestDirectExportChanges": [
+        [
+          "frame_wasm_hardware_catalog_json",
+          [
+            101121,
+            169185,
+            68064
+          ]
+        ],
+        [
+          "frame_wasm_boolean_finish",
+          [
+            50824,
+            31,
+            -50793
+          ]
+        ],
+        [
+          "frame_wasm_author_transform_v1",
+          [
+            null,
+            11933,
+            11933
+          ]
+        ],
+        [
+          "frame_wasm_field_native_options_v1",
+          [
+            null,
+            11429,
+            11429
+          ]
+        ],
+        [
+          "frame_wasm_author_plan_replace_v1",
+          [
+            null,
+            10789,
+            10789
+          ]
+        ],
+        [
+          "frame_wasm_spline_bevel",
+          [
+            174133,
+            167293,
+            -6840
+          ]
+        ],
+        [
+          "frame_wasm_parse_step",
+          [
+            66571,
+            60573,
+            -5998
+          ]
+        ],
+        [
+          "frame_wasm_param_solid_cage",
+          [
+            49859,
+            44141,
+            -5718
+          ]
+        ],
+        [
+          "frame_wasm_clearance_swept",
+          [
+            11458,
+            6715,
+            -4743
+          ]
+        ],
+        [
+          "frame_wasm_mesh_delete",
+          [
+            2389,
+            6629,
+            4240
+          ]
+        ]
+      ]
+    },
+    "sourceVolumes": {
+      "6b0609bc": {
+        "desktopCpp": 3968235,
+        "headers": 1444811,
+        "commonCpp": 5386808,
+        "wasmAdapterCpp": 509998,
+        "applicationJs": 3962893
+      },
+      "candidate": {
+        "desktopCpp": 3963586,
+        "headers": 1443712,
+        "commonCpp": 5391292,
+        "wasmAdapterCpp": 512070,
+        "applicationJs": 3964485
+      }
+    }
+  },
+  "retiredChecks": [
+    {
+      "file": "index.html",
+      "needle": "const i = s.text.indexOf(query, at)",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/editor/frame_ai_values.cpp",
+      "needle": "size_t utf8ByteOffsetToUtf16(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "const split = i => i > 0 && i < before.length",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/editor/frame_ai_values.cpp",
+      "needle": "bool utf16OffsetToUtf8Byte(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "known.filter(n => n.nativeHash",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/editor/frame_ai_views.cpp",
+      "needle": "auto startsWithObjectPrefix",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "const remapped = incoming.replace(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/scene/scene_data.hpp",
+      "needle": "auto isObjectPrefix",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/io/hash_codec.cpp",
+      "needle": "hexGuidRemap.reserve(",
+      "before": 1,
+      "after": 0
+    }
+  ],
+  "tests": {
+    "nativeCpu": {
+      "U3vUnifiedAuthorContractAndMerge": 421,
+      "FullCoreGeneratorsTagsDocAndFrameAi": 30,
+      "Wave6Cat15To17Parity": 72,
+      "HashCodecAndRealFiles": 93
+    },
+    "checks": {
+      "syntax": 16,
+      "wasm-contract-matrix": 228,
+      "scene-control-ai-cpu": 10,
+      "hash-cpu": 22,
+      "documentation-cpu": 174,
+      "popup-packaging": 55,
+      "web-sync-contract": 5
+    },
+    "hostScope": "Headless Chromium WebGPU DPR 1 and a separate DX12 bridge. Scene Doc reads, writes, rejected and successful file operations, independent history replay and return saves on synthetic fixtures.",
+    "documentation": {
+      "file": "tests/documentation-interchange.mjs",
+      "bothHosts": [
+        "G12-02 fresh empty epoch",
+        "G12-02 structured stale writes",
+        "G19-01 literal search",
+        "G19-01 blank normalization and no-op",
+        "G19-02 save and decode",
+        "G19-02 keep literal tag 12 text through open and save",
+        "G19-02 inspect CRLF and mixed case",
+        "G19-02 preserve independent edit \"Independent new note\"",
+        "G19-02 preserve independent edit \"Before\"",
+        "G19-02 preserve independent edit \"\"",
+        "G19-02 collision prose",
+        "G19-02 collision history",
+        "G19-05 merge limit -1",
+        "G19-05 merge limit 0",
+        "G19-05 merge limit 1",
+        "G19-05 invalid open type",
+        "G19-05 invalid open length"
+      ],
+      "returnSaves": [
+        "web -> web",
+        "web -> desktop",
+        "desktop -> web",
+        "desktop -> desktop"
+      ],
+      "negativeControl": {
+        "runtime": "6b0609bc2c0f20e14f4c28f440e32d9cf8787bd7",
+        "probe": "ebe7ad7600682f5f11d2d891f80956cb5ad9d174",
+        "failures": {
+          "web": 5,
+          "desktop": 9
+        }
+      },
+      "webDrafts": [
+        "local Doc history across merge and scene Undo/Redo",
+        "undo with disjoint unsent draft",
+        "undo with overlapping unsent draft",
+        "redo with disjoint unsent draft",
+        "redo with overlapping unsent draft"
+      ]
+    },
+    "pair": [
+      "runtime-pair",
+      "command-contract",
+      "standalone-editor",
+      "standalone isolated player including EXE export",
+      "packaged file identity",
+      "web-sync-contract",
+      "mapped inventory"
+    ]
+  },
+  "authorInterchange": {
+    "coreSourceId": "af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001",
+    "adapter": {
+      "vendor": "nvidia",
+      "description": "",
+      "fallback": false,
+      "dpr": 1
+    },
+    "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+    "values": [
+      {
+        "id": "G11-01-distinct",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 2923
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 2923
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 8703
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 8703
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 784
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 784
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 795
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 795
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 750
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 750
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 760
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 760
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 761
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 761
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 775
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 775
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 776
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 776
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 788
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 788
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 809
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 809
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 822
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 822
+      }
+    ],
+    "vectors": [
+      {
+        "id": "G11-06-int-control",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4753
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4753
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 26547
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 26547
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4817
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4817
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 27002
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 27002
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4943
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4943
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 28157
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 28157
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 915
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 915
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 925
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 925
+      }
+    ],
+    "numbers": [
+      {
+        "host": "Web",
+        "mode": "metadata"
+      },
+      {
+        "host": "EXE",
+        "mode": "metadata"
+      },
+      {
+        "host": "Web",
+        "mode": "empty"
+      },
+      {
+        "host": "EXE",
+        "mode": "empty"
+      },
+      {
+        "host": "Web",
+        "mode": "json"
+      },
+      {
+        "host": "EXE",
+        "mode": "json"
+      }
+    ],
+    "stringOrder": [
+      {
+        "id": "G11-06-order-110",
+        "count": 110
+      },
+      {
+        "id": "G11-06-order-111",
+        "count": 111
+      },
+      {
+        "id": "G11-06-order-256",
+        "count": 256
+      }
+    ],
+    "dictionary": [
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "exactEdit": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "capacity": [
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "budget": [
+      {
+        "id": "G21-01-index",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "duplicateRefusal": [
+      {
+        "host": "Web"
+      },
+      {
+        "host": "EXE"
+      }
+    ],
+    "duplicateRollback": [
+      {
+        "host": "Web"
+      },
+      {
+        "host": "EXE"
+      }
+    ],
+    "ledger": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "duplicateGroups": [
+      {
+        "host": "Web",
+        "mode": "double"
+      },
+      {
+        "host": "EXE",
+        "mode": "double"
+      },
+      {
+        "host": "Web",
+        "mode": "remove"
+      },
+      {
+        "host": "EXE",
+        "mode": "remove"
+      },
+      {
+        "host": "Web",
+        "mode": "later"
+      },
+      {
+        "host": "EXE",
+        "mode": "later"
+      },
+      {
+        "host": "Web",
+        "mode": "dormant"
+      },
+      {
+        "host": "EXE",
+        "mode": "dormant"
+      },
+      {
+        "host": "Web",
+        "mode": "commit"
+      },
+      {
+        "host": "EXE",
+        "mode": "commit"
+      }
+    ],
+    "subset": [
+      {
+        "id": "G7-03",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G7-03",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G7-03",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G7-03",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "transfers": [
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      }
+    ],
+    "transferOrder": [
+      {
+        "id": "G15-03",
+        "writer": "Web"
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE"
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web"
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE"
+      }
+    ],
+    "browserCopy": [
+      {
+        "label": "G21-01-Browser-copy",
+        "status": "ok"
+      },
+      {
+        "label": "G21-01-Browser-refuse",
+        "status": "LIMIT_EXCEEDED"
+      },
+      {
+        "label": "G21-01-Browser-drag-copy",
+        "status": "ok"
+      },
+      {
+        "label": "G21-01-Browser-drag-refuse",
+        "status": "Author identity reservation document limit"
+      }
+    ],
+    "linked": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ]
+  },
+  "crossSave": {
+    "coreSourceId": "af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001",
+    "adapter": {
+      "vendor": "nvidia",
+      "description": "",
+      "fallback": false,
+      "dpr": 1
+    },
+    "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+    "interchange": [
+      {
+        "label": "PWA to EXE",
+        "transfer": {
+          "parts": 10,
+          "bytes": 1310
+        },
+        "owners": [
+          "Z",
+          "Group",
+          "B",
+          "A",
+          "P"
+        ],
+        "steps": [
+          {
+            "action": "select",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore parent",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent again",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore wrapper",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper again",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "100 moves",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "commit",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          },
+          {
+            "action": "undo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback with redo",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "redo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          }
+        ],
+        "payload": {
+          "parts": 7,
+          "bytes": 877,
+          "names": 7,
+          "compared": {
+            "before": 23,
+            "after": 23,
+            "common": 23,
+            "bytes": 877,
+            "required": 22,
+            "identical": true
+          }
+        },
+        "compared": {
+          "before": 22,
+          "after": 22,
+          "common": 22,
+          "bytes": 1310,
+          "required": 22,
+          "identical": true
+        },
+        "pivots": [
+          {
+            "stage": "create",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "move",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "undo",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "redo",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "return",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "group",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          }
+        ],
+        "lifecycle": {
+          "variants": 4,
+          "eof": true,
+          "released": true
+        },
+        "cameras": [
+          {
+            "size": 12,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              -163.39152319254052,
+              163.39152319254035,
+              408.9401930721515,
+              -163.39152319254052,
+              -93.40862003928258,
+              408.9401930721515,
+              163.39152319254035,
+              -93.40862003928258,
+              408.9401930721515,
+              1,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              -163.39152319254052,
+              163.39152319254035,
+              408.9401930721515,
+              -163.39152319254052,
+              -93.40862003928258,
+              408.9401930721515,
+              163.39152319254035,
+              -93.40862003928258,
+              408.9401930721515,
+              1,
+              0,
+              4,
+              2,
+              3,
+              3
+            ]
+          },
+          {
+            "size": 23,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              4,
+              2,
+              3,
+              3
+            ]
+          },
+          {
+            "size": 27,
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "reopened": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              2,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "layout": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              5,
+              1,
+              2,
+              0
+            ],
+            "expanded": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601,
+              2.5,
+              7.000000000000001,
+              300,
+              10,
+              -9,
+              450,
+              -7.000000000000001,
+              80,
+              900,
+              1,
+              0,
+              5,
+              2,
+              2,
+              0
+            ]
+          }
+        ],
+        "perspectives": [
+          {
+            "name": "new",
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "live": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "points": [
+              {
+                "point": [
+                  294.21539015496705,
+                  280.22586011784745,
+                  -294.2153901549671
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -48.71317383467783,
+                  0.22586011784750326,
+                  48.71317383467783
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  7.855368660245972,
+                  0.22586011784750326,
+                  105.28171632960164
+                ],
+                "web": [
+                  0.12071067811865469,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865492,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -76.99744508213973,
+                  69.5078924206026,
+                  76.99744508213973
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "loaded",
+            "expected": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "live": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "saved": [
+              -0.7853981633974483,
+              0.5235987755982988,
+              0.4,
+              0,
+              -34.64101615137755,
+              -259.8076211353316,
+              0,
+              155.88457268119896,
+              441.18477472195775,
+              400.22586011784745,
+              -441.1847747219578,
+              987.2689603142601
+            ],
+            "points": [
+              {
+                "point": [
+                  294.21539015496705,
+                  280.22586011784745,
+                  -294.2153901549671
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -48.71317383467783,
+                  0.22586011784750326,
+                  48.71317383467783
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  7.855368660245972,
+                  0.22586011784750326,
+                  105.28171632960164
+                ],
+                "web": [
+                  0.12071067811865469,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865492,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -76.99744508213973,
+                  69.5078924206026,
+                  76.99744508213973
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "pan",
+            "expected": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              0.67,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  -22.815673010592583,
+                  382.2133631112257,
+                  -91.06115785949467
+                ],
+                "web": [
+                  0,
+                  -2.5263741715914673e-16
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  -1.9829099602607447e-16
+                ]
+              },
+              {
+                "point": [
+                  -134.38557670197528,
+                  34.46121037075221,
+                  333.46280713501767
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -57.013027111440266,
+                  34.46121037075221,
+                  353.79722549060875
+                ],
+                "web": [
+                  0.12071067811865469,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865506,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -147.01296555533636,
+                  97.16694364122014,
+                  381.5100762120312
+                ],
+                "web": [
+                  -6.315935428978668e-17,
+                  -0.12071067811865475
+                ],
+                "desktop": [
+                  1.321939973507163e-16,
+                  -0.12071067811865473
+                ]
+              }
+            ]
+          },
+          {
+            "name": "pole",
+            "expected": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              1.5707963267948966,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  24.999999999999996,
+                  291.25,
+                  -273
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  24.999999999999986,
+                  -268.75,
+                  -272.99999999999994
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  102.372549590535,
+                  -268.75,
+                  -252.66558164440886
+                ],
+                "web": [
+                  0.12071067811865469,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  4.665581644408892,
+                  -268.75,
+                  -195.62745040946493
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865475
+                ],
+                "desktop": [
+                  0,
+                  -0.1207106781186548
+                ]
+              }
+            ]
+          },
+          {
+            "name": "flipped",
+            "expected": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.257,
+              1.6,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  26.781265906773456,
+                  291.3523352700388,
+                  -279.7777244618292
+                ],
+                "web": [
+                  0,
+                  1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  30.937553022578186,
+                  -268.4088824332041,
+                  -295.59241487276404
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  108.3101026131132,
+                  -268.4088824332041,
+                  -275.25799651717296
+                ],
+                "web": [
+                  0.12071067811865482,
+                  0
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  10.611805201126678,
+                  -270.7448442173072,
+                  -218.25285670204542
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865469
+                ],
+                "desktop": [
+                  0,
+                  -0.12071067811865473
+                ]
+              }
+            ]
+          },
+          {
+            "name": "angles",
+            "expected": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "live": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "saved": [
+              -0.13,
+              1.29,
+              1.25,
+              28.25,
+              -13.5,
+              12.345,
+              3,
+              -1,
+              25,
+              531.25,
+              -273,
+              740
+            ],
+            "points": [
+              {
+                "point": [
+                  16.378161510405658,
+                  300.64958459054253,
+                  -207.05220008184494
+                ],
+                "web": [
+                  0,
+                  0
+                ],
+                "desktop": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "point": [
+                  -3.73946163198114,
+                  -237.41805136485812,
+                  -53.17400027281644
+                ],
+                "web": [
+                  0,
+                  -1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0,
+                  -1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  75.58548986520191,
+                  -237.41805136485812,
+                  -42.80326886324085
+                ],
+                "web": [
+                  0.12071067811865482,
+                  -1.2631870857957337e-16
+                ],
+                "desktop": [
+                  0.12071067811865466,
+                  -1.321939973507163e-16
+                ]
+              },
+              {
+                "point": [
+                  -13.704024011764634,
+                  -215.2483813603335,
+                  23.044194592123034
+                ],
+                "web": [
+                  0,
+                  -0.12071067811865495
+                ],
+                "desktop": [
+                  0,
+                  -0.12071067811865499
+                ]
+              }
+            ]
+          }
+        ],
+        "flags": [
+          7,
+          4,
+          5,
+          6,
+          0,
+          1,
+          2,
+          3
+        ],
+        "libraries": [
+          {
+            "names": [],
+            "sizes": [
+              251,
+              251,
+              251
+            ]
+          },
+          {
+            "names": [
+              "Default"
+            ],
+            "sizes": [
+              406,
+              406,
+              406
+            ]
+          },
+          {
+            "names": [
+              "Lake"
+            ],
+            "sizes": [
+              405,
+              405,
+              405
+            ]
+          },
+          {
+            "names": [
+              "Lake",
+              "Default"
+            ],
+            "sizes": [
+              536,
+              536,
+              536
+            ]
+          },
+          {
+            "names": [
+              "Default",
+              "Default"
+            ],
+            "sizes": [
+              537,
+              537,
+              537
+            ]
+          }
+        ],
+        "units": [
+          {
+            "display": 1,
+            "rescale": 2,
+            "bytes": 281
+          },
+          {
+            "display": 2,
+            "rescale": 3,
+            "bytes": 281
+          },
+          {
+            "display": 1,
+            "rescale": 3,
+            "bytes": 281
+          },
+          {
+            "display": 2,
+            "rescale": 2,
+            "bytes": 253
+          }
+        ],
+        "targets": [
+          {
+            "name": "Goal",
+            "parented": true,
+            "linked": false,
+            "bytes": 715,
+            "record": 8
+          },
+          {
+            "name": "",
+            "parented": false,
+            "linked": false,
+            "bytes": 669,
+            "record": 8
+          },
+          {
+            "name": "Aim",
+            "parented": true,
+            "linked": true,
+            "bytes": 757,
+            "record": 51
+          },
+          {
+            "name": "Root",
+            "parented": false,
+            "linked": true,
+            "bytes": 716,
+            "record": 51
+          }
+        ]
+      },
+      {
+        "label": "EXE to PWA",
+        "transfer": {
+          "parts": 10,
+          "bytes": 1310
+        },
+        "owners": [
+          "Z",
+          "Group",
+          "B",
+          "A",
+          "P"
+        ],
+        "steps": [
+          {
+            "action": "select",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore parent",
+            "order": [
+              "Z",
+              "Group",
+              "B",
+              "A",
+              "P"
+            ],
+            "selected": [
+              "Z",
+              "B"
+            ],
+            "primary": "B",
+            "depth": [
+              0,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove parent again",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "restore wrapper",
+            "order": [
+              "B",
+              "A",
+              "Z",
+              "Group"
+            ],
+            "selected": [
+              "Z",
+              "Group"
+            ],
+            "primary": "Z",
+            "depth": [
+              1,
+              1
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "remove wrapper again",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "B",
+              "A"
+            ],
+            "primary": "B",
+            "depth": [
+              2,
+              0
+            ],
+            "x": 42.25
+          },
+          {
+            "action": "100 moves",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              0
+            ],
+            "x": 100
+          },
+          {
+            "action": "commit",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          },
+          {
+            "action": "undo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "rollback with redo",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              100,
+              1
+            ],
+            "x": 100
+          },
+          {
+            "action": "redo atomic",
+            "order": [
+              "Z",
+              "B",
+              "A"
+            ],
+            "selected": [
+              "A"
+            ],
+            "primary": "A",
+            "depth": [
+              101,
+              0
+            ],
+            "x": 202
+          }
+        ],
+        "payload": {
+          "parts": 7,
+          "bytes": 877,
+          "names": 7,
+          "compared": {
+            "before": 23,
+            "after": 23,
+            "common": 23,
+            "bytes": 877,
+            "required": 22,
+            "identical": true
+          }
+        },
+        "compared": {
+          "before": 22,
+          "after": 22,
+          "common": 22,
+          "bytes": 1310,
+          "required": 22,
+          "identical": true
+        },
+        "pivots": [
+          {
+            "stage": "create",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "move",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "undo",
+            "x": 0,
+            "pivots": 0,
+            "identical": true
+          },
+          {
+            "stage": "redo",
+            "x": 42.25,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "return",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          },
+          {
+            "stage": "group",
+            "x": 0,
+            "pivots": 3,
+            "identical": true
+          }
+        ],
+        "lifecycle": {
+          "variants": 4,
+          "eof": true,
+          "released": true
+        },
+        "targets": [
+          {
+            "name": "Goal",
+            "parented": true,
+            "linked": false,
+            "bytes": 715,
+            "record": 8
+          },
+          {
+            "name": "",
+            "parented": false,
+            "linked": false,
+            "bytes": 669,
+            "record": 8
+          },
+          {
+            "name": "Aim",
+            "parented": true,
+            "linked": true,
+            "bytes": 757,
+            "record": 51
+          },
+          {
+            "name": "Root",
+            "parented": false,
+            "linked": true,
+            "bytes": 716,
+            "record": 51
+          }
+        ]
+      }
+    ]
+  },
+  "skipped": [
+    "Broad local suites and manual acceptance",
+    "Physical desktop input and WebView2",
+    "DPR 2 and plugins other than Atomic",
+    "Live Hub routing"
+  ],
+  "measuredOperations": {
+    "fixture": "tests/documentation-interchange.mjs --headless --cost. Inspect 1024 valid Object tokens in a 1024-group scene, then search a 262144-unit run for a 1024-unit literal differing in its last character.",
+    "method": "Two sessions per build in previous, candidate, candidate, previous order. Three warmups and twelve measured requests per operation and session. Milliseconds include Playwright or desktop pipe transport. Verify every resolved link and the empty search, then compute nearest-rank percentiles.",
+    "baseline": "The previous EXE returned an array for search. Its empty array was checked separately. The current EXE and both Web builds must return an empty matches array with a version and no truncation.",
+    "tradeoff": "Desktop inspection now counts UTF-16 offsets for the shared parser. Median increased by 0.361 ms for 1024 references while p95 fell by 0.028 ms. Investigate redundant UTF-16 length walks before adding any cache.",
+    "ids": {
+      "6b0609bc": "b0455d9103a2061fdc1756a7225fbac05359f7910ffe0b13a13ef745f3adc415",
+      "candidate": "af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001"
+    },
+    "rows": {
+      "web-inspect": {
+        "6b0609bc": {
+          "n": 24,
+          "p50": 192.573,
+          "p95": 217.688,
+          "max": 222.111
+        },
+        "candidate": {
+          "n": 24,
+          "p50": 33.127,
+          "p95": 35.639,
+          "max": 38.371
+        }
+      },
+      "web-search": {
+        "6b0609bc": {
+          "n": 24,
+          "p50": 4.56,
+          "p95": 5.884,
+          "max": 6.209
+        },
+        "candidate": {
+          "n": 24,
+          "p50": 3.562,
+          "p95": 5.027,
+          "max": 5.322
+        }
+      },
+      "desktop-inspect": {
+        "6b0609bc": {
+          "n": 24,
+          "p50": 3.509,
+          "p95": 4.006,
+          "max": 4.134
+        },
+        "candidate": {
+          "n": 24,
+          "p50": 3.87,
+          "p95": 3.978,
+          "max": 4.862
+        }
+      },
+      "desktop-search": {
+        "6b0609bc": {
+          "n": 24,
+          "p50": 9.857,
+          "p95": 10.98,
+          "max": 11.153
+        },
+        "candidate": {
+          "n": 24,
+          "p50": 1.421,
+          "p95": 1.495,
+          "max": 1.781
+        }
+      }
+    }
+  }
+}
