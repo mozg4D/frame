@@ -14706,7 +14706,7 @@ const FrameDocumentation=(()=>{
       let line = 0;
       for (const row of s.text.split('\n')) {
         line++;
-        const m = /^[ \t]*Object:[ \t]*(.*)$/.exec(row);
+        const m = /^[ \t]*Object:[ \t]*(.*)\r?$/i.exec(row);
         if (!m) continue;
         const hash = m[1].trim(), valid = /^[a-f0-9]{32}$/i.test(hash),
           count = valid ? known.filter(n => n.nativeHash === hash.toLowerCase()).length : 0;
@@ -57607,6 +57607,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
       FrameAuthorData.restoreRoot(action.before.authorData || null);
       await restoreStructure(action.before.objects, action.before.selection, true);
       restoreFrames(action.before.frames, true, true);
+      replayMergedDocumentation(action.before.documentation, true);
+    }
+    function replayMergedDocumentation(change, undo) {
+      // A later independent edit in the Doc window takes priority over this scene history entry.
+      if (!change) return;
+      const docs = window.frameDocumentation;
+      if (docs.get().text === (undo ? change.after : change.before))
+        docs.importText(undo ? change.before : change.after);
     }
     async function redoObjectCopy(action){
       FrameAuthorData.history(action.after.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(action.after.objects,poseObjects());
@@ -57617,6 +57625,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         FrameAuthorData.restoreRoot(action.after.authorData || null);
         await restoreStructure(action.after.objects, action.after.selection, true);
         restoreFrames(action.after.frames, true, true);
+        replayMergedDocumentation(action.before.documentation, false);
         return;
       }
       const created = [];
@@ -57656,6 +57665,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         FrameAuthorData.restoreRoot(action.after.authorData || null);
         await restoreStructure(action.after.objects, action.after.selection, true);
         restoreFrames(action.after.frames, true, true);
+        replayMergedDocumentation(action.before.documentation, false);
       } catch (error) {
         for (const m of created) if (!scene.meshes.includes(m)) disposeMesh(m);
         throw error;
@@ -66719,7 +66729,8 @@ state.pending = false; }
           status.hidden = true;
           return roots;
         }
-        const mergedDocumentation = FrameDocumentation.merge(window.frameDocumentation.get().text,
+        const currentDocumentation = window.frameDocumentation.get().text;
+        const mergedDocumentation = FrameDocumentation.merge(currentDocumentation,
           importedDocumentation,
           documentationMapping
         );
@@ -66728,6 +66739,8 @@ state.pending = false; }
           copyCreated: created, rollbackAuthor
         };
         g.copyBefore.authorData = before.authorData;
+        if (currentDocumentation !== mergedDocumentation)
+          g.copyBefore.documentation = { before: currentDocumentation, after: mergedDocumentation };
         const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData,
           authorMapping,
           rootMapping

@@ -56,31 +56,31 @@ public:
     }
 
     void reset() {
-        const bool hadState = (revision_ > 0u || !text_.empty() || !undoStack_.empty() || !redoStack_.empty());
         text_.clear();
         undoStack_.clear();
         redoStack_.clear();
         lastEditSec_  = -1e30;
         groupSealed_  = true;
         ++epoch_;
-        if (hadState) {
-            revision_ = std::max(revision_ + 1u, (epoch_ > 1u ? (epoch_ - 1u) * 1000000u : 1u));
-        }
+        // An empty document can have an outstanding reader, too.
+        ++revision_;
     }
 
     void loadFromHash(std::string text) {
-        if (isWhitespaceOnly(text)) text.clear();
+        reset();
+        if (isWhitespaceOnly(text)) return;
         clampToUtf16Cap(text);
-        const bool hadState = (revision_ > 0u || !text_.empty() || !text.empty() || !undoStack_.empty() || !redoStack_.empty());
         text_ = std::move(text);
-        undoStack_.clear();
-        redoStack_.clear();
-        lastEditSec_  = -1e30;
-        groupSealed_  = true;
-        ++epoch_;
-        if (hadState) {
-            revision_ = std::max(revision_ + 1u, (epoch_ > 1u ? (epoch_ - 1u) * 1000000u : 1u));
-        }
+    }
+
+    static constexpr std::string_view kImportDivider = "\n\n--- Imported scene documentation ---\n";
+
+    // GUID remapping changes neither the byte length nor the UTF-16 length.
+    static bool canImport(std::string_view incoming, std::string_view current = {}) {
+        const size_t units = utf16CodeUnitCount(incoming);
+        if (units > kMaxUtf16CodeUnits) return false;
+        if (isWhitespaceOnly(current) || isWhitespaceOnly(incoming)) return true;
+        return utf16CodeUnitCount(current) + kImportDivider.size() + units <= kMaxUtf16CodeUnits;
     }
 
     // Remap "Object: <32-hex-guid>" lines and append imported documentation during HASH Merge.
@@ -116,7 +116,9 @@ public:
                        ((rest[hEnd] >= '0' && rest[hEnd] <= '9') ||
                         (rest[hEnd] >= 'a' && rest[hEnd] <= 'f') ||
                         (rest[hEnd] >= 'A' && rest[hEnd] <= 'F'))) ++hEnd;
-                if (hEnd - p == 32u) {
+                auto suffix = rest.substr(hEnd);
+                if (suffix.ends_with('\r')) suffix.remove_suffix(1);
+                if (hEnd - p == 32u && suffix.find_first_not_of(" \t") == std::string_view::npos) {
                     std::string lowerHex(rest.substr(p, 32u));
                     for (char& c : lowerHex) if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
                     auto it = hexGuidRemap.find(lowerHex);
@@ -139,7 +141,7 @@ public:
             combined = std::move(remapped);
         } else {
             combined = text_;
-            combined += "\n\n--- Imported scene documentation ---\n";
+            combined += kImportDivider;
             combined += remapped;
         }
         if (utf16CodeUnitCount(combined) > kMaxUtf16CodeUnits) return false;

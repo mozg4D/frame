@@ -8125,10 +8125,13 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
 
         // BUG-P002: docs.replace UTF-16 range [0, 5) preserves surrounding text
         const auto d0 = bus.dispatch("docs.get");
-        CHECK(d0.ok && d0.message.find("\"version\":\"0\"") != std::string::npos, "docs.get emits string version");
-        CHECK(bus.dispatch("docs.update", {{"text", std::string("Frame note")}, {"version", std::string("0")}}).ok, "docs.update sets initial note");
+        const auto version = [&sc] { return std::to_string(sc.documentation().revision()); };
+        CHECK(d0.ok && d0.message.find("\"version\":\"" + version() + "\"") != std::string::npos, "docs.get emits string version");
+        CHECK(version() != "0" && !bus.dispatch("docs.update", {{"text", std::string("Late")}, {"version", std::string("0")}}).ok,
+              "G12-02: New invalidates the original empty document version");
+        CHECK(bus.dispatch("docs.update", {{"text", std::string("Frame note")}, {"version", version()}}).ok, "docs.update sets initial note");
         CHECK(bus.dispatch("docs.replace", {{"start", i64(0)}, {"end", i64(5)}, {"expected", std::string("Frame")},
-                                            {"text", std::string("Model")}, {"version", std::string("1")}}).ok,
+                                            {"text", std::string("Model")}, {"version", version()}}).ok,
               "BUG-P002: docs.replace [0,5) succeeds");
         CHECK(sc.documentation().text() == "Model note", "BUG-P002: docs.replace yields exact 'Model note'");
 

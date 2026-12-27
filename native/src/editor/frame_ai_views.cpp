@@ -1717,51 +1717,50 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     auto docVersionStr = [&scene]() -> std::string {
         return std::to_string(scene.documentation().revision());
     };
-    auto checkDocVersion = [&scene](const std::string& ver) -> bool {
-        if (ver.empty()) return false;
-        const std::string cur = std::to_string(scene.documentation().revision());
-        return ver == cur;
+    auto readDoc = [&scene, docVersionStr](bool withBytes = false) -> CommandResult {
+        const auto& doc = scene.documentation();
+        const auto version = docVersionStr();
+        return {true, "{\"version\":" + jsonEscapeStr(version) +
+                      ",\"revision\":" + version +
+                      ",\"text\":" + jsonEscapeStr(doc.text()) +
+                      (withBytes ? ",\"bytes\":" + std::to_string(doc.text().size()) : "") + "}"};
     };
+    auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
+        if (SceneDocStore::utf16CodeUnitCount(text) > SceneDocStore::kMaxUtf16CodeUnits)
+            return {false, "Documentation exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
+        if (SceneDocStore::isWhitespaceOnly(text)) text.clear();
+        auto& doc = scene.documentation();
+        if (text != doc.text()) {
+            doc.sealUndoBarrier();
+            doc.setText(std::move(text), true);
+        }
+        return readDoc(created);
+    };
+    auto staleDoc = [docVersionStr](const CommandArgs& args) {
+        return *CommandBus::getArg<std::string>(args, "version") != docVersionStr();
+    };
+    const CommandResult docConflict{false, "Documentation changed; read current version before editing", {}, "CONFLICT"};
 
     bus.registerCommand(
         {"docs.create", "Create Scene Documentation text at expected concurrency version",
          {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&scene, docVersionStr, checkDocVersion](const CommandArgs& args) -> CommandResult {
-            const std::string& ver = *CommandBus::getArg<std::string>(args, "version");
-            if (!checkDocVersion(ver)) return {false, "Doc CAS version conflict"};
+        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
             if (!scene.documentation().text().empty()) return {false, "Documentation already exists"};
-            const std::string& txt = *CommandBus::getArg<std::string>(args, "text");
-            if (SceneDocStore::utf16CodeUnitCount(txt) > SceneDocStore::kMaxUtf16CodeUnits) {
-                return {false, "Documentation exceeds 1048576 UTF-16 code unit limit"};
-            }
-            scene.documentation().sealUndoBarrier();
-            scene.documentation().setText(txt, true);
-            return {true, "{\"version\":" + jsonEscapeStr(docVersionStr()) +
-                          ",\"revision\":" + docVersionStr() +
-                          ",\"text\":" + jsonEscapeStr(scene.documentation().text()) +
-                          ",\"bytes\":" + std::to_string(scene.documentation().text().size()) + "}"};
+            return writeDoc(*CommandBus::getArg<std::string>(args, "text"), true);
         });
 
     bus.registerCommand(
         {"docs.delete", "Clear Scene Documentation text at expected concurrency version (with Undo)",
          {{"version", ArgType::String, true}}},
-        [&scene, docVersionStr, checkDocVersion](const CommandArgs& args) -> CommandResult {
-            const std::string& ver = *CommandBus::getArg<std::string>(args, "version");
-            if (!checkDocVersion(ver)) return {false, "Doc CAS version conflict"};
-            scene.documentation().sealUndoBarrier();
-            scene.documentation().setText("", true);
-            return {true, "{\"version\":" + jsonEscapeStr(docVersionStr()) +
-                          ",\"revision\":" + docVersionStr() +
-                          ",\"text\":\"\"}"};
+        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            return writeDoc({});
         });
 
     bus.registerCommand(
         {"docs.get", "Read current Scene Documentation text and concurrency version", {}},
-        [&scene, docVersionStr](const CommandArgs&) -> CommandResult {
-            return {true, "{\"version\":" + jsonEscapeStr(docVersionStr()) +
-                          ",\"revision\":" + docVersionStr() +
-                          ",\"text\":" + jsonEscapeStr(scene.documentation().text()) + "}"};
-        });
+        [readDoc](const CommandArgs&) { return readDoc(); });
 
     bus.registerCommand(
         {"docs.inspect", "Inspect Scene Documentation metadata (version, UTF-16 length, undo/redo depth, references, cap)", {}},
@@ -1827,22 +1826,17 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"docs.replace", "Replace an exact UTF-16 text range [start, end) with expected text and CAS version checks (BUG-P002)",
          {{"start", ArgType::Int, true}, {"end", ArgType::Int, true}, {"expected", ArgType::String, true},
           {"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&scene, docVersionStr, checkDocVersion](const CommandArgs& args) -> CommandResult {
-            const std::string& ver = *CommandBus::getArg<std::string>(args, "version");
-            if (!checkDocVersion(ver)) return {false, "Doc CAS version conflict"};
+        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
             const i64 startU16 = *CommandBus::getArg<i64>(args, "start");
             const i64 endU16   = *CommandBus::getArg<i64>(args, "end");
-            if (startU16 < 0 || endU16 < startU16) return {false, "Invalid UTF-16 range [start, end)"};
             const std::string& cur = scene.documentation().text();
-            const size_t totalU16 = SceneDocStore::utf16CodeUnitCount(cur);
-            if (static_cast<size_t>(endU16) > totalU16) return {false, "UTF-16 range out of bounds"};
+            const auto& expected = *CommandBus::getArg<std::string>(args, "expected");
             size_t b0 = 0, b1 = 0;
-            if (!utf16OffsetToUtf8Byte(cur, startU16, b0) || !utf16OffsetToUtf8Byte(cur, endU16, b1)) {
-                return {false, "UTF-16 range out of bounds or splits surrogate pair"};
-            }
-            const std::string& expected = *CommandBus::getArg<std::string>(args, "expected");
-            if (cur.compare(b0, b1 - b0, expected) != 0) {
-                return {false, "Expected range text mismatch"};
+            if (startU16 < 0 || endU16 < startU16 ||
+                !utf16OffsetToUtf8Byte(cur, startU16, b0) || !utf16OffsetToUtf8Byte(cur, endU16, b1) ||
+                cur.compare(b0, b1 - b0, expected) != 0) {
+                return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
             }
             const std::string& replacement = *CommandBus::getArg<std::string>(args, "text");
             std::string updated;
@@ -1850,57 +1844,43 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             updated.append(cur, 0, b0);
             updated.append(replacement);
             updated.append(cur, b1, std::string::npos);
-            if (SceneDocStore::utf16CodeUnitCount(updated) > SceneDocStore::kMaxUtf16CodeUnits) {
-                return {false, "Documentation exceeds 1048576 UTF-16 code unit limit"};
-            }
-            scene.documentation().sealUndoBarrier();
-            scene.documentation().setText(updated, true);
-            return {true, "{\"version\":" + jsonEscapeStr(docVersionStr()) +
-                          ",\"revision\":" + docVersionStr() +
-                          ",\"text\":" + jsonEscapeStr(scene.documentation().text()) + "}"};
+            return writeDoc(std::move(updated));
         });
 
     bus.registerCommand(
         {"docs.search", "Search literal text in Scene Documentation; at most 1000 matches",
          {{"query", ArgType::String, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, docVersionStr](const CommandArgs& args) -> CommandResult {
             const std::string& q = *CommandBus::getArg<std::string>(args, "query");
             if (q.empty()) return {false, "Search query must not be empty"};
-            if (SceneDocStore::utf16CodeUnitCount(q) > SceneDocStore::kMaxUtf16CodeUnits) {
-                return {false, "Search query exceeds 1048576 UTF-16 code unit limit"};
-            }
-            const std::string& src = scene.documentation().text();
+            const size_t width = SceneDocStore::utf16CodeUnitCount(q);
+            if (width > SceneDocStore::kMaxUtf16CodeUnits)
+                return {false, "Search query exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
+            const std::string_view src = scene.documentation().text();
             std::ostringstream oss;
-            oss << "[";
-            size_t pos = 0;
-            u32 matches = 0;
-            while ((pos = src.find(q, pos)) != std::string::npos && matches < 1000u) {
-                const u32 line = 1u + static_cast<u32>(std::count(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(pos), '\n'));
-                const size_t u16Offset = utf8ByteOffsetToUtf16(src, pos);
+            oss << "{\"version\":" << jsonEscapeStr(docVersionStr()) << ",\"matches\":[";
+            // Count only the gap since the preceding match, never rescan the whole prefix.
+            size_t next = 0, units = 0, matches = 0;
+            size_t pos = src.find(q);
+            while (pos != std::string_view::npos && matches < 1000u) {
+                units += utf8ByteOffsetToUtf16(src.substr(next), pos - next);
                 if (matches > 0) oss << ",";
-                oss << "{\"offset\":" << u16Offset << ",\"line\":" << line << "}";
-                pos += q.size();
                 ++matches;
+                oss << "{\"start\":" << units << ",\"end\":" << units + width << "}";
+                units += width;
+                next = pos + q.size();
+                pos = src.find(q, next);
             }
-            oss << "]";
+            oss << "],\"truncated\":" << (pos != std::string_view::npos ? "true" : "false") << "}";
             return {true, oss.str()};
         });
 
     bus.registerCommand(
         {"docs.update", "Replace current Scene Documentation text only at expected concurrency version",
          {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&scene, docVersionStr, checkDocVersion](const CommandArgs& args) -> CommandResult {
-            const std::string& ver = *CommandBus::getArg<std::string>(args, "version");
-            if (!checkDocVersion(ver)) return {false, "Doc CAS version conflict"};
-            const std::string& txt = *CommandBus::getArg<std::string>(args, "text");
-            if (SceneDocStore::utf16CodeUnitCount(txt) > SceneDocStore::kMaxUtf16CodeUnits) {
-                return {false, "Documentation exceeds 1048576 UTF-16 code unit limit"};
-            }
-            scene.documentation().sealUndoBarrier();
-            scene.documentation().setText(txt, true);
-            return {true, "{\"version\":" + jsonEscapeStr(docVersionStr()) +
-                          ",\"revision\":" + docVersionStr() +
-                          ",\"text\":" + jsonEscapeStr(scene.documentation().text()) + "}"};
+        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            return writeDoc(*CommandBus::getArg<std::string>(args, "text"));
         });
 
     // =========================================================================

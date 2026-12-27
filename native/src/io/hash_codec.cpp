@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <unordered_set>
 
@@ -34,6 +35,11 @@ void setFallbackAssetRoots(std::vector<std::filesystem::path> roots) {
 #endif
 
 namespace {
+
+bool validSceneDocumentation(const FrameValue& global, std::string_view current = {}) {
+    const auto* doc = global.findKey("documentation");
+    return !doc || (doc->kind == FrameValue::Kind::String && SceneDocStore::canImport(doc->strVal, current));
+}
 
 bool isValidBaseType(u16 base) {
     return base == 0 || base == 3 || base == 4 || base == 5 || base == 6 || base == 7 || base == 8;
@@ -594,6 +600,10 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         FrameValue gv{};
         if (!readTyped(K::parameters, RecordType::Value, gRaw, kMaxParamValueBytes) || !decodeFrameValue(gRaw, gv)) {
             if (outError) *outError = "Invalid HASH global parameters record";
+            return false;
+        }
+        if (!validSceneDocumentation(gv)) {
+            if (outError) *outError = "Invalid HASH scene documentation";
             return false;
         }
         outDoc.globalParameters = std::move(gv);
@@ -1325,6 +1335,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         for (f64 v : mat.params) if (!std::isfinite(v)) return false;
     }
     if (doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
+        if (!validSceneDocumentation(*doc.globalParameters, merge ? std::string_view(scene.documentation().text()) : std::string_view{}))
+            return false;
         if (const FrameValue* fArr = doc.globalParameters->findKey("fields"); fArr && fArr->kind == FrameValue::Kind::Array) {
             for (const auto& fv : fArr->arrayVal) {
                 if (fv.kind != FrameValue::Kind::Object) continue;
@@ -3351,7 +3363,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     hexGuidRemap.emplace(origG.toHex(), scene.guids()[scene.toDense(eid)].toHex());
                 }
             }
-            scene.documentation().mergeDocumentation(docVal->strVal, hexGuidRemap);
+            if (!scene.documentation().mergeDocumentation(docVal->strVal, hexGuidRemap)) return false;
         }
         if (const FrameValue* ptArr = doc.globalParameters->findKey("pointTracks");
             ptArr && ptArr->kind == FrameValue::Kind::Array) {
@@ -3723,8 +3735,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             approx += (mergePointBefore.size() + mergePointAfter.size()) * 512u;
             auxOp.approxBytes = approx;
             std::vector<Guid128> texUids = mergeAddedTextureUids;
+            // Preserve edits from the independent Doc window. Both callbacks share one charged pair.
+            struct DocChange { std::string before, after; };
+            const auto docs = docChanged ? std::make_shared<const DocChange>(mergeDocBefore, mergeDocAfter) : nullptr;
             auxOp.sceneUndoFn = [texUids = std::move(texUids), animChanged, mergeAnimBefore, mergePointBefore,
-                                 mergeTimelineBefore, docChanged, mergeDocBefore](SceneStore& self) {
+                                 mergeTimelineBefore, docs](SceneStore& self) {
                 for (auto it = texUids.rbegin(); it != texUids.rend(); ++it) {
                     self.removeTextureAssetByGuid(*it);
                 }
@@ -3735,12 +3750,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     self.animation().timeline()       = mergeTimelineBefore;
                     self.animation().timeline().currentFrame = liveFrame;
                 }
-                if (docChanged) {
-                    self.documentation().setText(mergeDocBefore, false);
-                }
+                if (docs && self.documentation().text() == docs->after)
+                    self.documentation().setText(docs->before, false);
             };
             auxOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords), animChanged, mergeAnimAfter,
-                                 mergePointAfter, mergeTimelineAfter, docChanged, mergeDocAfter](SceneStore& self) {
+                                 mergePointAfter, mergeTimelineAfter, docs](SceneStore& self) {
                 for (const auto& rec : addedTexRecords) {
                     if (self.findTextureAssetByGuid(rec.uid) == kInvalidU32) {
                         self.addTextureAsset(rec);
@@ -3753,8 +3767,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     self.animation().timeline()       = mergeTimelineAfter;
                     self.animation().timeline().currentFrame = liveFrame;
                 }
-                if (docChanged) {
-                    self.documentation().setText(mergeDocAfter, false);
+                if (docs && self.documentation().text() == docs->before) {
+                    self.documentation().setText(docs->after, false);
                 }
             };
             prefixOps.push_back(std::move(auxOp));
