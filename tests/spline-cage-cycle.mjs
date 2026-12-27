@@ -19,13 +19,29 @@ const expected={
 const equal=structuredClone(expected);
 equal.segments.s1.ha=[3,0,0];
 equal.freeHandles.v1.in=[-3,0,0];
-async function seed() {
+function cellCage() {
+  const loops=[], d={version:4,next:73,approximation:{angle:13},vertices:{},segments:{},sequences:[],freeHandles:{},sourceCells:[{loops}]};
+  // Opposite windings for the rim and hole. Each loop traverses its last edge backwards.
+  for(const [prefix,points] of [['a',[[0,0,0],[8,0,0],[0,8,0]]],['b',[[1,1,0],[1,2,0],[2,1,0]]]]) {
+    const loop=[];
+    for(let i=0;i<3;i++) {
+      d.vertices[prefix+i]=points[i];
+      const id='e'+prefix+i, a=prefix+(i===2?0:i), b=prefix+(i===2?2:i+1), sequence='q'+prefix+i;
+      d.segments[id]={id,a,b,ha:[0,0,0],hb:[0,0,0],sequence};
+      d.sequences.push({id:sequence,first:a,closed:false,segments:[id]});
+      loop.push({edge:id,reversed:i===2});
+    }
+    loops.push(loop);
+  }
+  return d;
+}
+async function seed(data=expected) {
   const {K,T,address}=H;
   const rows=[
     [K.version,T.uint32,Uint32Array.of(1)],[K.all,T.ids,[id]],
     [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}],
     [address(id,'type'),T.bytes,Uint8Array.of(0)],[address(id,'name'),T.text,'Spline cycle'],
-    [address(id,'spline'),T.bytes,codec.encode({type:'spline',params:{},data:expected})]
+    [address(id,'spline'),T.bytes,codec.encode({type:'spline',params:{},data})]
   ];
   const blobs=await Promise.all(rows.map(async([id,type,value])=>(await H.pack({id,type,value})).blob));
   return Buffer.from(await new Blob(blobs).arrayBuffer()).toString('base64');
@@ -67,6 +83,8 @@ function verify(stage,d,want=expected) {
 const fixture=await seed();
 verify('fixture',await decode(fixture));
 assert.deepEqual(errors,[]);
+const cells=process.argv.includes('--cells')?cellCage():null;
+if(cells) assert.deepEqual((await decode(await seed(cells))).sourceCells,cells.sourceCells);
 async function exercise(call) {
   const open=async base64=>{
     await call('scene.new');
@@ -117,6 +135,26 @@ async function exercise(call) {
   const replaced=await save('replaced bytes');
   await open(replaced);
   verify('replaced reopen',await inspect());
+  if(cells) {
+    const checkLoops=(stage,data)=>{
+      checks++;
+      try {assert.deepEqual(data.sourceCells,cells.sourceCells);}
+      catch(e) {errors.push({stage,detail:e.message});}
+    };
+    await open(await seed(cells));
+    const initial=await inspect();
+    checkLoops('cell inspect',initial);
+    await call('spline.replace',{id,data:initial});
+    checkLoops('cell replace',await inspect());
+    const {base64}=await call('scene.export',{format:'hash',includeData:true});
+    checkLoops('cell bytes',await decode(base64));
+    await open(base64);
+    checkLoops('cell reopen',await inspect());
+    const broken=structuredClone(cells);
+    broken.sourceCells[0].loops[1][2].reversed=false;
+    await assert.rejects(call('spline.replace',{id,data:broken}),'broken hole');
+    checkLoops('rejected hole edit',await inspect());
+  }
 }
 let session;
 try {
