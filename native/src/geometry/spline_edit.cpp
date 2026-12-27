@@ -936,68 +936,6 @@ u32 appendSplinePoint(SplineCageData& cage,
     return newV;
 }
 
-std::vector<u32> extrudeSplineSegments(SplineCageData& cage,
-                                       std::span<const u32> segIndices,
-                                       Vec3d offsetLocal) {
-    std::vector<u32> frontierSegs;
-    if (segIndices.empty()) return frontierSegs;
-
-    // 1. Collect unique endpoints of selected segments & create extruded copies
-    std::unordered_map<u32, u32> oldToNewVert;
-    std::unordered_map<u32, u32> sideSegForOldVert;
-
-    auto getOrCreateExtrudedVert = [&](u32 oldV) -> u32 {
-        auto it = oldToNewVert.find(oldV);
-        if (it != oldToNewVert.end()) return it->second;
-        const u32 newV = static_cast<u32>(cage.vertices.size());
-        cage.vertices.push_back({nextIdStr(cage, "v"), cage.vertices[oldV].pos + offsetLocal});
-        oldToNewVert.emplace(oldV, newV);
-
-        SplineSegment side{};
-        side.id = nextIdStr(cage, "s");
-        side.a  = oldV;
-        side.b  = newV;
-        const u32 sideIdx = static_cast<u32>(cage.segments.size());
-        cage.segments.push_back(std::move(side));
-        sideSegForOldVert.emplace(oldV, sideIdx);
-        return newV;
-    };
-
-    // 2. For each selected segment, emit frontier segment + quad cell in sourceCells
-    for (u32 si : segIndices) {
-        if (si >= cage.segments.size()) continue;
-        const SplineSegment base = cage.segments[si];
-        if (base.a >= cage.vertices.size() || base.b >= cage.vertices.size()) continue;
-
-        const u32 na    = getOrCreateExtrudedVert(base.a);
-        const u32 nb    = getOrCreateExtrudedVert(base.b);
-        const u32 sideA = sideSegForOldVert[base.a];
-        const u32 sideB = sideSegForOldVert[base.b];
-
-        SplineSegment top{};
-        top.id = nextIdStr(cage, "s");
-        top.a  = na;
-        top.b  = nb;
-        top.ha = base.ha;
-        top.hb = base.hb;
-        const u32 topIdx = static_cast<u32>(cage.segments.size());
-        cage.segments.push_back(std::move(top));
-        frontierSegs.push_back(topIdx);
-
-        // Quad loop: base (a->b), sideB (b->nb), top reversed (nb->na), sideA reversed (na->a)
-        SplineCell cell{};
-        cell.loops.push_back({
-            {si,     false},
-            {sideB,  false},
-            {topIdx, true},
-            {sideA,  true},
-        });
-        cage.sourceCells.push_back(std::move(cell));
-    }
-
-    return frontierSegs;
-}
-
 u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
     if (movedVert >= cage.vertices.size() || cage.vertices.size() < 2) return kInvalidU32;
     // Canonical coordinate-relative spline tolerance when no explicit tolerance is passed (never 2.5% of radius!)
@@ -1028,7 +966,7 @@ u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
     return kInvalidU32;
 }
 
-u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
+static u32 appendSplineCopies(SplineCageData& cage, SplineSelection& sel, const Vec3d* shift) {
     using namespace spline_authoring;
     const bool byEdge = !sel.segments.empty();
     std::vector<u32> edges;
@@ -1073,11 +1011,18 @@ u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
             intern(v);
         }
     }
+    if (shift) for (u32 v : vertices) {
+        const auto p = cage.vertices[v].pos + *shift;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return 0;
+    }
     const auto firstPoint = static_cast<u32>(cage.vertices.size());
     const auto firstEdge = static_cast<u32>(cage.segments.size());
     cage.nextId = syncSplineNextId(cage);
     cage.vertices.reserve(cage.vertices.size() + vertices.size());
-    for (u32 v : vertices) cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), cage.vertices[v].pos});
+    for (u32 v : vertices) {
+        const auto p = cage.vertices[v].pos;
+        cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), shift ? p + *shift : p});
+    }
     const auto freeCount = cage.freeHandles.size();
     for (size_t i = 0; i < freeCount; ++i) {
         auto h = cage.freeHandles[i];
@@ -1092,7 +1037,7 @@ u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
     // component survives, just as in the browser's ID-based cage.
     std::vector<std::string> owners;
     owners.reserve(edges.size());
-    cage.segments.reserve(cage.segments.size() + edges.size());
+    cage.segments.reserve(cage.segments.size() + edges.size() + (shift ? vertices.size() : 0));
     for (u32 i : edges) {
         auto copy = cage.segments[i];
         owners.push_back(nextBase36Id(cage.nextId, 'q'));
@@ -1117,11 +1062,44 @@ u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
         q.segments.push_back(index);
         copy.sequence = q.id;
     }
+    if (shift) {
+        // Top spans follow the common path order. A rail runs outward, and
+        // its wall always returns across the frontier towards source.a.
+        const auto firstRail = static_cast<u32>(cage.segments.size());
+        for (u32 i = 0; i < vertices.size(); ++i) {
+            auto id = nextBase36Id(cage.nextId, 'q');
+            cage.segments.push_back({nextBase36Id(cage.nextId, 's'), vertices[i], firstPoint + i, {}, {}, id});
+            cage.sequences.push_back({std::move(id), false, vertices[i], {firstRail + i}});
+        }
+        cage.sourceCells.reserve(cage.sourceCells.size() + edges.size());
+        for (u32 i = 0; i < edges.size(); ++i) {
+            const auto& base = cage.segments[edges[i]];
+            const u32 a = slot.at(base.a), b = slot.at(base.b);
+            const u32 top = firstEdge + i;
+            const bool reverseTop = cage.segments[top].a == firstPoint + a;
+            auto& wall = cage.sourceCells.emplace_back();
+            wall.loops.push_back({{edges[i], false}, {firstRail + b, false},
+                                  {top, reverseTop}, {firstRail + a, true}});
+        }
+    }
     sel.clear();
     auto& selected = byEdge ? sel.segments : sel.vertices;
     selected.resize(byEdge ? edges.size() : vertices.size());
     std::iota(selected.begin(), selected.end(), byEdge ? firstEdge : firstPoint);
     return static_cast<u32>(edges.size());
+}
+
+u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
+    return appendSplineCopies(cage, sel, nullptr);
+}
+
+std::vector<u32> extrudeSplineSegments(SplineCageData& cage,
+                                       std::span<const u32> segIndices,
+                                       Vec3d offsetLocal) {
+    SplineSelection sel;
+    sel.segments.assign(segIndices.begin(), segIndices.end());
+    if (!appendSplineCopies(cage, sel, &offsetLocal)) return {};
+    return std::move(sel.segments);
 }
 
 u32 extrudeSplinePatchCells(SplineCageData& cage,

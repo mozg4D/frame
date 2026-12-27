@@ -75,6 +75,25 @@ for (const frameWasm of [core,loader]) {
   assert.deepEqual(byPoint.d.freeHandles[byPoint.selected[0]],d.freeHandles[v[0]]);
   assert.deepEqual(copy(d,[v[0]],'vertex').d,d);
 
+  const loose=fixture([[0,1],[2,3]]), point=K.addSplineVertex(loose.d,[9,9,9]);
+  loose.d.freeHandles[point]={in:[1,2,3],out:[4,5,6]};
+  const isolated=copy(loose.d,[loose.v[0],loose.v[1],point],'vertex');
+  assert.equal(isolated.selected.length,3);
+  assert.equal(isolated.copies.size,1);
+  assert.deepEqual(isolated.d.vertices[isolated.selected[2]],[9,9,9]);
+  assert.deepEqual(isolated.d.freeHandles[isolated.selected[2]],loose.d.freeHandles[point]);
+  assert.notEqual(isolated.d.freeHandles[isolated.selected[2]],isolated.d.freeHandles[point]);
+  assert.deepEqual(copy(loose.d,[loose.v[0],point],'vertex').d,loose.d);
+
+  const shift=copy(d,edges.slice(0,3),'edge','extrude'), top=shift.d.segments[shift.selected[1]];
+  assert.deepEqual([top.ha,top.hb],[[-4,0,0],[7.125,2,0]]);
+  assert.deepEqual([top.soft,top.boundary,top.approximation.angle],[true,false,13]);
+  assert.deepEqual(shift.d.freeHandles[top.a],d.freeHandles[v[0]]);
+  assert.equal(shift.d.sourceCells,undefined);
+  const path=shift.d.sequences.find(q=>q.id===top.sequence);
+  assert.deepEqual(path.segments,[1,0,2].map(i=>shift.selected[i]));
+  assert.equal(Object.keys(shift.d.segments).length,11);
+
   // A star with a long arm must leave every attached edge separate.
   // The disjoint pair of parallel spans beside it is one closed loop.
   const branch=fixture([[0,1],[5,6],[1,2],[2,3],[2,4],[5,6]]);
@@ -94,9 +113,31 @@ for (const frameWasm of [core,loader]) {
   frameWasm.splineCopyPlan(large);
   for(let i=0;i<large.length;i++)assert.equal(large[i],i>>>1);
 }
+// Exercise raw linear-memory checks independently of typed JS inputs.
+const ex=loader.exports, memory=loader.memory, p=ex.frame_wasm_alloc(8);
+assert(p);
+try {
+  new Uint32Array(memory.buffer,p,2).set([0,1]);
+  for (const [ptr,count] of [[0,1],[p,0],[p+1,1],[p,0xffffffff],[memory.buffer.byteLength-4,1]]) {
+    assert.equal(ex.frame_wasm_spline_copy_plan(ptr,count),0);
+    assert.deepEqual([...new Uint32Array(memory.buffer,p,2)],[0,1]);
+  }
+  assert.equal(ex.frame_wasm_spline_copy_plan(p,1),1);
+  assert.deepEqual([...new Uint32Array(memory.buffer,p,2)],[0,0]);
+} finally {ex.frame_wasm_free(p);}
 console.log('PASS copy plan, both loaders, V4, branches, handles, repeated selection and large scratch');
 
 if (process.argv.includes('--bench')) {
+  // Count module pages after warming the largest input. This observes
+  // linear-memory growth only, not live C++ heap bytes or browser RSS.
+  const rows=new Uint32Array(2*32768), pages=[];
+  for(let i=0;i<12;i++){
+    for(let j=0;j<rows.length;j++)rows[j]=j;
+    loader.splineCopyPlan(rows);
+    assert.equal(rows.at(-1),32767);
+    if(i>=2)pages.push(memory.buffer.byteLength/65536);
+  }
+  console.log({isolatedEdges:32768,callsAfterWarmup:pages.length,wasmPages:pages});
   const oldSource=execFileSync('git',['show','84cb06ccded4986d0487ed80246c2552d8e5e290:index.html'],
     {encoding:'utf8',maxBuffer:16*1024*1024});
   const old=editor(oldSource,core);

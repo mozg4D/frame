@@ -6060,6 +6060,19 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         CHECK(scene.redo() && scene.isAlive(id) && scene.splineData(id)->cage.nextId == next &&
               scene.splineData(id)->cage.segments.size() == 8 && scene.splineData(id)->cage.freeHandles.size() == 2,
               "Native Redo restores the copied IDs and handle");
+        scene.evaluateHierarchy(jobs);
+        CHECK(gizmo.beginSplineDragEx(scene, id, selected, camera, 1280, 720, 1.0f, 685, 345,
+              false, true, editor::GizmoPart::MoveScreen), "Shift extrudes the copied cycle");
+        gizmo.updateSplineDrag(scene, selected, camera, 1280, 720, 713, 359);
+        CHECK(gizmo.endSplineDrag(scene, selected, nullptr, &prior) &&
+              prior.segments == std::vector<u32>({4,5,6,7}) && selected.segments == std::vector<u32>({8,9,10,11}),
+              "Shift retains the frontier selection for the next edit");
+        CHECK(scene.undo() && scene.splineData(id)->cage.nextId == next &&
+              scene.splineData(id)->cage.freeHandles.size() == 2,
+              "One Shift Undo keeps the prior copy");
+        CHECK(scene.redo() && scene.splineData(id)->cage.freeHandles.size() == 3 &&
+              scene.splineData(id)->cage.sourceCells.size() == 4,
+              "One Shift Redo restores wall cells and the frontier free handle");
     }
 
     // U4. The absolute Soft thresholds are specified in millimetres.
@@ -7654,6 +7667,60 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         CHECK(!spline_edit::duplicateSplineSelection(copySource, copySel) && copySource.nextId == 1 &&
               copySource.segments.size() == 4 && copySel.segments == std::vector<u32>({0,99}),
               "Stale copy selection cannot partially clone a component");
+
+        auto shifted = copySource;
+        const auto frontier = spline_edit::extrudeSplineSegments(shifted, std::array<u32,3>{0,1,2}, {0,0,0.125});
+        CHECK(frontier.size() == 3 && shifted.vertices.size() == 8 && shifted.sourceCells.size() == 4 &&
+              shifted.sourceCells[0].loops[0][0].edge == 1 && shifted.sourceCells[0].loops[0][0].reversed,
+              "Shift frontier preserves old loops and adds one wall per source span");
+        CHECK(shifted.freeHandles.size() == 2 && shifted.freeHandles[1].vertex == 6 &&
+              shifted.freeHandles[1].out.x == 2.75 && shifted.vertices[6].pos.z == 0.125,
+              "Shift copies free handles once, translating only the matching point");
+        const auto& reversedTop = shifted.segments[frontier[1]];
+        CHECK(reversedTop.a == 6 && reversedTop.b == 4 && reversedTop.ha.x == -4 && reversedTop.hb.x == 7 &&
+              reversedTop.hasSoft && reversedTop.soft && reversedTop.hasBoundary && !reversedTop.boundary &&
+              reversedTop.approxAngle == 13 && !shifted.sourceCells[2].loops[0][2].reversed,
+              "Shift aligns the copied path while keeping the opposite wall traversal");
+        bool continuous = true;
+        for (const auto& cell : shifted.sourceCells) for (const auto& loop : cell.loops) {
+            for (size_t i = 0; i < loop.size(); ++i) {
+                const auto& a = loop[i];
+                const auto& b = loop[(i + 1) % loop.size()];
+                const auto& e = shifted.segments[a.edge];
+                const auto& f = shifted.segments[b.edge];
+                continuous &= (a.reversed ? e.a : e.b) == (b.reversed ? f.b : f.a);
+            }
+        }
+        std::vector<u32> membership(shifted.segments.size());
+        for (const auto& q : shifted.sequences) for (u32 i : q.segments) {
+            ++membership[i];
+            continuous &= !q.id.empty() && q.id == shifted.segments[i].sequence;
+        }
+        CHECK(continuous && std::all_of(membership.begin(), membership.end(), [](u32 n){ return n == 1; }),
+              "Each Shift wall closes and every frontier and rail has one sequence");
+        std::vector<u8> shiftBytes;
+        SplineAuthoringBlob reopenedShift;
+        CHECK(encodeSplineBlob(SplineShapeType::Spline, {}, &shifted, 1, shiftBytes) &&
+              decodeSplineBlob(shiftBytes, reopenedShift) && reopenedShift.data &&
+              reopenedShift.data->sourceCells.size() == 4 && reopenedShift.data->freeHandles.size() == 2 &&
+              reopenedShift.data->segments[frontier[1]].approxAngle == 13 &&
+              reopenedShift.data->segments[frontier[1]].sequence == reversedTop.sequence &&
+              !reopenedShift.data->sourceCells[2].loops[0][2].reversed,
+              "Shift frontier, reversed wall reference and free handles round-trip through the spline codec");
+        auto staleShift = copySource;
+        CHECK(spline_edit::extrudeSplineSegments(staleShift, std::array<u32,2>{0,99}, {}).empty() &&
+              staleShift.vertices.size() == 4 && staleShift.sourceCells.size() == 1 && staleShift.nextId == 1,
+              "An invalid frontier cannot partially extrude the valid prefix");
+
+        auto isolated = copySource;
+        isolated.vertices.push_back({"vd", {2,3,0}});
+        isolated.freeHandles.push_back({4, {1,2,3}, {4,5,6}});
+        spline_edit::SplineSelection isolatedSel{};
+        isolatedSel.vertices = {0,1,4};
+        CHECK(spline_edit::duplicateSplineSelection(isolated, isolatedSel) == 1 &&
+              isolatedSel.vertices == std::vector<u32>({5,6,7}) && isolated.freeHandles.size() == 4 &&
+              isolated.freeHandles.back().vertex == 7 && isolated.freeHandles.back().out.z == 6,
+              "Ctrl-copy preserves a selected isolated point and its detached handles beside a span");
 
         // A rejected edit must not even advance a stale nextId. Joining a
         // reversed pair inside a closed run keeps the seam and cell winding.
