@@ -1,0 +1,175 @@
+// G22-01 / G22-02. Run with --headless (PWA), --desktop --binary=Frame.exe
+// or --binary=<frame_core_bridge>. --save=<new file> and --read=<file> exchange
+// a synthetic standalone document and its oracle between isolated hosts.
+import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
+import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {connectNativeBridge, option} from './native-test-harness.mjs';
+
+const binary = option('binary'), desktop = process.argv.includes('--desktop');
+const host = desktop ? 'desktop' : binary ? 'cpu-core' : 'web';
+const errors = [], timings = [];
+let session, folder, checks = 0;
+function compare(label, actual, expected) {
+  checks++;
+  if (!isDeepStrictEqual(actual, expected)) errors.push({label, actual, expected});
+}
+const record = (id, name, refs = []) => ({
+  id, name, revision:0, kind:'source', refs, payload:{language:'text', text:name}
+});
+const ref = (owner, id) => ({kind:'record', owner, id});
+const rootId = 'a'.repeat(32), retiredId = 'b'.repeat(32), localId = 'c'.repeat(32);
+const part = 'g22-part.hash';
+
+async function exercise(call, install) {
+  const objects = async () => (await call('scene.inspect')).objects;
+  const create = async (type, name, args = {}) => {
+    await call('scene.create', {type, name, ...args});
+    const obj = (await objects()).find(o => o.name === name);
+    assert.ok(obj?.hash, 'Missing test owner ' + name);
+    return obj.hash;
+  };
+  const get = owner => call('authorData.get', {owner});
+  const data = async owner => (await get(owner)).data;
+  const replace = async (owner, records) => {
+    const previous = await get(owner);
+    return call('authorData.replace', {owner, records,
+      expected:{epoch:previous.epoch, revision:previous.data.revision}});
+  };
+  const history = action => call('edit.history', {action});
+  const save = async () => (await call('scene.export', {format:'hash', includeData:true})).base64;
+  async function verify(label, expected) {
+    const {occurrence, source, live, tomb, active, empty, own, local, other, witness} = expected;
+    const rows = await objects(), row = hash => rows.find(o => o.hash === hash);
+    compare(label + ' occurrence keeps identity', row(occurrence)?.type, 'group');
+    if (row(occurrence)) compare(label + ' occurrence data', await data(occurrence), own);
+    compare(label + ' local scene untouched', await data('scene'), local);
+    compare(label + ' local witness', (await call('authorData.inspect',{owner:witness})).references[0]?.status, 'available');
+    compare(label + ' active owner cloned', live !== source, true);
+    compare(label + ' authored parent', row(tomb)?.parent, live);
+    compare(label + ' retired-only envelope', await data(tomb), empty);
+    const state = await call('authorData.inspect',{owner:live}), item = state.data.records[0];
+    compare(label + ' envelope revision', state.data.revision, active.revision);
+    compare(label + ' active record revision', item?.revision, active.records[0].revision);
+    compare(label + ' tombstones', state.data.retired, active.retired);
+    compare(label + ' payload is literal', item?.payload, active.records[0].payload);
+    compare(label + ' only owner remapped', item?.refs[0], ref(live, source));
+    compare(label + ' available refs', state.references.map(r => r.status), ['available','available','available']);
+    const scope = item?.refs[1]?.owner;
+    compare(label + ' scoped root owner', !!scope && scope !== 'scene' && row(scope)?.parent === occurrence, true);
+    if (scope && scope !== 'scene' && row(scope)) {
+      const root = await data(scope), dependency = root.records.find(r => r.id === item.refs[1].id);
+      compare(label + ' shared dependency', (await data(other)).records[0]?.refs[0], item.refs[1]);
+      compare(label + ' dependency payload', dependency?.payload.text, 'part root');
+      compare(label + ' dependency back-reference', dependency?.refs[0], {kind:'object', owner:live});
+      compare(label + ' root tombstone', root.retired, [retiredId]);
+    }
+  }
+  async function reopen({base64, expected, origin}) {
+    await call('scene.new');
+    await call('scene.open', {name:'g22-local.hash',base64});
+    await verify(origin + ' to ' + host, expected);
+    const owner = expected.live, previous = await data(owner);
+    const next = [...previous.records, record(localId,'after reopen')];
+    await replace(owner, next);
+    const written = await data(owner);
+    compare('next edit', written.records.length, previous.records.length + 1);
+    await history('undo');
+    compare('next edit Undo', (await data(owner)).records, previous.records);
+    await history('redo');
+    compare('next edit Redo', await data(owner), written);
+  }
+  if (option('read')) return reopen(JSON.parse(await readFile(option('read'),'utf8')));
+  await call('scene.new');
+  const source = await create('group','G22 authored');
+  const gone = await create('group','G22 retired',{parent:source});
+  const child = await create('group','G22 shared',{parent:source});
+  await create('cube','G22 shape',{parent:child});
+  const obsolete = record(retiredId,'removed');
+  for (const owner of ['scene',source,gone]) await replace(owner,[obsolete]);
+  await replace(gone,[]);
+  await replace('scene',[record(rootId,'part root',[{kind:'object',owner:source}])]);
+  await replace(source,[record(source,'literal ' + source,[ref(source,source),ref('scene',rootId),{kind:'object',owner:gone}])]);
+  await replace(child,[record(localId,'peer',[ref('scene',rootId)])]);
+  const active = await data(source), empty = await data(gone);
+  assert.deepEqual(empty.retired,[retiredId]);
+  assert.deepEqual(active.retired,[retiredId]);
+  const bytes = await save();
+  await call('scene.new');
+  const file = await install(bytes);
+  const occurrence = await create('instance','G22 selected',{params:{file}});
+  const sibling = await create('instance','G22 sibling',{params:{file}});
+  const witness = await create('group','G22 witness');
+  await replace(witness,[record(localId,'incoming',[{kind:'object',owner:occurrence}])]);
+  await replace('scene',[record(rootId,'local root')]);
+  await replace(occurrence,[record(localId,'local owner')]);
+  const own = await data(occurrence), local = await data('scene');
+  const siblingBefore = (await objects()).find(o => o.hash === sibling).params;
+  const start = performance.now();
+  await call('scene.convert',{id:occurrence});
+  const elapsed = performance.now() - start;
+  timings.push({name:'scene.convert',ms:elapsed});
+  compare('conversion within shared command budget', elapsed < 60000, true);
+  const rows = await objects(), named = name => rows.find(o => o.name === name)?.hash;
+  const expected = {occurrence, witness, source, live:named('G22 authored'), tomb:named('G22 retired'),
+    other:named('G22 shared'), active, empty, own, local};
+  assert.ok(expected.live && expected.tomb && expected.other, 'Missing localized entities');
+  await verify('localized', expected);
+  compare('sibling remains linked',rows.find(o => o.hash === sibling)?.params,siblingBefore);
+  await history('undo');
+  compare('Undo restores external owner',(await objects()).find(o => o.hash === occurrence)?.type,'instance');
+  compare('Undo restores local data',await data(occurrence),own);
+  compare('Undo removes cloned owner',(await objects()).some(o => o.hash === expected.live),false);
+  await history('redo');
+  await verify('Redo',expected);
+  await call('scene.delete',{ids:[sibling]});
+  const standalone = {base64:await save(), expected, origin:host};
+  if (option('save')) await writeFile(option('save'), JSON.stringify(standalone), {flag:'wx'});
+  await reopen(standalone);
+}
+
+try {
+  if (host === 'web') {
+    assert.ok(process.argv.includes('--headless'), 'Pass --headless for isolated WebGPU');
+    const {launch, ready} = await import('../tools/browser.mjs');
+    session = await launch({headless:true});
+    const {page} = session;
+    page.on('pageerror', error => errors.push({error:error.message}));
+    await ready(page);
+    const adapter = await page.evaluate(() => {
+      const device = frameEngine.renderer.device, info = device.adapterInfo;
+      device.pushErrorScope('validation');
+      return [info.vendor,info.architecture,info.device,info.description,info.isFallbackAdapter];
+    });
+    assert.ok(adapter.slice(0,4).some(Boolean) && !adapter[4] && !/swiftshader|llvmpipe|software|basic render|lavapipe/i.test(adapter.join(' ')));
+    console.log({adapter});
+    await exercise((tool,args={}) => page.evaluate(([t,a]) => frameAI.call(t,a), [tool,args]),
+      bytes => page.evaluate(async ({name,bytes}) => {
+        const dir = await navigator.storage.getDirectory();
+        const handle = await dir.getFileHandle(name,{create:true}), writer = await handle.createWritable();
+        await writer.write(Uint8Array.from(atob(bytes), c => c.charCodeAt(0)));
+        await writer.close();
+        await frameFiles.attachDirectory(dir);
+        return name;
+      },{name:part,bytes}));
+    compare('GPU validation',await page.evaluate(async () => (await frameEngine.renderer.device.popErrorScope())?.message || null),null);
+  } else {
+    session = await connectNativeBridge({executable:binary,mode:host,onDiagnostic:line=>console.error(line)});
+    await exercise(session.call, async bytes => {
+      folder = await mkdtemp(join(tmpdir(),'frame-g22-'));
+      const path = join(folder,part);
+      await writeFile(path,Buffer.from(bytes,'base64'),{flag:'wx'});
+      return path.replaceAll('\\','/');
+    });
+  }
+} catch (error) {
+  errors.push({error:error.stack});
+} finally {
+  const exit = await session?.close();
+  if (exit) compare('native host exit',exit.code,0);
+  if (folder) { await rm(join(folder,part),{force:true}); await rmdir(folder); }
+}
+console.log(JSON.stringify({host,checks,timings,errors},null,2));
+if (errors.length) process.exitCode = 1;
