@@ -42223,7 +42223,7 @@ window.frameEngine=(()=>{
         smooth:computeGroup(gpu,gpu.compute.smooth,[w.faces,m.heads,m.next,w.links,m.renderIndices,w.sparseNormals,m.stats,m.counts])
       };
     }
-    function meshRenderGroups(gpu,mesh){
+    function meshRenderGroups(gpu,mesh,viewLod=false){
       poseUniform(gpu,mesh);mesh.drawIds||=new Map();
       const states=gpu.meshRenderGroupStates??=new WeakMap(),parts=mesh.parts;
       for(let i=0;i<(parts?parts.length:1);i++){const part=parts?parts[i]:mesh;
@@ -42243,14 +42243,24 @@ window.frameEngine=(()=>{
           mode = mesh.paged ? gpu.meshModePaged : gpu.meshModeBuffer, normals = part.normals,
           flags = mesh.connected.flags, aliases = part.renderIndices, frame = mesh.objectFrame,
           wire = part.splineWireEdges || gpu.dummyReadBuffer, state = states.get(part);
-        if (state && state.owner === mesh && state.gpu === gpu && state.device === gpu.device &&
-            state.pipeline === gpu.pipeline && state.edgePipeline === gpu.edgePipeline &&
-            state.positions === positions && state.indices === indices &&
-            state.view === view && state.mode === mode && state.normals === normals &&
-            state.flags === flags && state.aliases === aliases && state.idBase === idBase &&
-            state.frame === frame && state.wire === wire && state.shading === part.shadingBindGroup &&
-            state.edge === part.edgeBindGroup)
+        const bound = state && state.owner === mesh && state.gpu === gpu && state.device === gpu.device &&
+          state.pipeline === gpu.pipeline && state.edgePipeline === gpu.edgePipeline &&
+          state.view === view && state.mode === mode && state.flags === flags && state.idBase === idBase &&
+          state.frame === frame && state.shading === part.shadingBindGroup && state.edge === part.edgeBindGroup;
+        const sameTier = s => s.positions === positions && s.indices === indices && s.normals === normals &&
+          s.aliases === aliases && s.wire === wire;
+        if (bound && sameTier(state)) continue;
+        // Keep exactly one alternate geometry binding under the same device, pose and face ID.
+        const previous = bound && viewLod && state.positions !== positions ? state : null;
+        const alternate = previous?.previous;
+        if (alternate && sameTier(alternate)) {
+          previous.previous = null;
+          alternate.previous = previous;
+          states.set(part, alternate);
+          part.shadingBindGroup = alternate.shading;
+          part.edgeBindGroup = alternate.edge;
           continue;
+        }
         const shading = gpu.device.createBindGroup({
             layout: gpu.pipeline.getBindGroupLayout(1),
             entries: [
@@ -42277,9 +42287,11 @@ window.frameEngine=(()=>{
           });
         part.shadingBindGroup = shading;
         part.edgeBindGroup = edge;
+        if (previous) previous.previous = null;
         states.set(part,
           {
             owner: mesh,
+            previous,
             gpu,
             device: gpu.device,
             pipeline: gpu.pipeline,
@@ -69090,7 +69102,7 @@ state.pending = false; }
       if(rebuildReplicas)syncReplicas();
       if(triChanged&&(scene.topologyRevision||0)===prevTopo)publishTopology(gpu,[],undefined,lodOnly);
     }
-    function bindFastPatchLodToMesh(gpu,mesh,lod,deferSceneSync=false,source=null){
+    function bindFastPatchLodToMesh(gpu,mesh,lod,deferSceneSync=false,source=null,viewLod=false){
       const prevTri=mesh.triangleCount,prevPos=mesh.positions,prevIdx=mesh.indices;
       mesh.vertexCount=lod.vertexCount;mesh.triangleCount=lod.triangleCount;mesh.count=lod.count;mesh.normalCount=lod.normalCount;
       mesh.edgeCounts=lod.edgeCounts.slice();mesh.splineFaceRanges=lod.faceRanges;mesh.splineCells=lod.cellRanges;
@@ -69130,7 +69142,7 @@ state.pending = false; }
         if(mesh.materialBindings.grouped)mesh.materialBindings=null;
         else{mesh.materialBindings.positions=mesh.positions;mesh.materialBindings.uv=lod.uvResource||mesh.materialBindings.uv;mesh.materialBindings.groups.clear();}
       }
-      if(!source||mesh.objectFrame)meshRenderGroups(gpu,mesh);
+      if(!source||mesh.objectFrame)meshRenderGroups(gpu,mesh,viewLod);
       if(mesh.fastPatch)mesh.fastPatch.activeLod=lod.subdiv;
       const switchedBufs=prevPos!==lod.positions||prevIdx!==lod.indices||prevTri!==lod.triangleCount;
       if(switchedBufs&&(source||scene?.meshes?.includes(mesh))){
@@ -69850,7 +69862,7 @@ state.pending = false; }
         if(cached){
           fastPatchLodPending.delete(fp);
           const prevTri=mesh.triangleCount;
-          bindFastPatchLodToMesh(gpu,mesh,cached,true);
+          bindFastPatchLodToMesh(gpu,mesh,cached,true,null,true);
           switched=true;
           if(prevTri!==cached.triangleCount)anyTriChanged=true;
           faces+=(cached.triangleCount-prevTri)*(1+(reps?.length||0));
@@ -69864,7 +69876,7 @@ state.pending = false; }
               retainBorrowed(borrowed);
               releaseBorrowedBuffers(rep.borrowed);
               rep.borrowed=borrowed;
-              bindFastPatchLodToMesh(gpu,rep,cached,true,mesh);
+              bindFastPatchLodToMesh(gpu,rep,cached,true,mesh,true);
             }
           }
           if(cached.controlStamp!==fp.controlStamp){

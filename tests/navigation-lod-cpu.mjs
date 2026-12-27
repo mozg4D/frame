@@ -268,6 +268,80 @@ export async function navigationLodCPU() {
     assert.deepEqual(retired, [allocations[1], row.counts]);
     checks.push({name: 'Failed group assembly preserves the live line uniform until retry', pass: true});
   }
+  const groupSource = extractFunction(source, 'meshRenderGroups', begin);
+  function groupFixture() {
+    const groups = [], pipeline = {getBindGroupLayout: () => ({})};
+    const gpu = {pipeline, edgePipeline: {...pipeline}, dummyTexture: {view: {}}, meshModeBuffer: {},
+      device: {createBindGroup(desc) { groups.push(desc); return desc; }}};
+    const mesh = {objectFrame: {}, drawIds: new Map([[0, {}]]), connected: {flags: {}}};
+    const tier = () => ({positions: {}, indices: {}, normals: {}, renderIndices: {}, splineWireEdges: {}});
+    const env = {poseUniform() {}};
+    vm.runInNewContext(groupSource, env);
+    const bind = (lod, viewOnly = true) => {
+      Object.assign(mesh, lod);
+      env.meshRenderGroups(gpu, mesh, viewOnly);
+      return [mesh.shadingBindGroup, mesh.edgeBindGroup];
+    };
+    const a = tier(), b = tier(), c = tier();
+    return {gpu, mesh, groups, a, b, c, bind};
+  }
+  {
+    const {gpu, mesh, groups, a, b, c, bind} = groupFixture();
+    const [light, wire] = bind(a, false);
+    const [far] = bind(b);
+    assert.notEqual(far, light);
+    for (let i = 0; i < 10; ++i) {
+      const near = bind(a);
+      assert.equal(near[0], light);
+      assert.equal(near[1], wire);
+      assert.equal(bind(b)[0], far);
+    }
+    assert.equal(groups.length, 4);
+    bind(c);
+    bind(a);
+    assert.equal(groups.length, 8, 'Retain at most one previous tier per occurrence');
+    assert.equal(gpu.meshRenderGroupStates.get(mesh).previous.previous, null);
+    bind(c, false);
+    bind(a);
+    assert.equal(groups.length, 12, 'Only view changes may reuse the previous tier');
+    checks.push({name: 'Alternate two live patch bind group pairs with a bounded cache', pass: true});
+  }
+  for (const key of ['positions', 'indices', 'renderIndices', 'splineWireEdges', 'normals',
+    'frame', 'flags', 'base', 'mode', 'view', 'pipeline', 'edgePipeline', 'device', 'shading', 'edge']) {
+    const {gpu, mesh, groups, a, b, bind} = groupFixture();
+    const [oldShade, oldEdge] = bind(a);
+    bind(b);
+    if (key in a) a[key] = {};
+    else if (key === 'frame') mesh.objectFrame = {};
+    else if (key === 'flags') mesh.connected.flags = {};
+    else if (key === 'base') mesh.drawIds.set(0, {});
+    else if (key === 'view') gpu.dummyTexture.view = {};
+    else if (key === 'mode') gpu.meshModeBuffer = {};
+    else if (key === 'shading' || key === 'edge') mesh[key + 'BindGroup'] = {};
+    else gpu[key] = {...gpu[key]};
+    const [shade, edge] = bind(a);
+    assert.notEqual(shade, oldShade);
+    assert.notEqual(edge, oldEdge);
+    assert.equal(groups.length, 6);
+    assert.equal(shade.entries.find(e => e.binding === 4).resource.buffer, mesh.connected.flags);
+    assert.equal(shade.entries.find(e => e.binding === 8).resource.buffer, mesh.drawIds.get(0));
+    checks.push({name: 'Reject a stale previous tier after replacing ' + key, pass: true});
+  }
+  {
+    const {gpu, mesh, groups, a, b, c, bind} = groupFixture();
+    const [near] = bind(a), [far] = bind(b);
+    const create = gpu.device.createBindGroup;
+    let calls = 0;
+    gpu.device.createBindGroup = desc => {
+      if (++calls === 2) throw Error('Edge failure');
+      return create(desc);
+    };
+    assert.throws(() => bind(c), /Edge failure/);
+    assert.equal(mesh.shadingBindGroup, far);
+    assert.equal(bind(a)[0], near);
+    assert.equal(groups.length, 5);
+    checks.push({name: 'An interrupted replacement keeps both valid tier groups', pass: true});
+  }
   return {pass: true, checks};
 }
 
