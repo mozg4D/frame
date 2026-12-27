@@ -131,3 +131,45 @@ test('B2-07 field and owner checks are scoped to one batch and one text kind', (
     globalThis.frameWasm = frameWasm;
   }
 });
+
+test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget without per-name encoding', () => {
+  const labels = [
+    'ASCII\u007f\u0080\u07ff\u0800\uffff',
+    '"\\\b\t\n\f\r\u000b\u0000\u001f',
+    'Δ 📐 \ud800\udc00\udbff\udfff',
+    '\ud800 \udfff\udfff\ud800-\ud800'
+  ];
+  for (const label of labels) {
+    const nodes = nodesFor(128), reads = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
+    const {FrameFields: fields} = authorRuntime({nodes});
+    for (const n of nodes) n.name = label;
+    const read = () => fields.readBatch(reads);
+    const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const limit = 262144, extra = limit - bytes(read());
+    for (let i = 0; i < nodes.length; i++)
+      nodes[i].name += 'x'.repeat(Math.floor(extra / nodes.length) + Number(i < extra % nodes.length));
+    const boundary = read();
+    assert.equal(bytes(boundary), limit);
+    nodes[0].name += 'x';
+    assert.throws(read, {code: 'LIMIT_EXCEEDED'});
+    nodes[0].name = nodes[0].name.slice(0, -2);
+    assert.equal(bytes(read()), limit - 1);
+  }
+
+  const nodes = nodesFor(128), reads = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
+  const {FrameFields: fields} = authorRuntime({nodes});
+  for (const n of nodes) n.name = 'Δ 📐 "' + n.id + '"';
+  const before = fields.readBatch(reads).items;
+  const encode = TextEncoder.prototype.encode, stringify = JSON.stringify;
+  let encoded = 0, serialized = 0, after;
+  try {
+    TextEncoder.prototype.encode = function(...args) { encoded++; return Reflect.apply(encode, this, args); };
+    JSON.stringify = function(...args) { serialized++; return Reflect.apply(stringify, this, args); };
+    after = fields.write(before);
+  } finally {
+    TextEncoder.prototype.encode = encode;
+    JSON.stringify = stringify;
+  }
+  assert.deepEqual(after, before);
+  assert.deepEqual({encoded, serialized}, {encoded: 0, serialized: 0});
+});

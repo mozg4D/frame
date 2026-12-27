@@ -14284,7 +14284,6 @@ const FrameParameters=(()=>{
 })();
 
 const FrameFields=(()=>{
- const utf8=new TextEncoder();
  const specs = Object.freeze({
      name: Object.freeze({
          id: 'name', label: 'Name', type: 'string', unit: null, access: 'read-write', phase: 'authoring',
@@ -14384,16 +14383,20 @@ const FrameFields=(()=>{
   if(!Object.hasOwn(d,'value')||!d.enumerable||!scalar(d.value)||(choices?!choices.includes(d.value):typeof d.value!==type))return {...result,availability:'invalid-value'};
   return {...result,value:d.value,availability:'available'};
  }
+ // Exact UTF-8 length of a JSON string, including quotes and lone surrogate escapes.
+ function stringBytes(s) {
+   let bytes = 2;
+   for (let i = 0; i < s.length; i++) {
+     const c = s.codePointAt(i);
+     if (c > 0xffff) { bytes += 4; i++; }
+     else if (c < 32) bytes += c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6;
+     else if (c >= 0xd800 && c <= 0xdfff) bytes += 6;
+     else bytes += c >= 0x800 ? 3 : c >= 0x80 || c === 34 || c === 92 ? 2 : 1;
+   }
+   return bytes;
+ }
  function bounded(value) {
    let count = 0, bytes = 0;
-   const stringBytes = s => {
-     for (let i = 0; i < s.length; i++) {
-       const c = s.charCodeAt(i);
-       if (c < 0x20 || c > 0x7e || c === 34 || c === 92)
-         return utf8.encode(JSON.stringify(s)).byteLength;
-     }
-     return s.length + 2;
-   };
    const visit = (v, depth = 0) => {
      if (++count > limits.values || depth > 64)
        FrameAuthorData.error('Field response exceeds structural budget', 'LIMIT_EXCEEDED');
