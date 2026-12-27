@@ -42,6 +42,8 @@ export const jsCpuSuites = [
   'tests/scene-control-ai-cpu.mjs',
   'tests/document-author-values-cpu.mjs',
   'tests/document-author-vectors.mjs',
+  'tests/document-author-numbers.mjs',
+  'tests/document-author-dictionary.mjs',
   'tests/html-player-cpu.mjs',
   'tests/plugins-core-cpu.mjs',
   'tests/performance-cpu.mjs',

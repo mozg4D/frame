@@ -14,10 +14,6 @@ import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {explicitUngroup} from './ungroup-replay.mjs';
 import {historyBoundary} from './document-hierarchy.mjs';
 import {documentHash} from './document-hash.mjs';
-import {authorValueInterchange} from './document-author-values.mjs';
-import {authorVectorInterchange} from './document-author-vectors.mjs';
-import {authorStringOrderInterchange} from './document-author-string-order.mjs';
-import {save as saveAuthorDocument} from './document-author-checks.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -1284,12 +1280,13 @@ try {
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
   if(!inventory && !process.argv.includes('--history-only')) {
-    const values=await authorValueInterchange(web,native);
-    const vectors=await authorVectorInterchange(web,native);
-    const stringOrder=await authorStringOrderInterchange(web,native,saveAuthorDocument);
+    const {authorInterchange}=await import('./document-author-interchange.mjs');
+    const filter=authorOnly?option('only',''):'';
+    const results=await authorInterchange(web,native,filter);
     const dir=join(repoRoot,'tests/results/unified-core');
     await mkdir(dir,{recursive:true});
-    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values,vectors,stringOrder},null,2));
+    await writeFile(join(dir,filter?'author-focused.json':'author-interchange.json'),
+      JSON.stringify({coreSourceId:id,adapter,dx12,...results},null,2));
   }
   if(!inventory && !authorOnly && !process.argv.includes('--history-only')) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
