@@ -180,6 +180,28 @@ export async function authorFieldIsolation(page) {
       return [refs[0].field, payload.text];
     };
     const accepted = await values();
+    let receiptClones = 0;
+    const clone = window.structuredClone;
+    window.structuredClone = function(value, ...args) {
+      if (value?.owner === owner && value.runtime === 'managed' && value.data?.records)
+        receiptClones++;
+      return clone.call(this, value, ...args);
+    };
+    let isolated;
+    try {
+      const direct = await get(), inspected = await call('authorData.inspect', {owner});
+      const unchanged = await call('authorData.replace', {
+        owner, expected: expect(direct), records: direct.data.records
+      });
+      direct.data.records[0].refs[0].field = 'visible';
+      inspected.references[0].ref.owner = 'f'.repeat(32);
+      unchanged.data.records[0].payload.text = 'Mutated unchanged result';
+      isolated = inspected.data.records[0].refs[0].field === 'name' &&
+        unchanged.data.records[0].refs[0].owner === owner &&
+        direct.data.records[0].payload.text === 'Inert 📐';
+    } finally { window.structuredClone = clone; }
+    const afterReceipts = await values();
+    isolated &&= (await get()).data.records[0].refs[0].owner === owner;
     await history('undo');
     const depths = async () => {
       const {undoDepth, redoDepth} = await history('status');
@@ -195,17 +217,22 @@ export async function authorFieldIsolation(page) {
     await call('fields.write', {writes: [write(current, current.value)]});
     const after = await depths(), intact = (await read()).value;
     await history('redo');
-    return {field, accepted, before, stale, invalid, after, intact, restored: await values()};
+    return {field, accepted, receiptClones, isolated, afterReceipts, before, stale, invalid,
+      after, intact, restored: await values()};
   });
   assert.equal(states.field, 'Before queue');
   assert.deepEqual(states.accepted, ['name', 'Inert 📐']);
+  assert.equal(states.isolated, true);
+  assert.deepEqual(states.afterReceipts, states.accepted);
+  assert.equal(states.receiptClones, 0);
   assert.equal(states.before[1], 1);
   assert.equal(states.stale, 'CONFLICT');
   assert.equal(states.invalid, 'INVALID_ARGUMENT');
   assert.deepEqual(states.after, states.before);
   assert.equal(states.intact, states.field);
   assert.deepEqual(states.restored, states.accepted);
-  return {checks: ['B2-03 caller and receipt isolation', 'B2-03 refusal and no-op preserve pending Redo']};
+  return {checks: ['B2-03 caller and receipt isolation', 'B2-03 refusal and no-op preserve pending Redo',
+    'B2-11 independent author replies without a second clone']};
 }
 
 if (isMainModule(import.meta.url)) {

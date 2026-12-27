@@ -78464,7 +78464,9 @@ return splinePipelinePromise;
               });
             handlerCompleted = true;
             if (!tool.dataOnly) await settle(allowGesture);
-            const result = copy(value ?? null);
+            // All three author replies own a fresh envelope from get(). Fields keep their copy.
+            const result = name === 'authorData.get' || name === 'authorData.inspect' ||
+              name === 'authorData.replace' ? value : copy(value ?? null);
             window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'complete' } }));
             return result;
           } catch (error) {
