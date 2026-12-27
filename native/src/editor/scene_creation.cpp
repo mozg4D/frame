@@ -357,13 +357,20 @@ CommandResult createSymmetry(SceneStore& scene, u32 axis,
 }
 
 CommandResult createCloner(SceneStore& scene, ClonerMode mode,
-                           std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
+                           std::span<const EntityId> inputs, EntityId parent, bool explicitInputs, Guid128 target) {
     const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
+    if (mode == ClonerMode::Surface && target.isValid()) {
+        const auto source = scene.findByGuid(target);
+        if (!scene.isAlive(source) || std::ranges::any_of(roots, [&](EntityId root) {
+                return root == source || scene.isAncestorOf(root, source);
+            })) return {false, "Object Cloner requires an independent source", {}, "INVALID_ARGUMENT"};
+    }
     EntityCreateDesc d{};
     d.name = "Cloner";
     d.kind = EntityKind::Cloner;
     d.clonerParams.radialOrObjectCount = 5u;
     d.clonerParams.mode = mode;
+    d.clonerParams.targetGuid = target;
     return wrapChildren(scene, d, roots, d.name, false, parent);
 }
 

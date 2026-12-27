@@ -856,6 +856,17 @@ bool extractJsonBoolField(const SimpleJson& params, std::string_view key, bool& 
     return true;
 }
 
+std::optional<ClonerMode> readClonerMode(const SimpleJson& params) {
+    std::string mode;
+    if (!extractJsonStringField(params, "type", mode) && !extractJsonStringField(params, "mode", mode))
+        return std::nullopt;
+    const auto key = toLowerCopy(mode);
+    if (key == "object" || key == "surface") return ClonerMode::Surface;
+    if (key == "radial") return ClonerMode::Radial;
+    if (key == "linear") return ClonerMode::Linear;
+    return ClonerMode::Grid;
+}
+
 bool validateTubeParams(const parametric::ParamSolidDesc& tube, const SimpleJson& params, std::string& error) {
     f64 outer = tube.exactOuterDiameter.resolve(tube.outerDiameter, 1000.0);
     f64 inner = tube.exactInnerDiameter.resolve(tube.innerDiameter, 1000.0);
@@ -1389,10 +1400,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::Cloner) {
             if (const auto* cur = scene.clonerParams(id)) {
                 auto cp = *cur;
-                if (extractJsonStringField(pj, "type", sv) || extractJsonStringField(pj, "mode", sv)) {
-                    const std::string lo = toLowerCopy(sv);
-                    setEq(cp.mode, (lo == "radial") ? ClonerMode::Radial : (lo == "object" || lo == "surface" ? ClonerMode::Surface : (lo == "linear" ? ClonerMode::Linear : ClonerMode::Grid)));
-                }
+                if (const auto mode = readClonerMode(pj)) setEq(cp.mode, *mode);
                 if (extractJsonNumberField(pj, "count", nv)) {
                     const u32 c = clonerCount(nv);
                     if (cp.mode == ClonerMode::Linear) setEq(cp.countX, c);
@@ -1790,7 +1798,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         !scene.isInstanceLinkValid(EntityId::invalid(), scene.findByGuid(*reference), explicitParent))
                         return {false, "Cloner parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
                 }
-                res = createCloner(scene, ClonerMode::Grid, sources, explicitParent, hasExplicitInputs);
+                res = createCloner(scene, readClonerMode(pView).value_or(ClonerMode::Grid), sources,
+                                   explicitParent, hasExplicitInputs, reference.value_or(Guid128{}));
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
                 bool isPt = (t == "pointlight" || t == "point light");
                 extractJsonBoolField(pView, "point", isPt);
@@ -2139,6 +2148,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (const auto* object = pobj.find("object"); object && object->k == SimpleJson::K::Str) {
                         reference = resolveObjectReference(scene, object->s);
                         if (!reference) return {false, "Cloner target object not found", {}, "NOT_FOUND"};
+                    } else if (readClonerMode(pobj) == ClonerMode::Surface) {
+                        // A previously dormant target becomes an input on this edit.
+                        const auto* cur = scene.clonerParams(id);
+                        if (cur && cur->mode != ClonerMode::Surface && cur->targetGuid.isValid())
+                            reference = cur->targetGuid;
                     }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
                     return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
@@ -2154,8 +2168,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (afterPar != beforePar) {
                 if (!scene.reparentEntity(id, afterPar, true, true, &he, reference))
                     return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
-            } else if (reference && reference->isValid() && !scene.isInstanceLinkValid(id, scene.findByGuid(*reference))) {
-                return {false, "Object reference would create a dependency cycle", {}, "INVALID_ARGUMENT"};
+            } else if (reference && reference->isValid()) {
+                const auto source = scene.findByGuid(*reference);
+                if (!scene.isAlive(source)) return {false, "Object reference not found", {}, "NOT_FOUND"};
+                if (!scene.isInstanceLinkValid(id, source))
+                    return {false, "Object reference would create a dependency cycle", {}, "INVALID_ARGUMENT"};
             }
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);

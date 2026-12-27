@@ -34,7 +34,7 @@ CommandResult createSymmetry(SceneStore& scene, u32 axis = 0,
 CommandResult createCloner(SceneStore& scene, ClonerMode mode = ClonerMode::Grid,
                            std::span<const EntityId> inputs = {},
                            EntityId parent = EntityId::invalid(),
-                           bool explicitInputs = false);
+                           bool explicitInputs = false, Guid128 target = {});
 CommandResult createLight(SceneStore& scene, bool isPoint = false);
 CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraParams& params = {});
 CommandResult createTarget(SceneStore& scene, EntityId parent = EntityId::invalid(),

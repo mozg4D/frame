@@ -22925,6 +22925,40 @@ static void testPortableUngroup(JobSystem& jobs) {
     CHECK(commands.dispatch("scene.create", {{"type", std::string("lathe")},
               {"inputs", std::vector{nested}}}).ok, "F27 shape inputs follow nested native Instances");
 
+    {
+        SceneStore doc;
+        CommandBus api;
+        registerCoreSceneCommands(api, doc);
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        const auto root = doc.createEntity(d), outside = doc.createEntity(d);
+        d.parent = root;
+        const auto child = doc.createEntity(d);
+        auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        auto create = [&](std::string mode, EntityId target) {
+            return api.dispatch("scene.create", {{"type", std::string("cloner")}, {"inputs", std::vector{root}},
+                {"params", std::string(R"({"type":")") + mode + R"(","object":")" + guid(target).toHex() + R"("})"}});
+        };
+        CHECK(!create("object", root).ok && !create("object", child).ok &&
+              doc.count() == 3 && !doc.undoDepth() && doc.parentOf(child) == root && !doc.parentOf(root).isValid(),
+              "F27 active object placement rejects its own input subtree before creation");
+        const auto owner = create("matrix", child).affectedEntity;
+        auto binding = [&](ClonerMode mode, Guid128 target) {
+            const auto* params = doc.clonerParams(owner);
+            return params && params->mode == mode && params->targetGuid == target;
+        };
+        auto update = [&](std::string params) {
+            return api.dispatch("scene.update", {{"id", owner}, {"params", std::move(params)}});
+        };
+        CHECK(binding(ClonerMode::Grid, guid(child)) &&
+              update(std::string(R"({"type":"object","object":")") + guid(outside).toHex() + R"("})").ok &&
+              binding(ClonerMode::Surface, guid(outside)) && doc.undo(), "F27 repair dormant target while activating");
+        CHECK(!update(R"({"type":"object"})").ok && !update(R"({"mode":"surface"})").ok &&
+              binding(ClonerMode::Grid, guid(child)) && doc.redo() && binding(ClonerMode::Surface, guid(outside)) &&
+              !doc.reparentEntity(outside, owner) && doc.undo() && update(R"({"type":"object","object":""})").ok &&
+              binding(ClonerMode::Surface, {}), "F27 refuse dormant child activation, retain Redo and permit clearing");
+    }
+
     // The old branch A -> J -> I reaches I through J, an Instance of I.
     // Moving both rows to a generator under a reference to A releases both
     // child edges. Testing I alone would retain A -> J and reject the edit.

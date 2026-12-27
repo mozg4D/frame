@@ -28372,13 +28372,32 @@ window.FrameSpline=(()=>{
     } finally {
       active.delete(n.id); }
   }
-  function dependencyValid(parents=new Map(),references=new Map(),extra=[]){
+  function dependencyValid(parents=new Map(),references=new Map(),extra=[],cloner=null){
     const all = [...nodes, ...extra], byId = new Map(all.map(n => [n.id, n])), byRef = new Map(), kids =
-      new Map();
+      new Map(), parentOf = n => parents.has(n.id) ? parents.get(n.id) : n.parent;
+    const destinations = new Set();
+    for (const [id, p] of parents) if (p !== byId.get(id)?.parent)
+      for (let n = byId.get(p); n && !destinations.has(n.id); n = byId.get(parentOf(n)))
+        destinations.add(n.id);
+    // Object placement requires a target outside the Cloner. Inspect only a
+    // new binding, activation or adopted path. Allow repairs of old scenes.
+    function containsNewSource(owner, source) {
+      const mode = cloner?.owner === owner ? cloner.mode : owner.params?.type;
+      if (mode !== 'object') return false;
+      let changed = references.has(owner.id) || owner.params?.type !== 'object' || extra.includes(owner);
+      if (!changed && !destinations.has(owner.id)) return false;
+      for (let row = source, depth = 0; row && depth < byId.size; depth++) {
+        if (row === owner) return changed;
+        const p = parentOf(row);
+        changed ||= p !== row.parent;
+        row = byId.get(p);
+      }
+      return false;
+    }
     for (const n of all) {
       if (n.nativeHash) byRef.set(n.nativeHash, n);
       if (n.name && !byRef.has(n.name)) byRef.set(n.name, n);
-      const p = parents.has(n.id) ? parents.get(n.id) : n.parent;
+      const p = parentOf(n);
       if (!kids.has(p)) kids.set(p, []);
       kids.get(p).push(n);
     }
@@ -28391,7 +28410,8 @@ window.FrameSpline=(()=>{
         ref = byId.get(reference) || byRef.get(reference) || (!references.has(n.id) &&
           n.params?.file ? objectReference('', n) : null),
         next = n.type === 'instance' ? (ref ? [ref] : []) : kids.get(n.id) || [];
-      if (n.type === 'cloner' && ref && reference !== 'Drop object' && !visit(ref)) return false;
+      if (n.type === 'cloner' && ref && reference !== 'Drop object' &&
+          (containsNewSource(n,ref) || !visit(ref))) return false;
       for (const c of next) if (!visit(c)) return false;
       active.delete(n.id);
       done.add(n.id);
@@ -75696,7 +75716,8 @@ return splinePipelinePromise;
           if (a.parent !== undefined && (!change || !bind&&!frameConstraintHierarchyValid(n,nextParent)))
             fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
           if (!FrameSpline.dependencyValid(a.parent !== undefined ? new Map([[n.id, parent?.id || null]]) : new Map(),
-              params?.object !== undefined ? new Map([[n.id, params.object]]) : new Map()
+              params?.object !== undefined ? new Map([[n.id, params.object]]) : new Map(), [],
+              n.type === 'cloner' && params?.type !== undefined ? {owner:n,mode:params.type} : null
             ))
             fail('INVALID_ARGUMENT', 'Instance/generator dependency cycle');
           if (n.type === 'instance') {

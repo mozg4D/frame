@@ -216,6 +216,28 @@ async function cpu() {
   const move = new Map([['other','box']]);
   assert.equal(shapes.dependencyValid(move),false);
   assert.equal(shapes.dependencyValid(move,new Map([['other','group']])),true);
+  const active = {type:'object',object:'alias'};
+  const beneath = (owner,mode)=>shapes.dependencyValid(new Map(),new Map(),[],{owner,mode});
+  const cloner = resolve('other'), alias = resolve('alias'), group = resolve('group');
+  cloner.params.type = 'matrix';
+  assert.throws(()=>inspectInputs({type:'cloner',inputs:['alias']},active),{code:'INVALID_ARGUMENT'});
+  alias.parent = group.id;
+  assert.throws(()=>inspectInputs({type:'cloner',inputs:['group']},active),{code:'INVALID_ARGUMENT'});
+  inspectInputs({type:'cloner',inputs:['group']},{...active,type:'matrix'});
+  inspectInputs({type:'cloner',inputs:['group']},{...active,object:'box'});
+  group.parent = cloner.id;
+  assert.equal(beneath(cloner,'object'),false,'dormant target cannot be activated as a child');
+  assert.equal(beneath(cloner,'radial'),true);
+  for (const object of ['box','','Drop object'])
+    assert.equal(shapes.dependencyValid(new Map(),new Map([[cloner.id,object]]),[],
+      {owner:cloner,mode:'object'}),true,'a broken binding can be replaced or cleared');
+  cloner.params.type = 'object';
+  assert.equal(shapes.dependencyValid(),true,'unrelated edits leave pre-existing links alone');
+  assert.equal(shapes.dependencyValid(new Map(),new Map([[cloner.id,'alias']])),false);
+  group.parent = null;
+  assert.equal(shapes.dependencyValid(new Map([['group',cloner.id]])),false);
+  assert.equal(shapes.dependencyValid(new Map([['group',cloner.id],['alias',null]])),true);
+  assert.throws(()=>inspectInputs({type:'symmetry',parent:cloner.id,inputs:['group']}),{code:'INVALID_ARGUMENT'});
   console.log('PASS generator inputs, hierarchy and Instance, Cloner and Target paths');
 
   const kernel = Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
@@ -415,9 +437,44 @@ async function editor(host, call) {
     const {objects,selection} = await call('scene.inspect');
     const {undoDepth,redoDepth} = await history('status');
     return {rows:objects.map(({hash,parent,worldMatrix,name,params})=>
-      ({hash,parent,worldMatrix,name,source:params?.object??''})),
+      ({hash,parent,worldMatrix,name,source:params?.object??'',mode:params?.type})),
       selected:selection.objects,undoDepth,redoDepth};
   };
+  // Object placement cannot sample its own inputs. A dormant matrix target
+  // is checked when activated and can be repaired in the same operation.
+  await call('scene.new');
+  {
+    const a = await call('scene.create',{type:'cube'});
+    const b = await call('scene.create',{type:'cube',parent:a.hash});
+    const c = await call('scene.create',{type:'cube'});
+    const make = (type,object)=>({type:'cloner',inputs:[a.hash],params:{type,object}});
+    const pristine = await capture();
+    for (const object of [a.hash,b.hash]) await reject('scene.create',make('object',object));
+    assert.deepEqual(await capture(),pristine,host+' Cloner inputs untouched');
+    const n = await call('scene.create',make('matrix',b.hash));
+    const activate = {id:n.hash,params:{type:'object'}};
+    const restore = {id:n.hash,params:{type:'object',object:c.hash}};
+    await call('scene.update',restore);
+    const after = await capture();
+    const binding = state=>state.rows.find(r=>r.hash===n.hash);
+    assert.equal(binding(after).source,c.hash);
+    assert.equal(binding(after).mode,'object');
+    await history('undo');
+    const before = await capture();
+    assert.equal(binding(before).source,b.hash);
+    assert.equal(binding(before).mode,'matrix');
+    await reject('scene.update',activate);
+    await reject('scene.update',{id:n.hash,params:{type:'object',object:a.hash}});
+    assert.deepEqual(await capture(),before,host+' dormant child activation keeps Redo');
+    await history('redo');
+    assert.deepEqual(await capture(),after,host+' repaired target replays');
+    await reject('scene.update',{id:c.hash,parent:n.hash});
+    await reject('scene.create',{type:'symmetry',parent:n.hash,inputs:[c.hash]});
+    assert.deepEqual(await capture(),after,host+' active Cloner cannot adopt its external target');
+    await history('undo');
+    await call('scene.update',{id:n.hash,params:{type:'object',object:''}});
+    assert.equal(binding(await capture()).source,'',host+' dormant child can be cleared');
+  }
   // The old source points at the new parent, directly or through an alias.
   for (const type of ['instance','cloner']) for (const indirect of [false,true]) {
     await call('scene.new');
