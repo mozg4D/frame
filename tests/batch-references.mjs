@@ -299,6 +299,28 @@ export async function batchReferences(host,call,raw) {
   await edit('undo');
   assert.deepEqual(await snapshot(),{...after,redoDepth:2});
   await batchOwnerPaths(call);
+  for(const key of ['id','hash']){
+    await call('scene.new');
+    const stale=ref('made.'+key);
+    const batchResult=await batch([make,
+      {name:'scene.create',args:{type:'group',name:stale}},
+      {name:'scene.delete',args:{ids:[ref('made.hash')]}},
+      {name:'scene.update',args:{id:stale,name:'Wrong owner'}}
+    ]);
+    const [old,shadow]=batchResult.results.map(r=>r.result);
+    const id=old[key], expected={code:'NOT_FOUND',message:'Object not found: '+id};
+    assert.equal(batchResult.completed,3);
+    assert.deepEqual(batchResult.results[3].error,expected);
+    await call('scene.update',{id:shadow.hash,name:'Pending'});
+    await edit('undo');
+    const held=await snapshot();
+    assert.deepEqual(held.objects,[[shadow.hash,id,null]]);
+    assert.equal(held.redoDepth,1);
+    await assert.rejects(()=>call('scene.update',{id,name:'Wrong owner'}),expected);
+    assert.deepEqual(await snapshot(),held);
+    await edit('redo');
+    assert.deepEqual((await snapshot()).objects,[[shadow.hash,'Pending',null]]);
+  }
   await batchObjectResults(call,raw);
   await batchReplacement(call);
   console.log('PASS',host,'G20-01 WG20-01 schema data, mixed CAS, partial execution, rollback and replay');

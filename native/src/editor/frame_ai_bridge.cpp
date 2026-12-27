@@ -353,7 +353,8 @@ const char* jsonSchemaTypeName(ArgType t) {
     }
 }
 
-bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scene, CommandArg& out) {
+bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scene, CommandArg& out,
+                     bool legacy = false) {
     auto resolveEntity = [&](const JsonVal& v, EntityId& outId) -> bool {
         if (v.kind == JsonVal::Kind::Null) {
             outId = EntityId::invalid();
@@ -386,6 +387,9 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
                 if (decimal) {
                     EntityId cand{static_cast<u32>(raw)};
                     if (scene.isAlive(cand)) { outId = cand; return true; }
+                    // A deleted public ID must not retarget an unrelated
+                    // owner whose display name happens to be those digits.
+                    if (!legacy) return false;
                 }
             }
             for (u32 i = 0; i < scene.count(); ++i) {
@@ -1090,7 +1094,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
             if (parent && v.kind != JsonVal::Kind::String)
                 return {false, "arguments.parent must be string", {}, "INVALID_ARGUMENT"};
             CommandArg converted{};
-            if (!coerceJsonToArg(v, param->type, scene, converted)) {
+            if (!coerceJsonToArg(v, param->type, scene, converted, legacy)) {
                 if (parent) return {false, "Object not found: " + v.sVal, {}, "NOT_FOUND"};
                 return {false, "Invalid JSON argument type for '" + k + "' in tool '" + toolName + "'"};
             }
