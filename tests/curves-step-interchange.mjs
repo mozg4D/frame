@@ -30,6 +30,10 @@ export async function stepFixture(modes=mixed) {
 
 const incomingFrames=[0,1,2,3,4,5,6],holdFrames=[0,1,2,3];
 const incomingValues=[[0,0,0],[0,3,3],[9,6,6]];
+// hash_codec.cpp imports position keys in metres (x * .001) and writes
+// millimetres (x * 1000). For 9 mm these are consecutive Float64 values
+// after zero, one and two native saves. A browser save must keep every bit.
+const wireX=[9,9.000000000000002,9.000000000000004];
 export async function incomingFixture() {
   return pack({kind:'number',dimensions:3,base:[0,0,0],keys:incomingValues.map((v,i)=>[i*3,{
     v,axes:[0,1,2],modes:i===1?mixed:hard,interp:i===1?'step':'hard',auto:[false,false,false],
@@ -50,7 +54,7 @@ function incomingExpected() {
   });
 }
 
-async function wire(base64,incoming=false) {
+async function wire(base64,incoming=false,nativeSaves=0) {
   const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
   const read=key=>H.read(blob,index.get(key));
   const [id]=await read(H.K.all);
@@ -58,7 +62,7 @@ async function wire(base64,incoming=false) {
   const track=data.animation.find(([path])=>path==='position')?.[1];
   assert.equal(track?.kind,'number');
   assert.deepEqual(track.keys.map(([f])=>f),incoming?[0,3,6]:[0,3]);
-  assert.deepEqual(track.keys.map(([,k])=>k.v),incoming?incomingValues:[[0,0,0],[6,6,6]]);
+  assert.deepEqual(track.keys.map(([,k])=>k.v),incoming?[[0,0,0],[0,3,3],[wireX[nativeSaves],6,6]]:[[0,0,0],[6,6,6]]);
   if(incoming) {
     const key=track.keys[1][1];
     assert.equal(key.tin[0],1);
@@ -162,19 +166,21 @@ async function cpu() {
 }
 
 const save=async api=>(await api.call('scene.export',{includeData:true})).base64;
-export async function stepRoundTrip(api,base64,modes,label,incoming=false) {
+export async function stepRoundTrip(api,base64,modes,label,incoming=false,[before,after]=[0,0]) {
   const open=data=>api.call('scene.open',{name:'curves-step.hash',base64:data});
   const sample=async id=>{
     const result=[];
     for(const frame of incoming?incomingFrames:holdFrames) result.push((await api.call('animation.trajectory',{id,frame})).sample.world);
     return result;
   };
-  const first=await wire(base64,incoming);
+  const first=await wire(base64,incoming,before);
   await open(base64);
-  const samples=await sample(first.id),output=await save(api),second=await wire(output,incoming);
+  const samples=await sample(first.id),output=await save(api),second=await wire(output,incoming,after);
   await open(output);
   const reopened=await sample(second.id);
-  return {output,report:{label,wanted:incoming?[hard,mixed,hard]:[modes,hard],initial:first.modes,saved:second.modes,samples,reopened}};
+  const report={label,wanted:incoming?[hard,mixed,hard]:[modes,hard],initial:first.modes,saved:second.modes,samples,reopened};
+  if(incoming)report.wireXmm={input:first.track.keys[2][1].v[0],saved:second.track.keys[2][1].v[0]};
+  return {output,report};
 }
 
 async function hosts() {
@@ -198,7 +204,7 @@ async function hosts() {
     if(process.argv.includes('--incoming'))cases.push({modes:mixed,incoming:true});
     for(const {modes,incoming} of cases) {
       const name=incoming?'incoming':modes[0],fixture=await (incoming?incomingFixture():stepFixture(modes));
-      const {output,report}=await stepRoundTrip(exe,fixture,modes,'EXE '+name,incoming);
+      const {output,report}=await stepRoundTrip(exe,fixture,modes,'EXE '+name,incoming,[0,1]);
       reports.push(report);
       files.push({native:output,modes,incoming,name});
     }
@@ -206,13 +212,13 @@ async function hosts() {
   const web=await webHost(root);
   try {
     for(const row of files){
-      const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.name,row.incoming);
+      const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.name,row.incoming,[1,1]);
       reports.push(report);
       row.web=output;
     }
   } finally {await web.close();}
   await desktop(async exe=>{
-    for(const row of files)reports.push((await stepRoundTrip(exe,row.web,row.modes,'PWA to EXE '+row.name,row.incoming)).report);
+    for(const row of files)reports.push((await stepRoundTrip(exe,row.web,row.modes,'PWA to EXE '+row.name,row.incoming,[1,2])).report);
   });
   verify(reports);
 }
