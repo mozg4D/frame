@@ -201,7 +201,9 @@ bool parseMiniJsonValue(std::string_view src, MiniJson& out) {
     return p == src.size();
 }
 
-hash::FrameValue jsonFrameValue(const MiniJson& value) {
+hash::FrameValue jsonFrameValue(const MiniJson& value, JsonNumbers numbers) {
+    if (numbers == JsonNumbers::Author && value.kind == MiniJson::Kind::Number)
+        return hash::frameJsonNumber(value.nVal);
     hash::FrameValue out{};
     using K = hash::FrameValue::Kind;
     switch (value.kind) {
@@ -209,13 +211,31 @@ hash::FrameValue jsonFrameValue(const MiniJson& value) {
     case MiniJson::Kind::Bool: out.kind = K::Bool; out.boolVal = value.bVal; break;
     case MiniJson::Kind::Number: out.kind = K::Double; out.dblVal = value.nVal; break;
     case MiniJson::Kind::String: out.kind = K::String; out.strVal = value.sVal; break;
-    case MiniJson::Kind::Array:
+    case MiniJson::Kind::Array: {
         out.kind = K::Array;
-        for (const auto& item : value.arr) out.arrayVal.push_back(jsonFrameValue(item));
+        out.arrayVal.reserve(value.arr.size());
+        bool numericVector = numbers == JsonNumbers::Author && value.arr.size() >= 3;
+        bool allInt32 = true;
+        for (const auto& item : value.arr) {
+            const auto& child = out.arrayVal.emplace_back(jsonFrameValue(item, numbers));
+            numericVector = numericVector && item.kind == MiniJson::Kind::Number;
+            allInt32 = allInt32 && child.kind == K::Int && std::in_range<i32>(child.intVal);
+        }
+        // The Web packs an entire numeric vector as Float64 if any element
+        // requires it, even a single -0. Mixed arrays keep their scalar tags.
+        if (numericVector && !allInt32) {
+            for (auto& child : out.arrayVal) {
+                if (child.kind != K::Int) continue;
+                child.kind = K::Double;
+                child.dblVal = static_cast<f64>(child.intVal);
+            }
+        }
         break;
+    }
     case MiniJson::Kind::Object:
         out.kind = K::Object;
-        for (const auto& [key, item] : value.obj) out.objectVal.emplace_back(key, jsonFrameValue(item));
+        out.objectVal.reserve(value.obj.size());
+        for (const auto& [key, item] : value.obj) out.objectVal.emplace_back(key, jsonFrameValue(item, numbers));
         break;
     }
     return out;
@@ -303,11 +323,11 @@ bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> all
 }
 
 bool validAuthorJson(const MiniJson& value, std::string& error) {
-    return author::validateAuthorJsonValue(jsonFrameValue(value), error);
+    return author::validateAuthorJsonValue(jsonFrameValue(value, JsonNumbers::Author), error);
 }
 
 bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error) {
-    const hash::FrameValue fv = jsonFrameValue(item);
+    const hash::FrameValue fv = jsonFrameValue(item, JsonNumbers::Author);
     if (!author::validateAuthorRecord(fv, error)) return false;
     record = AuthorRecord{};
     record.id = fv.findKey("id")->strVal;

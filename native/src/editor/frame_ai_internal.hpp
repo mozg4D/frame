@@ -64,7 +64,8 @@ struct MiniJson {
 };
 bool parseMiniJsonValue(std::string_view src, MiniJson& out);
 
-hash::FrameValue jsonFrameValue(const MiniJson& value);
+enum class JsonNumbers { Double, Author };
+hash::FrameValue jsonFrameValue(const MiniJson& value, JsonNumbers numbers = JsonNumbers::Double);
 
 std::optional<std::string> frameValueJson(const hash::FrameValue& value);
 

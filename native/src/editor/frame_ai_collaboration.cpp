@@ -2309,7 +2309,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 const auto plan = author::planAuthorReplace(
                     prevFv, allocIds, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ));
+                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author));
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};

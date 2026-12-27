@@ -150,6 +150,19 @@ constexpr int kMaxDepth = 128;
 
 } // namespace
 
+FrameValue frameJsonNumber(f64 value) {
+    FrameValue out;
+    if (std::abs(value) <= static_cast<f64>(kMaxSafeInt) && std::trunc(value) == value &&
+        !(value == 0.0 && std::signbit(value))) {
+        out.kind = FrameValue::Kind::Int;
+        out.intVal = static_cast<i64>(value);
+    } else {
+        out.kind = FrameValue::Kind::Double;
+        out.dblVal = value;
+    }
+    return out;
+}
+
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
     size_t at = 0;
     // Arrays resize and objects reserve all their slots before decoding any

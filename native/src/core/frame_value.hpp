@@ -62,6 +62,9 @@ struct FrameValue {
     }
 };
 
+// Match the Web scalar representation at a JSON boundary. Binary callers
+// choosing Int or Double explicitly keep that choice in encodeFrameValue.
+FrameValue frameJsonNumber(f64 value);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError = nullptr);
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError = nullptr);
 
