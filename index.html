@@ -55782,8 +55782,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if(scene!==mesh||generation!==orbitGeneration||!frameViewVisible(viewIndex)||drag||navigation.cancelled)continue;
           if(cameraNavigationOwned()){cancelCameraNavigation();break;}
           // Wheel ticks at the same anchor share the first surface readback.
-          let delta=Math.max(-1000,Math.min(1000,job.delta));
-          if(pendingWheel&&pendingWheel.x===job.x&&pendingWheel.y===job.y){delta+=Math.max(-1000,Math.min(1000,pendingWheel.delta));pendingWheel=null;}
+          let delta=job.delta;
+          if(pendingWheel&&pendingWheel.x===job.x&&pendingWheel.y===job.y){delta+=pendingWheel.delta;pendingWheel=null;}
+          if(!delta)continue;
           if(isPathTracedView(viewIndex)){lastWheelView=viewIndex;lastWheelActivityAt=performance.now();pathTracerPreemptForInput(viewIndex);}else lastWheelView=viewIndex;
           zoomAt(point||fallbackZoomPoint(job.x,job.y),job.x,job.y,zoom*Math.exp(-delta*(frameViewKind(viewIndex)?.004:.0015)));navigation.changed=true;
           if(isPathTracedView(viewIndex))schedulePathTracerSettle(200);
@@ -62729,7 +62730,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
     );
     onNavigation('wheel',event=>{
       event.preventDefault();if(cameraNavigationOwned()){cancelCameraNavigation();return;}if(drag||boxDrag||selectionBusy||gizmoSession||coreNumeric||editDrag||editFinishing||!scene)return;
-      const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1);
+      // Limit individual ticks in pixels. A delayed pick must not truncate their sum.
+      const unit=event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1;
+      const delta=Math.max(-1000,Math.min(1000,event.deltaY*unit));if(!delta)return;
       if(pendingWheel){pendingWheel.delta+=delta;pendingWheel.x=event.clientX;pendingWheel.y=event.clientY;}else pendingWheel={x:event.clientX,y:event.clientY,delta};
       processWheel();
     },{passive:false});
