@@ -18,6 +18,12 @@ const local = {version:1,revision:4,records:[
   {id,name:'Local',revision:3,kind:'opaque',refs:[{kind:'record',owner:'scene',id}],
     payload:{format:'frame.test',version:1,data:'unchanged'}}
 ]};
+function expandingMap() {
+  // Distinct strings exclude the repeated-string codec case G11. Keep IDs
+  // canonical so the ordinary WASM validator can check the expanded size.
+  const large = char => ({kind:'opaque',format:'text',data:char.repeat(1048576-91)});
+  return {records:{[id]:large('x'),['b'.repeat(32)]:large('y')}};
+}
 const invalid = {
   'version': x => {x.version = 2;},
   'missing-revision': x => {delete x.revision;},
@@ -50,7 +56,7 @@ async function* negativeCases() {
 }
 
 async function cpuReader() {
-  const {authorRuntime,fragment} = await import('./scene-data-runtime.mjs');
+  const {authorRuntime,fragment,frameWasm} = await import('./scene-data-runtime.mjs');
   const {FrameAuthorData} = authorRuntime();
   const decode = Function('FrameAuthorData','FrameHash','FramePlugins','nativeRecord','nativePlanningYield','decodeAppearancePlan',
     fragment('function frameValidateAuthoring(') + '\n' +
@@ -66,6 +72,14 @@ async function cpuReader() {
   const accepted = await decode(await fixture(empty,empty));
   assert.deepEqual(accepted.records.get(H.K.parameters).value.authorData,empty);
   assert.deepEqual(accepted.objects[0].authoring.authorData,empty);
+  const legacy = expandingMap();
+  const expanded = {version:1,revision:0,records:Object.entries(legacy.records).map(([key,r])=>({
+    id:key,name:'',revision:0,kind:r.kind,refs:[],payload:{format:r.format,version:1,data:r.data}
+  }))};
+  const validateExpanded = () => frameWasm.authorValidate(3,H.values.encode(expanded));
+  assert.match(validateExpanded(),/text limit/i);
+  expanded.records[1].payload.data = expanded.records[1].payload.data.slice(16);
+  assert.ok(!validateExpanded());
   const refused = {};
   for await (const [label,blob] of negativeCases()) {
     await assert.rejects(decode(blob),e=>{
@@ -304,12 +318,11 @@ export async function checkLegacyRoundtrip(api) {
   assert.deepEqual((await get('scene')).data.records[0].payload,{format:good.format,version:1,data:good.data});
 
   // 4,194,178 UTF-16 bytes before conversion, 4,194,336 after (32 over).
-  const large = {kind:'opaque',format:'text',data:'x'.repeat(1048576-64)};
   const cases = {
     schema:map({kind:'schema',format:'json-schema',data:'{}'}),
     binding:map({kind:'binding',data:'0'}),
     format:map({...good,kind:'opaque',format:'x'.repeat(129)}),
-    expanded:{records:{'old-1':large,'old-2':large}}
+    expanded:expandingMap()
   };
   const accepted = {};
   for (const [label,env] of Object.entries(cases)) {
