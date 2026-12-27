@@ -36363,6 +36363,7 @@ const FrameWasmCore=(()=>{
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
   let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paProjPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
+  let paTextView=null;
   function ensurePureAnimScratch(minText,minKeys,minFrames){
     if(paRawPtr&&minText<=paTextCap&&minKeys<=paKeyCap&&minFrames<=paFrameCap){syncMemViews();return;}
     const tCap=((Math.max(16384,paTextCap*2,minText)+7)&~7),kCap=Math.max(64,paKeyCap*2,minKeys),fCap=Math.max(256,paFrameCap*2,minFrames);
@@ -36372,7 +36373,7 @@ const FrameWasmCore=(()=>{
     if(paRawPtr)ex.frame_wasm_free(paRawPtr);
     paRawPtr=raw;paOutValPtr=(raw+7)&~7;paWorldPtr=paOutValPtr+8;paPivotPtr=paWorldPtr+128;paOutMatPtr=paPivotPtr+128;paCtrlPtr=paOutMatPtr+128;paProjPtr=paCtrlPtr+64;
     paTextPtr=paProjPtr+176;paKeysPtr=paTextPtr+tCap;paFramesPtr=paKeysPtr+kCap*64;paValuesPtr=paFramesPtr+fCap*8;
-    paTextCap=tCap;paKeyCap=kCap;paFrameCap=fCap;
+    paTextCap=tCap;paKeyCap=kCap;paFrameCap=fCap;paTextView=null;
     syncMemViews();
   }
   function packTrackAxisWindow(ptr,t,frames,start,end,axis){
@@ -36418,7 +36419,7 @@ const FrameWasmCore=(()=>{
   }
   function syncMemViews(){
     if(viewBuf===mem.buffer)return;
-    viewBuf=mem.buffer;
+    viewBuf=mem.buffer;paTextView=null;
     memU8=new Uint8Array(viewBuf);
     memF64=new Float64Array(viewBuf);
     memF32=new Float32Array(viewBuf);
@@ -40182,7 +40183,7 @@ const FrameWasmCore=(()=>{
       const kCode=typeof kind==='number'?kind:(km[kind]??-1);
       if(kCode<0)return false;
       ensurePureAnimScratch(text.length*3+8,0,0);
-      const {written}=te.encodeInto(text,memU8.subarray(paTextPtr,paTextPtr+paTextCap));
+      const {written}=te.encodeInto(text,paTextView??=memU8.subarray(paTextPtr,paTextPtr+paTextCap));
       return ex.frame_wasm_author_validate_text(kCode>>>0,paTextPtr,written>>>0)===1;
     },
     authorValidateCasEnvelope(curEpoch,expEpoch,curEnvRev,expEnvRev,activeCount,retiredCount){
@@ -40204,8 +40205,7 @@ const FrameWasmCore=(()=>{
       if(text.length>limit)return false;
       if(text.length===0)return ex.frame_wasm_field_validate_text_v1(kCode>>>0,0,0)===1;
       ensurePureAnimScratch(text.length*2+4,0,0);
-      const u16=new Uint16Array(mem.buffer,paTextPtr,text.length);
-      for(let i=0;i<text.length;i++)u16[i]=text.charCodeAt(i);
+      for(let i=0;i<text.length;i++)memDV.setUint16(paTextPtr+i*2,text.charCodeAt(i),true);
       return ex.frame_wasm_field_validate_text_v1(kCode>>>0,paTextPtr,text.length>>>0)===1;
     },
     preflightFieldWrites(rows){
@@ -40213,7 +40213,7 @@ const FrameWasmCore=(()=>{
       const n=Array.isArray(rows)?rows.length:0;
       if(!n||n>128)return {status:17,failedIndex:0};
       ensurePureAnimScratch(n*32+16,0,0);
-      const dv=new DataView(mem.buffer),base=paTextPtr,failPtr=paOutValPtr;
+      const dv=memDV,base=paTextPtr,failPtr=paOutValPtr;
       for(let i=0;i<n;i++){
         const r=rows[i],o=base+i*32;
         dv.setFloat64(o,+(r.numValue??0),true);
