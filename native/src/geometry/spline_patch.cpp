@@ -1001,6 +1001,29 @@ std::optional<std::string> SplineAuthoringBlob::findStringParam(std::string_view
     return std::nullopt;
 }
 
+// Follow the directed edge references in each outer rim and hole. Two
+// different curves can form a valid two-edge loop.
+bool validSplineBoundaries(const SplineCageData& cage) {
+    for (const auto& cell : cage.sourceCells) {
+        if (cell.loops.empty()) return false;
+        for (const auto& loop : cell.loops) {
+            if (loop.size() < 2) return false;
+            u32 first = kInvalidU32, last = kInvalidU32;
+            for (const auto ref : loop) {
+                if (ref.edge >= cage.segments.size()) return false;
+                const auto& edge = cage.segments[ref.edge];
+                const u32 start = ref.reversed ? edge.b : edge.a;
+                if (start >= cage.vertices.size()) return false;
+                if (first == kInvalidU32) first = start;
+                else if (last != start) return false;
+                last = ref.reversed ? edge.a : edge.b;
+            }
+            if (last != first) return false;
+        }
+    }
+    return true;
+}
+
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError) {
     out = SplineAuthoringBlob{};
     ByteReader br{bytes.data(), bytes.size(), 0};
@@ -1232,6 +1255,10 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
         return false;
     }
 
+    if (!validSplineBoundaries(cage)) {
+        if (outError) *outError = "Invalid authored surface boundary";
+        return false;
+    }
     out.data = std::move(cage);
     return true;
 }
@@ -1272,6 +1299,10 @@ bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> pa
 
     bw.writeU8(cage ? 1u : 0u);
     if (!cage) return true;
+    if (!validSplineBoundaries(*cage)) {
+        if (outError) *outError = "Invalid authored surface boundary";
+        return false;
+    }
 
     // Authoring normally supplies stable IDs and complete sequences. Only
     // procedural or imported cages needing repairs require writable storage.

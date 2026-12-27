@@ -3515,14 +3515,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     next.cage.version = 4;
                     for (const auto& cell : cells->a) {
                         const auto* loops = cell.find("loops");
-                        if (!loops || loops->k != SimpleJson::K::Arr || loops->a.empty())
+                        if (!loops || loops->k != SimpleJson::K::Arr)
                             return {false, "Invalid authored surface cell"};
                         auto& out = next.cage.sourceCells.emplace_back();
                         for (const auto& refs : loops->a) {
-                            if (refs.k != SimpleJson::K::Arr || refs.a.size() < 2)
+                            if (refs.k != SimpleJson::K::Arr)
                                 return {false, "Invalid authored surface boundary"};
                             auto& loop = out.loops.emplace_back();
-                            u32 first = kInvalidU32, last = kInvalidU32;
+                            loop.reserve(refs.a.size());
                             for (const auto& ref : refs.a) {
                                 const auto* edge = ref.find("edge");
                                 const auto* reverse = ref.find("reversed");
@@ -3530,17 +3530,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     return {false, "Invalid authored surface edge"};
                                 const auto it = segIdxById.find(edge->s);
                                 if (it == segIdxById.end()) return {false, "Unknown authored surface edge"};
-                                const auto& s = next.cage.segments[it->second];
-                                const bool reversed = reverse && reverse->b;
-                                const u32 start = reversed ? s.b : s.a;
-                                if (loop.empty()) first = start;
-                                else if (last != start) return {false, "Disconnected authored surface boundary"};
-                                last = reversed ? s.a : s.b;
-                                loop.push_back({it->second, reversed});
+                                loop.push_back({it->second, reverse && reverse->b});
                             }
-                            if (last != first) return {false, "Open authored surface boundary"};
                         }
                     }
+                    if (!validSplineBoundaries(next.cage)) return {false, "Invalid authored surface boundary"};
                 }
                 if (const auto* counter = root.find("next")) {
                     i64 n;

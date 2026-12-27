@@ -208,6 +208,7 @@ struct SplinePatchOptions {
 };
 
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).
+bool validSplineBoundaries(const SplineCageData& cage);
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
 bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
                       const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError = nullptr);

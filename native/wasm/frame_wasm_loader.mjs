@@ -5120,7 +5120,8 @@ export async function loadFrameWasm(wasmSource) {
             for (const lp of loops) {
                 dv.setUint32(o, lp.length, true); o += 4;
                 for (const r of lp) {
-                    const ei = info.sIdx.has(r.edge) ? info.sIdx.get(r.edge) : 0;
+                    const ei = info.sIdx.get(r.edge);
+                    if (ei === undefined) throw Error('Unknown spline boundary edge');
                     dv.setUint32(o, ei, true); o += 4;
                     buf[o++] = r.reversed ? 1 : 0;
                 }
@@ -5131,6 +5132,7 @@ export async function loadFrameWasm(wasmSource) {
 
     function readCageCellsInfo(bytes, dv, ref, cage, sIds) {
         const mode = bytes[ref.o++];
+        if (mode !== 0 && mode !== 1 && mode !== 2) throw Error('Invalid spline cells response');
         const rd32 = () => { const v = dv.getUint32(ref.o, true); ref.o += 4; return v; };
         const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
         if (mode === 1) {
@@ -6316,7 +6318,8 @@ export async function loadFrameWasm(wasmSource) {
         rec.approxAngle = data?.approximation?.angle;
         const vB = (opts.vertices || []).map((s) => textEncoder.encode(String(s)));
         const sB = (opts.segments || []).map((s) => textEncoder.encode(String(s)));
-        let size = 4 + 1 + rec.size + 4 + 4;
+        const cells = data.version === 4 && data.sourceCells?.length ? encodeCageCellsInfo(data, rec.sIdx) : null;
+        let size = (cells?.size || 0) + 4 + 1 + rec.size + 4 + 4;
         for (const b of vB) size += 4 + b.byteLength;
         for (const b of sB) size += 4 + b.byteLength;
         const buf = new Uint8Array(size);
@@ -6329,6 +6332,7 @@ export async function loadFrameWasm(wasmSource) {
         for (const b of vB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
         d.setUint32(o, sB.length >>> 0, true); o += 4;
         for (const b of sB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
+        if (cells) writeCageCellsInfo(buf, d, o, cells);
         return buf;
     }
 
@@ -6343,6 +6347,7 @@ export async function loadFrameWasm(wasmSource) {
         for (let i = 0; i < vc; i++) vertices[i] = rdStr();
         const sc = rd32(); const segments = new Array(sc);
         for (let i = 0; i < sc; i++) segments[i] = rdStr();
+        if (ref.o < bytes.length) readCageCellsInfo(bytes, d, ref, c.cage, c.sIds);
         return { data: c.cage, vertices, segments };
     }
 
@@ -6415,7 +6420,8 @@ export async function loadFrameWasm(wasmSource) {
         rec.nextId = data?.next || data?.nextId || 1;
         rec.approxAngle = data?.approximation?.angle;
         const sB = (segments || []).map((s) => textEncoder.encode(String(s)));
-        let size = 4 + 4 + rec.size;
+        const cells = data.version === 4 && data.sourceCells?.length ? encodeCageCellsInfo(data, rec.sIdx) : null;
+        let size = (cells?.size || 0) + 4 + 4 + rec.size;
         for (const b of sB) size += 4 + b.byteLength;
         const buf = new Uint8Array(size);
         const d = new DataView(buf.buffer);
@@ -6424,6 +6430,7 @@ export async function loadFrameWasm(wasmSource) {
         d.setUint32(o, sB.length >>> 0, true); o += 4;
         for (const b of sB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
         o = writeCageRecord(buf, d, o, rec);
+        if (cells) writeCageCellsInfo(buf, d, o, cells);
         return buf;
     }
 
@@ -6443,6 +6450,7 @@ export async function loadFrameWasm(wasmSource) {
         for (let i = 0; i < sc; i++) segments[i] = rdStr();
         if (!ok) return { ok: false, reason };
         const c = readCageRecord(bytes, d, ref);
+        if (ref.o < bytes.length) readCageCellsInfo(bytes, d, ref, c.cage, c.sIds);
         return { ok: true, sequence, segments, closed, data: c.cage };
     }
 

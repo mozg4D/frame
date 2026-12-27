@@ -35,13 +35,19 @@ function cellCage() {
   }
   return d;
 }
-async function seed(data=expected) {
+async function seed(data=expected,breakHole=false) {
   const {K,T,address}=H;
+  const bytes=codec.encode({type:'spline',params:{},data});
+  if(breakHole) {
+    // Last field in this v4 shape is the orientation of the hole closing edge.
+    assert.equal(bytes.at(-1),1);
+    bytes[bytes.length-1]=0;
+  }
   const rows=[
     [K.version,T.uint32,Uint32Array.of(1)],[K.all,T.ids,[id]],
     [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}],
     [address(id,'type'),T.bytes,Uint8Array.of(0)],[address(id,'name'),T.text,'Spline cycle'],
-    [address(id,'spline'),T.bytes,codec.encode({type:'spline',params:{},data})]
+    [address(id,'spline'),T.bytes,bytes]
   ];
   const blobs=await Promise.all(rows.map(async([id,type,value])=>(await H.pack({id,type,value})).blob));
   return Buffer.from(await new Blob(blobs).arrayBuffer()).toString('base64');
@@ -115,14 +121,20 @@ function checkCellWire(core) {
   assert.deepEqual(d.sourceCells[1],input.sourceCells[1]);
   const reparse=data=>codec.decode(codec.encode({type:'spline',params:{},data}).slice()).data;
   assert.deepEqual(reparse(d).sourceCells,d.sourceCells);
+  const bad=structuredClone(d);
+  const edge=bad.sourceCells[1].loops[0][2];
+  edge.reversed=!edge.reversed;
+  assert.throws(()=>core.splineDeleteElements(bad,{segments:['ea1']}),'disconnected WASM boundary');
   const cut=core.splineDeleteElements(d,{segments:['ea1']}).data;
   assert.equal(Object.hasOwn(cut.segments,'ea1'),false);
   assert.deepEqual(reparse(cut).sourceCells,[input.sourceCells[1]]);
-  checks+=7;
+  checks+=8;
 }
 if(process.argv.includes('--wire')) {
   const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  const {loadFrameWasm}=await import('../native/wasm/frame_wasm_loader.mjs');
   checkCellWire(await loadActualBrowserFrameWasmCore());
+  checkCellWire(await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url))));
 }
 async function exercise(write,read=write) {
   let call;
@@ -204,6 +216,10 @@ async function exercise(write,read=write) {
     broken.sourceCells[0].loops[1][2].reversed=false;
     await assert.rejects(call('spline.replace',{id,data:broken}),'broken hole');
     checkLoops('rejected hole edit',await inspect());
+    const badFile=await seed(cells,true);
+    await assert.rejects(decode(badFile),'disconnected SLP1 boundary');
+    await assert.rejects(call('scene.open',{name:'broken-hole.hash',base64:badFile}),'disconnected HASH boundary');
+    checkLoops('rejected hole import',await inspect());
     if(pair) {
       const {base64:returned}=await call('scene.export',{format:'hash',includeData:true});
       checkLoops('returned cell bytes',await decode(returned));

@@ -24753,10 +24753,9 @@ function frameSyncEngineVisibility(){
 function frameCellLoops(data, cell, pairs) {
   let loops;
   if (cell?.loops)
-    loops = cell.loops.map(loop => loop.map(r => ({ edge: r.edge, reversed: !!r.reversed })));
+    loops = cell.loops;
   else {
-    pairs ??= new Map(Object.values(data.segments).map(e => [[e.a, e.b].sort().join('|'), e.id]));
-    if (!Array.isArray(cell) || cell.length < 3)
+    if (!pairs || !Array.isArray(cell) || cell.length < 3)
       throw Error('Invalid authored surface cell');
     loops = [
       cell.map((a, i) => {
@@ -24770,7 +24769,8 @@ function frameCellLoops(data, cell, pairs) {
         (r, i) => {
           const e = data.segments[r.edge], next = loop[(i + 1) % loop.length], n =
             data.segments[next.edge];
-          return !e || !n || (r.reversed ? e.a : e.b) !== (next.reversed ? n.b : n.a);
+          return !e || !n || (r.reversed !== undefined && typeof r.reversed !== 'boolean') ||
+            (r.reversed ? e.a : e.b) !== (next.reversed ? n.b : n.a);
         }
       )))
     throw Error('Invalid authored surface boundary');
@@ -24899,9 +24899,10 @@ function createFrameSplineCodec(types){
         vector(h.out);
       }
       if (d.sourceCells || d.version >= 3) {
-        const pairs = new Map(segments.map(([id, e]) => [[e.a, e.b].sort().join('|'), id]));
+        let pairs;
         u32(d.sourceCells?.length || 0);
         for (const cell of d.sourceCells || []) {
+          if (!cell?.loops) pairs ??= new Map(segments.map(([id, e]) => [[e.a, e.b].sort().join('|'), id]));
           const loops = frameCellLoops(d, cell, pairs);
           u32(loops.length);
           for (const loop of loops) {

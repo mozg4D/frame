@@ -5393,13 +5393,13 @@ bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
                 for (uint32_t ri = 0; ri < refCount; ++ri) {
                     uint32_t eIdx = 0u;
                     uint8_t rev = 0u;
-                    if (!r.u32v(eIdx) || !r.u8v(rev) || eIdx >= sCount) return false;
+                    if (!r.u32v(eIdx) || !r.u8v(rev) || rev > 1 || eIdx >= sCount) return false;
                     cell.loops[li][ri] = {eIdx, rev != 0u};
                 }
             }
             c.sourceCells.push_back(std::move(cell));
         }
-        return true;
+        return frame::validSplineBoundaries(c);
     }
     if (mode == 2u) {
         uint32_t triCount = 0u;
