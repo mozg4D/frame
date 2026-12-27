@@ -161,7 +161,15 @@ try{
  check('Missing file marks Instance red and retains last complete geometry',await page.locator('#row-'+linked.id+' .ob-name').evaluate(el=>el.style.getPropertyValue('--object-color'))==='#ff5555'&&!!(await object(instance.hash)).bounds);
  await write('part.hash',second.base64);await page.waitForFunction(hash=>!frameFiles.state(frameNodeByHash(hash)).error,instance.hash,{timeout:10000});check('Recreated files recover automatically',!(await object(instance.hash)).buildError);
  await call('scene.open',{name:'linked.hash',base64:saved.base64});linked=await object(instance.hash);check('Linked Instance and native folder grant survive HASH reopen',linked.file?.status==='ready'&&near(linked.matrix,placement),linked);
- await call('scene.update',{id:instance.hash,params:{object:duplicate.hash}});check('Assigning Object clears File',(await object(instance.hash)).params.file==='');await call('edit.history',{action:'undo'});check('Undo restores linked source',(await object(instance.hash)).params.file==='part.hash');
+ const conflict=await page.evaluate(async([id,object])=>{
+  try{await frameAI.call('scene.update',{id,params:{file:'part.hash',object}});return null;}catch(error){return error.code;}
+ },[instance.hash,duplicate.hash]);
+ const unchanged=await object(instance.hash);
+ check('Object and File together reject without replacing the linked source',conflict==='INVALID_ARGUMENT'&&unchanged.params.file==='part.hash'&&unchanged.params.object==='',conflict);
+ await call('scene.update',{id:instance.hash,params:{file:'',object:duplicate.hash}});
+ const switched=await object(instance.hash);
+ check('Explicit File to Object switch keeps the chosen source',switched.params.file===''&&switched.params.object===duplicate.hash,switched.params);
+ await call('edit.history',{action:'undo'});check('Undo restores linked source',(await object(instance.hash)).params.file==='part.hash');
  check('Undo retains current linked-source material identities',await page.evaluate(hash=>{const source=frameFiles.source(frameNodeByHash(hash));return nodes.filter(n=>n.fileSource===source.fileSource).some(n=>n.tags.some(t=>t.kind==='material'&&materials[t.material]?.name==='Linked red'));},instance.hash));
  const converted=await call('scene.connect',{ids:[instance.hash]});report.converted=converted;linked=await object(instance.hash);check('Make Editable unpacks to a placed native group',linked.type==='group'&&near(linked.matrix,placement),linked);
  check('Make Editable retains parametric source objects',(await inspect()).objects.some(n=>n.type==='cube'&&n.params['size x']===45&&!n.file));
