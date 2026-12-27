@@ -35,13 +35,24 @@ async function decode(base64) {
   const bytes=await H.read(blob,index.get(H.address(id,'spline')));
   return codec.decode(bytes).data;
 }
-const errors=[];
+const errors=[],zeroSigns=[];
 let checks=0;
 function verify(stage,d,want=expected) {
+  function normalizeZero(v,w,path) {
+    if(typeof v==='number' && v===0 && w===0 && !Object.is(v,w)) {
+      zeroSigns.push({stage,path,actual:Object.is(v,-0)?'-0':'+0'});
+      return w;
+    }
+    if(Array.isArray(v)) return v.map((x,i)=>normalizeZero(x,w?.[i],path+'['+i+']'));
+    if(v&&typeof v==='object') return Object.fromEntries(Object.entries(v).map(
+      ([k,x])=>[k,normalizeZero(x,w?.[k],path+'.'+k)]));
+    return v;
+  }
   const check=(key,got,want)=>{
     checks++;
-    if (typeof want==='number'&&typeof got==='number'&&Math.abs(want-got)<1e-14) return;
-    try {assert.deepEqual(got,want);} catch {errors.push({stage,key,got:got??null,want});}
+    if (key==='vertex precision'&&typeof got==='number'&&Math.abs(want-got)<1e-14) return;
+    try {assert.deepEqual(normalizeZero(got,want,key),want);}
+    catch(e) {errors.push({stage,key,got:got??null,want,detail:e.message});}
   };
   check('freeHandles',d?.freeHandles?.v1,want.freeHandles.v1);
   check('vertex precision',d?.vertices?.v1?.[0],want.vertices.v1[0]);
@@ -125,5 +136,5 @@ try {
   const exit=await session?.close();
   if(exit) assert.equal(exit.code,0);
 }
-console.log(JSON.stringify({checks,errors},null,2));
+console.log(JSON.stringify({checks,zeroSigns,errors},null,2));
 if(errors.length)process.exitCode=1;
