@@ -92,6 +92,18 @@ async function exercise(call) {
     await save('equal bytes',equal);
     await call('edit.history',{action:'undo'});
     await save('undo bytes');
+    if (process.argv.includes('--negative')) {
+      for (const [name,mutate] of [
+        ['malformed free end',d=>{d.freeHandles.v1.in=[1,2];}],
+        ['orphaned vertex',d=>{d.vertices.v3=[1,1,1];}],
+        ['duplicate sequence',d=>{d.sequences.push({...d.sequences[0],segments:[],first:null});}],
+      ]) {
+        const data=structuredClone(expected);
+        mutate(data);
+        await assert.rejects(call('spline.replace',{id,data}),name);
+        verify(name,await inspect());
+      }
+    }
     await call('edit.history',{action:'redo'});
     const redone=await save('redo bytes',equal);
     await open(redone);
