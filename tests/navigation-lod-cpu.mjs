@@ -67,13 +67,18 @@ export async function navigationLodCPU() {
     const {env, gpu, space, frames, timers} = fixture();
     const fp = {mode, fullLod: 8, controlStamp: 7, autoLod: true, lods: new Map()};
     const mesh = {fastPatch: fp, buffers: []}, buffer = {}, released = [], errors = [];
-    space.meshes = [mesh, ...Array(255).fill({})];
+    let scans = 0;
+    space.meshes = [...Array(255).fill({}), mesh];
+    for (const op of ['indexOf','includes']) space.meshes[op] = function(value) {
+      scans++;
+      return Array.prototype[op].call(this,value);
+    };
     space.lodMotionUntil = 0;
     const change = step => { if (step === phase) interrupt({env, gpu, space, fp, mesh}); };
     Object.assign(env, {
       drag: null, pendingWheel: null, heldPointers: new Set(), gizmoSession: null, editDrag: null,
       fastPatchFullLodLocks: 0, splineLoadFinalizing: false, fastPatchLodTimer: 0, fastPatchLodBusy: false,
-      fastPatchLodBuilding: new WeakSet(), fastPatchLodPending: new Map([[fp, {gpu, space, mesh, level: 2}]]),
+      fastPatchLodBuilding: new WeakSet(), fastPatchLodPending: new Map([[fp, {gpu, space, mesh, slot: 255, level: 2}]]),
       compileFastPatchTopology() { return {}; },
       async buildFastPatchLodGPU() { change('upload'); return {buffers: [buffer]}; },
       writeFastPatchInfo() {}, dispatchFastPatchLod() {},
@@ -84,7 +89,7 @@ export async function navigationLodCPU() {
     await env.runFastPatchLodQueue();
     assert.equal(env.fastPatchLodBusy, false);
     assert.equal(env.fastPatchLodBuilding.has(fp), false);
-    return {env, space, fp, mesh, buffer, released, errors, frames, timers};
+    return {env, space, fp, mesh, buffer, released, errors, frames, timers, scans};
   }
   for (const [cause, interrupt, phase] of [
     ['scene replacement', ({env}) => { env.scene = {}; }],
@@ -106,6 +111,12 @@ export async function navigationLodCPU() {
     env.drag = {navigated: true};
     space.lodMotionUntil = 200;
   }, 'normals');
+  assert.equal(resumed.scans, 0, 'Unchanged slot does not scan all meshes');
+  const moved = await build('cad', ({space}) => space.meshes.reverse());
+  assert.equal(moved.scans, 1, 'Refresh the slot once if the owner moved');
+  assert.equal(moved.fp.lods.get(2).controlStamp, 7);
+  assert.deepEqual(moved.released, []);
+  checks.push({name: 'Check the retained slot and follow a reordered owner', pass: true});
   assert.equal(resumed.fp.lods.get(2).controlStamp, 7);
   assert.deepEqual(resumed.mesh.buffers, [resumed.buffer]);
   assert.equal(resumed.frames.length, 0, 'Do not redraw for a ready tier during motion');

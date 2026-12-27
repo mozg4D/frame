@@ -69721,7 +69721,8 @@ state.pending = false; }
       fastPatchLodPending.delete(fp);
       const {gpu,mesh,level,space}=job;
       const {lods,controlStamp}=fp;
-      const live=()=>gpu&&gpu===renderer&&!gpu.dead&&scene===space&&mesh.fastPatch===fp&&fp.autoLod&&space.meshes.includes(mesh);
+      const live=()=>gpu&&gpu===renderer&&!gpu.dead&&scene===space&&mesh.fastPatch===fp&&fp.autoLod&&
+        (space.meshes[job.slot]===mesh||(job.slot=space.meshes.indexOf(mesh))>=0);
       const current=()=>live()&&fp.lods===lods&&fp.controlStamp===controlStamp&&!lods.has(level);
       if(!current()||fp.pinnedFullCamKey||fastPatchLodBuilding.has(fp)){
         if(fastPatchLodPending.size)scheduleFastPatchLodFlush();return;
@@ -69868,12 +69869,11 @@ state.pending = false; }
             dispatchFastPatchLod(gpu,fp,cached);cached.controlStamp=fp.controlStamp;
             if(!cached.useAnalyticNormals){
               const space=scene,stamp=fp.controlStamp;
-              computeFastPatchNormals(gpu, mesh, cached,
-                () => scene === space && scene.meshes.includes(mesh) &&
-                  mesh.fastPatch === fp && fp.lods.get(fp.activeLod) === cached && fp.controlStamp === stamp
-              ).then(ok => {
-                  if (ok && scene === space && mesh.fastPatch === fp &&
-                      fp.lods.get(fp.activeLod) === cached) {
+              const current=()=>scene===space&&renderer===gpu&&!gpu.dead&&mesh.fastPatch===fp&&
+                fp.lods.get(fp.activeLod)===cached&&fp.controlStamp===stamp&&
+                (space.meshes[mi]===mesh||space.meshes.includes(mesh));
+              computeFastPatchNormals(gpu, mesh, cached, current).then(ok => {
+                  if (ok && current()) {
                     sceneFrameDirty = true;
                     draw(true, single && !FrameViewWindows.size, true);
                   }
@@ -69881,7 +69881,7 @@ state.pending = false; }
             }
           }
         }else if(!fastPatchLodBuilding.has(fp)){
-          fastPatchLodPending.set(fp,{gpu,mesh,fp,level:chosen,space:scene});
+          fastPatchLodPending.set(fp,{gpu,mesh,fp,level:chosen,space:scene,slot:mi});
           scheduleFastPatchLodFlush();
         }
       }
