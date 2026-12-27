@@ -1,5 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/selection.hpp"
 
 namespace frame {
 
@@ -394,11 +395,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                                           ? Mat4d::inverseAffine(scene.liveWorldFrame(scene.toDense(unitePasteTarget)).millimetres())
                                           : Mat4d::identity();
 
-    std::vector<Guid128> beforeSelGuids;
-    for (EntityId sid : scene.selectedEntities()) {
-        if (scene.isAlive(sid)) beforeSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
-    }
-
+    auto beforeSelection = recordUndo ? scene.captureSelection() : HistorySelection{};
     HistoryEntry hist{};
     hist.label = "Paste";
 
@@ -649,28 +646,21 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         scene.setSelection(newRoots);
     }
     if (recordUndo && !hist.ops.empty()) {
-        std::vector<Guid128> afterSelGuids;
-        for (EntityId sid : newRoots) {
-            if (scene.isAlive(sid)) afterSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
-        }
+        auto afterSelection = scene.captureSelection();
+        const auto restore = [](HistorySelection saved) {
+            return [saved = std::move(saved)](SceneStore& self) {
+                std::vector<EntityId> ids(saved.ordered.size());
+                EntityId primary;
+                if (editor::writeSelection({saved.ordered, saved.primary}, std::span(ids), primary,
+                                           EntityId::invalid(), [&](Guid128 id, u32) { return self.findByGuid(id); }))
+                    self.setSelectionWithPrimary(ids, primary);
+            };
+        };
         HistoryCustomOp selOp{};
-        selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-        selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-            }
-            self.setSelection(ids);
-        };
-        selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : afterSelGuids) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-            }
-            self.setSelection(ids);
-        };
+        selOp.approxBytes = 2u * sizeof(HistorySelection) +
+                            (beforeSelection.ordered.capacity() + afterSelection.ordered.capacity()) * sizeof(Guid128);
+        selOp.sceneUndoFn = restore(std::move(beforeSelection));
+        selOp.sceneRedoFn = restore(std::move(afterSelection));
         hist.ops.push_back(std::move(selOp));
         scene.commitHistory(std::move(hist));
     }

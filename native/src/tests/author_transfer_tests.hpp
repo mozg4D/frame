@@ -95,6 +95,31 @@ static void testAuthorTransfer() {
         src.selectSingle(group);
         SceneClipboard clip;
         CHECK(clip.copySelected(src) && clip.count() == 2, "G15-03 copy freezes both owners");
+        if (count == 1) {
+            SceneClipboard single;
+            src.selectSingle(src.findByGuid(child));
+            CHECK(single.copySelected(src) && single.count() == 1, "G15-03 single copy excludes the parent");
+            SceneStore dst;
+            const auto a = addGroup(dst, "A", Guid128::fromSeed(41));
+            const auto b = addGroup(dst, "B", Guid128::fromSeed(42));
+            const auto c = addGroup(dst, "C", Guid128::fromSeed(43));
+            const EntityId order[] = {c, a, b};
+            dst.setSelectionWithPrimary(order, a);
+            const auto before = dst.captureSelection();
+            const auto roots = single.paste(dst);
+            const auto after = dst.captureSelection();
+            CHECK(roots.size() == 1 && dst.count() == 4 && !dst.parentOf(roots.front()).isValid() &&
+                  after.ordered.size() == 1 && after.primary == after.ordered.front() &&
+                  dst.authorData().get(after.primary, first) && dst.authorData().find({}) &&
+                  dst.authorData().find({})->records.size() == 1 &&
+                  refValue(&dst.authorData().find({})->records.begin()->second, 2, "owner") == after.primary.toHex(),
+                  "G15-03 a copied child becomes a root and owns its remapped incoming link");
+            CHECK(dst.undo() && dst.captureSelection().ordered == before.ordered &&
+                  dst.captureSelection().primary == before.primary, "G15-03 Undo preserves selection chronology and focus");
+            CHECK(dst.redo() && dst.captureSelection().ordered == after.ordered &&
+                  dst.captureSelection().primary == after.primary, "G15-03 Redo restores the pasted primary");
+            src.selectSingle(group);
+        }
         SceneStore subset;
         std::string reason;
         CHECK(editor::buildSubsetSceneForIds(src, {group}, subset, reason), "G7-03 export selected group");
