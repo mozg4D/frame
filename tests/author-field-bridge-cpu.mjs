@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {runInNewContext} from 'node:vm';
+import {FrameValue} from './hash-codec-fixture.mjs';
 import {authorRuntime, frameWasm} from './scene-data-runtime.mjs';
 
 const nodesFor = size => Array.from({length: size}, (_, i) => ({
@@ -56,4 +58,32 @@ test('B2-05 UTF-16 names and write preflight preserve order on shared scratch', 
   assert.throws(() => fields.write(edits), {code: 'CONFLICT'});
   assert.equal(commits, 1);
   assert.deepEqual(fields.readBatch(reads).items, results);
+});
+
+test('B2-06 author wire operations honor byte ranges in local and cross-realm views', () => {
+  const previous = {version: 1, revision: 0, records: []};
+  const request = {
+    previous, allocated: [], records: [],
+    currentEpoch: 'epoch', expectedEpoch: 'epoch', expectedRevision: 0
+  };
+  const remap = {input: previous, ownerMap: [], rootMap: [], hasRootMap: false};
+  for (const [value, invoke] of [
+    [previous, bytes => frameWasm.authorValidate(3, bytes)],
+    [remap, bytes => FrameValue.decode(frameWasm.authorTransform(0, bytes))],
+    [request, bytes => FrameValue.decode(frameWasm.authorPlanReplace(bytes))]
+  ]) {
+    const wire = FrameValue.encode(value), expected = invoke(wire);
+    if (value === previous) assert.equal(expected, '');
+    if (value === remap) assert.deepEqual(expected.value, previous);
+    if (value === request) assert.equal(expected.status, 0);
+    const padded = new Uint8Array(wire.length + 7).fill(255);
+    padded.set(wire, 3);
+    const foreign = runInNewContext('new Uint8Array(input).subarray(3, -4)', {input: padded});
+    for (const bytes of [wire.buffer, padded.subarray(3, -4), foreign,
+      new DataView(padded.buffer, 3, wire.length)]) assert.deepEqual(invoke(bytes), expected);
+    assert.notEqual(frameWasm.authorValidate(0, padded), '');
+  }
+  assert.equal(frameWasm.validateFieldText('field', 'name'), true);
+  assert.equal(frameWasm.authorValidateText('forbidden', 'constructor'), true);
+  assert.equal(frameWasm.authorValidateText('unknown', 'constructor'), false);
 });

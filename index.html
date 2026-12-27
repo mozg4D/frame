@@ -36376,6 +36376,13 @@ const FrameWasmCore=(()=>{
     paTextCap=tCap;paKeyCap=kCap;paFrameCap=fCap;paTextView=null;
     syncMemViews();
   }
+  function packAuthorBytes(bytes){
+    requireReady();stats.pureAnimOps++;
+    const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
+    ensurePureAnimScratch(u8.byteLength+16,0,0);
+    if(u8.byteLength)memU8.set(u8,paTextPtr);
+    return u8.byteLength;
+  }
   function packTrackAxisWindow(ptr,t,frames,start,end,axis){
     for(let i=start,o=0;i<=end;i++,o++){
       const f=frames[i],k=t.keys.get(f),v=k?(Array.isArray(k.v)?k.v[axis]:k.v):0;
@@ -40179,8 +40186,7 @@ const FrameWasmCore=(()=>{
     authorValidateText(kind,text){
       requireReady();stats.pureAnimOps++;
       if(typeof text!=='string')return false;
-      const km={forbidden:0,hex32:1,recordId:2,recordIdStrict:3,owner:4,field:5,name:6};
-      const kCode=typeof kind==='number'?kind:(km[kind]??-1);
+      const kCode=typeof kind==='number'?kind:({forbidden:0,hex32:1,recordId:2,recordIdStrict:3,owner:4,field:5,name:6}[kind]??-1);
       if(kCode<0)return false;
       ensurePureAnimScratch(text.length*3+8,0,0);
       const {written}=te.encodeInto(text,paTextView??=memU8.subarray(paTextPtr,paTextPtr+paTextCap));
@@ -40198,8 +40204,7 @@ const FrameWasmCore=(()=>{
     validateFieldText(kind,text){
       requireReady();stats.pureAnimOps++;
       if(typeof text!=='string')return false;
-      const km={name:0,field:1,paramString:2};
-      const kCode=typeof kind==='number'?kind:(km[kind]??-1);
+      const kCode=typeof kind==='number'?kind:({name:0,field:1,paramString:2}[kind]??-1);
       if(kCode<0)return false;
       const limit=kCode===0?4096:kCode===1?128:16384;
       if(text.length>limit)return false;
@@ -40232,28 +40237,19 @@ const FrameWasmCore=(()=>{
       return JSON.parse(td.decode(takeBytes(h)));
     },
     authorValidate(mode,bytes){
-      requireReady();stats.pureAnimOps++;
-      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
-      ensurePureAnimScratch(u8.byteLength+16,0,0);
-      if(u8.byteLength)memU8.set(u8,paTextPtr);
-      const ok=ex.frame_wasm_author_validate_v1(mode>>>0,u8.byteLength?paTextPtr:0,u8.byteLength>>>0)===1;
+      const n=packAuthorBytes(bytes);
+      const ok=ex.frame_wasm_author_validate_v1(mode>>>0,n?paTextPtr:0,n>>>0)===1;
       return ok?'':(lastErr()||'Invalid author data');
     },
     authorTransform(mode,bytes){
-      requireReady();stats.pureAnimOps++;
-      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
-      ensurePureAnimScratch(u8.byteLength+16,0,0);
-      if(u8.byteLength)memU8.set(u8,paTextPtr);
-      const h=ex.frame_wasm_author_transform_v1(mode>>>0,u8.byteLength?paTextPtr:0,u8.byteLength>>>0)>>>0;
+      const n=packAuthorBytes(bytes);
+      const h=ex.frame_wasm_author_transform_v1(mode>>>0,n?paTextPtr:0,n>>>0)>>>0;
       if(!h)throw Error(lastErr()||'authorTransform failed');
       return takeBytes(h);
     },
     authorPlanReplace(bytes){
-      requireReady();stats.pureAnimOps++;
-      const u8=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
-      ensurePureAnimScratch(u8.byteLength+16,0,0);
-      if(u8.byteLength)memU8.set(u8,paTextPtr);
-      const h=ex.frame_wasm_author_plan_replace_v1(u8.byteLength?paTextPtr:0,u8.byteLength>>>0)>>>0;
+      const n=packAuthorBytes(bytes);
+      const h=ex.frame_wasm_author_plan_replace_v1(n?paTextPtr:0,n>>>0)>>>0;
       if(!h)throw Error(lastErr()||'authorPlanReplace failed');
       return takeBytes(h);
     }
