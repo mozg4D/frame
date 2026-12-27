@@ -2,6 +2,41 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3y Instance localization
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/4827709a93c92868d3072529601971fc7efc674d) · [Evidence](evidence/U3y.json) · Source `ddedb34d` · `2026 27 dec 20:03` · Core `b0455d9103a2061fdc1756a7225fbac05359f7910ffe0b13a13ef745f3adc415`
+
+**Portable C++23.** Both editors now use [InstanceParams](src/scene/scene_instances.cpp) to select the source fields and cancel the source pivot in the local frame. A new Object or File clears the old source. Setting both fails before the name, placement or history changes. [Author references](src/editor/author_contract.cpp) retain their scope when an external scene becomes a local root. Ordinary Duplicate keeps links to the current scene. Making an Object Instance editable copies the reachable root records and remaps their IDs. `scene.convert` and `scene.connect` use the shared admission policy. The native API projects the live placement and children after conversion.
+
+**Failures reproduced.** A failed Connect could leave provisional IDs and a new primary selection. A successful conversion on desktop could omit a shared root record and return the first child. Desktop now keeps the original owner and records a typed inverse for the conversion. The original placement, its local children and their frames survive. Both hosts retain pending Redo on refusal and replay a successful Connect in one step. File grants, watchers, hierarchy installation, geometry ownership and history journals remain platform work.
+
+**Checks.** The pair passed 183 author cases, including record ID order and nested key order at 4,194,303 and 4,194,304 bytes, plus command, standalone and offline Player checks. WebGPU at DPR 1 and DX12 each passed 67 shared checks and 76 grouped localization checks. Each extra round trip passed 143 checks, including an edit after Redo. The localized and returned HASH were decoded independently on both routes. An extra 13 checks per host verify the reflected and sheared pivot under a parent at 2^50 mm, including a 0.125 mm fraction across replay and reopen. Both linkers inlined the wrapper. The maps retain the checked inverse, the desktop consumer and the dedicated WASM adapter. Browser file interaction passed 70 checks. Native CPU suites passed 814 assertions and isolated desktop suites passed 276. Physical input, WebView2, DPR 2 and broad acceptance remain open.
+
+**Retained memory.** The desktop history entry for Duplicate with 512 records and 32 references each fell from 1,978,768 to 393,616 bytes (−80.1%). With zero references the same test fell from 218,000 to 204,688 bytes. Both values stayed constant on Undo and Redo. These are history charges. Process memory and GPU snapshots are separate in the evidence.
+
+**Latency in ms.** Two sessions per release on the same RTX 2080 Ti, Chromium 156, DPR 1. Test order was U3x, U3y, U3y, U3x. The table shows median / p95 and includes command transport. Transfers use a 128-record cycle.
+
+| Operation | Calls per version | U3x PWA | U3y PWA | U3x EXE | U3y EXE |
+|---|---:|---:|---:|---:|---:|
+| Write 128 records | 20 | 30.817 / 36.572 | 30.054 / 32.987 | 3.791 / 4.33 | 3.682 / 4.291 |
+| Read 128 records | 20 | 11.321 / 15.411 | 11.049 / 12.076 | 0.809 / 0.967 | 0.733 / 0.877 |
+| Copy | 24 | 9.63 / 11.629 | 9.327 / 10.498 | 0.426 / 0.67 | 0.365 / 0.568 |
+| Paste | 24 | 33.37 / 38.516 | 30.435 / 36.118 | 2.964 / 3.339 | 2.568 / 3.029 |
+| Undo | 24 | 41.486 / 49.714 | 38.273 / 43.288 | 0.497 / 0.621 | 0.464 / 0.572 |
+| Redo | 24 | 43.133 / 51.3 | 43.748 / 47.473 | 0.415 / 0.633 | 0.333 / 0.49 |
+| Subset export | 24 | 21.955 / 26.952 | 19.481 / 22.743 | 1.863 / 2.223 | 1.746 / 2.179 |
+
+**Timing variation.** The 512-record in-page edit had a higher p95 on the short run (42.0 to 52.9 ms, 40 calls per build). A separate run of the same fixture reversed the build order and increased the warmup to five. Over 200 edits per build, median / p95 went from 39.1 / 43.2 to 38.3 / 41.9 ms. The short-run increase did not recur. PWA Paste had a single 53.1 ms call versus the prior 45.4 ms maximum. Desktop Paste is still slower than the historical U3w measurement. Process peak working set on desktop moved from 347,258,880 to 348,393,472 bytes.
+
+**Reviewed code.** 18 algorithms have one implementation. The [inventory](../tools/inventory/architecture.py) tracks 12 partial commands, 5 independent algorithms, 4 platform adapters and 15 retired handlers. The eight new removals include a second author decoder, JSON reference parsing, the desktop copy planner and the placement destruction path. Byte changes from U3x include script bodies +2,584, common C++ -4,071, desktop C++ -4,985, headers +1,303, WASM adapters +631.
+
+| Artifact | Bytes | Change | Brotli 11 change |
+|---|---:|---:|---:|
+| index.html | 4,201,254 | +2,584 | +518 |
+| frame-core.wasm | 5,545,429 | -6,244 | -1,402 |
+| Frame.exe | 24,577,126 | -10,162 | — |
+| Frame.html | 8,976,279 | -1,708 | — |
+
 ## U3x Reversible author transfers
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/7937545f9008f2179aba9e038f865a4b0c3e88a7) · [Evidence](evidence/U3x.json) · Source `8f0505ed` · `2026 27 dec 18:36` · Core `3101d01d50540346865569a1ae641bda05ff3e7b167b9b68720339e31a3a5079`

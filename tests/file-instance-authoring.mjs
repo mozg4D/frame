@@ -115,6 +115,37 @@ async function exercise(call, install) {
     assert.ok(Number.isInteger(undoDepth) && Number.isInteger(redoDepth));
     return [undoDepth,redoDepth];
   };
+  if (process.argv.includes('--placement')) {
+    const {H}=await import('./hash-codec-fixture.mjs'), {authorFile}=await import('./document-author-fixtures.mjs');
+    const source='1'.repeat(32), parent='2'.repeat(32);
+    const seed=await authorFile({groups:[{hash:source,name:'Pivot source'},{hash:parent,name:'Far parent'}]});
+    const pivot=[-1,0,0, .5,1,0, 0,0,1, 17.125,-4,10], inverse=[-1,0,0, .5,1,0, 0,0,1, 19.125,4,-10];
+    const frame=async (id,name,values)=>(await H.pack({id:H.address(id,name),type:H.T.float64,value:Float64Array.from(values)})).blob;
+    const file=new Blob([Buffer.from(seed.base64,'base64'),await frame(source,'pivot',pivot),
+      await frame(parent,'matrix',[1,0,0, 0,1,0, 0,0,1, 2**50,0,0])]);
+    await call('scene.open',{name:seed.name,base64:Buffer.from(await file.arrayBuffer()).toString('base64')});
+    const {hash:link}=await call('scene.create',{type:'instance',parent,params:{object:source}});
+    const before=(await objects()).find(o=>o.hash===link);
+    compare('Distant parent',before.parent,parent);
+    compare('Imported pivot',(await objects()).find(o=>o.hash===source).pivot,pivot);
+    const {children:[{hash:clone}]}=await call('scene.convert',{id:link});
+    const verify=async()=>{
+      const rows=await objects(), placement=rows.find(o=>o.hash===link), copy=rows.find(o=>o.hash===clone);
+      compare('Same placement frame',placement.matrix,before.matrix);
+      compare('Localized child',copy.parent,link);
+      compare('Cancel only the source pivot',copy.matrix.map(n=>n===0?0:n),inverse);
+    };
+    await verify();
+    await history('undo');
+    compare('Undo restores Instance',(await objects()).find(o=>o.hash===link).type,'instance');
+    await history('redo');
+    await verify();
+    const base64=await save();
+    await call('scene.new');
+    await call('scene.open',{name:seed.name,base64});
+    await verify();
+    return;
+  }
   if (process.argv.includes('--capacity')) {
     const {fixture} = await import('./hash-author-import.mjs');
     const root = {version:1,revision:1,records:[{...record(rootId,'small'),revision:1}]};

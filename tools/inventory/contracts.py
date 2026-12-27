@@ -238,7 +238,43 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
         'Share schema validation, reference remapping, semantic replacement and inverse capacity planning.',
         'U9', 'shared')
-    for name in ('edit.paste', 'scene.merge'):
+    for name in ('scene.convert', 'scene.connect'):
+        single = name == 'scene.convert'
+        add(name, 'portable scoped author references',
+            locate(sources, 'editor/author_contract.cpp', 'bool remapAuthorRefsArray(', 'findStringMap(ownerMap, "scene")',
+                   'changed |= remapAuthorRefsArray(', 'const bool changed = remapAuthorRefsArray(') +
+            locate(sources, 'io/file_instance.cpp', 'owners.emplace_back("scene",', 'editor::author::remapStoredAuthorEnvelope(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileMgr.makeInstancesEditable(',
+                   'return localize({&id, 1});' if single else 'auto result = localize(list);') +
+            locate(sources, 'io/file_instance.cpp', 'return localizeFileInstance(scene, meshes, jobs,',
+                   'bool ready = localizeExternalFileRecursive(resolved,') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::remapAuthorEnvelope(') +
+            locate(sources, WEB, "authorMapping.set('scene', fileRoot)", 'FrameAuthorData.remap(importedAuthorData,',
+                   'globalThis.frameWasm.authorTransform(0,', 'ex.frame_wasm_author_transform_v1(',
+                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
+            'Resolve record IDs within the linked scope. Move scene references to the local file root. Keep unresolved links inert.',
+            'U3', 'shared')
+        add(name, 'portable Instance pivot cancellation',
+            locate(sources, 'core/math.hpp', 'static bool tryInverseAffine(') +
+            locate(sources, 'scene/scene_instances.cpp', 'bool InstanceParams::localizeFrame(', 'Mat4d::tryInverseAffine(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'InstanceParams::localizeFrame(', 'SceneFrame::fromMm(rootLocal)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', '!InstanceParams::localizeFrame(') +
+            locate(sources, WEB, 'ex.frame_wasm_instance_local_v1(', 'globalThis.frameWasm.instanceLocal(objectPivot(',
+                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
+            'Keep the placement. Cancel only the source pivot in the new local frame. Reject a singular inverse.', 'U3', 'shared')
+    for name in ('scene.create', 'scene.update'):
+        create = name == 'scene.create'
+        add(name, 'portable Instance source patch',
+            locate(sources, 'scene/scene_instances.cpp', 'u32 InstanceParams::sourceWrites(', 'const u32 write = sourceWrites(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'return proposed.applySource(',
+                   'readInstanceSource(scene, params, ip, true)' if create else 'readInstanceSource(scene, pobj, proposed)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'return InstanceParams::sourceWrites(') +
+            locate(sources, WEB, 'globalThis.frameWasm.instanceSource(patch)', 'ex.frame_wasm_instance_source_v1(',
+                   'return FramePlugins.parameterPatch(owner ||', 'const checked = parameters(a.type,' if create else
+                   'const checked = parameters(n.type,'),
+            'Apply omitted, cleared and bound source fields atomically. Reject conflicting assignments before publication.',
+            'U3', 'shared')
+    for name in ('edit.paste', 'scene.merge', 'scene.convert', 'scene.connect'):
         add(name, 'portable author root merge',
             locate(sources, 'editor/author_contract.cpp', 'AuthorStatus mergeAuthorEnvelopes(', 'AuthorStatus preflightReplay(') +
             locate(sources, 'scene/scene_store.cpp', 'AuthorTransfer::prepare(', 'const auto status = mergeAuthorEnvelopes(') +
@@ -247,10 +283,13 @@ def public_rows(scan, sources, registry):
             (locate(sources, 'scene/scene_store.cpp', 'author.prepare(scene,') +
              locate(sources, WEB, 'g.clipboard ? FrameAuthorData.merge(') if name == 'edit.paste' else
              locate(sources, 'io/hash_codec.cpp', 'author.prepare(scene,') +
-             locate(sources, WEB, 'const mergedAuthorData = FrameAuthorData.merge(')),
+             locate(sources, WEB, 'const mergedAuthorData = FrameAuthorData.merge(') if name == 'scene.merge' else
+             locate(sources, 'scene/scene_hierarchy.cpp', 'author.prepare(*this, editor::author::authorEnvelopeValue(incoming), snaps)') +
+             locate(sources, WEB, 'const g={space,clipboard:{objects:copied,roots,resources,records}}', 'await duplicateGizmoObjects(g);',
+                    'g.clipboard ? FrameAuthorData.merge(')),
             'Append in source order, remap typed references and admit the entire inverse. Keep the destination ledger.',
             'U3', 'shared')
-    for name in ('edit.copy', 'scene.export'):
+    for name in ('edit.copy', 'scene.export', 'scene.convert', 'scene.connect'):
         add(name, 'portable outgoing record traversal',
             locate(sources, 'editor/author_contract.cpp', 'void AuthorClosure::follow(', 'graph.follow(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::computeAuthorClosure(') +
@@ -258,7 +297,10 @@ def public_rows(scan, sources, registry):
             (locate(sources, 'scene/scene_store.cpp', 'closure.include(') +
              locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(), clip.objects)') if name == 'edit.copy' else
              locate(sources, 'editor/frame_ai_tools.cpp', 'closure.include(') +
-             locate(sources, WEB, 'FrameAuthorData.closureQuery(FrameAuthorData.root())')),
+             locate(sources, WEB, 'FrameAuthorData.closureQuery(FrameAuthorData.root())') if name == 'scene.export' else
+             locate(sources, 'scene/scene_store.cpp', 'AuthorTransfer::reachable(', 'closure.include(') +
+             locate(sources, 'scene/scene_hierarchy.cpp', 'AuthorTransfer::reachable(*this, snaps)') +
+             locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(),copied)')),
             'Visit each reachable root once. Ignore unresolved and incoming-only links. Protect referenced retired IDs.',
             'U3', 'shared')
     add('authorData.replace', 'host author publication and replay',
@@ -486,7 +528,7 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect'):
+    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect', 'scene.convert', 'scene.connect'):
         add(name, 'portable admission and transaction policy',
             locate(sources, 'editor/command_service.hpp', '"' + name + '"}') +
             locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +

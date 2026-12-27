@@ -230,7 +230,7 @@ def run(args):
                          'commands', 'parentAssignment', 'cameraOrientation', 'pointProjection', 'selection',
                          'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract',
-                         'browserCopy', 'authorMerge', 'authorClosure'):
+                         'browserCopy', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):
                 raise ValueError('Review changed U1 inventory: links.' + link_key)
     print('PASS', public, 'routes', dict(dispositions), 'see', OUT / 'summary.json')

@@ -7,7 +7,7 @@ import unittest
 
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
-from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
+from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_project_links, require_rescale_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -328,19 +328,41 @@ class InventoryTests(unittest.TestCase):
             require_fields_links(pc, web, objects, set(abis[:2]), abis, set(abis))
 
     def test_transfer_paths_need_decisions_and_product_callers(self):
-        pc = {'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
+        pc = {'frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
+              'frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
+              'frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
+              'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
               'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
-        objects = {'author_contract.cpp', 'ungroup.cpp'}
-        abi = {'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
-        proof = require_transfer_links(pc, set(), objects, abi, abi, abi)
-        self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop'})
+        objects = {'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp', 'scene_instances.cpp', 'scene_hierarchy.cpp'}
+        abi = {'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
+        web = {'frame::Mat4d::tryInverseAffine'}
+        with self.assertRaises(ValueError):
+            require_transfer_links(pc, set(), objects, abi, abi, abi)
+        proof = require_transfer_links(pc, web, objects, abi, abi, abi)
+        self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop',
+                                      'scopedRefs', 'instanceSource', 'instanceLocal'})
+        for missing in objects:
+            with self.assertRaises(ValueError):
+                require_transfer_links(pc, web, objects - {missing}, abi, abi, abi)
         for missing in pc:
             with self.assertRaises(ValueError):
-                require_transfer_links(pc - {missing}, set(), objects, abi, abi, abi)
+                require_transfer_links(pc - {missing}, web, objects, abi, abi, abi)
         for missing in abi:
             with self.assertRaises(ValueError):
-                require_transfer_links(pc, set(), objects, abi, abi, abi - {missing})
+                require_transfer_links(pc, web, objects, abi, abi, abi - {missing})
+
+        line = ' 0001:00617360 ??R<lambda_1>@?1??mergeAuthorEnvelopes@author@editor@frame@@UAuthorUsage@234@ f scene:author_contract.cpp.obj'
+        self.assertTrue(author_merge_helper(line))
+        for bad in (' f ', 'UAuthorUsage@', 'author_contract.cpp', 'mergeAuthorEnvelopes@', '??R<lambda_'):
+            self.assertFalse(author_merge_helper(line.replace(bad, '')))
+        folded = pc - {'frame::editor::author::mergeAuthorEnvelopes'}
+        parts = {'frame::editor::author::' + n for n in ('remapAuthorRefsArray', 'orderAuthorRecordFields')}
+        proof = require_transfer_links(folded | parts, web | parts, objects, abi, abi, abi, merge_helper=True)
+        self.assertIn('usage check', proof['authorMerge']['desktop'])
+        for missing in parts:
+            with self.assertRaises(ValueError):
+                require_transfer_links(folded | parts, (web | parts) - {missing}, objects, abi, abi, abi, merge_helper=True)
 
     def test_author_link_proof_requires_objects_consumer_and_wasm_exports(self):
         pc = {'frame::editor::ai_detail::registerCollaborationAndData'}

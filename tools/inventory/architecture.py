@@ -19,6 +19,9 @@ DECISIONS = {
     'portable Browser copy placement': 'browserCopy',
     'portable author root merge': 'authorMerge',
     'portable outgoing record traversal': 'authorClosure',
+    'portable scoped author references': 'scopedRefs',
+    'portable Instance pivot cancellation': 'instanceLocal',
+    'portable Instance source patch': 'instanceSource',
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable admission and transaction policy': 'commands',
@@ -37,10 +40,30 @@ PARTIAL = {
     'edit.paste': 'separate owner restoration and resource installation',
     'scene.merge': 'separate geometry, material and document publication',
     'scene.export': 'separate scene dependency discovery and HASH assembly',
+    'scene.create': 'separate constructors, input resolution and placement',
+    'scene.update': 'separate metadata writers and dependency checks',
+    'scene.convert': 'separate Instance materialization and generator conversion',
+    'scene.connect': 'separate editable conversion, grouping and resource lifetimes',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('G22-02', 'native/src/scene/scene_hierarchy.cpp', 'static bool prepareAuthorCopies(',
+     'Second desktop author copy planner'),
+    ('G22-02', 'native/src/io/file_instance.cpp', 'scene.destroyEntity(instanceId)',
+     'Placement destruction and reparenting during file localization'),
+    ('G22-02', 'native/src/scene/scene_hierarchy.cpp', 'const Mat4d clonedRootWorld =',
+     'World transform round trip when unpacking an Instance'),
+    ('G22-01', 'native/src/editor/author_contract.cpp', 'bool parseJsonToFrameValue(',
+     'JSON fallback parser for stored author references'),
+    ('G22-01', 'native/src/editor/frame_ai_values.cpp', 'bool parseAuthorRecord(',
+     'Second author record decoder'),
+    ('G22-01', WEB, "if (ref.owner === 'scene') ref.owner = f.root",
+     'File-specific second pass over scoped references'),
+    ('G22-02', 'native/src/editor/frame_ai_tools.cpp', 'if (ip.sourceGuid.isValid() && !ip.externalFile.empty())',
+     'Last field wins when editing an Instance'),
+    ('G22-02', WEB, 'if (merged.file && merged.object)',
+     'Conflicting Instance update check against the old source'),
     ('G21-01', WEB, 'function cloneBranch(', 'Pre-engine copy of Browser nodes with duplicate native identities'),
     ('G21-01', 'native/src/scene/scene_hierarchy.cpp', 'HistoryCustomOp ordOp{}',
      'Per-drop order replay callbacks'),
@@ -105,6 +128,8 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
+        'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')
+            + locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::isInstanceLinkValid('),
         'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
             + locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger('),
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
@@ -117,6 +142,8 @@ def architecture(rows, links, sources, index):
     }
     adapters = {
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
+        'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')
+            + locate(sources, 'app_frame/main.cpp', 'case ui::EditorHostEvent::LinkExternalInstanceFile:'),
         'JS must reject accessors before reading user values': locate(sources, WEB, 'function copyJson(input',
                                                                   'Author data accessors and hidden properties'),
         'The desktop owns the window and OS pointer messages': locate(sources, 'gpu/win32_window.cpp', 'PeekMessageW(', 'case WM_POINTERDOWN:'),

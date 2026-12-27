@@ -340,9 +340,23 @@ def require_author_links(pc, web, objects, functions, exports, refs):
                 wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web)
 
 
-def require_transfer_links(pc, web, objects, functions, exports, refs):
+def author_merge_helper(line):
+    # MSVC can inline the enclosing merge while retaining its usage check.
+    return ('??R<lambda_' in line and '??mergeAuthorEnvelopes@author@editor@frame@@' in line
+            and 'UAuthorUsage@' in line and ' f ' in line and line.endswith(':author_contract.cpp.obj'))
+
+
+def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_helper=False):
     """Check desktop decisions plus exported, referenced WASM adapters after LTO."""
     decisions = {
+        'scopedRefs': ('frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
+                       'frame_wasm_author_transform_v1', 'file_instance.cpp'),
+        # Both linkers inline the pivot wrapper. Require the checked inverse on
+        # both targets, the placement consumer and its dedicated Web adapter.
+        'instanceLocal': ('frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
+                          'frame_wasm_instance_local_v1', 'scene_hierarchy.cpp'),
+        'instanceSource': ('frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
+                           'frame_wasm_instance_source_v1', 'scene_instances.cpp'),
         'authorMerge': ('frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
                         'frame_wasm_author_transform_v1', 'author_contract.cpp'),
         'authorClosure': ('frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
@@ -357,9 +371,17 @@ def require_transfer_links(pc, web, objects, functions, exports, refs):
     linked = functions & set(exports) & refs
     proof = {}
     for key, (fn, consumer, abi, obj) in decisions.items():
-        if obj not in objects or fn not in pc or consumer not in pc or abi not in linked:
+        folded = key == 'authorMerge' and fn not in pc and merge_helper
+        if folded:
+            for helper in ('remapAuthorRefsArray', 'orderAuthorRecordFields'):
+                if 'frame::editor::author::' + helper not in pc & web:
+                    raise ValueError('Missing author merge component ' + helper)
+        if obj not in objects or (fn not in pc and not folded) or consumer not in pc or abi not in linked:
             raise ValueError('Missing final transfer link for ' + key)
-        proof[key] = dict(desktop=fn, caller=consumer, wasmExport=abi, wasmStandalone=fn in web)
+        proof[key] = dict(desktop=fn + ('::<usage check>' if folded else ''), caller=consumer,
+                          wasmExport=abi, wasmStandalone=fn in web)
+    if not proof['instanceLocal']['wasmStandalone']:
+        raise ValueError('Missing checked affine inverse in the Web module')
     return proof
 
 
@@ -399,11 +421,13 @@ def link_report(registry, sources, desktop, wasm_dir):
     # MSVC gives mangled names and contributing objects. Emscripten emits
     # demangled function names after LTO. Only compare ordinary qualified names.
     pc = set()
+    merge_helper = False
     objects = set()
     for line in native.splitlines():
         if not line.endswith('.cpp.obj'):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
+        merge_helper = merge_helper or author_merge_helper(line)
         m = re.match(r' \w+:\w+\s+\?(\w+(?:@\w+)*@frame)@@', line)
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
@@ -529,7 +553,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    numericScrub=scrub_links,
                    fieldsContract=fields_links,
                    authorContract=author_links,
-                   **require_transfer_links(pc, web, objects, functions, exports, refs),
+                   **require_transfer_links(pc, web, objects, functions, exports, refs, merge_helper=merge_helper),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
