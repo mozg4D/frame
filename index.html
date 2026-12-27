@@ -13994,7 +13994,16 @@ const FrameAuthorData=(()=>{
    }
    notify('records');
  }
- function owners(){const index=new Map();for(const n of nodes){const prior=index.get(n.nativeHash);if(prior)prior.push(n);else index.set(n.nativeHash,[n]);}return index;}
+ function owners(filter) {
+   const index = new Map();
+   for (const n of nodes) {
+     if (filter && !filter.has(n.nativeHash)) continue;
+     const prior = index.get(n.nativeHash);
+     if (prior) prior.push(n);
+     else index.set(n.nativeHash, [n]);
+   }
+   return index;
+ }
  function resolveOwner(value, index = null) {
    if (!id(value)) error('Canonical native owner hash required');
    if (index) {
@@ -56724,8 +56733,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function duplicateGizmoObjects(g){const finishAuthoring=FrameAuthorData.begin();try{
       await FramePlugins.flush({author:true});
+      if (g.copySources) {
+        const owners = g.copySources.size > 1 ? FrameAuthorData.owners(g.copySources) : null;
+        for (const hash of g.copySources) FrameAuthorData.resolveOwner(hash, owners);
+      }
       const existingMeshes = new Set(scene.meshes), gpu = renderer, currentObjects = poseObjects(),
-        objects = g.clipboard?.objects || currentObjects, roots = g.clipboard?.roots || selectedRoots(),
+        objects = g.clipboard?.objects || currentObjects,
+        // A Cloner breaks transform inheritance, but its children are still copied with it.
+        roots = g.clipboard?.roots || (g.copySources ?
+          frameSelectionRoots(g.copySources, h => nativeValue(h, 'parent')?.[0]) : selectedRoots()),
         ids = new Set(roots.flatMap(h => objectDescendants(h, objects))),
         mapping = new Map([...ids].map(h => [h, FrameHash.newId()])), specs = [],
         created = [];
@@ -57223,12 +57239,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return selectedRoots();
     }
     let objectActionQueue=Promise.resolve();
-    function duplicateSelection() {
+    function duplicateSelection(copySources) {
       const task = objectActionQueue.then(async() => {
           await selectionQueue;
           await editSerial;
-          const g = { space: scene };
-          if (!selectedRoots().length) return;
+          const g = { space: scene, copySources };
+          if (!copySources && !objectSelection.length) return;
           await duplicateGizmoObjects(g);
           commitObjectCopy(g);
           await FrameSpline.flush();
@@ -75242,11 +75258,15 @@ return splinePipelinePromise;
       );
       register('scene.duplicate',
         'Make an independent copy using the native object copy transaction; spline cages and isoparms are reconstructed.',
-        reqObj({ ids: array(str, 10000) }, 'ids'),
+        reqObj({ ids: nonEmpty(str, 10000) }, 'ids'),
         false,
         async a => {
-          await choose(refs(a.ids));
-          await duplicateSelection();
+          const sources = refs(a.ids).map((n, i) => {
+            if (n.nativeHash !== a.ids[i] && frameNodeByHash(a.ids[i]))
+              fail('NOT_FOUND', 'Ambiguous object reference');
+            return n.nativeHash;
+          });
+          await duplicateSelection(new Set(sources));
           await settle();
           return { objects: describeMany(nodes.filter(n => selected.has(n.id))) };
         }
