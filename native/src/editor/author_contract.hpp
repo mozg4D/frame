@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/frame_value.hpp"
+#include "core/pure_math.hpp"
 #include "core/types.hpp"
 
 #include <cstddef>
@@ -24,7 +25,7 @@ const std::string* findStringMap(const StringMap& sortedMap, std::string_view ke
 
 // Authoritative FrameAuthorData contract constants shared by Windows DX12 and
 // WebAssembly PWA (zero Win32/DX12/exception/RTTI headers).
-inline constexpr size_t kMaxAuthorBytes       = 4u * 1024u * 1024u;
+using author_rules::kMaxAuthorBytes;
 inline constexpr size_t kMaxAuthorStringUtf16 = 1048576u;
 inline constexpr size_t kMaxAuthorKeyUtf16    = 256u;
 inline constexpr size_t kMaxAuthorRecords     = 512u;

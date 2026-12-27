@@ -1,0 +1,66 @@
+#pragma once
+
+#include "core/frame_value.hpp"
+
+namespace frame::tests {
+
+template<class Check>
+void frameValueRoundTrip(Check check) {
+    using hash::FrameValue;
+    using Kind = FrameValue::Kind;
+    auto roundTrip = [](const FrameValue& source) {
+        std::vector<u8> wire, again;
+        FrameValue decoded;
+        return hash::encodeFrameValue(source, wire) && hash::decodeFrameValue(wire, decoded) &&
+               hash::encodeFrameValue(decoded, again) && again == wire && hash::decodeFrameValue(again, decoded);
+    };
+
+    FrameValue values;
+    values.kind = Kind::Array;
+    values.arrayVal.resize(256);
+    for (auto& item : values.arrayVal) item.kind = Kind::String;
+    check(roundTrip(values), "G11-01 repeated empty strings");
+    for (auto& item : values.arrayVal) item.strVal.assign(4096, 'x');
+    check(roundTrip(values), "G11-01 repeated ASCII via tag 8");
+    // A repeated object key is needed for validation even when most of the
+    // preceding text is still deferred. Values must survive growth of the table.
+    FrameValue row;
+    row.kind = Kind::Object;
+    row.objectVal.emplace_back("label", values.arrayVal.front());
+    FrameValue nested;
+    nested.kind = Kind::Array;
+    nested.arrayVal.assign(256, row);
+    nested.arrayVal.back().objectVal.emplace_back("other", FrameValue{});
+    check(roundTrip(nested), "G11-01 nested keys and repeated values");
+    std::vector<u8> corrupt;
+    FrameValue invalid;
+    nested.arrayVal.back().objectVal.emplace_back("label", FrameValue{});
+    check(!hash::encodeFrameValue(nested, corrupt) || !hash::decodeFrameValue(corrupt, invalid),
+          "G11-01 reject duplicate key after tag 8 expansion");
+    for (size_t i = 0; i < values.arrayVal.size(); ++i) {
+        const auto id = std::to_string(i);
+        values.arrayVal[i].strVal.replace(0, id.size(), id);
+    }
+    check(roundTrip(values), "G11-01 distinct ASCII of the same length");
+
+    // Two near-limit UTF-16 payloads can share one string table in a replace request.
+    std::string cjk;
+    for (size_t i = 0; i < 8180; ++i) cjk += "\xe4\xb8\x80";
+    for (auto& item : values.arrayVal) item.strVal = cjk;
+    check(roundTrip(values), "G11-06 repeated Unicode near 4 MiB of UTF-16");
+    FrameValue request;
+    request.kind = Kind::Object;
+    request.objectVal.emplace_back("previous", values);
+    request.objectVal.emplace_back("records", std::move(values));
+    check(roundTrip(request), "G11-06 nested previous and next values share tag 8 references");
+
+    // Interleaved values must share the same expansion budget.
+    std::vector<u8> excess{9, 0x80, 0x20, 7, 0x80, 0x20};
+    excess.insert(excess.end(), 4096, static_cast<u8>('A'));
+    excess.insert(excess.end(), {7, 0x80, 0x20});
+    excess.insert(excess.end(), 4096, static_cast<u8>('B'));
+    for (size_t i = 2; i < 4096; ++i) excess.insert(excess.end(), {8, static_cast<u8>(i % 2)});
+    check(!hash::decodeFrameValue(excess, invalid), "G11-06 retain C-172 protection across distinct tag 8 indices");
+}
+
+} // namespace frame::tests

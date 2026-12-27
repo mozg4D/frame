@@ -1,4 +1,5 @@
 #include "core/frame_value.hpp"
+#include "core/pure_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -150,9 +151,13 @@ constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
     size_t at = 0;
     std::vector<std::string> strings;
-    const size_t maxDecodedBytes = std::min<size_t>(
-        256ull * 1024ull * 1024ull,
-        std::max<size_t>(bytes.size() * 32u, 64u * 1024u));
+    constexpr size_t kLimit = 256u * 1024u * 1024u;
+    const size_t maxDecodedBytes = std::max<size_t>(std::min(bytes.size(), kLimit / 32u) * 32u, 64u * 1024u);
+    // A replace request can intern both old and new text. Each UTF-16 code
+    // unit takes at most three UTF-8 bytes. Only tag 8 can use this reserve.
+    const size_t copyReserve = std::min(3u * author_rules::kMaxAuthorBytes, kLimit - maxDecodedBytes);
+    size_t copiedBytes = 0;
+    std::vector<std::pair<std::string*, size_t>> deferred;
     size_t totalDecodedBytes = 0u;
     auto chargeCount = [&](u64 count, size_t elemBytes) -> bool {
         if (elemBytes == 0u) return true;
@@ -186,7 +191,7 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         return false;
     };
 
-    auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
+    auto visit = [&](auto& self, FrameValue& dst, int depth, bool key = false) -> bool {
         if (depth > 128) return false;
         u8 tag = 0;
         if (!readByte(tag)) return false;
@@ -231,9 +236,17 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
             case 8: {
                 u64 idx = 0;
                 if (!readUint(idx) || idx >= strings.size()) return false;
-                if (!chargeCount(strings[static_cast<size_t>(idx)].size(), 1u)) return false;
+                const auto& text = strings[static_cast<size_t>(idx)];
+                const size_t credit = std::min(text.size(), copyReserve - copiedBytes);
+                copiedBytes += credit;
+                if (!chargeCount(text.size() - credit, 1u)) return false;
                 dst.kind = FrameValue::Kind::String;
-                dst.strVal = strings[static_cast<size_t>(idx)];
+                // Avoid materializing large expansions until the entire input
+                // passes validation. Keys are needed now for duplicate checks.
+                if (!key && copiedBytes > maxDecodedBytes)
+                    deferred.emplace_back(&dst.strVal, static_cast<size_t>(idx));
+                else
+                    dst.strVal = text;
                 return true;
             }
             case 12: {
@@ -267,11 +280,12 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
                 for (u64 i = 0; i < n; ++i) {
                     FrameValue keyVal{};
-                    if (!self(self, keyVal, depth + 1) || keyVal.kind != FrameValue::Kind::String) return false;
+                    if (!self(self, keyVal, depth + 1, true) || keyVal.kind != FrameValue::Kind::String) return false;
                     if (!seenKeys.insert(keyVal.strVal).second) return false;
-                    FrameValue itemVal{};
-                    if (!self(self, itemVal, depth + 1)) return false;
-                    dst.objectVal.emplace_back(std::move(keyVal.strVal), std::move(itemVal));
+                    // Like arrays, objects reserve all slots before visiting
+                    // their children so deferred destinations stay stable.
+                    auto& item = dst.objectVal.emplace_back(std::move(keyVal.strVal), FrameValue{});
+                    if (!self(self, item.second, depth + 1)) return false;
                 }
                 return true;
             }
@@ -326,6 +340,7 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         if (outError) *outError = "Failed to decode FrameValue binary tree";
         return false;
     }
+    for (const auto& [dest, idx] : deferred) *dest = strings[idx];
     return true;
 }
 

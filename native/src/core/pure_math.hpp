@@ -58,6 +58,7 @@ ProjectedPoint projectPointMm(const f64* world12,
 // Canonical AuthorData / FrameFields validation & CAS rules shared by AuthorDataStore and index.html.
 namespace author_rules {
 
+inline constexpr size_t kMaxAuthorBytes      = 4u * 1024u * 1024u;
 inline constexpr size_t kMaxRecordsPerOwner  = 512;
 inline constexpr size_t kMaxRetiredPerOwner  = 4096;
 inline constexpr size_t kMaxNameLength       = 256;
