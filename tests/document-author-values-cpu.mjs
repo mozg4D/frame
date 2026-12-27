@@ -1,7 +1,8 @@
 // Lightweight bridge and reservation controls. This does not exercise either
 // editor's scene file I/O. Run authorValueInterchange on the matching pair.
 import assert from 'node:assert/strict';
-import {authorRuntime} from './scene-data-runtime.mjs';
+import {authorRuntime,frameWasm} from './scene-data-runtime.mjs';
+import {FrameValue} from './hash-codec-fixture.mjs';
 import {isMainModule,runCPUSuite} from './test-policy.mjs';
 import {guid,stamp} from './document-author-checks.mjs';
 import {authorValueCases,editValue,valueRecord} from './document-author-values.mjs';
@@ -36,6 +37,23 @@ function authorValue(fixture){
 }
 
 export const authorValueCpuStages=authorValueCases.map(fixture=>({id:fixture.id,run:()=>authorValue(fixture)}));
+authorValueCpuStages.push({id:'G11-06-packed',run:()=>{
+  // The native validator re-encodes the payload. An extra tag per element
+  // would put all three admissible vectors above the 4 MiB wire limit.
+  const checks=[];
+  for(const [name,n,number,fits] of [['f64',685000,0.25,true],['negative zero',685000,-0,true],
+      ['i32',696000,0,true],['oversize',690000,0.25,false]]){
+    const record=valueRecord({item:()=>''});
+    record.payload.data={a:'一'.repeat(n),b:'丁'.repeat(n),v:Array(10000).fill(number)};
+    const bytes=FrameValue.encode({version:1,revision:1,records:[record]});
+    assert.equal(bytes.byteLength<=4194304,fits,name+' fixture size');
+    const error=frameWasm.authorValidate(3,bytes);
+    if(fits)assert.equal(error,'',name);
+    else assert.match(error,/encoded limit/i);
+    checks.push(name);
+  }
+  return {checks};
+}});
 authorValueCpuStages.push({id:'G11-06-over-limit',run:()=>{
   const node={nativeHash:guid(2)};
   const {FrameAuthorData:data}=authorRuntime({nodes:[node]});

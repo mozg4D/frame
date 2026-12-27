@@ -12,6 +12,7 @@ if "%~1"=="--trace" (
 )
 setlocal
 call .toolchain\emsdk\emsdk_env.bat >nul 2>&1 || exit /b 1
+if defined FRAME_EM_CACHE set "EM_CACHE=%FRAME_EM_CACHE%"
 "%CMAKE%" -S wasm -B "%OUT%\wasm" -G Ninja ^
   "-DCMAKE_PROJECT_FrameWasmCore_INCLUDE=%TRACE%" ^
   -DCMAKE_TOOLCHAIN_FILE="%CD%\.toolchain\emsdk\upstream\emscripten\cmake\Modules\Platform\Emscripten.cmake" ^
