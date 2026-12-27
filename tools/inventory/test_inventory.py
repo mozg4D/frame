@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 
+from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
@@ -24,6 +25,30 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_names_and_exports_do_not_prove_one_implementation(self):
+        links = dict(summary=dict(sameCode=True, sameWasm=True, position=True), units=[])
+        row = dict(operation='transform.set', route='portable single-root position', disposition='shared',
+                   owners=[dict(file='index.html'), dict(file='native/wasm/adapter.cpp')])
+        with self.assertRaisesRegex(ValueError, 'Missing shared source'):
+            architecture([row], links, {}, {})
+        links['summary']['sameCode'] = False
+        with self.assertRaisesRegex(ValueError, 'shipping maps'):
+            architecture([], links, {}, {})
+
+    def test_source_volumes_separate_implementations_from_headers_and_standalone_shaders(self):
+        index = dict(blocks=[dict(language='js', bodyBytes=5), dict(language='wgsl', bodyBytes=17)])
+        units = [dict(path='native/src/math.cpp', sourceList='CORE'),
+                 dict(path='native/wasm/bridge.cpp', sourceList=None),
+                 dict(path='native/src/input.cpp', sourceList='EDITOR')]
+        sources = {row['path']: 'Ω' for row in units}
+        sources.update({'native/src/api.hpp': 'abc', 'plugins/example/plugin.js': 'separate'})
+        self.assertEqual(source_bytes(sources, index, units),
+                         dict(commonCpp=2, wasmAdapterCpp=2, desktopCpp=2, headers=3, applicationJs=5))
+        old = trend(dict(stage='before', revision='abc', artifacts={'Frame.exe': dict(bytes=44)}))
+        self.assertIsNone(old['performance'])
+        self.assertIsNone(old['sourceBytes'])
+        self.assertEqual(old['deliveryBytes'], {'Frame.exe': 44})
+
     def test_direct_writer_alters_census_even_with_same_call_count(self):
         code = "button.onclick = () => { node(id).parent = parent; commit(); };"
         original = scan_text(code)

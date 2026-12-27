@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from architecture import architecture
 from contracts import public_rows, WEB, APP, HUB
 from links import link_report, digest, BUILD
 from sources import read, scan_sources
@@ -207,6 +208,7 @@ def run(args):
     summary = dict(stage=STAGE, revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                    coreSourceId=registry['coreSourceId'], device=registry['dx12'], browser=registry['adapter'],
                    source=counts, public=public, links=links['summary'], ungroup=registry['ungroup'],
+                   architecture=architecture(rows, links, sources, index),
                    shaders=sum(not is_plugin(row) for row in shaders),
                    pluginRows=dict(packages), pluginReportSHA256=digest(OUT / 'plugins.jsonl'),
                    routes=sum(dispositions.values()), byWork=dict(by_work), dispositions=dict(dispositions),
@@ -218,7 +220,8 @@ def run(args):
         raise ValueError(f'{len(problems)} unresolved entries: ' + str(problems[:4]))
     if args.check:
         expected = json.loads(read(RECEIPT))
-        for key in ('stage', 'source', 'coreSourceId', 'public', 'artifacts', 'ungroup', 'reportSHA256', 'pluginReportSHA256'):
+        for key in ('stage', 'source', 'coreSourceId', 'public', 'artifacts', 'ungroup', 'architecture',
+                    'reportSHA256', 'pluginReportSHA256'):
             if expected[key] != summary[key]:
                 raise ValueError('Review changed U1 inventory: ' + key)
         if not summary['links']['sameCode'] or not summary['links']['sameWasm']:

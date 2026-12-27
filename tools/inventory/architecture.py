@@ -1,0 +1,134 @@
+"""Reviewed operations and source volumes. A registry entry is never implementation evidence."""
+import json
+from collections import Counter
+
+from contracts import WEB, locate
+
+
+# A row names only the algorithm with a single implementation. The surrounding
+# command can still have separate publishers, journals or platform decisions.
+# Keyed to the checked cross-host call sites in contracts.py and final links in links.py.
+DECISIONS = {
+    'portable single-root position': 'position',
+    'portable rescale': 'rescale',
+    'portable numeric scrub': 'numericScrub',
+    'Point projection': 'pointProjection',
+    'portable object selection and focus': 'selection',
+    'portable Browser row order': 'rowOrder',
+    'portable Browser drop': 'browserDrop',
+    'portable group hierarchy edits': 'ungroup',
+    'portable parent assignment': 'parentAssignment',
+    'portable admission and transaction policy': 'commands',
+    'portable fields contract': 'fieldsContract',
+    'portable authorData contract': 'authorContract',
+}
+COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
+
+# Do not extrapolate a component verdict to the command. Track residual owners.
+PARTIAL = {
+    'authorData.replace': 'host author publication and replay',
+    'fields.write': 'host field classification and publication',
+    'scene.group': 'group journals retained on each host',
+    'edit.history': 'separate UI, resource and desktop histories',
+}
+
+# Keep proof of retired branches independent of an unchanged command name.
+RETIRED = [
+    ('G11-06', WEB, 'Reflect.ownKeys(descriptors).sort((a, b) => String(a).localeCompare(String(b)))',
+     'Locale-dependent recursive author field sort'),
+    ('G11-06', 'native/src/editor/frame_ai_collaboration.cpp', '[](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; }',
+     'Separate ID sort in the native author getters and replace projection'),
+]
+
+
+def source_bytes(sources, index, units):
+    """UTF-8 with LF. JS script bodies include inline data and adapters. Count headers separately."""
+    sizes = Counter()
+    for block in index['blocks']:
+        if block.get('language') == 'js':
+            sizes['applicationJs'] += block['bodyBytes']
+    source_lists = {unit['path']: unit['sourceList'] for unit in units}
+    for path, source in sources.items():
+        if not path.startswith(('native/src/', 'native/wasm/')):
+            continue
+        if path.endswith(('.hpp', '.h')):
+            key = 'headers'
+        elif not path.endswith('.cpp'):
+            continue
+        elif source_lists[path] in COMMON:
+            key = 'commonCpp'
+        elif path.startswith('native/wasm/'):
+            key = 'wasmAdapterCpp'
+        else:
+            key = 'desktopCpp'
+        sizes[key] += len(source.encode('utf-8'))
+    return dict(sizes)
+
+
+def architecture(rows, links, sources, index):
+    proof = links['summary']
+    if not proof['sameCode'] or not proof['sameWasm']:
+        raise ValueError('Operation evidence needs the exact shipping maps')
+    common = {unit['path'] for unit in links['units'] if unit['sourceList'] in COMMON}
+    shared = {}
+    for route, key in DECISIONS.items():
+        uses = [r for r in rows if r['route'] == route and r['disposition'] == 'shared']
+        if not uses or not proof.get(key):
+            raise ValueError('Missing linked decision or host paths for ' + route)
+        implementations = set()
+        for row in uses:
+            files = {o['file'] for o in row['owners']}
+            if WEB not in files or not any(p.startswith('native/wasm/') for p in files) or not files & common:
+                raise ValueError('Missing shared source or Web consumer for ' + route)
+            implementations.update(files & common)
+        shared[route] = dict(link=key, callers=sorted({r['operation'] for r in uses}),
+                             commonUnits=sorted(implementations))
+    for operation, reason in PARTIAL.items():
+        if not any(operation in item['callers'] for item in shared.values()):
+            raise ValueError('Missing shared component for ' + operation)
+        if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
+            raise ValueError('Missing host decision for ' + operation)
+    separate = {
+        'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
+                                        'function decode(input,reviver,stringsOnly=false){')
+            + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
+        'Duplicate hierarchy materialization': locate(sources, WEB, 'async function duplicateGizmoObjects(')
+            + locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities('),
+        'Undo stack dispatch': locate(sources, WEB, 'async function frameUndoUI(')
+            + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
+    }
+    adapters = {
+        'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
+        'JS must reject accessors before reading user values': locate(sources, WEB, 'function copyJson(input',
+                                                                  'Author data accessors and hidden properties'),
+        'The desktop owns the window and OS pointer messages': locate(sources, 'gpu/win32_window.cpp', 'PeekMessageW(', 'case WM_POINTERDOWN:'),
+    }
+    retired = {}
+    for issue, path, needle, name in RETIRED:
+        if needle in sources[path]:
+            raise ValueError('Retired code returned in ' + path)
+        retired[name] = issue
+    return dict(singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
+                removed=retired, sourceBytes=source_bytes(sources, index, links['units']))
+
+
+def trend(receipt):
+    """Show only recorded measurements. Early stages may lack an architecture review."""
+    review = receipt.get('architecture', {})
+    return dict(stage=receipt['stage'], revision=receipt['revision'],
+                reviewed={key: len(review[key]) for key in ('singleImplementation', 'partial', 'separate',
+                                                           'adapters', 'removed') if key in review},
+                sourceBytes=review.get('sourceBytes'),
+                deliveryBytes={name: item['bytes'] for name, item in receipt['artifacts'].items()},
+                performance=receipt.get('measuredOperations'))
+
+
+if __name__ == '__main__':
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description='Compare measured release snapshots in native/evidence.')
+    parser.add_argument('stages', nargs='+')
+    args = parser.parse_args()
+    print(json.dumps([trend(json.loads(Path('native/evidence', stage + '.json').read_text(encoding='utf-8')))
+                      for stage in args.stages], indent=2))

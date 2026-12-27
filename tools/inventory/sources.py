@@ -34,6 +34,7 @@ def scan_sources():
             b['language'] = 'wgsl'
         else:
             b['language'] = 'js'
+            b['bodyBytes'] = len(body.encode('utf-8'))
             scan.parse('index.html', block, body, start)
     for path, source in sources.items():
         if path.endswith(('.mjs', '.js')):
