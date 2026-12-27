@@ -1204,14 +1204,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             a.operands.size() != b.operands.size()) {
             return false;
         }
-        if (a.kind == 2u) {
-            if (a.uniteParams.resolution != b.uniteParams.resolution ||
-                a.uniteParams.optimize != b.uniteParams.optimize ||
-                a.uniteParams.fast != b.uniteParams.fast ||
-                a.uniteParams.smoothingMm != b.uniteParams.smoothingMm) {
-                return false;
-            }
-        }
+        if (a.kind == 2u && a.uniteParams != b.uniteParams) return false;
         for (size_t oi = 0; oi < a.operands.size(); ++oi) {
             const auto& oa = a.operands[oi];
             const auto& ob = b.operands[oi];

@@ -10310,6 +10310,11 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         CHECK(ui::EditorUi::formatCompactNumber(1e-5, 4) != "0", "Tiny non-zero float preserved cleanly");
         CHECK(ui::EditorUi::formatCompactNumber(100.0, 2) == "100", "formatCompactNumber trims integer cleanly");
         CHECK(ui::EditorUi::formatCompactNumber(-0.0, 4) == "0", "Negative zero formatted as 0");
+        f64 angle = 0.0, radius = 0.0;
+        CHECK(editor::parseFiniteExpression("44.00000000000001", angle) && angle == std::nextafter(44., 45.) &&
+              ui::EditorUi::formatCompactNumber(angle, 2) == "44", "G16-03 adjacent angle survives the numeric parser");
+        CHECK(editor::parseFiniteExpression("0.030000000000000002", radius) && radius == std::nextafter(.03, 1.) &&
+              ui::EditorUi::formatCompactNumber(radius, 6) == "0.03", "G12-03 decimal radius differs from its display");
 
         SceneStore sc;
         CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kCamResX, sc, 1000.0).minVal == 8.0, "CamResX minVal == 8");
@@ -14110,6 +14115,24 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         CHECK(un.ok && sc.uniteParams(un.affectedEntity) && sc.uniteParams(un.affectedEntity)->resolution == 512u &&
               sc.parentOf(s1.affectedEntity) == un.affectedEntity && sc.parentOf(s2.affectedEntity) == un.affectedEntity,
               "W6.3 OP-08.06 Unite wraps spheres & supports resolution up to 512");
+        {
+            // Exercise the same setter as a typed Unite edit, including a pending Redo.
+            SceneStore fields;
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Unite;
+            desc.uniteParams.smoothingMm = 0.03;
+            const auto owner = fields.createEntity(desc);
+            const auto before = *fields.uniteParams(owner);
+            auto adjacent = before;
+            adjacent.smoothingMm = std::nextafter(before.smoothingMm, 1.0);
+            fields.setUniteParams(owner, adjacent, true);
+            CHECK(fields.undo() && *fields.uniteParams(owner) == before, "G12-03 adjacent Unite edit is undoable");
+            const auto rev = fields.cadGeneratorRevision();
+            const auto depth = fields.undoDepth();
+            fields.setUniteParams(owner, before, true);
+            CHECK(fields.cadGeneratorRevision() == rev && fields.undoDepth() == depth && fields.redoDepth() == 1 &&
+                  fields.redo() && *fields.uniteParams(owner) == adjacent, "G12-03 exact Unite repeat preserves Redo");
+        }
         // Lower to 48 for fast test execution of Quality + Fast + Interactive preview
         auto up = *sc.uniteParams(un.affectedEntity);
         up.resolution = 48u;

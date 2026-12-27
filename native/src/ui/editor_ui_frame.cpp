@@ -216,6 +216,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         clearNumericEditState();
     };
 
+    // A live edit that returned to the initial value must release the host's
+    // per-owner snapshots too. The cancel path restores mixed selections.
+    auto finishCreaseEdit = [&](f64 start, f64 value) {
+        pendingCreaseRecordUndo_ = value != start;
+        pendingCreaseDeg_ = pendingCreaseRecordUndo_ ? std::clamp(value, 0.0, 180.0) : -1.0;
+        pendingCreaseBeforeDeg_ = std::clamp(start, 0.0, 180.0);
+        hostEvent = EditorHostEvent::ApplyMeshCreaseAngle;
+    };
+
     // Helper to commit an active numeric field edit ONLY when user actually modified text or arrow-stepped!
     auto applyNumericEdit = [&](bool forceCommit) {
         if (editFieldId_ == kNumNone) return;
@@ -262,17 +271,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 for (const auto& s : editSessionBeforeAttr_) ids.push_back(s.id);
                 const auto afterSnaps = captureAttrSnaps(scene, ids);
                 commitAttrSnapsUndo(scene, "Edit Attributes", editSessionBeforeAttr_, afterSnaps);
-            } else if (editFieldId_ == kMeshCreaseDeg ? editStartValue_ != editSessionOrigValue_ :
-                       std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
-                if (editFieldId_ == kMeshCreaseDeg) {
-                    const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
-                    pendingCreaseBeforeDeg_ = std::clamp(editSessionOrigValue_, 0.0, 180.0);
-                    if (ev != EditorHostEvent::None) hostEvent = ev;
-                } else {
-                    applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
-                    const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
-                    if (ev != EditorHostEvent::None) hostEvent = ev;
-                }
+            } else if (editFieldId_ == kMeshCreaseDeg) {
+                finishCreaseEdit(editSessionOrigValue_, editStartValue_);
+            } else if (std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
+                applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
+                const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
+                if (ev != EditorHostEvent::None) hostEvent = ev;
             }
         };
 
@@ -1316,16 +1320,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     for (const auto& s : scrubBeforeAttr_) ids.push_back(s.id);
                     const auto afterSnaps = captureAttrSnaps(scene, ids);
                     commitAttrSnapsUndo(scene, "Edit Attributes", scrubBeforeAttr_, afterSnaps);
+                } else if (scrubFieldId_ == kMeshCreaseDeg) {
+                    finishCreaseEdit(scrubStartValue_, scrubLastValue_);
                 } else if (scrubLastValue_ != scrubStartValue_) {
-                    if (scrubFieldId_ == kMeshCreaseDeg) {
-                        const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
-                        pendingCreaseBeforeDeg_ = std::clamp(scrubStartValue_, 0.0, 180.0);
-                        if (ev != EditorHostEvent::None) hostEvent = ev;
-                    } else {
-                        applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
-                        const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
-                        if (ev != EditorHostEvent::None) hostEvent = ev;
-                    }
+                    applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
+                    const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
+                    if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
             }
             scrubFieldId_     = kNumNone;

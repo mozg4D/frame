@@ -1746,7 +1746,9 @@ void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool record
 void SceneStore::setUniteParams(EntityId id, const cad::UniteParams& p, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
-    const cad::UniteParams before = uniteParams_.contains(id.raw) ? uniteParams_[id.raw] : cad::UniteParams{};
+    const auto current = uniteParams_.find(id.raw);
+    if (kinds_[slot] == EntityKind::Unite && current != uniteParams_.end() && current->second == p) return;
+    const cad::UniteParams before = current != uniteParams_.end() ? current->second : cad::UniteParams{};
     kinds_[slot] = EntityKind::Unite;
     uniteParams_[id.raw] = p;
     fullGpuUploadPending_ = true;

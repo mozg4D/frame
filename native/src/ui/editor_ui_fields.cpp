@@ -1136,6 +1136,10 @@ void EditorUi::commitAttrSnapsUndo(SceneStore& scene,
                                    const std::vector<AttrEntitySnap>& before,
                                    const std::vector<AttrEntitySnap>& after) {
     if (before.empty() || after.empty()) return;
+    if (before.front().kind == EntityKind::Unite &&
+        std::equal(before.begin(), before.end(), after.begin(), after.end(), [](const auto& a, const auto& b) {
+            return a.kind == EntityKind::Unite && b.kind == a.kind && a.guid == b.guid && a.name == b.name && a.unite == b.unite;
+        })) return;
     HistoryEntry he{};
     he.label = label ? label : "Edit Attributes";
     HistoryCustomOp op{};
@@ -1834,7 +1838,8 @@ bool EditorUi::isAttrFieldMixed(const SceneStore& scene, u32 fieldId, const Edit
     const f64 v0 = readAttrNumericForEntity(scene, targets[0], fieldId, state);
     for (size_t i = 1; i < targets.size(); ++i) {
         const f64 vi = readAttrNumericForEntity(scene, targets[i], fieldId, state);
-        if (std::abs(vi - v0) > 1e-7 * std::max({1.0, std::abs(v0), std::abs(vi)})) return true;
+        if (fieldId == kUniteSmooth ? vi != v0 :
+            std::abs(vi - v0) > 1e-7 * std::max({1.0, std::abs(v0), std::abs(vi)})) return true;
     }
     return false;
 }

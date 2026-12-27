@@ -19,8 +19,12 @@ int main() {
     }
     cad::UniteParams unite;
     for (const double mm : {0.03, std::nextafter(0.03, 1.), 0., 8.}) {
+        const auto before = unite;
         unite.smoothingMm = mm;
         assert(unite.smoothingMm == mm);
+        assert(unite != before);
+        const auto repeat = unite;
+        assert(unite == repeat);
     }
     std::cout << "sizeof mesh, plant, stock, unite: " << sizeof(mesh) << ' ' << sizeof(plant)
               << ' ' << sizeof(stock) << ' ' << sizeof(cad::UniteParams) << '\n';

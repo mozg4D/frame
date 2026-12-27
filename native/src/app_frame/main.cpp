@@ -7736,7 +7736,7 @@ int main(int argc, char** argv) {
             bool mixedDeg = false;
             auto noteDeg = [&](f64 d) {
                 if (!hasFirst) { firstDeg = d; hasFirst = true; }
-                else if (std::abs(d - firstDeg) > 1e-3f) mixedDeg = true;
+                else if (d != firstDeg) mixedDeg = true;
             };
             if (resolveSelectedCreaseMeshes(selCreaseMeshes)) {
                 for (u32 mi : selCreaseMeshes) noteDeg(assets.canonical[mi].creaseAngleDeg);
@@ -8563,7 +8563,8 @@ int main(int argc, char** argv) {
             addSelEnt(scene.selectedEntity());
             for (EntityId e : scene.selectedEntities()) addSelEnt(e);
 
-            if (!creaseScrubCacheValid && editorUi.pendingCreaseDeg() >= 0.0f && !selEntities.empty()) {
+            if (!creaseScrubCacheValid) {
+                if (editorUi.pendingCreaseDeg() < 0.0 || selEntities.empty()) break;
                 std::vector<EntityId> targetEntities;
                 std::unordered_set<u32> targetRaws;
                 auto addTarget = [&](EntityId eid) {
@@ -8576,6 +8577,16 @@ int main(int argc, char** argv) {
                         for (EntityId subId : scene.subtreeOf(eid)) addTarget(subId);
                     }
                 }
+                // An exact repeat must leave shared slots, revisions and pending Redo intact.
+                const bool meshChange = std::any_of(targetEntities.begin(), targetEntities.end(), [&](EntityId eid) {
+                    const u32 mi = scene.meshIndices()[scene.toDense(eid)];
+                    return mi < assets.canonical.size() && assets.canonical[mi].creaseAngleDeg != targetDeg;
+                });
+                if (!meshChange && std::none_of(selEntities.begin(), selEntities.end(), [&](EntityId eid) {
+                    if (const auto* p = scene.plantParams(eid)) return p->creaseAngleDeg != targetDeg;
+                    if (const auto* s = scene.stockAssetParams(eid)) return s->creaseAngleDeg != targetDeg;
+                    return false;
+                })) break;
                 std::unordered_set<u32> externallyShared;
                 for (u32 s = 0; s < scene.count(); ++s) {
                     const EntityId sid = scene.entityIds()[s];
@@ -8587,6 +8598,8 @@ int main(int argc, char** argv) {
                 for (EntityId eid : targetEntities) {
                     u32 mi = scene.meshIndices()[scene.toDense(eid)];
                     if (mi >= assets.canonical.size() || !externallyShared.contains(mi)) continue;
+                    // A live session may still move owners that match its first step.
+                    if (editorUi.pendingCreaseRecordUndo() && assets.canonical[mi].creaseAngleDeg == targetDeg) continue;
                     auto it = clonedMap.find(mi);
                     if (it != clonedMap.end()) {
                         const u32 newIdx = it->second;
@@ -8677,6 +8690,7 @@ int main(int argc, char** argv) {
                     std::vector<CreaseSnap> meshSnaps;
                     meshSnaps.reserve(creaseMeshes.size());
                     for (u32 mIdx : creaseMeshes) {
+                        if (!creaseScrubCacheValid && assets.canonical[mIdx].creaseAngleDeg == targetDeg) continue;
                         CanonicalMesh before = assets.canonical[mIdx];
                         bool foundCached = false;
                         if (creaseScrubCacheValid) {

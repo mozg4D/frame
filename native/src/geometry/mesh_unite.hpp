@@ -19,6 +19,7 @@ struct UniteParams {
     f64  smoothingMm = 0.0;  // Authored radius in millimetres, also used by the filter
     u32  optimize   = 0;     // 0..100% adaptive contour & region/QEM optimization
     bool fast       = true;  // Fast preview vs Quality refinement + SDF relaxation
+    bool operator==(const UniteParams&) const = default;
 };
 
 struct UniteOperand {
