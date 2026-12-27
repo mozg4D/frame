@@ -8,6 +8,7 @@
 // Add --cpu for the standalone admission oracle only.
 // --ledger leaves one document identity free before localizing several owners.
 // --ledger-rollback admits the file, cancels a batch and spends all spare identities.
+// --shared-rollback checks two object instances that reference a shared scene record.
 // --unresolved checks that an inert reference cannot pull a host object into the copy.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
@@ -197,6 +198,52 @@ async function exercise(call, install) {
   }
   if (option('read')) return reopen(JSON.parse(await readFile(option('read'),'utf8')));
   await call('scene.new');
+  if (process.argv.includes('--shared-rollback')) {
+    const source = await create('group','Root consumer');
+    await replace('scene',[record(retiredId,'Previously retired')]);
+    await replace('scene',[record(rootId,'Shared root')]);
+    await replace(source,[record(localId,'Consumer',[ref('scene',rootId)])]);
+    const links = [];
+    for (let i=0;i<2;i++) {
+      const before = new Set((await objects()).map(o=>o.hash));
+      await call('scene.create',{type:'instance',params:{object:source}});
+      const added = (await objects()).filter(o=>!before.has(o.hash) && o.type==='instance');
+      assert.equal(added.length,1);
+      links.push(added[0].hash);
+    }
+    await call('scene.update',{id:links[0],name:'Pending rename'});
+    await history('undo');
+    const prior = await data('scene'), consumer = await data(source), before = await depths();
+    const originalOwners = (await objects()).map(o=>o.hash).sort();
+    assert.deepEqual(prior.retired,[retiredId]);
+    const receipt = await call('api.batch',{atomic:true,commands:[
+      ...links.map(id=>({name:'scene.convert',args:{id}})),
+      {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
+    ]});
+    compare('Both localizations completed',receipt.results?.map(r=>r.ok),[true,true,false]);
+    compare('Failure follows two localizations',receipt.failedIndex,2);
+    compare('Complete rollback',receipt.rolledBack,true);
+    compare('No roots or tombstones leaked',await data('scene'),prior);
+    compare('Source retains its reference',await data(source),consumer);
+    const rows = await objects();
+    compare('No copies left',rows.map(o=>o.hash).sort(),originalOwners);
+    compare('Both links restored',links.map(id=>rows.find(o=>o.hash===id)?.type),['instance','instance']);
+    compare('History preserved',await depths(),before);
+    await history('redo');
+    compare('Pending Redo survived',(await objects()).find(o=>o.hash===links[0])?.name,'Pending rename');
+    compare('No leaked IDs after replay',await data('scene'),prior);
+    await call('scene.convert',{id:links[0]});
+    const merged = await data('scene'), copied = merged.records.find(r=>r.id!==rootId);
+    assert.ok(copied,'A committed localization must copy the shared root record');
+    compare('Exactly one copied root',merged.records.length,2);
+    await history('undo');
+    const undo = await data('scene');
+    compare('Undo restores the original records',undo.records,prior.records);
+    compare('Undo reserves the committed copy',[...undo.retired].sort(),[retiredId,copied.id].sort());
+    await history('redo');
+    compare('Redo restores the same root ID',await data('scene'),merged);
+    return;
+  }
   if (process.argv.includes('--unresolved')) {
     const foreign = await create('group','Unrelated host object');
     await replace(foreign,[record(localId,'Host only')]);
