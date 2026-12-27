@@ -64,9 +64,12 @@ async function cpu() {
   const {loadActualBrowserFrameWasmCore}=await load('wasm-browser-core');
   const core=await loadActualBrowserFrameWasmCore(),html=readFileSync(join(root,'index.html'),'utf8');
   const names=['framePackTrack','frameUnpackTrack','frameHasAxis','frameSortedFrames','frameCurveDimensions',
-    'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSampleCurveComponent'];
+    'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSampleCurveComponent','frameSetAuto',
+    'frameSetKeyComponent','frameKeyMode','frameHandleTime','frameSetHandleTime','frameSetMode',
+    'frameSegmentControl','frameBezierTime','frameAxisHandle','frameWriteAxisHandle','frameFreezeAxis',
+    'frameNewVectorKey','framePutAxisRecord','frameAxisRecord','frameDeleteAxisKey','frameInsertCurveKey'];
   const src=names.map(n=>extractFunction(html,n)).join('\n');
-  const browser=new Function('globalThis',src+'\nreturn {framePackTrack,frameUnpackTrack,frameSampleRaw};')({frameWasm:core});
+  const browser=new Function('globalThis',src+'\nreturn {'+names.join(',')+'};')({frameWasm:core});
   const sample=t=>[0,1,2,3].map(f=>browser.frameSampleRaw(t,f));
   const reports=[];
   for(const modes of [hard,mixed]) {
@@ -76,6 +79,30 @@ async function cpu() {
       samples,reopened:sample(browser.frameUnpackTrack(second.track))});
   }
   verify(reports);
+  const {track}=await wire(await stepFixture());
+  const discrete=browser.frameUnpackTrack({...track,kind:'discrete'});
+  assert.deepEqual(sample(discrete),expected(['step','step','step']));
+  const scalar=browser.frameUnpackTrack({kind:'number',dimensions:1,base:0,
+    keys:[[0,{v:0,interp:'step'}],[3,{v:6,interp:'hard'}]]});
+  assert.deepEqual(sample(scalar),[0,0,0,6]);
+
+  // Use the actual Curves move and insertion primitives. A moved component
+  // must keep its mode on the wire. Splitting a hold must not invent a ramp.
+  for(const move of [true,false]){
+    const t=browser.frameUnpackTrack(track);
+    if(move){
+      const record=browser.frameAxisRecord(t,0,0);
+      assert.equal(record.mode,'step');
+      browser.frameDeleteAxisKey(t,0,0);
+      browser.framePutAxisRecord(t,1,0,record);
+    }else assert.equal(browser.frameInsertCurveKey(t,1,0),true);
+    const data=await pack(browser.framePackTrack(t,false));
+    const blob=new Blob([Buffer.from(data,'base64')]),index=await H.index(blob);
+    const params=await H.read(blob,index.get(H.address(owner,'parameters')));
+    const restored=browser.frameUnpackTrack(params.animation[0][1]);
+    assert.equal(restored.keys.get(1).modes[0],'step');
+    assert.deepEqual(sample(restored),expected(mixed));
+  }
 }
 
 const save=async api=>(await api.call('scene.export',{includeData:true})).base64;

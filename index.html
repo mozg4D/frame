@@ -9801,7 +9801,7 @@ function frameKeyNumbers(t,k){return !k?[]:Array.isArray(k.v)?k.v:[k.v];}
 function frameSetKeyComponent(t,k,axis,value){if(!Number.isFinite(value))return;if(Array.isArray(k.v))k.v[axis]=value;else k.v=value;}
 
 function frameHasAxis(t,k,axis){return !!k&&(!k.axes||k.axes.includes(axis));}
-function frameKeyMode(k,axis){return (k?.modes?.[axis]??k?.interp)==='soft'?'soft':'hard';}
+function frameKeyMode(k,axis){const m=k?.modes?.[axis]??k?.interp;return m==='soft'||m==='step'?m:'hard';}
 function frameHandleTime(k,field,axis){return Array.isArray(k?.[field])?k[field][axis]:k?.[field];}
 function frameSetHandleTime(t,k,field,axis,value){
   if(!Array.isArray(k[field]))k[field]=Array.from({length:frameCurveDimensions(t)},()=>k[field]??null);
@@ -9809,7 +9809,9 @@ function frameSetHandleTime(t,k,field,axis,value){
 }
 function frameSetMode(t,k,axis,mode){
   if(!k.modes)k.modes=Array.from({length:frameCurveDimensions(t)},(_,a)=>frameKeyMode(k,a));
-  k.modes[axis]=mode==='soft'?'soft':'hard';if(mode!=='soft'&&k.auto)k.auto[axis]=false;k.interp=k.modes.some(m=>m==='soft')?'soft':'hard';
+  k.modes[axis]=mode==='soft'||mode==='step'?mode:'hard';
+  if(mode!=='soft'&&k.auto)k.auto[axis]=false;
+  k.interp=k.modes.includes('soft')?'soft':k.modes[k.axes?.[0]??0]==='step'?'step':'hard';
 }
 function frameSortedFrames(t,axis=null){
   if(!t)return [];
@@ -9844,7 +9846,7 @@ function frameBezierTime(a,b,c,d,f){
 }
 function frameAxisHandle(t,f,axis,side){
   const frames=frameSortedFrames(t,axis),i=frames.indexOf(f),j=side==='in'?i-1:i,k=t.keys.get(f),value=frameKeyNumbers(t,k)[axis];
-  if(i<0)return [0,0];if(frameKeyMode(k,axis)==='hard')return [0,0];
+  if(i<0)return [0,0];if(frameKeyMode(k,axis)!=='soft')return [0,0];
   if(j>=0&&j<frames.length-1){const p=frameSegmentControl(t,frames,j,axis);return side==='in'?[p[4]-f,p[5]-value]:[p[2]-f,p[3]-value];}
   const tf=side==='in'?'tin':'tout',vf=side==='in'?'hin':'hout',sign=side==='in'?-1:1,dt=frameHandleTime(k,tf,axis);
   if(dt!=null)return [sign*dt,k[vf]?.[axis]??0];return [0,0];
@@ -9897,7 +9899,13 @@ function frameDeleteAxisKey(t,frame,axis){
 }
 function frameInsertCurveKey(t,frame,onlyAxis=null){
   if(!t)return false;let inserted=false;const axes=onlyAxis===null?Array.from({length:frameCurveDimensions(t)},(_,i)=>i):[onlyAxis];
-  for(const axis of axes){if(frameHasAxis(t,t.keys.get(frame),axis))continue;frameFreezeAxis(t,axis);const frames=frameSortedFrames(t,axis),i=frames.findIndex((f,j)=>f<frame&&frames[j+1]>frame);
+  for(const axis of axes){if(frameHasAxis(t,t.keys.get(frame),axis))continue;
+    const frames=frameSortedFrames(t,axis),i=frames.findIndex((f,j)=>f<frame&&frames[j+1]>frame);
+    if(i>=0&&frameKeyMode(t.keys.get(frames[i]),axis)==='step'){
+      framePutAxisRecord(t,frame,axis,{value:frameKeyNumbers(t,t.keys.get(frames[i]))[axis],mode:'step'});
+      inserted=true;continue;
+    }
+    frameFreezeAxis(t,axis);
     if (i < 0) {
       framePutAxisRecord(t, frame, axis,
         {
@@ -10745,7 +10753,7 @@ function framePaintCurves(){
     }
     for (let i = 0; i + 1 < frames.length; i++) {
       const a = frameSegmentControl(ch.t, frames, i, ch.axis);
-      if (ch.t.kind === 'discrete') {
+      if (ch.t.kind === 'discrete' || frameKeyMode(ch.t.keys.get(frames[i]), ch.axis) === 'step') {
         ctx.lineTo(...c.xy(a[6], a[1], ch));
         ctx.lineTo(...c.xy(a[6], a[7], ch));
         continue;
@@ -36541,7 +36549,7 @@ const FrameWasmCore=(()=>{
   function packTrackAxisWindow(ptr,t,frames,start,end,axis){
     for(let i=start,o=0;i<=end;i++,o++){
       const f=frames[i],k=t.keys.get(f),v=k?(Array.isArray(k.v)?k.v[axis]:k.v):0;
-      const soft=(k?.modes?.[axis]??k?.interp)==='soft';
+      const mode=k?.modes?.[axis]??k?.interp;
       const toutRaw=Array.isArray(k?.tout)?k.tout[axis]:k?.tout,tinRaw=Array.isArray(k?.tin)?k.tin[axis]:k?.tin;
       const houtRaw=k?.hout?.[axis],hinRaw=k?.hin?.[axis];
       const hasTout=toutRaw!=null,hasHout=houtRaw!=null,hasTin=tinRaw!=null,hasHin=hinRaw!=null;
@@ -36549,7 +36557,7 @@ const FrameWasmCore=(()=>{
       memF64[d]=f;memF64[d+1]=+v;
       memF64[d+2]=hasTout?+toutRaw:0;memF64[d+3]=hasHout?+houtRaw:0;
       memF64[d+4]=hasTin?+tinRaw:0;memF64[d+5]=hasHin?+hinRaw:0;
-      memU8[b+48]=soft?1:0;memU8[b+49]=k?.auto?.[axis]?1:0;
+      memU8[b+48]=mode==='soft'?1:mode==='step'?2:0;memU8[b+49]=k?.auto?.[axis]?1:0;
       memU8[b+50]=hasTout?1:0;memU8[b+51]=hasHout?1:0;
       memU8[b+52]=hasTin?1:0;memU8[b+53]=hasHin?1:0;
       memU8[b+54]=0;memU8[b+55]=0;memF64[d+7]=0;
