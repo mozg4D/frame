@@ -2,6 +2,8 @@
 // or --binary=<frame_core_bridge>. --save=<new file> and --read=<file> exchange
 // a synthetic standalone document and its oracle between isolated hosts.
 // --lifecycle runs the nested file, missing dependency and rollback controls.
+// --capacity checks growth after scoping using the shared hash-author-import fixture.
+// Add --cpu for the standalone admission oracle only.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
@@ -10,7 +12,8 @@ import {join} from 'node:path';
 import {connectNativeBridge, option} from './native-test-harness.mjs';
 
 const binary = option('binary'), desktop = process.argv.includes('--desktop');
-const host = desktop ? 'desktop' : binary ? 'cpu-core' : 'web';
+const oracle = process.argv.includes('--capacity') && process.argv.includes('--cpu');
+const host = oracle ? 'cpu-web-admission' : desktop ? 'desktop' : binary ? 'cpu-core' : 'web';
 const errors = [], timings = [];
 let session, folder, checks = 0;
 function compare(label, actual, expected) {
@@ -24,6 +27,31 @@ const ref = (owner, id) => ({kind:'record', owner, id});
 const rootId = 'a'.repeat(32), retiredId = 'b'.repeat(32), localId = 'c'.repeat(32);
 const part = 'g22-part.hash';
 const assembly = 'g22-assembly.hash', broken = 'g22-broken.hash', staging = 'g22-base.hash';
+
+function boundary(kind) {
+  // Two distinct strings avoid dictionary aliases. Both original envelopes
+  // fit the 4 MiB contract. Replacing "scene" by a GUID adds 27 characters.
+  const [a,b] = kind === 'encoded' ? ['字'.repeat(699004),'語'.repeat(699004)+'yyyyy'] :
+    ['x'.repeat(1048452),'j'.repeat(kind === 'below' ? 1048388 : 1048452)+'y'];
+  const first = record('c'.repeat(32),'a',[ref('scene',rootId)]), second = record('d'.repeat(32),'b');
+  first.payload.text = a;
+  second.payload.text = b;
+  first.revision = second.revision = 1;
+  return {version:1,revision:1,records:[first,second]};
+}
+
+async function admissionOracle() {
+  const {authorRuntime} = await import('./scene-data-runtime.mjs');
+  const {FrameAuthorData:author} = authorRuntime();
+  for (const kind of ['text','encoded','below']) {
+    const original = author.envelope(boundary(kind));
+    const scoped = author.remap(original,new Map(),new Map([[rootId,rootId]]));
+    scoped.records[0].refs[0].owner = 'e'.repeat(32);
+    if (kind === 'below') author.envelope(scoped);
+    else assert.throws(() => author.envelope(scoped),new RegExp(kind + ' limit'));
+    checks += 2;
+  }
+}
 
 async function exercise(call, install) {
   const objects = async () => (await call('scene.inspect')).objects;
@@ -42,6 +70,41 @@ async function exercise(call, install) {
   };
   const history = action => call('edit.history', {action});
   const save = async () => (await call('scene.export', {format:'hash', includeData:true})).base64;
+  const depths = async () => {
+    const {undoDepth,redoDepth} = await history('status');
+    assert.ok(Number.isInteger(undoDepth) && Number.isInteger(redoDepth));
+    return [undoDepth,redoDepth];
+  };
+  if (process.argv.includes('--capacity')) {
+    const {fixture} = await import('./hash-author-import.mjs');
+    const root = {version:1,revision:1,records:[{...record(rootId,'small'),revision:1}]};
+    for (const [kind,name] of [['text',part],['encoded',assembly],['below',broken]]) {
+      await call('scene.new');
+      const blob = await fixture(root,boundary(kind));
+      const file = await install(Buffer.from(await blob.arrayBuffer()).toString('base64'),name);
+      const link = await create('instance','Boundary',{params:{file}});
+      const probe = await create('group','Before');
+      await call('scene.update',{id:probe,name:'After'});
+      await history('undo');
+      const before = await depths();
+      const graph = async () => (await objects()).map(o => [o.hash,o.type,o.parent]).sort();
+      const original = await graph();
+      const outcome = await call('scene.convert',{id:link}).then(() => 'accepted',() => 'refused');
+      if (kind === 'below') {
+        compare('Smaller scoped envelope',outcome,'accepted');
+        compare('Smaller placement', (await objects()).find(o => o.hash === link)?.type,'group');
+        continue;
+      }
+      compare(kind + ' scoped overflow', outcome, 'refused');
+      compare(kind + ' graph', await graph(), original);
+      compare(kind + ' history', await depths(), before);
+      if (outcome === 'refused') {
+        await history('redo');
+        compare(kind + ' subsequent Redo', (await objects()).find(o => o.hash === probe)?.name,'After');
+      }
+    }
+    return;
+  }
   async function verify(label, expected) {
     const {occurrence, source, live, tomb, active, empty, own, local, other, witness} = expected;
     const rows = await objects(), row = hash => rows.find(o => o.hash === hash);
@@ -126,11 +189,6 @@ async function exercise(call, install) {
       compare(label + ' child parent', (await row(dependent))?.parent, link);
       compare(label + ' child frame', (await row(dependent))?.matrix, childMatrix);
       compare(label + ' witness', (await call('authorData.inspect',{owner})).references[0]?.status, 'available');
-    };
-    const depths = async () => {
-      const {undoDepth,redoDepth} = await history('status');
-      assert.ok(Number.isInteger(undoDepth) && Number.isInteger(redoDepth));
-      return [undoDepth,redoDepth];
     };
     await call('scene.update',{id:owner,name:'Redo probe'});
     await history('undo');
@@ -217,7 +275,9 @@ async function exercise(call, install) {
 }
 
 try {
-  if (host === 'web') {
+  if (oracle) {
+    await admissionOracle();
+  } else if (host === 'web') {
     assert.ok(process.argv.includes('--headless'), 'Pass --headless for isolated WebGPU');
     const {launch, ready} = await import('../tools/browser.mjs');
     session = await launch({headless:true});
@@ -239,7 +299,7 @@ try {
         await writer.close();
         if (attach) await frameFiles.attachDirectory(dir);
         return name;
-      },{name,bytes,attach:name===part}));
+      },{name,bytes,attach:name===part || process.argv.includes('--capacity')}));
     compare('GPU validation',await page.evaluate(async () => (await frameEngine.renderer.device.popErrorScope())?.message || null),null);
   } else {
     session = await connectNativeBridge({executable:binary,mode:host,onDiagnostic:line=>console.error(line)});
