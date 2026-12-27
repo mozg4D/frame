@@ -374,7 +374,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'geometry/fast_patch_topology.cpp', 'patch_lod::organic(', 'patch_lod::averageSize(') +
         locate(sources, 'geometry/rmf_ribbon_plan.cpp', 'result.subdiv, result.avgPatchSize') +
         locate(sources, 'scene/scene_evaluation.cpp', 'bool SceneStore::updateSplinePatchAutoLodViews(', 'return patch_lod::select(') +
-        locate(sources, APP, 'scene.updateSplinePatchAutoLodViews(lodViews)') +
+        locate(sources, APP, 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_fast_patch_levels_v1(', 'r.full = frame::patch_lod::select(') +
         locate(sources, WEB, 'ex.frame_wasm_fast_patch_levels_v1(', 'FrameWasmCore.selectPatchLevels(views,owners)'),
         'Choose the finest visible tier from projected cell size. Hosts supply visible bounds, edit locks and resources.',

@@ -155,6 +155,8 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
+        'Cursor zoom scale and anchor': locate(sources, WEB, 'function zoomAt(', 'async function processWheel(')
+            + locate(sources, 'scene/viewport_camera.cpp', 'void ViewportCamera::zoomAtCursor('),
         'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')
             + locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::isInstanceLinkValid('),
         'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
@@ -168,9 +170,12 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
     }
     adapters = {
+        'Browser WheelEvent units and Win32 wheel detents enter different event queues':
+            locate(sources, WEB, "onNavigation('wheel',event=>{", 'const unit=event.deltaMode===1?16:')
+            + locate(sources, 'gpu/win32_window.cpp', 'GET_WHEEL_DELTA_WPARAM(wp)'),
         'The graphics host owns resource fences, LOD installation and draw scheduling':
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
-            + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews)'),
+            + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)'),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
         'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')
             + locate(sources, 'app_frame/main.cpp', 'case ui::EditorHostEvent::LinkExternalInstanceFile:'),
