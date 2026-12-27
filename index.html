@@ -29843,18 +29843,14 @@ if (drawing) {
     if (!d) return;
     if (kind === 'delete') return deleteComponents(n, selection(n.nativeHash));
     commit(() => {
-        const vs = ['soft', 'hard', 'equal'].includes(kind) ?
-          vertices || tangentVertices() : [...selection()].filter(k => d.vertices[k]),
-          es = [...componentEdges(d, selection())];
-        if (kind === 'soft') K().setSplineSoft(d, vs, true);
-        else if (kind === 'hard') {
-          K().setSplineSoft(d, vs, false);
-          for (const v of vs)
-            if (d.freeHandles[v]) d.freeHandles[v] = { in: [0, 0, 0], out: [0, 0, 0] };
-        } else if (kind === 'equal') equalTangents(d, vs);
-        else if (kind === 'split') for (const id of es) K().splitSplineSegment(d, id, .5);
-        else if (kind === 'connect' && vs.length === 2)
-          K().addSplineSegment(d, K().addSplineSequence(d), ...vs);
+        if (kind === 'soft' || kind === 'hard' || kind === 'equal')
+          editSplineTangents(d, vertices || tangentVertices(), kind);
+        else if (kind === 'split') {
+          for (const id of [...componentEdges(d, selection())]) K().splitSplineSegment(d, id, .5);
+        } else if (kind === 'connect') {
+          const vs = [...selection()].filter(k => d.vertices[k]);
+          if (vs.length === 2) K().addSplineSegment(d, K().addSplineSequence(d), ...vs);
+        }
         FrameMorph.afterEdit(n);
       });
     cellCache.delete(d);
@@ -29891,53 +29887,51 @@ if (drawing) {
     refresh();
     return result;
   }
-  function tangentStar(d, v) {
-    const out = [];
-    let hasIn = false, hasOut = false;
-    for (const e of Object.values(d.segments)) {
-      if (e.a === v) {
-        out.push([e, 'ha']);
-        hasOut = true;
-      }
-      if (e.b === v) {
-        out.push([e, 'hb']);
-        hasIn = true;
-      }
+  function editSplineTangents(d, vertices, action) {
+    // Send one incident subgraph. Keep sequences, cells and unrelated attributes in place.
+    const ids = new Set(vertices);
+    if (!ids.size) return;
+    const part = {vertices:Object.create(null),segments:Object.create(null),freeHandles:Object.create(null)};
+    for (const v of ids) {
+      part.vertices[v] = d.vertices[v];
+      if (d.freeHandles[v]) part.freeHandles[v] = d.freeHandles[v];
     }
-    const f = d.freeHandles[v];
-    if (f) {
-      if (!hasIn) out.push([f, 'in']);
-      if (!hasOut) out.push([f, 'out']);
+    for (const id in d.segments) {
+      const e = d.segments[id];
+      if (!ids.has(e.a) && !ids.has(e.b)) continue;
+      part.segments[id] = e;
+      part.vertices[e.a] = d.vertices[e.a];
+      part.vertices[e.b] = d.vertices[e.b];
     }
-    return out;
-  }
-  function equalTangents(d, vertices) {
-    for (const v of vertices) {
-      const star = tangentStar(d, v).filter(([e, k]) => Math.hypot(...e[k]) > 1e-12);
-      if (!star.length) continue;
-      const mean = star.reduce((sum, [e, k]) => sum + Math.hypot(...e[k]), 0) / star.length;
-      if (star.length === 2) {
-        const [a, b] = star, axis = a[0][a[1]].map((x, k) => x - b[0][b[1]][k]), length =
-          Math.hypot(...axis);
-        if (length < 1e-12) continue;
-        a[0][a[1]] = axis.map(x => x / 2);
-        b[0][b[1]] = axis.map(x => -x / 2);
-      } else
-        for (const [e, k] of star) {
-        const length = Math.hypot(...e[k]);
-        e[k] = e[k].map(x => x * mean / length);
-      }
+    const next = globalThis.frameWasm.splineTangents(part, [...ids], action);
+    for (const id in next.segments) {
+      const e = d.segments[id], updated = next.segments[id];
+      if (ids.has(e.a)) e.ha = updated.ha;
+      if (ids.has(e.b)) e.hb = updated.hb;
+      if (action !== 'equal') e.soft = updated.soft;
     }
+    for (const v in next.freeHandles) d.freeHandles[v] = next.freeHandles[v];
   }
 
   function menuItems(vertices = tangentVertices()) {
     const d = editable()?.splineData;
     if (!d || !vertices.length) return [];
-    const stars = vertices.map(v => tangentStar(d, v)),
-      soft = stars.every(star => star.length && star.every(([e, k]) => Math.hypot(...e[k]) > 1e-12)),
+    const chosen = tangentVertices(), stars = new Map();
+    for (const v of [...vertices, ...chosen]) stars.set(v, {in:false,out:false,live:false,zero:false});
+    const note = (star, h) => { star[Math.hypot(...h) > 1e-12 ? 'live' : 'zero'] = true; };
+    for (const id in d.segments) {
+      const e = d.segments[id], a = stars.get(e.a), b = stars.get(e.b);
+      if (a) { a.out = true; note(a, e.ha); }
+      if (b) { b.in = true; note(b, e.hb); }
+    }
+    for (const [v,star] of stars) {
+      const f = d.freeHandles[v];
+      if (f && !star.in) note(star, f.in);
+      if (f && !star.out) note(star, f.out);
+    }
+    const soft = vertices.every(v => stars.get(v).live && !stars.get(v).zero),
       items = [[soft ? 'Hard' : 'Soft', () => command(soft ? 'hard' : 'soft', vertices)]];
-    const chosen = tangentVertices();
-    if (chosen.some(v => tangentStar(d, v).some(([e, k]) => Math.hypot(...e[k]) > 1e-12)))
+    if (chosen.some(v => stars.get(v).live))
       items.push(['Equal Tangents', () => command('equal', chosen)]);
     return items;
   }
@@ -37665,11 +37659,12 @@ const FrameWasmCore=(()=>{
         else if(cm===2){const tc=r32(),ts=new Array(tc);for(let i=0;i<tc;i++)ts[i]=[rStr(),rStr(),rStr()];c.cage.sourceCells=ts;}
         return {target:ret,data:c.cage};
       },
-      splineSetSoft(ex,mem,err,alloc,takeBytes,data,vertices,soft=true,anchor=null){
+      splineTangents(ex,mem,err,alloc,takeBytes,data,vertices,action,anchor=null){
+        if(action!=='hard'&&action!=='soft'&&action!=='equal')throw Error('Unknown spline tangent action');
         const rec=encCage(data),hasA=!!(anchor&&anchor.segment!=null),aB=hasA?te.encode(String(anchor.segment)):null,vB=(vertices||[]).map(s=>te.encode(String(s)));
         let sz=9+(hasA?5+aB.byteLength:0)+rec.size;for(const b of vB)sz+=4+b.byteLength;
         const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
-        buf[o++]=0x53;buf[o++]=0x53;buf[o++]=0x46;buf[o++]=0x31;buf[o++]=(soft?1:0)|(hasA?2:0);
+        buf[o++]=0x53;buf[o++]=0x53;buf[o++]=action==='equal'?0x45:0x46;buf[o++]=0x31;buf[o++]=(action==='soft'?1:0)|(hasA?2:0);
         if(hasA){d.setUint32(o,aB.byteLength,true);o+=4;buf.set(aB,o);o+=aB.byteLength;buf[o++]=anchor.side==='b'?1:0;}
         d.setUint32(o,vB.length>>>0,true);o+=4;for(const b of vB){d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;}
         o=wrCage(buf,d,o,rec);
@@ -37983,7 +37978,7 @@ const FrameWasmCore=(()=>{
       sourceAccuracyFastPatch(data,resolvedCells,edgeMap,edgeSubdivs,mode='cad',localBounds=null,planarProofCache=null,cellSigs=null){wSourceAccuracies++;return sp.sourceAccuracyFastPatch(ex,mem,err,alloc,takeBytes,data,resolvedCells,edgeMap,edgeSubdivs,mode,localBounds,planarProofCache,cellSigs);},
       splineDeleteElements(data,opts={}){wSplineAuthorOps++;return sp.splineDeleteElements(ex,mem,err,alloc,takeBytes,data,opts);},
       splineWeldVertices(data,target,source){wSplineAuthorOps++;return sp.splineWeldVertices(ex,mem,err,alloc,takeBytes,data,target,source);},
-      splineSetSoft(data,vertices,soft=true,anchor=null){wSplineAuthorOps++;return sp.splineSetSoft(ex,mem,err,alloc,takeBytes,data,vertices,soft,anchor);},
+      splineSetSoft(data,vertices,soft=true,anchor=null){wSplineAuthorOps++;return sp.splineTangents(ex,mem,err,alloc,takeBytes,data,vertices,soft?'soft':'hard',anchor);},
       splineSetSegmentsAsSequence(data,segments){wSplineAuthorOps++;return sp.splineSetSegmentsAsSequence(ex,mem,err,alloc,takeBytes,data,segments);},
       splineResolveTopology(data){wSplineAuthorOps++;return sp.splineResolveTopology(ex,mem,err,alloc,takeBytes,data);},
       splineValidate(data){wSplineAuthorOps++;return sp.splineValidate(ex,mem,err,alloc,takeBytes,data);},
@@ -39374,7 +39369,8 @@ const FrameWasmCore=(()=>{
     sourceAccuracyFastPatch(data,resolvedCells,edgeMap,edgeSubdivs,mode='cad',localBounds=null,planarProofCache=null,cellSigs=null){requireReady();stats.sourceAccuracies++;return spHelpers.sourceAccuracyFastPatch(ex,mem,lastErr,allocCopy,takeBytes,data,resolvedCells,edgeMap,edgeSubdivs,mode,localBounds,planarProofCache,cellSigs);},
     splineDeleteElements(data,opts={}){requireReady();stats.splineAuthorOps++;return spHelpers.splineDeleteElements(ex,mem,lastErr,allocCopy,takeBytes,data,opts);},
     splineWeldVertices(data,target,source){requireReady();stats.splineAuthorOps++;return spHelpers.splineWeldVertices(ex,mem,lastErr,allocCopy,takeBytes,data,target,source);},
-    splineSetSoft(data,vertices,soft=true,anchor=null){requireReady();stats.splineAuthorOps++;return spHelpers.splineSetSoft(ex,mem,lastErr,allocCopy,takeBytes,data,vertices,soft,anchor);},
+    splineSetSoft(data,vertices,soft=true,anchor=null){return this.splineTangents(data,vertices,soft?'soft':'hard',anchor);},
+    splineTangents(data,vertices,action,anchor=null){requireReady();stats.splineAuthorOps++;return spHelpers.splineTangents(ex,mem,lastErr,allocCopy,takeBytes,data,vertices,action,anchor);},
     splineSetSegmentsAsSequence(data,segments){requireReady();stats.splineAuthorOps++;return spHelpers.splineSetSegmentsAsSequence(ex,mem,lastErr,allocCopy,takeBytes,data,segments);},
     splineResolveTopology(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineResolveTopology(ex,mem,lastErr,allocCopy,takeBytes,data);},
     splineValidate(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineValidate(ex,mem,lastErr,allocCopy,takeBytes,data);},

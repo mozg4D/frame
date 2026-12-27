@@ -7071,8 +7071,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_soft(const uint8_t* inPtr, uint
     }
     WireBufReader r{inPtr, inLen, 0u};
     uint8_t flags = 0u;
-    if (!r.tag("SSF1") || !r.u8v(flags)) { setLastError("Malformed SSF1 header"); return 0u; }
-    const bool soft = (flags & 1u) != 0u;
+    // Same cage layout. A distinct tag stops an older WASM from treating Equal as Hard.
+    const bool equal = r.tag("SSE1");
+    if ((!equal && !r.tag("SSF1")) || !r.u8v(flags) || (equal && flags)) {
+        setLastError("Malformed spline tangent header"); return 0u;
+    }
+    using Mode = frame::spline_authoring::TangentMode;
+    const auto mode = equal ? Mode::Equal : (flags & 1u) ? Mode::Soft : Mode::Hard;
     const bool hasAnchor = (flags & 2u) != 0u;
     frame::spline_authoring::SoftAnchor anchor{};
     if (hasAnchor) {
@@ -7086,7 +7091,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_soft(const uint8_t* inPtr, uint
     for (uint32_t i = 0; i < vc; ++i) if (!r.str(vids[i])) { setLastError("Truncated SSF1 vertices"); return 0u; }
     frame::SplineCageData cage;
     if (!readCage(r, cage)) { setLastError("Malformed SSF1 cage"); return 0u; }
-    frame::spline_authoring::setSplineSoft(cage, vids, soft, hasAnchor ? &anchor : nullptr);
+    frame::spline_authoring::editTangentsById(cage, vids, mode, hasAnchor ? &anchor : nullptr);
     WireBufWriter w;
     w.tag("SSFO");
     writeCage(w, cage);

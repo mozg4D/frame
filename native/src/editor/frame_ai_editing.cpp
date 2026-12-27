@@ -3468,6 +3468,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
                 return {false, "vertices must be a non-empty JSON array"};
             }
+            std::unordered_map<std::string, u32> byId;
             for (const auto& el : arr.a) {
                 i64 iv = -1;
                 if (el.asExactInt(iv)) {
@@ -3476,38 +3477,25 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                     verts.push_back(static_cast<u32>(iv));
                 } else if (el.k == SimpleJson::K::Str) {
-                    bool matched = false;
-                    for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
-                        const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
-                        if (vk == el.s || next.cage.vertices[i].id == el.s) {
-                            verts.push_back(i);
-                            matched = true;
-                            break;
+                    if (byId.empty()) {
+                        byId.reserve(next.cage.vertices.size());
+                        for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
+                            const auto& key = next.cage.vertices[i].id;
+                            byId.try_emplace(key, i);
+                            if (key.empty()) byId.try_emplace("v" + std::to_string(i), i);
                         }
                     }
-                    if (!matched) return {false, "Unknown spline vertex: " + el.s};
+                    const auto it = byId.find(el.s);
+                    if (it == byId.end()) return {false, "Unknown spline vertex: " + el.s};
+                    verts.push_back(it->second);
                 } else {
                     return {false, "Invalid spline vertex reference"};
                 }
             }
-            for (u32 vi : verts) {
-                if (m == "hard" || m == "break") spline_edit::setVertexHandlesHard(next.cage, vi);
-                else if (m == "equal")           spline_edit::equalizeVertexHandles(next.cage, vi);
-                else                             spline_edit::setVertexHandlesSoft(next.cage, vi);
-            }
-            bool mutated = (next.cage.segments.size() != sd->cage.segments.size());
-            if (!mutated) {
-                for (size_t i = 0; i < next.cage.segments.size(); ++i) {
-                    const auto& a = sd->cage.segments[i];
-                    const auto& b = next.cage.segments[i];
-                    if (a.ha.x != b.ha.x || a.ha.y != b.ha.y || a.ha.z != b.ha.z ||
-                        a.hb.x != b.hb.x || a.hb.y != b.hb.y || a.hb.z != b.hb.z) {
-                        mutated = true;
-                        break;
-                    }
-                }
-            }
-            if (mutated) scene.setSplineData(id, next, true);
+            using Mode = spline_edit::TangentMode;
+            const auto mode = m == "equal" ? Mode::Equal :
+                              m == "hard" || m == "break" ? Mode::Hard : Mode::Soft;
+            if (spline_edit::setVertexHandles(next.cage, verts, mode)) scene.setSplineData(id, next, true);
             return {true, "Updated spline tangents (" + m + ")", reqId};
         });
 

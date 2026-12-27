@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -45,8 +46,15 @@ struct SoftAnchor {
     bool isStart = true; // true = "a", false = "b"
 };
 
-// Sets incident segments soft/hard and solves coplanar tangent-plane PCA + evenly-spaced star handles.
-// Returns true if any handle or soft flag was modified.
+enum class TangentMode { Hard, Soft, Equal };
+
+// One edit per selected vertex. The native cage uses metres, SSF1 uses millimetres.
+bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
+                  f64 unitsPerMm, const SoftAnchor* anchor = nullptr);
+bool editTangentsById(SplineCageData& cage, const std::vector<std::string>& vertexIds,
+                      TangentMode mode, const SoftAnchor* anchor = nullptr);
+
+// Existing cage callers use the millimetre authoring contract.
 bool setSplineSoft(SplineCageData& cage,
                    const std::vector<std::string>& vertexIds,
                    bool soft = true,

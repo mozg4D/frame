@@ -11,6 +11,7 @@
 #include <limits>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -730,9 +731,86 @@ bool setSplineSoft(SplineCageData& cage,
                    const std::vector<std::string>& vertexIds,
                    bool soft,
                    const SoftAnchor* anchor) {
-    std::unordered_map<std::string, u32> vById;
+    return editTangentsById(cage, vertexIds, soft ? TangentMode::Soft : TangentMode::Hard, anchor);
+}
+
+bool editTangentsById(SplineCageData& cage, const std::vector<std::string>& vertexIds,
+                      TangentMode mode, const SoftAnchor* anchor) {
+    std::unordered_map<std::string_view, u32> vById;
     vById.reserve(cage.vertices.size());
     for (u32 i = 0; i < cage.vertices.size(); ++i) vById.emplace(cage.vertices[i].id, i);
+    std::vector<u32> indices;
+    indices.reserve(vertexIds.size());
+    for (const auto& id : vertexIds)
+        if (auto it = vById.find(id); it != vById.end()) indices.push_back(it->second);
+    return editTangents(cage, indices, mode, 1.0, anchor);
+}
+
+bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
+                  f64 unitsPerMm, const SoftAnchor* anchor) {
+    bool anyChanged = false;
+    auto assign = [&](Vec3d& handle, const Vec3d& value) {
+        if (handle.x == value.x && handle.y == value.y && handle.z == value.z) return;
+        handle = value;
+        anyChanged = true;
+    };
+    if (mode != TangentMode::Soft) {
+        // A connected side shadows its free handle even when the segment is hard.
+        struct Star {
+            bool incoming = false, outgoing = false;
+            std::vector<Vec3d*> handles;
+        };
+        const f64 epsilon = 1e-12 * unitsPerMm;
+        std::unordered_map<u32, Star> stars;
+        stars.reserve(std::min(vertices.size(), cage.vertices.size()));
+        for (u32 v : vertices) if (v < cage.vertices.size()) stars.try_emplace(v);
+        if (stars.empty()) return false;
+        auto visit = [&](u32 v, Vec3d& h, bool outgoing, SplineSegment* segment) {
+            auto it = stars.find(v);
+            if (it == stars.end()) return;
+            Star& star = it->second;
+            if (mode == TangentMode::Hard) {
+                if (segment && (!segment->hasSoft || segment->soft)) {
+                    segment->hasSoft = true;
+                    segment->soft = false;
+                    anyChanged = true;
+                }
+                assign(h, {});
+                return;
+            }
+            bool& occupied = outgoing ? star.outgoing : star.incoming;
+            if (segment) occupied = true;
+            else if (occupied) return;
+            if (vlen(h) > epsilon) star.handles.push_back(&h);
+        };
+        for (auto& s : cage.segments) {
+            visit(s.a, s.ha, true, &s);
+            visit(s.b, s.hb, false, &s);
+        }
+        for (auto& f : cage.freeHandles) {
+            visit(f.vertex, f.in, false, nullptr);
+            visit(f.vertex, f.out, true, nullptr);
+        }
+        for (auto& entry : stars) {
+            auto& handles = entry.second.handles;
+            if (handles.size() < 2) continue;
+            if (handles.size() == 2) {
+                const Vec3d axis = *handles[0] - *handles[1];
+                if (vlen(axis) < epsilon) continue;
+                assign(*handles[0], axis * 0.5);
+                assign(*handles[1], axis * -0.5);
+                continue;
+            }
+            f64 mean = 0.0;
+            for (auto* h : handles) mean += vlen(*h);
+            mean /= static_cast<f64>(handles.size());
+            for (auto* h : handles) {
+                const f64 length = vlen(*h);
+                if (length != mean) assign(*h, *h * (mean / length));
+            }
+        }
+        return anyChanged;
+    }
 
     struct IncRef {
         u32 segIdx = 0u;
@@ -750,11 +828,9 @@ bool setSplineSoft(SplineCageData& cage,
 
     std::vector<u32> orderedVerts;
     std::unordered_map<u32, std::vector<IncRef>> stars;
-    for (const auto& vid : vertexIds) {
-        auto it = vById.find(vid);
-        if (it == vById.end()) continue;
-        if (stars.try_emplace(it->second).second) orderedVerts.push_back(it->second);
-    }
+    stars.reserve(std::min(vertices.size(), cage.vertices.size()));
+    for (u32 v : vertices)
+        if (v < cage.vertices.size() && stars.try_emplace(v).second) orderedVerts.push_back(v);
     if (orderedVerts.empty()) return false;
 
     for (u32 i = 0; i < cage.segments.size(); ++i) {
@@ -765,21 +841,13 @@ bool setSplineSoft(SplineCageData& cage,
         if (itB != stars.end()) itB->second.push_back({i, false, seg.a});
     }
 
-    bool anyChanged = false;
     for (u32 vIdx : orderedVerts) {
         auto& inc = stars[vIdx];
         if (inc.empty()) continue;
         for (const auto& r : inc) {
-            cage.segments[r.segIdx].hasSoft = true;
-            cage.segments[r.segIdx].soft = soft;
-        }
-        if (!soft) {
-            for (const auto& r : inc) {
-                Vec3d& h = r.isStart ? cage.segments[r.segIdx].ha : cage.segments[r.segIdx].hb;
-                h = {0.0, 0.0, 0.0};
-            }
-            anyChanged = true;
-            continue;
+            auto& segment = cage.segments[r.segIdx];
+            if (!segment.hasSoft || !segment.soft) anyChanged = true;
+            segment.hasSoft = segment.soft = true;
         }
 
         const Vec3d& sPos = cage.vertices[vIdx].pos;
@@ -854,13 +922,12 @@ bool setSplineSoft(SplineCageData& cage,
         }
 
         auto writeHandle = [&](const IncRef& r, const Vec3d& v) {
-            if (r.isStart) cage.segments[r.segIdx].ha = v;
-            else cage.segments[r.segIdx].hb = v;
+            auto& s = cage.segments[r.segIdx];
+            assign(r.isStart ? s.ha : s.hb, v);
         };
 
         if (a == 1u) {
             writeHandle(inc[0], vmul(inc[0].direction, inc[0].length));
-            anyChanged = true;
             continue;
         }
         if (a == 2u) {
@@ -882,7 +949,6 @@ bool setSplineSoft(SplineCageData& cage,
             dir = unitSafe(dir);
             writeHandle(inc[0], vmul(dir, inc[0].length));
             writeHandle(inc[1], vmul(dir, -inc[1].length));
-            anyChanged = true;
             continue;
         }
 
@@ -1016,7 +1082,6 @@ bool setSplineSoft(SplineCageData& cage,
             const Vec3d hDir = vadd(vmul(uAxis, std::cos(ang)), vmul(vAxis, std::sin(ang)));
             writeHandle(inc[i], vmul(hDir, inc[i].length));
         }
-        anyChanged = true;
     }
     return anyChanged;
 }

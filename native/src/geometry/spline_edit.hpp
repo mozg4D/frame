@@ -2,7 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
-#include "geometry/spline_patch.hpp"
+#include "geometry/spline_authoring.hpp"
 
 #include <functional>
 #include <span>
@@ -220,7 +220,8 @@ u32 splineLineCut(SplineCageData& cage,
 // Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
 bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);
 
-// Equalizes opposite handle directions & lengths (Equal), sets smooth Catmull-Rom handles (Soft), or zeroes handles (Hard) at `vertIdx`.
+using spline_authoring::TangentMode;
+bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode);
 bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx);

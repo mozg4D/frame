@@ -1703,51 +1703,23 @@ bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndice
     return true;
 }
 
-bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx) {
-    if (vertIdx >= cage.vertices.size()) return false;
-    std::vector<Vec3d*> nz;
-    for (auto& s : cage.segments) {
-        if (s.a == vertIdx && length(s.ha) > 1e-9) nz.push_back(&s.ha);
-        if (s.b == vertIdx && length(s.hb) > 1e-9) nz.push_back(&s.hb);
-    }
-    for (auto& fh : cage.freeHandles) {
-        if (fh.vertex == vertIdx) {
-            if (length(fh.in) > 1e-9)  nz.push_back(&fh.in);
-            if (length(fh.out) > 1e-9) nz.push_back(&fh.out);
-        }
-    }
-    if (nz.size() < 2) return false;
+bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode) {
+    if (vertices.empty()) return false;
+    if (mode == TangentMode::Soft) ensureCanonicalCageIds(cage);
+    return spline_authoring::editTangents(cage, vertices, mode, 0.001);
+}
 
-    if (nz.size() == 2) {
-        // Canonical HTML Equal contract: average opposing vectors (h0 - h1) / 2!
-        const Vec3d avg = ((*nz[0]) - (*nz[1])) * 0.5;
-        if (length(avg) > 1e-9) {
-            *nz[0] = avg;
-            *nz[1] = -avg;
-            return true;
-        }
-    }
-    f64 avgLen = 0.0;
-    for (Vec3d* h : nz) avgLen += length(*h);
-    avgLen /= static_cast<f64>(nz.size());
-    if (avgLen < 1e-9) return false;
-    for (Vec3d* h : nz) {
-        const f64 l = length(*h);
-        if (l > 1e-9) *h = (*h) * (avgLen / l);
-    }
-    return true;
+bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx) {
+    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Equal);
 }
 
 bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx) {
-    if (vertIdx >= cage.vertices.size()) return false;
-    ensureCanonicalCageIds(cage);
-    return spline_authoring::setSplineSoft(cage, {cage.vertices[vertIdx].id}, false);
+    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Hard);
 }
 
 bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
     if (vertIdx >= cage.vertices.size()) return false;
-    ensureCanonicalCageIds(cage);
-    return spline_authoring::setSplineSoft(cage, {cage.vertices[vertIdx].id}, true);
+    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Soft);
 }
 
 bool convertMeshToSplinePatch(const CanonicalMesh& mesh,

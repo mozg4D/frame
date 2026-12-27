@@ -1747,10 +1747,8 @@ int main(int argc, char** argv) {
         if (verts.empty()) {
             for (u32 i = 0; i < next.cage.vertices.size(); ++i) verts.push_back(i);
         }
-        bool any = false;
         // Context menu "Soft" always sets smooth collinear tangents (never flips already-soft vertices to hard!)
-        for (u32 vi : verts) if (spline_edit::setVertexHandlesSoft(next.cage, vi)) any = true;
-        if (any) {
+        if (spline_edit::setVertexHandles(next.cage, verts, spline_edit::TangentMode::Soft)) {
             scene.setSplineData(sid, next, true);
             statusBanner = "Set spline smooth tangents";
         }
@@ -3189,11 +3187,8 @@ int main(int argc, char** argv) {
         SplineNodeData next = *sd;
         auto verts = splineSel.affectedVertices(next.cage);
         if (verts.empty()) { for (u32 i = 0; i < next.cage.vertices.size(); ++i) verts.push_back(i); }
-        bool any = false;
-        for (u32 vi : verts) {
-            if (equal ? spline_edit::equalizeVertexHandles(next.cage, vi) : spline_edit::setVertexHandlesHard(next.cage, vi)) any = true;
-        }
-        if (any) {
+        const auto mode = equal ? spline_edit::TangentMode::Equal : spline_edit::TangentMode::Hard;
+        if (spline_edit::setVertexHandles(next.cage, verts, mode)) {
             scene.setSplineData(sid, next, true);
             statusBanner = equal ? "Equalized spline handles" : "Set hard spline corners";
         }

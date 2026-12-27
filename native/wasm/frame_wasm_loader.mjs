@@ -3019,7 +3019,11 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         splineSetSoft(data, vertices, soft = true, anchor = null) {
-            const buf = packSsf1(data, vertices, soft, anchor);
+            return this.splineTangents(data, vertices, soft ? 'soft' : 'hard', anchor);
+        },
+        splineTangents(data, vertices, action, anchor = null) {
+            if (!['soft', 'hard', 'equal'].includes(action)) throw new Error('Unknown spline tangent action');
+            const buf = packSsf1(data, vertices, action, anchor);
             const pIn = allocBytes(buf);
             let bytes;
             try {
@@ -6346,7 +6350,7 @@ export async function loadFrameWasm(wasmSource) {
         return { target, data: c.cage };
     }
 
-    function packSsf1(data, vertices, soft, anchor) {
+    function packSsf1(data, vertices, action, anchor) {
         const rec = encodeCageRecord(data);
         rec.version = data?.version || 4;
         rec.nextId = data?.next || data?.nextId || 1;
@@ -6359,8 +6363,8 @@ export async function loadFrameWasm(wasmSource) {
         const buf = new Uint8Array(size);
         const d = new DataView(buf.buffer);
         let o = 0;
-        buf[o++] = 0x53; buf[o++] = 0x53; buf[o++] = 0x46; buf[o++] = 0x31; // "SSF1"
-        buf[o++] = (soft ? 1 : 0) | (hasAnchor ? 2 : 0);
+        buf[o++] = 0x53; buf[o++] = 0x53; buf[o++] = action === 'equal' ? 0x45 : 0x46; buf[o++] = 0x31;
+        buf[o++] = (action === 'soft' ? 1 : 0) | (hasAnchor ? 2 : 0);
         if (hasAnchor) {
             d.setUint32(o, aB.byteLength, true); o += 4; buf.set(aB, o); o += aB.byteLength;
             buf[o++] = anchor.side === 'b' ? 1 : 0;
