@@ -139,8 +139,8 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
     p.cx = width * 0.5;
     p.cy = height * 0.5;
     p.pixels = p.cy / (p.ortho ? camera.orthoHalfHeightMm() * 0.001 : std::tan(camera.fovYRad64() * 0.5));
-    p.near = p.ortho ? -std::numeric_limits<f64>::max() : camera.nearPlane();
-    p.far = p.ortho ? std::numeric_limits<f64>::max() : camera.farPlane();
+    p.nearPlane = p.ortho ? -std::numeric_limits<f64>::max() : camera.nearPlane();
+    p.farPlane = p.ortho ? std::numeric_limits<f64>::max() : camera.farPlane();
     for (size_t i = 0; i < 4; ++i) {
         Vec3d axis{world[i*3],world[i*3+1],world[i*3+2]};
         if (i == 3) axis = (axis - eye) * 0.001;

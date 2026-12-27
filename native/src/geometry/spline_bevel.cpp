@@ -1,6 +1,6 @@
 #include "geometry/spline_bevel.hpp"
 #include "geometry/cage_resolver.hpp"
-#include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_authoring.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -172,7 +172,7 @@ struct DynCage {
     std::vector<DynCell> sourceCells;
 
     std::string nextIdStr(char prefix) {
-        return spline_line_cut::nextBase36Id(nextId, prefix);
+        return spline_authoring::nextBase36Id(nextId, prefix);
     }
 
     std::string addVertex(Vec3d p) {

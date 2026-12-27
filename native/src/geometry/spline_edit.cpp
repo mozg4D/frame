@@ -2,7 +2,6 @@
 #include "geometry/mesh_edit.hpp"
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_bevel.hpp"
-#include "geometry/spline_line_cut.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/surface_recognition.hpp"
 
@@ -1290,22 +1289,22 @@ void ensureCanonicalCageIds(SplineCageData& cage) {
     std::unordered_set<std::string> seenV, seenS, seenQ;
     for (u32 i = 0; i < cage.vertices.size(); ++i) {
         if (cage.vertices[i].id.empty() || !seenV.insert(cage.vertices[i].id).second) {
-            std::string nid = spline_line_cut::nextBase36Id(maxNum, 'v');
-            while (!seenV.insert(nid).second) nid = spline_line_cut::nextBase36Id(maxNum, 'v');
+            std::string nid = spline_authoring::nextBase36Id(maxNum, 'v');
+            while (!seenV.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 'v');
             cage.vertices[i].id = std::move(nid);
         }
     }
     for (u32 i = 0; i < cage.segments.size(); ++i) {
         if (cage.segments[i].id.empty() || !seenS.insert(cage.segments[i].id).second) {
-            std::string nid = spline_line_cut::nextBase36Id(maxNum, 's');
-            while (!seenS.insert(nid).second) nid = spline_line_cut::nextBase36Id(maxNum, 's');
+            std::string nid = spline_authoring::nextBase36Id(maxNum, 's');
+            while (!seenS.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 's');
             cage.segments[i].id = std::move(nid);
         }
     }
     for (auto& q : cage.sequences) {
         if (q.id.empty() || !seenQ.insert(q.id).second) {
-            std::string nid = spline_line_cut::nextBase36Id(maxNum, 'q');
-            while (!seenQ.insert(nid).second) nid = spline_line_cut::nextBase36Id(maxNum, 'q');
+            std::string nid = spline_authoring::nextBase36Id(maxNum, 'q');
+            while (!seenQ.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 'q');
             q.id = std::move(nid);
         }
         for (u32 si : q.segments) {
@@ -1317,8 +1316,8 @@ void ensureCanonicalCageIds(SplineCageData& cage) {
     for (u32 i = 0; i < cage.segments.size(); ++i) {
         if (cage.segments[i].sequence.empty()) {
             SplineSequence q{};
-            q.id = spline_line_cut::nextBase36Id(maxNum, 'q');
-            while (!seenQ.insert(q.id).second) q.id = spline_line_cut::nextBase36Id(maxNum, 'q');
+            q.id = spline_authoring::nextBase36Id(maxNum, 'q');
+            while (!seenQ.insert(q.id).second) q.id = spline_authoring::nextBase36Id(maxNum, 'q');
             q.closed = false;
             q.first = cage.segments[i].a;
             q.segments = {i};
@@ -1443,11 +1442,11 @@ std::vector<u32> outlineSplineSelection(SplineCageData& cage,
             }
             if (existingBridge == kInvalidU32) {
                 SplineSequence q{};
-                q.id = spline_line_cut::nextBase36Id(out.nextId, 'q');
+                q.id = spline_authoring::nextBase36Id(out.nextId, 'q');
                 q.closed = false;
                 q.first = vIdx;
                 SplineSegment b{};
-                b.id = spline_line_cut::nextBase36Id(out.nextId, 's');
+                b.id = spline_authoring::nextBase36Id(out.nextId, 's');
                 b.a = vIdx;
                 b.b = wIdx;
                 b.sequence = q.id;
@@ -1639,12 +1638,12 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
                     const u32 vOff = static_cast<u32>(cand.vertices.size());
                     const u32 sOff = static_cast<u32>(cand.segments.size());
                     for (auto& v : part.data.vertices) {
-                        v.id = spline_line_cut::nextBase36Id(cand.nextId, 'v');
+                        v.id = spline_authoring::nextBase36Id(cand.nextId, 'v');
                         cand.vertices.push_back(std::move(v));
                     }
                     std::unordered_map<std::string, std::string> qMap;
                     for (auto& q : part.data.sequences) {
-                        const std::string newQid = spline_line_cut::nextBase36Id(cand.nextId, 'q');
+                        const std::string newQid = spline_authoring::nextBase36Id(cand.nextId, 'q');
                         qMap.emplace(q.id, newQid);
                         q.id = newQid;
                         if (q.first != kInvalidU32) q.first += vOff;
@@ -1652,7 +1651,7 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
                         cand.sequences.push_back(std::move(q));
                     }
                     for (auto& s : part.data.segments) {
-                        s.id = spline_line_cut::nextBase36Id(cand.nextId, 's');
+                        s.id = spline_authoring::nextBase36Id(cand.nextId, 's');
                         s.a += vOff;
                         s.b += vOff;
                         auto qi = qMap.find(s.sequence);

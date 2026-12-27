@@ -1,7 +1,7 @@
 #include "geometry/surface_recognition.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_bevel.hpp"
-#include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_authoring.hpp"
 #include "geometry/spline_outline.hpp"
 #include "geometry/spline_sampling.hpp"
 
@@ -1339,7 +1339,7 @@ struct CageBuilder {
     }
 
     std::string makeId(char prefix) {
-        if (base36Ids) return spline_line_cut::nextBase36Id(data.nextId, prefix);
+        if (base36Ids) return spline_authoring::nextBase36Id(data.nextId, prefix);
         return std::string(1, prefix) + std::to_string(data.nextId++);
     }
 

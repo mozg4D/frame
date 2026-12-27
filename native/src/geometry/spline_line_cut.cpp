@@ -46,12 +46,6 @@ std::string formatPrecision13(f64 v) {
     return std::string(buf);
 }
 
-} // namespace
-
-std::string nextBase36Id(u32& nextCounter, char prefix) {
-    return spline_authoring::nextBase36Id(nextCounter, prefix);
-}
-
 std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& vIn) {
     const f64 scale = std::max({std::abs(vIn[0]), std::abs(vIn[1]), std::abs(vIn[2]), std::abs(vIn[3])});
     if (!(scale > 0.0) || !std::isfinite(scale)) return {};
@@ -122,6 +116,8 @@ std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& vIn) {
     return filtered;
 }
 
+} // namespace
+
 bool execute(const SplineCageData& input,
              Options options,
              Result& outResult,
@@ -143,7 +139,7 @@ bool execute(const SplineCageData& input,
         const auto& line = options.line;
         if (line.size() < 2 || line.size() > 1000 || !std::isfinite(c.cx) || !std::isfinite(c.cy) ||
             !std::isfinite(c.pixels) || !(c.pixels > 0) || !std::isfinite(c.eyeZ) ||
-            !std::isfinite(c.near) || !std::isfinite(c.far) || c.far <= c.near ||
+            !std::isfinite(c.nearPlane) || !std::isfinite(c.farPlane) || c.farPlane <= c.nearPlane ||
             !std::all_of(c.frame.begin(), c.frame.end(), [](f64 a) { return std::isfinite(a); })) {
             if (outError) *outError = "Invalid line cut projection or screen polyline";
             return false;
@@ -242,7 +238,7 @@ bool execute(const SplineCageData& input,
                     const Proj4 q = projectPoint(c, pt);
                     if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) ||
                         !std::isfinite(q.depth) || std::abs(q.w) <= 1e-12) continue;
-                    if (q.depth < c.near || q.depth > c.far) continue;
+                    if (q.depth < c.nearPlane || q.depth > c.farPlane) continue;
                     const f64 xy0 = q.x / q.w;
                     const f64 xy1 = q.y / q.w;
                     const f64 u = ((xy0 - a.x) * dx + (xy1 - a.y) * dy) / len2;
@@ -307,7 +303,7 @@ bool execute(const SplineCageData& input,
                         for (size_t i = 0; i < ts.size(); ++i) {
                             const f64 t = ts[i];
                             const Proj4 q = projectPoint(c, evalCubic(cc.cp, t));
-                            if (q.depth < c.near || q.depth > c.far || (q.x / q.w) <= p.x) continue;
+                            if (q.depth < c.nearPlane || q.depth > c.farPlane || (q.x / q.w) <= p.x) continue;
                             const f64 prevT = (i > 0) ? ts[i - 1] : 0.0;
                             const f64 nextT = (i + 1 < ts.size()) ? ts[i + 1] : 1.0;
                             const bool before = (t > 1e-12) && above((prevT + t) * 0.5);
@@ -400,7 +396,7 @@ bool execute(const SplineCageData& input,
                     if (wSum == 0.0) continue;
                     const Vec3d pt = (loc[0] * w0 + loc[1] * w1 + loc[2] * w2) * (1.0 / wSum);
                     const f64 z = projectPoint(c, pt).depth;
-                    if (z >= c.near && z <= c.far && z < bestDepth) {
+                    if (z >= c.nearPlane && z <= c.farPlane && z < bestDepth) {
                         bestDepth = z;
                         bestPt = pt;
                         found = true;
@@ -666,7 +662,7 @@ bool execute(const SplineCageData& input,
                         return false;
                     }
                     SplineSequence q{};
-                    q.id = e.sequence = nextBase36Id(result.nextId, 'q');
+                    q.id = e.sequence = spline_authoring::nextBase36Id(result.nextId, 'q');
                     q.first = e.a;
                     q.segments.push_back(current);
                     result.sequences.push_back(std::move(q));
@@ -693,7 +689,7 @@ bool execute(const SplineCageData& input,
             u32& index = vertices[pt];
             if (index == kInvalidU32) {
                 index = static_cast<u32>(result.vertices.size());
-                result.vertices.push_back({nextBase36Id(result.nextId, 'v'), plan.points[pt]});
+                result.vertices.push_back({spline_authoring::nextBase36Id(result.nextId, 'v'), plan.points[pt]});
                 outResult.vertices.push_back(result.vertices.back().id);
             }
             return index;
@@ -712,11 +708,11 @@ bool execute(const SplineCageData& input,
             existing.insert(key(aIdx, bIdx));
             const u32 si = static_cast<u32>(result.segments.size());
             SplineSequence q{};
-            q.id = nextBase36Id(result.nextId, 'q');
+            q.id = spline_authoring::nextBase36Id(result.nextId, 'q');
             q.first = aIdx;
             q.segments.push_back(si);
             SplineSegment e{};
-            e.id = nextBase36Id(result.nextId, 's');
+            e.id = spline_authoring::nextBase36Id(result.nextId, 's');
             e.a = aIdx;
             e.b = bIdx;
             e.sequence = q.id;

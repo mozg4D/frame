@@ -6,7 +6,7 @@
 
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_bevel.hpp"
-#include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_authoring.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -320,7 +320,7 @@ struct OutCage {
     std::vector<OutSeq> sequences;
     std::unordered_map<std::string, std::pair<Vec3d, Vec3d>> freeHandles;
 
-    std::string nextIdStr(char prefix) { return spline_line_cut::nextBase36Id(nextId, prefix); }
+    std::string nextIdStr(char prefix) { return spline_authoring::nextBase36Id(nextId, prefix); }
 
     std::string addVertex(Vec3d p) {
         const std::string id = nextIdStr('v');

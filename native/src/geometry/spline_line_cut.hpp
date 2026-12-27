@@ -22,8 +22,8 @@ struct Projection {
     f64  pixels = 1.0;
     bool ortho  = true;
     f64  eyeZ   = 3.2; // Web view frame. Native eye-relative frames use zero.
-    f64  near   = 0.01;
-    f64  far    = 100.0;
+    f64  nearPlane = 0.01;
+    f64  farPlane  = 100.0;
 };
 
 struct Hit {
@@ -70,12 +70,6 @@ struct Result {
     std::vector<std::string> segments;
     bool                     changed = false;
 };
-
-// Exact base-36 ID generator matching index.html `(prefix + (next++).toString(36))`.
-std::string nextBase36Id(u32& nextCounter, char prefix);
-
-// Exact cubic Bernstein root solver on [0, 1] matching index.html `frameSplineLineCut::roots`.
-std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& v);
 
 // Homogeneous screen-space cut. A miss leaves data empty and changed false.
 bool execute(const SplineCageData& input,

@@ -5553,7 +5553,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint
         }
         uint8_t ortho = 0u;
         if (!r.f64v(opts.projection.cx) || !r.f64v(opts.projection.cy) || !r.f64v(opts.projection.pixels) ||
-            !r.u8v(ortho) || !r.f64v(opts.projection.near) || !r.f64v(opts.projection.far)) {
+            !r.u8v(ortho) || !r.f64v(opts.projection.nearPlane) || !r.f64v(opts.projection.farPlane)) {
             setLastError("Malformed SLC1 projection");
             return 0u;
         }
