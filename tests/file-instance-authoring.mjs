@@ -2,6 +2,7 @@
 // or --binary=<frame_core_bridge>. --save=<new file> and --read=<file> exchange
 // a synthetic standalone document and its oracle between isolated hosts.
 // --lifecycle runs the nested file, missing dependency and rollback controls.
+// --stale removes a previously loaded source, then restores it.
 // --capacity checks growth after scoping using the shared hash-author-import fixture.
 // Add --cpu for the standalone admission oracle only.
 import assert from 'node:assert/strict';
@@ -164,6 +165,44 @@ async function exercise(call, install) {
   const bytes = await save();
   await call('scene.new');
   const file = await install(bytes);
+  if (process.argv.includes('--stale')) {
+    const link = await create('instance','Last complete source',{params:{file}});
+    const row = async () => (await objects()).find(o => o.hash === link);
+    const original = await row();
+    const waitForSource = async status => {
+      await session.page.evaluate(() => frameFiles.check());
+      await session.page.waitForFunction(([hash,status]) => {
+        const owner = frameNodeByHash(hash);
+        return owner?.type === 'instance' && frameFiles.state(owner).status === status;
+      },[link,status],{timeout:10000});
+    };
+    if (folder) {
+      await rm(join(folder,part));
+    } else {
+      assert.equal(original.file?.status,'ready');
+      await session.page.evaluate(async name => (await navigator.storage.getDirectory()).removeEntry(name),part);
+      await waitForSource('error');
+      compare('Keep cached display definition', (await row()).file?.root,original.file.root);
+    }
+    const before = await depths();
+    const outcome = await call('scene.convert',{id:link}).then(() => 'accepted',e => {
+      if (/busy|finish the native/i.test(e.message)) throw e;
+      return 'refused';
+    });
+    compare('Do not localize a stale cached file', outcome,'refused');
+    compare('Missing source preserves placement', (await row())?.type,'instance');
+    compare('Missing source preserves history', await depths(), before);
+    if (outcome === 'accepted') return;
+    await install(bytes);
+    if (!folder) await waitForSource('ready');
+    await call('scene.convert',{id:link});
+    compare('Recovered source localizes', (await row())?.type,'group');
+    await history('undo');
+    compare('Recovered source Undo', (await row())?.type,'instance');
+    await history('redo');
+    compare('Recovered source Redo', (await row())?.type,'group');
+    return;
+  }
   if (process.argv.includes('--lifecycle')) {
     // Store two relative occurrences under the same outer file. Include a
     // missing third part only in the negative control, after the valid ones.
