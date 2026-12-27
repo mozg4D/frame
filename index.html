@@ -63596,6 +63596,23 @@ state.pending = false; }
         await FrameSpline.flush();
         guard();
         checkpoint(before);
+        // This path uses a UI checkpoint, so commitObjectCopy cannot register
+        // the provisional owners for a later failure in the same batch.
+        const batch = globalThis.frameAtomicPending?.();
+        if (batch && g.rollbackAuthor) {
+          const discard = g.rollbackAuthor, rollbacks = batch.authorRollbacks ??= [];
+          if (g.authorPublished && data?.records.length && !batch.instanceRootRollback) {
+            // Undo retains copied root IDs as retired. Restore just the first
+            // pre-merge root after all later copies have been discarded.
+            const prior = g.copyBefore.authorData, token = FrameAuthorData.documentToken;
+            batch.instanceRootRollback = true;
+            rollbacks.push(() => {
+              if (token !== FrameAuthorData.documentToken) return;
+              discard(true);
+              FrameAuthorData.setRoot(prior);
+            });
+          } else rollbacks.push(discard);
+        }
         return frameNodeByHash(ownerHash);
       } catch (error) {
         if (g.copyCreated && scene === g.space) await cancelObjectCopy(g);
