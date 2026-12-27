@@ -51,6 +51,7 @@ set(FRAME_GEOMETRY_SOURCES
 set(FRAME_SCENE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/scene/animation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/animation_eval.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/scene/curves_dependency.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/cloner.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/morph_math.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/morph_physics.cpp"

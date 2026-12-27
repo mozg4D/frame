@@ -10438,88 +10438,14 @@ function frameCurvesNormalizeDepAxes(channels,mode){
   for(let i=0;i<need;i++){let idx=Number.isInteger(raw[i])&&raw[i]>=0&&raw[i]<n&&!used.has(raw[i])?raw[i]:-1;if(idx<0)for(let j=0;j<n;j++)if(!used.has(j)){idx=j;break;}used.add(idx);out.push(idx);}
   return out;
 }
-function frameCurvesTriangulate2D(points){
-  // Delaunay triangulation (Bowyer-Watson) in normalized [0,1]^2 for 3D surface Z(X,Y).
-  const pts=[];const seen=new Map();
-  for(let i=0;i<points.length;i++){
-    const k=Math.round(points[i].nx*1e4)+','+Math.round(points[i].ny*1e4);
-    if(seen.has(k))continue;seen.set(k,pts.length);pts.push({x:points[i].nx,y:points[i].ny,index:i});
-  }
-  if(pts.length<3)return [];
-  let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
-  for(const p of pts){if(p.x<minX)minX=p.x;if(p.x>maxX)maxX=p.x;if(p.y<minY)minY=p.y;if(p.y>maxY)maxY=p.y;}
-  const dx=maxX-minX,dy=maxY-minY,dmax=Math.max(dx,dy);if(!(dmax>1e-6))return [];
-  // Reject near-collinear 1D point sets so they draw as a clean 3D curve instead of sliver fans.
-  let maxArea=0;const p0=pts[0];
-  for(let i=1;i<pts.length-1;i++)for(let j=i+1;j<pts.length;j++){const a=Math.abs((pts[i].x-p0.x)*(pts[j].y-p0.y)-(pts[i].y-p0.y)*(pts[j].x-p0.x));if(a>maxArea)maxArea=a;if(maxArea>1e-4*dmax*dmax)break;}
-  if(maxArea<=1e-4*dmax*dmax)return [];
-  const mx=(minX+maxX)/2,my=(minY+maxY)/2,S=dmax*20;
-  const allPts=[...pts,{x:mx-S,y:my-S},{x:mx+S,y:my-S},{x:mx,y:my+S}];
-  const n0=pts.length;
-  const circum = (a, b, c) => {
-    const ax = a.x, ay = a.y, bx = b.x, by = b.y, cx = c.x, cy = c.y, D =
-      2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-    if (Math.abs(D) < 1e-12) return null;
-    const a2 = ax * ax + ay * ay, b2 = bx * bx + by * by, c2 = cx * cx + cy * cy,
-      ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / D,
-      uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / D;
-    return { ux, uy, r2: (ux - ax) ** 2 + (uy - ay) ** 2 };
-  };
-  let tris=[{a:n0,b:n0+1,c:n0+2,cc:circum(allPts[n0],allPts[n0+1],allPts[n0+2])}];
-  for(let i=0;i<n0;i++){
-    const p=allPts[i],bad=[],edges=new Map();
-    for(const t of tris){if(t.cc&&(p.x-t.cc.ux)**2+(p.y-t.cc.uy)**2<=t.cc.r2+1e-12)bad.push(t);}
-    const badSet=new Set(bad);tris=tris.filter(t=>!badSet.has(t));
-    const addEdge=(u,v)=>{const key=u<v?u+':'+v:v+':'+u;if(edges.has(key))edges.delete(key);else edges.set(key,[u,v]);};
-    for(const t of bad){addEdge(t.a,t.b);addEdge(t.b,t.c);addEdge(t.c,t.a);}
-    for(const [u,v]of edges.values()){const cc=circum(allPts[u],allPts[v],allPts[i]);if(cc)tris.push({a:u,b:v,c:i,cc});}
-  }
-  const out=[];
-  for(const t of tris){
-    if(t.a>=n0||t.b>=n0||t.c>=n0)continue;
-    const A=allPts[t.a],B=allPts[t.b],C=allPts[t.c];
-    const area=Math.abs((B.x-A.x)*(C.y-A.y)-(B.y-A.y)*(C.x-A.x))*.5;
-    const e0=Math.hypot(B.x-A.x,B.y-A.y),e1=Math.hypot(C.x-B.x,C.y-B.y),e2=Math.hypot(A.x-C.x,A.y-C.y),longest=Math.max(e0,e1,e2);
-    if(area<1e-7||longest>0&&area/(longest*longest)<.012)continue;
-    out.push([A.index,B.index,C.index]);
-  }
-  return out;
-}
 function frameCurvesDependencyData(channels,mode){
   const axes=frameCurvesNormalizeDepAxes(channels,mode);if(!axes)return null;
-  const chosen=axes.map(i=>channels[i]),readOnlyChs=chosen.filter(ch=>ch.readOnly);
-  let frames=[];
-  if(readOnlyChs.length){
-    const sets=readOnlyChs.map(ch=>new Set(frameSortedFrames(ch.t,ch.axis)));
-    frames=[...sets[0]].filter(f=>sets.every(s=>s.has(f))).sort((a,b)=>a-b);
-  }else{
-    const keySet=new Set();let lo=Infinity,hi=-Infinity;
-    for(const ch of chosen)for(const f of frameSortedFrames(ch.t,ch.axis)){keySet.add(f);lo=Math.min(lo,f);hi=Math.max(hi,f);}
-    if(Number.isFinite(lo)&&hi>lo){const step=Math.max(1,Math.ceil((hi-lo)/200));for(let f=Math.ceil(lo);f<=hi;f+=step)keySet.add(f);keySet.add(hi);}
-    frames=[...keySet].sort((a,b)=>a-b);
-  }
-  const sampleVal=(ch,f)=>{if(ch.readOnly){const k=ch.t.keys.get(f);return k?k.v[ch.axis]:NaN;}return frameSampleCurveComponent(ch.t,f,ch.axis);};
-  const points=[];
-  for(const f of frames){
-    const vals=chosen.map(ch=>sampleVal(ch,f));
-    if(vals.every(Number.isFinite))points.push({frame:f,v:vals});
-  }
-  const bounds = chosen.map((_, k) => {
-      let lo = Infinity, hi = -Infinity;
-      for (const p of points) {
-        lo = Math.min(lo, p.v[k]);
-        hi = Math.max(hi, p.v[k]);
-      }
-      if (!Number.isFinite(lo)) {
-        lo = 0;
-        hi = 1;
-      }
-      const span = hi - lo > 1e-12 ? hi - lo : Math.max(1, Math.abs(lo) * .1);
-      return { lo, hi, span };
-    });
-  for(const p of points){p.nx=(p.v[0]-bounds[0].lo)/bounds[0].span;p.ny=(p.v[1]-bounds[1].lo)/bounds[1].span;p.nz=chosen.length>2?(p.v[2]-bounds[2].lo)/bounds[2].span:0;}
-  const triangles=mode==='3d'&&points.length>=3?frameCurvesTriangulate2D(points):[];
-  return {mode,axes,channels:chosen,labels:chosen.map(frameCurvesChannelLabel),points,bounds,triangles};
+  const chosen=axes.map(i=>channels[i]);
+  const data=globalThis.frameWasm.curvesDependency(chosen.map(({t,axis,readOnly})=>{
+    const frames=frameSortedFrames(t,axis);
+    return {t,axis,readOnly,frames,base:frames.length||readOnly?0:frameBaseNumbers(t)[axis]??0};
+  }));
+  return {mode,axes,channels:chosen,labels:chosen.map(frameCurvesChannelLabel),...data};
 }
 function frameCurvesRampColor(t){
   const u=Math.max(0,Math.min(1,t));
@@ -40441,6 +40367,40 @@ const FrameWasmCore=(()=>{
       if(!ex.frame_wasm_anim_segment_control(paKeysPtr,n>>>0,segIdx>>>0,paCtrlPtr))return null;
       const o=paCtrlPtr>>>3;
       return [memF64[o],memF64[o+1],memF64[o+2],memF64[o+3],memF64[o+4],memF64[o+5],memF64[o+6],memF64[o+7]];
+    },
+    curvesDependency(axes){
+      requireReady();stats.pureAnimOps++;
+      if(axes.length!==2&&axes.length!==3)throw Error('Invalid Curves axes');
+      const counts=axes.map(a=>a.frames.length),total=counts.reduce((a,b)=>a+b,0);
+      ensurePureAnimScratch(0,total,0);
+      let flags=0,ptr=paKeysPtr;
+      for(let i=0;i<axes.length;i++){
+        const {t,frames,axis,readOnly}=axes[i];
+        if(readOnly){
+          flags|=8<<i;
+          // Plugin readouts can carry typed vectors and missing samples.
+          for(let j=0,d=ptr>>>3;j<frames.length;j++,d+=8){
+            const f=frames[j],v=t.keys.get(f)?.v?.[axis];
+            memF64[d]=f;memF64[d+1]=Number.isFinite(v)?v:NaN;
+          }
+        }else{
+          if(t.kind==='discrete')flags|=1<<i;
+          packTrackAxisWindow(ptr,t,frames,0,frames.length-1,axis);
+        }
+        ptr+=frames.length*64;
+      }
+      const bytes=takeBytes(ex.frame_wasm_curves_dependency(paKeysPtr,axes.length,counts[0],counts[1],counts[2]??0,flags,
+        axes[0].base,axes[1].base,axes[2]?.base??0));
+      const u=new Uint32Array(bytes.buffer),n=u[0],m=u[1];
+      if(bytes.length!==80+56*n+12*m)throw Error('Invalid Curves result');
+      const d=new Float64Array(bytes.buffer,8,9+7*n),bounds=[],points=[],triangles=[];
+      for(let i=0;i<axes.length*3;i+=3)bounds.push({lo:d[i],hi:d[i+1],span:d[i+2]});
+      for(let i=9;i<d.length;i+=7){
+        const v=[d[i+1],d[i+2]];if(axes.length===3)v.push(d[i+3]);
+        points.push({frame:d[i],v,nx:d[i+4],ny:d[i+5],nz:d[i+6]});
+      }
+      for(let i=20+14*n;i<u.length;i+=3)triangles.push([u[i],u[i+1],u[i+2]]);
+      return {bounds,points,triangles};
     },
     animSampleTrackAxis(t,frames,axis,frame,kind='number',minVal=-Infinity,maxVal=Infinity,baseVal=0){
       if(!ex)requireReady();stats.pureAnimOps++;

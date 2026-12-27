@@ -5089,16 +5089,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const AnimationTrack& trX = allTracks[tiX];
             const AnimationTrack& trY = allTracks[tiY];
 
-            const auto sampleFrames = collectCurvesSampleFrames({&trX, &trY}, tl.startFrame, tl.endFrame);
-            std::vector<Vec2d> pts2;
-            pts2.reserve(sampleFrames.size());
-            f64 mnX = 1e30, mxX = -1e30, mnY = 1e30, mxY = -1e30;
-            for (f64 f : sampleFrames) {
-                const Vec2d q{trX.evaluate(f), trY.evaluate(f)};
-                pts2.push_back(q);
-                mnX = std::min(mnX, q.x); mxX = std::max(mxX, q.x);
-                mnY = std::min(mnY, q.y); mxY = std::max(mxY, q.y);
-            }
+            const auto plot = anim::curvesDependency(trX, trY);
+            const auto& samples = plot.points;
+            const auto point2 = [&](size_t i) { return Vec2d{samples[i].value[0], samples[i].value[1]}; };
+            const f64 mnX = plot.bounds[0].lo, mxX = plot.bounds[0].hi;
+            const f64 mnY = plot.bounds[1].lo, mxY = plot.bounds[1].hi;
             const f64 spanX = std::max(mxX - mnX, 1e-3);
             const f64 spanY = std::max(mxY - mnY, 1e-3);
             const f64 midX  = 0.5 * (mnX + mxX);
@@ -5137,8 +5132,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
 
             // Polyline curve
-            for (size_t s = 0; s + 1 < pts2.size(); ++s) {
-                uiRenderer.pushLine(toPx2D(pts2[s]), toPx2D(pts2[s + 1]), plotR, 1.8f * sc, packRgba8(255, 186, 72, 240));
+            for (size_t s = 0; s + 1 < samples.size(); ++s) {
+                uiRenderer.pushLine(toPx2D(point2(s)), toPx2D(point2(s + 1)), plotR, 1.8f * sc, packRgba8(255, 186, 72, 240));
             }
             // Keyframe points (union of trX and trY key times)
             std::vector<f64> kFrames;
@@ -5162,15 +5157,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (insideRect(input.mouseX, input.mouseY, plotR) && !menuOpen_) {
                 f32 bestSampleD = 1e9f;
                 size_t bestSi = 0;
-                for (size_t s = 0; s < pts2.size(); ++s) {
-                    const Vec2f sp = toPx2D(pts2[s]);
+                for (size_t s = 0; s < samples.size(); ++s) {
+                    const Vec2f sp = toPx2D(point2(s));
                     const f32 d = std::hypot(input.mouseX - sp.x, input.mouseY - sp.y);
                     if (d < bestSampleD) { bestSampleD = d; bestSi = s; }
                 }
-                if (bestSampleD <= 18.0f * sc && bestSi < sampleFrames.size()) {
-                    const std::string ro = "f=" + fmtCompact(sampleFrames[bestSi], 1) +
-                                           "  X=" + fmtCompact(pts2[bestSi].x, 3) +
-                                           "  Y=" + fmtCompact(pts2[bestSi].y, 3);
+                if (bestSampleD <= 18.0f * sc && bestSi < samples.size()) {
+                    const std::string ro = "f=" + fmtCompact(samples[bestSi].frame, 1) +
+                                           "  X=" + fmtCompact(samples[bestSi].value[0], 3) +
+                                           "  Y=" + fmtCompact(samples[bestSi].value[1], 3);
                     uiRenderer.pushText(ro, plotR.x + 6.0f * sc, plotR.y + 4.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kTextEdit);
                 }
                 if (input.leftJustPressed && !input.altDown && curvesDragKind_ == 0u) {
@@ -5188,9 +5183,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             break;
                         }
                     }
-                    if (!hitKey2d && bestSampleD <= 18.0f * sc && bestSi < sampleFrames.size()) {
+                    if (!hitKey2d && bestSampleD <= 18.0f * sc && bestSi < samples.size()) {
                         if (tl.playing) scene.animation().stopPlayback();
-                        scene.animation().timeline().currentFrame = std::clamp(std::round(sampleFrames[bestSi]), tl.startFrame, tl.endFrame);
+                        scene.animation().timeline().currentFrame = std::clamp(std::round(samples[bestSi].frame), tl.startFrame, tl.endFrame);
                         if (scene.animation().timeline().currentFrame <= tl.startFrame + 1e-6) scene.restoreAllSplinePhysicsToRest();
                         scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
                     }
@@ -5238,34 +5233,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const AnimationTrack& trY = allTracks[visTrackIndices[idxY]];
             const AnimationTrack& trZ = allTracks[visTrackIndices[idxZ]];
 
-            const auto sampleFrames = collectCurvesSampleFrames({&trX, &trY, &trZ}, tl.startFrame, tl.endFrame);
-            std::vector<Vec3d> raw3;
-            raw3.reserve(sampleFrames.size());
-            Vec3d mn{+1e30, +1e30, +1e30}, mx{-1e30, -1e30, -1e30};
-            for (f64 f : sampleFrames) {
-                const Vec3d p{trX.evaluate(f), trY.evaluate(f), trZ.evaluate(f)};
-                raw3.push_back(p);
-                mn.x = std::min(mn.x, p.x); mx.x = std::max(mx.x, p.x);
-                mn.y = std::min(mn.y, p.y); mx.y = std::max(mx.y, p.y);
-                mn.z = std::min(mn.z, p.z); mx.z = std::max(mx.z, p.z);
-            }
-            const Vec3d span{std::max(mx.x - mn.x, 1e-5), std::max(mx.y - mn.y, 1e-5), std::max(mx.z - mn.z, 1e-5)};
-            auto normPt = [&](Vec3d p) -> Vec3d {
-                return {
-                    ((p.x - mn.x) / span.x) * 2.0 - 1.0,
-                    ((p.y - mn.y) / span.y) * 2.0 - 1.0,
-                    ((p.z - mn.z) / span.z) * 2.0 - 1.0,
-                };
+            const auto plot = anim::curvesDependency(trX, trY, &trZ);
+            const auto& samples = plot.points;
+            const auto point3 = [&](size_t i) {
+                const auto& u = samples[i].unit;
+                return Vec3d{u[0] * 2 - 1, u[1] * 2 - 1, u[2] * 2 - 1};
             };
-            std::vector<Vec3d> norm3;
-            std::vector<Vec2d> normXY;
-            norm3.reserve(raw3.size());
-            normXY.reserve(raw3.size());
-            for (const Vec3d& p : raw3) {
-                const Vec3d np = normPt(p);
-                norm3.push_back(np);
-                normXY.push_back({np.x, np.y});
-            }
 
             const f32 cw = std::max(1.0f, plotR.z - plotR.x);
             const f32 ch = std::max(1.0f, plotR.w - plotR.y);
@@ -5322,9 +5295,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             uiRenderer.pushText("Y", axY.x + 3.0f * sc, axY.y - 6.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kAxisY);
             uiRenderer.pushText("Z", axZ.x + 3.0f * sc, axZ.y - 6.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kAxisZ);
 
-            // Bowyer-Watson 2D Delaunay triangulation + depth-sorted shaded triangles!
-            std::vector<u32> uniqToRaw;
-            const auto dTris = buildCurvesDelaunay2D(normXY, uniqToRaw);
+            // Depth-sort the shared surface for the native renderer.
+            const auto& dTris = plot.triangles;
             if (!dTris.empty()) {
                 struct RenderTri {
                     Vec2f a, b, c;
@@ -5335,9 +5307,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 rTris.reserve(dTris.size());
                 const Vec3d lightDir = normalize(Vec3d{0.45, 0.35, 0.82});
                 for (const auto& t : dTris) {
-                    const Vec3d& pA = norm3[uniqToRaw[t.a]];
-                    const Vec3d& pB = norm3[uniqToRaw[t.b]];
-                    const Vec3d& pC = norm3[uniqToRaw[t.c]];
+                    const Vec3d pA = point3(t.a);
+                    const Vec3d pB = point3(t.b);
+                    const Vec3d pC = point3(t.c);
                     f64 dA = 0.0, dB = 0.0, dC = 0.0;
                     const Vec2f sA = proj3(pA, &dA);
                     const Vec2f sB = proj3(pB, &dB);
@@ -5364,17 +5336,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             } else {
                 // Near-collinear fallback: drop curtains to floor z=-1
-                for (size_t s = 0; s + 1 < norm3.size(); s += std::max<size_t>(1, norm3.size() / 24u)) {
-                    const Vec3d p0 = norm3[s];
+                for (size_t s = 0; s + 1 < samples.size(); s += std::max<size_t>(1, samples.size() / 24u)) {
+                    const Vec3d p0 = point3(s);
                     uiRenderer.pushLine(proj3(p0), proj3({p0.x, p0.y, -1.0}), plotR, 0.9f, packRgba8(90, 130, 165, 110));
                 }
             }
 
             // 3D curve trajectory + current-frame marker on top
-            for (size_t s = 0; s + 1 < norm3.size(); ++s) {
-                uiRenderer.pushLine(proj3(norm3[s]), proj3(norm3[s + 1]), plotR, 1.8f * sc, packRgba8(92, 226, 214, 245));
+            for (size_t s = 0; s + 1 < samples.size(); ++s) {
+                uiRenderer.pushLine(proj3(point3(s)), proj3(point3(s + 1)), plotR, 1.8f * sc, packRgba8(92, 226, 214, 245));
             }
-            const Vec3d curN = normPt({trX.evaluate(tl.currentFrame), trY.evaluate(tl.currentFrame), trZ.evaluate(tl.currentFrame)});
+            const Vec3d curN{plot.bounds[0].unit(trX.evaluate(tl.currentFrame)) * 2 - 1,
+                             plot.bounds[1].unit(trY.evaluate(tl.currentFrame)) * 2 - 1,
+                             plot.bounds[2].unit(trZ.evaluate(tl.currentFrame)) * 2 - 1};
             const Vec2f curPx = proj3(curN);
             const f32 cs = 4.5f * sc;
             uiRenderer.pushRect({curPx.x - cs, curPx.y - cs, curPx.x + cs, curPx.y + cs}, plotR,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/editor_ui.hpp"
+#include "scene/curves_dependency.hpp"
 #include "editor/plugin_host.hpp"
 
 #include "editor/selection_tools.hpp"
@@ -278,14 +279,6 @@ u32 curveTrackColor(const AnimationTrack& tr, size_t idx);
 std::string curveTrackShortLabel(const SceneStore& scene, const AnimationTrack& tr);
 
 std::vector<f64> collectCurvesSampleFrames(const std::vector<const AnimationTrack*>& trks, f64 fStart, f64 fEnd);
-
-struct CurvesDelaunayTri {
-    u32 a = 0, b = 0, c = 0;
-};
-
-// Bowyer-Watson 2D Delaunay triangulation in normalized [-1, 1]^2 (canonical index.html 3D Curves surface)
-std::vector<CurvesDelaunayTri> buildCurvesDelaunay2D(const std::vector<Vec2d>& rawPts,
-                                                     std::vector<u32>& outUniqueToRaw);
 
 Vec3f curvesHeightColor5Stop(f32 t);
 

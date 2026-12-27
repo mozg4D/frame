@@ -313,32 +313,14 @@ bool EditorUi::getCurvesStateForApi(const SceneStore& scene,
     }
 
     const auto& tl = scene.animation().timeline();
-    const auto sampleFrames = collectCurvesSampleFrames(visible, tl.startFrame, tl.endFrame);
-    outSamples   = static_cast<u32>(sampleFrames.size());
-    outTriangles = 0u;
-
-    if (effMode == 2u && n >= 3u && sampleFrames.size() >= 3u) {
-        const AnimationTrack* trX = visible[curvesAxisIdx_[0] % n];
-        const AnimationTrack* trY = visible[curvesAxisIdx_[1] % n];
-        f64 mnX = 1e30, mxX = -1e30, mnY = 1e30, mxY = -1e30;
-        std::vector<Vec2d> xy;
-        xy.reserve(sampleFrames.size());
-        for (f64 f : sampleFrames) {
-            const f64 vx = trX->evaluate(f);
-            const f64 vy = trY->evaluate(f);
-            mnX = std::min(mnX, vx); mxX = std::max(mxX, vx);
-            mnY = std::min(mnY, vy); mxY = std::max(mxY, vy);
-            xy.push_back({vx, vy});
-        }
-        const f64 sx = std::max(mxX - mnX, 1e-6);
-        const f64 sy = std::max(mxY - mnY, 1e-6);
-        for (Vec2d& p : xy) {
-            p.x = ((p.x - mnX) / sx) * 2.0 - 1.0;
-            p.y = ((p.y - mnY) / sy) * 2.0 - 1.0;
-        }
-        std::vector<u32> uniqMap;
-        const auto tris = buildCurvesDelaunay2D(xy, uniqMap);
-        outTriangles = static_cast<u32>(tris.size());
+    if (effMode == 0u) {
+        outSamples = static_cast<u32>(collectCurvesSampleFrames(visible, tl.startFrame, tl.endFrame).size());
+        outTriangles = 0u;
+    } else {
+        const auto plot = anim::curvesDependency(*visible[outAxes[0]], *visible[outAxes[1]],
+                                                 effMode == 2u ? visible[outAxes[2]] : nullptr);
+        outSamples = static_cast<u32>(plot.points.size());
+        outTriangles = static_cast<u32>(plot.triangles.size());
     }
     return true;
 }

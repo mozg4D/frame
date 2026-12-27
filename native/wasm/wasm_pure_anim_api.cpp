@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 #include "core/pure_math.hpp"
 #include "scene/animation_eval.hpp"
+#include "scene/curves_dependency.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -193,6 +194,54 @@ FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
                                  : frame::anim::TrackKind::Number;
     frame::anim::evalTrackAxisBatch(keys, keyCount, tk, minVal, maxVal, baseVal, framesPtr, frameCount, outPtr);
     return 1;
+}
+
+// One packed plot per dependency view. Flags 0..2 mark discrete tracks,
+// 3..5 mark readouts sampled at exact keys only.
+FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisKey* input,
+    uint32_t dimensions, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t flags,
+    double baseX, double baseY, double baseZ) {
+    using namespace frame::anim;
+    const uint64_t count = uint64_t(nx) + ny + nz;
+    if ((dimensions != 2 && dimensions != 3) || (dimensions == 2 && nz) ||
+        (flags & ~(dimensions == 2 ? 0x1bu : 0x3fu)) ||
+        !readableRange(input, count, sizeof(AxisKey), alignof(AxisKey))) return 0;
+    struct Axis {
+        std::span<const AxisKey> keys;
+        TrackKind kind;
+        double base;
+        double evaluate(double f) const {
+            constexpr auto inf = std::numeric_limits<double>::infinity();
+            return evalTrackAxis(keys.data(), static_cast<uint32_t>(keys.size()), kind, -inf, inf, base, f);
+        }
+    };
+    const uint32_t lengths[] = {nx, ny, nz};
+    const double bases[] = {baseX, baseY, baseZ};
+    Axis axes[3]{};
+    for (uint32_t i = 0; i < dimensions; ++i) {
+        axes[i] = {{input, lengths[i]}, (flags & (1u << i)) ? TrackKind::Discrete : TrackKind::Number, bases[i]};
+        double previous = -std::numeric_limits<double>::infinity();
+        for (const auto& key : axes[i].keys) {
+            if (!std::isfinite(key.frame) || key.frame <= previous) return 0;
+            previous = key.frame;
+        }
+        if (lengths[i]) input += lengths[i];
+    }
+    const auto plot = curvesDependency(axes[0], axes[1], dimensions == 3 ? &axes[2] : nullptr, flags >> 3);
+
+    // Two counts, three [lo,hi,span] bounds, [frame,xyz,unitXYZ] points,
+    // then triples of raw point indices. No retained plot or second solve.
+    static_assert(sizeof(CurveBound) == 24 && sizeof(CurvePoint) == 56 && sizeof(CurveTriangle) == 12);
+    if (plot.points.size() > UINT32_MAX || plot.triangles.size() > UINT32_MAX) return 0;
+    const uint64_t len = 80u + 56ull * plot.points.size() + 12ull * plot.triangles.size();
+    if (len > UINT32_MAX) return 0;
+    std::vector<uint8_t> bytes(static_cast<size_t>(len));
+    const uint32_t sizes[] = {static_cast<uint32_t>(plot.points.size()), static_cast<uint32_t>(plot.triangles.size())};
+    std::memcpy(bytes.data(), sizes, sizeof(sizes));
+    std::memcpy(bytes.data() + 8, plot.bounds.data(), 3 * sizeof(CurveBound));
+    if (sizes[0]) std::memcpy(bytes.data() + 80, plot.points.data(), sizes[0] * sizeof(CurvePoint));
+    if (sizes[1]) std::memcpy(bytes.data() + 80 + 56 * sizes[0], plot.triangles.data(), sizes[1] * sizeof(CurveTriangle));
+    return frame::wasm_abi::storeBytesResult(std::move(bytes));
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_text(uint32_t kind, const char* ptr, uint32_t len) {
