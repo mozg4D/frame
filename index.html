@@ -3234,41 +3234,6 @@ function buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceSta
 }
 self.onmessage = (() => {
   let wRt = null;
-  function buildWasm(positions, packedNormals, renderIndices, partFaceStarts, partCounts) {
-    const {ex, mem, err, alloc} = wRt;
-    const partCount = partCounts.length;
-    let totalPack = 0, totalIdx = 0;
-    for (let p = 0; p < partCount; p++) { totalPack += packedNormals[p].length; totalIdx += renderIndices[p].length; }
-    const flatPack = new Uint32Array(totalPack), flatIdx = new Uint32Array(totalIdx), partMeta = new Uint32Array(partCount * 4);
-    let po = 0, io = 0;
-    for (let p = 0; p < partCount; p++) {
-      flatPack.set(packedNormals[p], po); flatIdx.set(renderIndices[p], io);
-      partMeta[p * 4] = po; partMeta[p * 4 + 1] = io; partMeta[p * 4 + 2] = partFaceStarts[p] >>> 0; partMeta[p * 4 + 3] = partCounts[p] >>> 0;
-      po += packedNormals[p].length; io += renderIndices[p].length;
-    }
-    const pPos = alloc(positions), pPack = alloc(flatPack), pIdx = alloc(flatIdx), pMeta = alloc(partMeta);
-    let h = 0;
-    try {
-      h = ex.frame_wasm_bvh_build_blas(pPos, positions.length >>> 0, pPack, totalPack >>> 0, pIdx, totalIdx >>> 0, pMeta, partCount >>> 0);
-      if (!h) throw new Error(err());
-      const hp = ex.frame_wasm_bvh_blas_header(h);
-      if (!hp) throw new Error('Invalid WASM BLAS header');
-      const d = new DataView(mem.buffer);
-      const nodeCount = d.getUint32(hp, true), triCount = d.getUint32(hp + 4, true), isClosed = d.getUint32(hp + 8, true) !== 0;
-      const np = d.getUint32(hp + 12, true), gp = d.getUint32(hp + 16, true), sp = d.getUint32(hp + 20, true);
-      return {
-        nodes: new Float32Array(mem.buffer, np, nodeCount * 16).slice(),
-        triGeom: new Float32Array(mem.buffer, gp, Math.max(12, triCount * 12)).slice(),
-        triShading: new Uint32Array(mem.buffer, sp, Math.max(4, triCount * 4)).slice(),
-        boundsMin: [d.getFloat32(hp + 24, true), d.getFloat32(hp + 28, true), d.getFloat32(hp + 32, true)],
-        boundsMax: [d.getFloat32(hp + 36, true), d.getFloat32(hp + 40, true), d.getFloat32(hp + 44, true)],
-        nodeCount, triCount, isClosed
-      };
-    } finally {
-      if (h) ex.frame_wasm_bvh_blas_free(h);
-      ex.frame_wasm_free(pPos); ex.frame_wasm_free(pPack); ex.frame_wasm_free(pIdx); ex.frame_wasm_free(pMeta);
-    }
-  }
   return e => {
     if (e.data && e.data.op === 'init-wasm') {
       wRt = typeof createWorkerWasmRuntime === 'function' ? createWorkerWasmRuntime(e.data.module) : null;
@@ -3278,7 +3243,7 @@ self.onmessage = (() => {
     try {
       const wasmUsed = !!wRt;
       const res = wRt
-        ? buildWasm(positions, packedNormals, renderIndices, partFaceStarts, partCounts)
+        ? buildWasmBLAS(wRt, positions, packedNormals, renderIndices, partFaceStarts, partCounts)
         : buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceStarts, partCounts);
       self.postMessage({id, ok: true, wasmUsed, ...res}, [res.nodes.buffer, res.triGeom.buffer, res.triShading.buffer]);
     } catch (err) {
@@ -3390,7 +3355,7 @@ function createFramePathTracer(host) {
 
   function makeBVHWorker() {
     if (!bvhWorkerURL) {
-      const rtSrc = globalThis.frameWasm?.workerRuntimeSource ? globalThis.frameWasm.workerRuntimeSource() + ';\n' : '';
+      const rtSrc = globalThis.frameWasm?.workerRuntimeSource ? globalThis.frameWasm.workerRuntimeSource('bvh') + ';\n' : '';
       bvhWorkerURL = URL.createObjectURL(new Blob([rtSrc + bvhWorkerSource], {type: 'text/javascript'}));
     }
     const w = new Worker(bvhWorkerURL, {name: 'Frame BVH builder'});
@@ -36637,6 +36602,50 @@ const {FrameWasmCore,measureClearance}=(()=>{
     physRawPtr=raw;physPtr=(raw+7)&~7;physCap=nextCap;
     syncMemViews();
   }
+  // Shared with the BVH worker. Keep this function closure-free.
+  function buildWasmBLAS({ex,mem,err,alloc},positions,packedNormals,renderIndices,starts,counts,oom='WASM OOM'){
+    const stable=v=>v?.buffer===mem.buffer?v.slice():v;
+    const n=counts.length,packs=new Array(n),indices=new Array(n),inputs=[];
+    positions=stable(positions);starts=stable(starts);counts=stable(counts);
+    let totalPack=0,totalIdx=0,h=0;
+    for(let i=0;i<n;i++){
+      packs[i]=stable(packedNormals[i]);indices[i]=stable(renderIndices[i]);
+      totalPack+=packs[i].length;totalIdx+=indices[i].length;
+    }
+    const reserve=words=>{
+      const p=words<=0x3fffffff?ex.frame_wasm_alloc(words*4||1)>>>0:0;
+      if(!p)throw Error(oom);
+      inputs.push(p);return p;
+    };
+    try{
+      const pPos=alloc(positions);inputs.push(pPos);
+      const pPack=reserve(totalPack),pIdx=reserve(totalIdx),pMeta=reserve(n*4);
+      // The last allocation can grow memory. Only create views after it.
+      const pack=new Uint32Array(mem.buffer,pPack,totalPack),idx=new Uint32Array(mem.buffer,pIdx,totalIdx);
+      const meta=new Uint32Array(mem.buffer,pMeta,n*4);
+      let po=0,io=0;
+      for(let i=0;i<n;i++){
+        pack.set(packs[i],po);idx.set(indices[i],io);
+        meta[i*4]=po;meta[i*4+1]=io;meta[i*4+2]=starts[i];meta[i*4+3]=counts[i];
+        po+=packs[i].length;io+=indices[i].length;
+      }
+      h=ex.frame_wasm_bvh_build_blas(pPos,positions.length,pPack,totalPack,pIdx,totalIdx,pMeta,n);
+      if(!h)throw Error(err());
+      const hp=ex.frame_wasm_bvh_blas_header(h);if(!hp)throw Error('Invalid WASM BLAS header');
+      const [nodeCount,triCount,closed,np,gp,sp]=new Uint32Array(mem.buffer,hp,6);
+      return {
+        nodes:new Float32Array(mem.buffer,np,nodeCount*16).slice(),
+        triGeom:new Float32Array(mem.buffer,gp,Math.max(12,triCount*12)).slice(),
+        triShading:new Uint32Array(mem.buffer,sp,Math.max(4,triCount*4)).slice(),
+        boundsMin:Array.from(new Float32Array(mem.buffer,hp+24,3)),
+        boundsMax:Array.from(new Float32Array(mem.buffer,hp+36,3)),
+        nodeCount,triCount,isClosed:!!closed
+      };
+    }finally{
+      if(h)ex.frame_wasm_bvh_blas_free(h);
+      for(const p of inputs)ex.frame_wasm_free(p);
+    }
+  }
   function createWorkerWasmRuntime(mod){
     if(!mod)return null;
     try{
@@ -39357,7 +39366,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }finally{ex.frame_wasm_free(ptr);}
     },
     compiledModule:()=>compiled,
-    workerRuntimeSource:()=>createWorkerWasmRuntime.toString(),
+    workerRuntimeSource:(kind='')=>createWorkerWasmRuntime.toString()+(kind==='bvh'?';'+buildWasmBLAS.toString():''),
     splineWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createSplineWasmHelpers.toString()+';'+createWorkerSplineBridge.toString(),
     booleanWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createWasmAffineTransform.toString(),
     polygonWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+runWasmPolygonKernel.toString(),
@@ -39531,37 +39540,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     }),
     buildChildPairBLAS(positions,packedNormals,renderIndices,partFaceStarts,partCounts){
       requireReady();stats.bvhBuilds++;
-      const partCount=partCounts.length;
-      let totalPack=0,totalIdx=0;
-      for(let p=0;p<partCount;p++){totalPack+=packedNormals[p].length;totalIdx+=renderIndices[p].length;}
-      const flatPack=new Uint32Array(totalPack),flatIdx=new Uint32Array(totalIdx),partMeta=new Uint32Array(partCount*4);
-      let po=0,io=0;
-      for(let p=0;p<partCount;p++){
-        flatPack.set(packedNormals[p],po);flatIdx.set(renderIndices[p],io);
-        partMeta[p*4]=po;partMeta[p*4+1]=io;partMeta[p*4+2]=partFaceStarts[p]>>>0;partMeta[p*4+3]=partCounts[p]>>>0;
-        po+=packedNormals[p].length;io+=renderIndices[p].length;
-      }
-      const pPos=allocCopy(positions),pPack=allocCopy(flatPack),pIdx=allocCopy(flatIdx),pMeta=allocCopy(partMeta);
-      let h=0;
-      try{
-        h=ex.frame_wasm_bvh_build_blas(pPos,positions.length>>>0,pPack,totalPack>>>0,pIdx,totalIdx>>>0,pMeta,partCount>>>0);
-        if(!h)throw Error(lastErr());
-        const hp=ex.frame_wasm_bvh_blas_header(h);if(!hp)throw Error('Invalid WASM BLAS header');
-        const d=new DataView(mem.buffer);
-        const nodeCount=d.getUint32(hp,true),triCount=d.getUint32(hp+4,true),isClosed=d.getUint32(hp+8,true)!==0;
-        const np=d.getUint32(hp+12,true),gp=d.getUint32(hp+16,true),sp=d.getUint32(hp+20,true);
-        return {
-          nodes:new Float32Array(mem.buffer,np,nodeCount*16).slice(),
-          triGeom:new Float32Array(mem.buffer,gp,Math.max(12,triCount*12)).slice(),
-          triShading:new Uint32Array(mem.buffer,sp,Math.max(4,triCount*4)).slice(),
-          boundsMin:[d.getFloat32(hp+24,true),d.getFloat32(hp+28,true),d.getFloat32(hp+32,true)],
-          boundsMax:[d.getFloat32(hp+36,true),d.getFloat32(hp+40,true),d.getFloat32(hp+44,true)],
-          nodeCount,triCount,isClosed
-        };
-      }finally{
-        if(h)ex.frame_wasm_bvh_blas_free(h);
-        ex.frame_wasm_free(pPos);ex.frame_wasm_free(pPack);ex.frame_wasm_free(pIdx);ex.frame_wasm_free(pMeta);
-      }
+      return buildWasmBLAS({ex,mem,err:lastErr,alloc:allocCopy},positions,packedNormals,renderIndices,partFaceStarts,partCounts,'Frame WASM OOM');
     },
     buildTLAS(minX,minY,minZ,maxX,maxY,maxZ,count){
       requireReady();stats.tlasBuilds++;
