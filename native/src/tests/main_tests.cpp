@@ -24463,7 +24463,7 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         auto e = makeEnv();
         e.meshes.push_back(primitives::makeCube(0.2f));
         e.meshes[0].creaseAngleDeg = 44.0f;
-        const auto original = e.meshes[0].indices;
+        const auto original = e.meshes[0];
         EntityCreateDesc desc{};
         desc.kind = EntityKind::Mesh;
         desc.meshIndex = 0u;
@@ -24485,9 +24485,16 @@ static void testU3vUnifiedAuthorContractAndMerge() {
             if (right >= 0) rows += "," + item(b, right);
             return e.run(R"({"op":"call","tool":"fields.write","args":{"writes":[)" + rows + "]}}");
         };
-        const auto intact = [&] {
-            return !e.meshes.empty() && e.meshes[0].indices == original && !original.empty() &&
-                   !e.meshes[0].positions.empty() && e.meshes[0].creaseAngleDeg == 44.0f;
+        // Both angles keep the cube's right angles hard. The +X face must
+        // still address the same rows after the final owner edits in place.
+        const auto intact = [&](f64 angle = 44.) {
+            if (e.meshes.empty()) return false;
+            const auto& mesh = e.meshes[0];
+            return mesh.creaseAngleDeg == angle && !original.indices.empty() && mesh.indices == original.indices &&
+                   mesh.triEdgeFlags == original.triEdgeFlags && mesh.positions.size() == original.positions.size() &&
+                   mesh.uvs.size() == original.uvs.size() && !mesh.positions.empty() && !mesh.uvs.empty() &&
+                   std::memcmp(mesh.positions.data(), original.positions.data(), mesh.positions.size() * sizeof(Vec3f)) == 0 &&
+                   std::memcmp(mesh.uvs.data(), original.uvs.data(), mesh.uvs.size() * sizeof(Vec2f)) == 0;
         };
         CHECK(write(60, 181).find("INVALID_ARGUMENT") != std::string::npos &&
               e.sc.undoDepth() == 0u && e.meshes.size() == 1u && intact(),
@@ -24524,9 +24531,11 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         CHECK(e.sc.undo() && slot(a) == 0u && intact(), "B3-COW-01 Undo restores the surviving owner");
         e.sc.clearHistory();
         e.sc.reclaimUnreferencedMeshes(e.meshes);
-        CHECK(write(51).find("\"ok\":true") != std::string::npos && slot(a) == 0u &&
-              e.meshes.size() == 1u && e.meshes[0].creaseAngleDeg == 51.0f && e.sc.undo() && intact(),
+        CHECK(!e.sc.isMeshSlotShared(a, 0u, false) && write(51).find("\"ok\":true") != std::string::npos &&
+              slot(a) == 0u && e.meshes.size() == 1u && intact(51.) && e.sc.undo() && intact(),
               "B3-COW-01 a sole owner edits in place once the sibling history expires");
+        CHECK(e.sc.redo() && slot(a) == 0u && e.meshes.size() == 1u && intact(51.) && e.sc.undo() && intact(),
+              "B3-COW-01 repeated crease replay retains original indices, positions, edge flags and UVs");
     }
 }
 
