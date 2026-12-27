@@ -9846,7 +9846,8 @@ function frameBezierTime(a,b,c,d,f){
 }
 function frameAxisHandle(t,f,axis,side){
   const frames=frameSortedFrames(t,axis),i=frames.indexOf(f),j=side==='in'?i-1:i,k=t.keys.get(f),value=frameKeyNumbers(t,k)[axis];
-  if(i<0)return [0,0];if(frameKeyMode(k,axis)!=='soft')return [0,0];
+  const mode=frameKeyMode(k,axis);
+  if(i<0||mode==='hard'||(mode==='step'&&side!=='in'))return [0,0];
   if(j>=0&&j<frames.length-1){const p=frameSegmentControl(t,frames,j,axis);return side==='in'?[p[4]-f,p[5]-value]:[p[2]-f,p[3]-value];}
   const tf=side==='in'?'tin':'tout',vf=side==='in'?'hin':'hout',sign=side==='in'?-1:1,dt=frameHandleTime(k,tf,axis);
   if(dt!=null)return [sign*dt,k[vf]?.[axis]??0];return [0,0];
@@ -9878,7 +9879,7 @@ function framePutAxisRecord(t,frame,axis,record){
   frameSetKeyComponent(t,k,axis,record.value);frameSetMode(t,k,axis,record.mode||'soft');
   if (record.in) frameWriteAxisHandle(t, k, axis, 'in', record.in);
   if (record.out) frameWriteAxisHandle(t, k, axis, 'out', record.out);
-  frameSetAuto(t, k, axis, record.auto === true && record.mode === 'soft');
+  frameSetAuto(t, k, axis, record.auto === true && (record.mode === 'soft' || record.mode === 'step'));
   delete t._frames;
   return k;
 }
@@ -9900,12 +9901,12 @@ function frameDeleteAxisKey(t,frame,axis){
 function frameInsertCurveKey(t,frame,onlyAxis=null){
   if(!t)return false;let inserted=false;const axes=onlyAxis===null?Array.from({length:frameCurveDimensions(t)},(_,i)=>i):[onlyAxis];
   for(const axis of axes){if(frameHasAxis(t,t.keys.get(frame),axis))continue;
+    frameFreezeAxis(t,axis);
     const frames=frameSortedFrames(t,axis),i=frames.findIndex((f,j)=>f<frame&&frames[j+1]>frame);
     if(i>=0&&frameKeyMode(t.keys.get(frames[i]),axis)==='step'){
       framePutAxisRecord(t,frame,axis,{value:frameKeyNumbers(t,t.keys.get(frames[i]))[axis],mode:'step'});
       inserted=true;continue;
     }
-    frameFreezeAxis(t,axis);
     if (i < 0) {
       framePutAxisRecord(t, frame, axis,
         {

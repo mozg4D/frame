@@ -9,6 +9,13 @@ namespace frame::anim {
 
 namespace {
 
+// A Step key holds its outgoing segment. A handle on the preceding
+// segment is independent, including the automatic slope at this key.
+bool hasIncomingCurve(const AxisKey& key) {
+    return key.mode == static_cast<u8>(KeyMode::Soft) ||
+        (key.mode == static_cast<u8>(KeyMode::Step) && (key.autoTangent || key.hasTin || key.hasHin));
+}
+
 f64 segmentFraction(f64 first, f64 last, f64 frame) {
     const f64 duration = last - first;
     if (!(duration > 0.0)) return 0.0;
@@ -160,12 +167,17 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     const f64 thirdSpan = finiteSpan ? (span / 3.0) : (fb / 3.0 - fa / 3.0);
 
     const bool hardA = (a.mode != static_cast<u8>(KeyMode::Soft));
-    const bool hardB = (b.mode != static_cast<u8>(KeyMode::Soft));
+    const bool hardB = !hasIncomingCurve(b);
     const bool autoA = (a.autoTangent != 0u);
     const bool autoB = (b.autoTangent != 0u);
 
     f64 da = hardA ? 0.0 : (autoA ? thirdSpan : (a.hasTout ? (std::isfinite(a.tout) ? std::max(0.0, a.tout) : 0.0) : thirdSpan));
-    f64 db = hardB ? 0.0 : (autoB ? thirdSpan : (b.hasTin  ? (std::isfinite(b.tin)  ? std::max(0.0, b.tin)  : 0.0) : thirdSpan));
+    const bool incomingStep = b.mode == static_cast<u8>(KeyMode::Step);
+    f64 db = 0.0;
+    if (!hardB) {
+        if (autoB || (!b.hasTin && !incomingStep)) db = thirdSpan;
+        else if (b.hasTin && std::isfinite(b.tin)) db = std::max(0.0, b.tin);
+    }
 
     f64 ha = 0.0;
     if (!hardA) {
@@ -197,7 +209,7 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
             }
         } else if (b.hasHin) {
             hb = b.hin;
-        } else {
+        } else if (!incomingStep) {
             hb = -keySecantSlope(keys, count, segIdx + 1u) * db;
         }
     }
@@ -301,7 +313,7 @@ void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& l
     for (u32 i = 0; i < count; ++i) {
         include(keys[i].value);
         if (keysOnly || i == 0 || keys[i - 1].mode == static_cast<u8>(KeyMode::Step) ||
-            (keys[i - 1].mode != static_cast<u8>(KeyMode::Soft) && keys[i].mode != static_cast<u8>(KeyMode::Soft))) continue;
+            (keys[i - 1].mode != static_cast<u8>(KeyMode::Soft) && !hasIncomingCurve(keys[i]))) continue;
         f64 p[8]{};
         if (!segmentControl(keys, count, i - 1, p)) continue;
         if (p[3] >= lo && p[3] <= hi && p[5] >= lo && p[5] <= hi) continue;

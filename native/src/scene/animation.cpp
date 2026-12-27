@@ -399,12 +399,8 @@ void AnimationTrack::extendValueBounds(f64& lo, f64& hi) const {
     if (keys.size() == 1) anim::extendAxisValueBounds(pair, 1, true, lo, hi);
     for (size_t i = 1; i < keys.size(); ++i) {
         pair[1] = packed(keys[i]);
-        // Step controls the outgoing segment. A preceding cubic can still
-        // use this key's incoming tangent in evalCubicSegment.
-        if (keys[i].interp == InterpMode::Step) pair[1].mode = static_cast<u8>(anim::KeyMode::Soft);
         anim::extendAxisValueBounds(pair, 2, false, lo, hi);
         pair[0] = pair[1];
-        pair[0].mode = static_cast<u8>(toAnimMode(keys[i].interp));
     }
 }
 

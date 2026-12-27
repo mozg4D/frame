@@ -17188,6 +17188,30 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             CHECK(fitLo == 0 && fitHi == 75 && fitHi == fitPeak.evaluate(1.5),
                   "OP-15.02 Time Fit includes the actual cubic peak above half-handle height");
 
+            {
+                anim::AxisKey axis[3]{};
+                axis[1].frame = 3;
+                axis[1].mode = static_cast<u8>(anim::KeyMode::Step);
+                axis[1].hasTin = axis[1].hasHin = 1;
+                axis[1].tin = 1;
+                axis[1].hin = 100;
+                axis[2].frame = 6;
+                axis[2].value = 9;
+                auto sample = [&](f64 f) {
+                    return anim::evalTrackAxis(axis, 3, anim::TrackKind::Number, -1e6, 1e6, 0, f);
+                };
+                f64 lo = 0, hi = 0;
+                anim::extendAxisValueBounds(axis, 3, false, lo, hi);
+                CHECK(lo == 0 && std::abs(hi - 400.0 / 9.0) < 1e-9 &&
+                      std::abs(sample(16.0 / 9.0) - hi) < 1e-9 && sample(4) == 0 && sample(6) == 9,
+                      "OP-15.02 Packed Step retains its incoming peak and holds after the key");
+                axis[1].autoTangent = 1;
+                axis[1].value = 3;
+                f64 p[8]{};
+                CHECK(anim::segmentControl(axis, 3, 0, p) && p[4] == 2 && std::abs(p[5] - 5.0 / 3.0) < 1e-9 &&
+                      sample(4) == 3, "OP-15.02 Automatic incoming Step uses adjacent values");
+            }
+
             bool cOpen = false;
             std::string cMode;
             std::vector<u32> cAxes;

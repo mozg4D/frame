@@ -142,6 +142,13 @@ export function checkCurveFit(core,baselineHtml,baselineCore=core) {
   const discrete=peak(100,100);
   discrete.t.kind='discrete';
   assert.deepEqual(fit(discrete),{v0:-.66,v1:.66});
+  const rightStep=peak(0,100);
+  rightStep.t.keys.get(0).interp='hard';
+  rightStep.t.keys.get(3).interp='step';
+  const incoming=fit(rightStep),height=400/9;
+  assert.ok(Math.abs(incoming.v0+.16*height)<1e-11&&Math.abs(incoming.v1-1.16*height)<1e-11);
+  rightStep.t.keys.get(0).interp='step';
+  assert.deepEqual(fit(rightStep),{v0:-.66,v1:.66});
   const readout=channels([[2],[NaN],[12]].map(v=>new Float64Array(v)),[0,1,2],true)[0];
   const limits=fit(readout);
   assert.ok(Math.abs(limits.v0-.4)<1e-12&&Math.abs(limits.v1-13.6)<1e-12);
