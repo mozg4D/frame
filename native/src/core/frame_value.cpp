@@ -411,13 +411,30 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
                 writeUint(v.typedVal.bytes.size());
                 outBytes.insert(outBytes.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
                 return true;
-            case FrameValue::Kind::Array:
-                outBytes.push_back(9);
-                writeUint(v.arrayVal.size());
-                for (const auto& item : v.arrayVal) {
-                    if (!self(self, item, depth + 1)) return false;
+            case FrameValue::Kind::Array: {
+                // Use the Web vector tags only when packing preserves every
+                // element's kind. Float64 vectors keep their exact bits, including -0.
+                const auto& items = v.arrayVal;
+                u8 tag = 9;
+                if (items.size() >= 3) {
+                    const auto isDouble = [](const auto& x) { return x.kind == FrameValue::Kind::Double; };
+                    const auto isInt32 = [](const auto& x) {
+                        return x.kind == FrameValue::Kind::Int && std::in_range<i32>(x.intVal);
+                    };
+                    if (std::all_of(items.begin(), items.end(), isDouble)) tag = 13;
+                    else if (std::all_of(items.begin(), items.end(), isInt32)) tag = 14;
+                }
+                outBytes.push_back(tag);
+                writeUint(items.size());
+                for (const auto& item : items) {
+                    if (tag == 13) fvWriteF64LE(outBytes, item.dblVal);
+                    else if (tag == 14) {
+                        const u32 bits = static_cast<u32>(item.intVal);
+                        writeUint((bits << 1) ^ (0u - (bits >> 31)));
+                    } else if (!self(self, item, depth + 1)) return false;
                 }
                 return true;
+            }
             case FrameValue::Kind::Object:
                 outBytes.push_back(10);
                 writeUint(v.objectVal.size());

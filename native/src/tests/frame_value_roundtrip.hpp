@@ -82,6 +82,22 @@ void frameValueRoundTrip(Check check) {
         integer.intVal = value;
         check(!hash::encodeFrameValue(integer, corrupt), "C-290 never emit an unreadable FrameValue varint");
     }
+
+    // Re-encoding Web vectors as individually tagged items can push valid
+    // envelopes over the encoded-byte limit. Check the precise Web payloads.
+    auto sameWire = [](const std::vector<u8>& wire) {
+        FrameValue decoded;
+        std::vector<u8> encoded;
+        return hash::decodeFrameValue(wire, decoded) && hash::encodeFrameValue(decoded, encoded) && encoded == wire;
+    };
+    check(sameWire({13, 3, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 208, 63, 0, 0, 0, 0, 0, 0, 240, 63}),
+          "FrameValue preserves packed Float64 [-0, 0.25, 1]");
+    check(sameWire({14, 3, 255, 255, 255, 255, 15, 0, 254, 255, 255, 255, 15}),
+          "FrameValue preserves packed zigzag [INT32_MIN, 0, INT32_MAX]");
+    check(sameWire({9, 2, 4, 0, 4, 1}) && sameWire({9, 3, 4, 0, 5, 0, 4, 128, 128, 128, 128, 8}),
+          "FrameValue keeps short and wide-integer arrays unpacked");
+    check(sameWire({9, 3, 4, 0, 5, 0, 6, 0, 0, 0, 0, 0, 0, 0, 128}),
+          "FrameValue preserves element kinds in mixed numeric arrays");
 }
 
 } // namespace frame::tests
