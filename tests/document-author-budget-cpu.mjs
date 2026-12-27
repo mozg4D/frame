@@ -14,9 +14,19 @@ function units(value){
   return Object.entries(value).reduce((sum,[k,v])=>sum+k.length+units(v),0);
 }
 
+function items(value){
+  if(value===null||typeof value!=='object')return 1;
+  return Object.values(value).reduce((sum,v)=>sum+items(v),1);
+}
+
 function run(fixture){
   const {original,inverse,added,allowed}=budgetInput(fixture);
-  if(fixture.wire){
+  if(fixture.items){
+    assert.equal(items(inverse),100000+fixture.offset);
+    assert.equal(items(original),99998+fixture.offset);
+    assert.ok(units(inverse)<2097152);
+    assert.ok(FrameValue.encode(inverse).byteLength<4194304);
+  }else if(fixture.wire){
     assert.equal(FrameValue.encode(inverse).byteLength,4194304+fixture.offset);
     assert.equal(FrameValue.encode(original).byteLength,4194304+fixture.offset-35);
     assert.ok(units(inverse)<2097152);
