@@ -48,7 +48,6 @@ void authorJsonNumbers(Check check) {
         return;
     }
     auto rows = jsonFrameValue(raw, JsonNumbers::Author);
-    editor::author::orderAuthorRecordFields(rows);
     const auto expected = wire(R"({"records":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"opaque",)"
                                R"("name":"Test","payload":{"data":{"z":-0,"a":1},"format":"x","version":1},)"
                                R"("refs":[],"revision":0}],"revision":1,"version":1})");

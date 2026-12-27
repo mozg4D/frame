@@ -791,7 +791,7 @@ FV authorEnvelopeFields(const AuthorEnvelope& envelope, FV records) {
     return envelopeFields(envelope.version, envelope.revision, std::move(records), std::move(retired));
 }
 
-void orderAuthorRecordFields(FV& records) {
+static void orderAuthorRecordFields(FV& records) {
     // Only the fixed schema crosses this boundary. Never sort opaque data
     // or change an array's order. Field names here are ASCII.
     auto order = [](FV& value) {
@@ -804,7 +804,8 @@ void orderAuthorRecordFields(FV& records) {
         order(record);
         const auto* kind = record.findKey("kind");
         auto* payload = record.findKeyMut("payload");
-        if (kind && kind->strVal == "opaque" && payload && payload->objectVal.size() == 3)
+        if (kind && payload && ((kind->strVal == "opaque" && payload->objectVal.size() == 3) ||
+                                (kind->strVal == "source" && payload->objectVal.size() == 2)))
             order(*payload);
     }
 }
@@ -1103,7 +1104,7 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    const FV& incomingRecords) {
+                                    FV incomingRecords) {
     AuthorReplacePlan plan{};
     if (currentEpoch != expectedEpoch) {
         plan.status = AuthorStatus::Conflict;
@@ -1124,6 +1125,7 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         plan.error = "records must be an array of at most 512 records";
         return plan;
     }
+    orderAuthorRecordFields(incomingRecords);
     if (!validateAuthorJsonValue(incomingRecords, plan.error)) {
         plan.status = AuthorStatus::InvalidArgument;
         return plan;
@@ -1243,7 +1245,7 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         retArr.arrayVal.reserve(retiredAfter.size());
         for (std::string_view id : retiredAfter) retArr.arrayVal.push_back(makeStrFv(std::string(id)));
     }
-    FV nextEnv = envelopeFields(1u, prevRev + 1u, incomingRecords, std::move(retArr));
+    FV nextEnv = envelopeFields(1u, prevRev + 1u, std::move(incomingRecords), std::move(retArr));
     if (!validateAuthorEnvelope(nextEnv, plan.error)) {
         plan.status = AuthorStatus::InvalidArgument;
         return plan;

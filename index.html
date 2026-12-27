@@ -13761,7 +13761,9 @@ const FrameAuthorData=(()=>{
        error('Author data requires plain JSON objects');
      seen.add(v);
      const descriptors = Object.getOwnPropertyDescriptors(v), out = array ? [] : {};
-     for (const key of Reflect.ownKeys(descriptors).sort((a, b) => String(a).localeCompare(String(b)))) {
+     // Encounter order determines string-table indices. Keep opaque keys in
+     // document order. The shared author planner orders its own schema fields.
+     for (const key of Reflect.ownKeys(descriptors)) {
        if (array && key === 'length') continue;
        if (typeof key !== 'string' || globalThis.frameWasm.authorValidateText(0, key) || !key.isWellFormed() ||
            key.length > 256 || array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= v.length))

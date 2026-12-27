@@ -2285,11 +2285,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     allocIt != state->authorAllocations.end()) {
                     allocIds.assign(allocIt->second.begin(), allocIt->second.end());
                 }
-                auto records = jsonFrameValue(recsJ, JsonNumbers::Author);
-                author::orderAuthorRecordFields(records);
                 const auto plan = author::planAuthorReplace(
                     prevFv, allocIds, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), records);
+                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author));
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};

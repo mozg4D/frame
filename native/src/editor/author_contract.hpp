@@ -70,7 +70,6 @@ hash::FrameValue opaquePayloadFields(std::string format, f64 version, std::optio
 hash::FrameValue authorRecordFields(const AuthorRecord& record, std::string id, std::string kind,
                                     hash::FrameValue payload, hash::FrameValue refs);
 hash::FrameValue authorEnvelopeFields(const AuthorEnvelope& envelope, hash::FrameValue records);
-void orderAuthorRecordFields(hash::FrameValue& records);
 
 // Canonical reference remapping, envelope merge, and transitive closure.
 bool remapAuthorRefsArray(hash::FrameValue& refsArr,
@@ -114,7 +113,7 @@ AuthorReplacePlan planAuthorReplace(const hash::FrameValue& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    const hash::FrameValue& incomingRecords);
+                                    hash::FrameValue incomingRecords);
 
 std::string_view classifyReferenceStatus(bool unresolved,
                                          bool ownerIsScene,

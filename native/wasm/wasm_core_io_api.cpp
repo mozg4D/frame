@@ -560,7 +560,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
     const auto* curEp = req.findKey("currentEpoch");
     const auto* expEp = req.findKey("expectedEpoch");
     const auto* expRv = req.findKey("expectedRevision");
-    const auto* recs = req.findKey("records");
+    auto* recs = req.findKeyMut("records");
     if (!prev || !curEp || curEp->kind != hash::FrameValue::Kind::String ||
         !expEp || expEp->kind != hash::FrameValue::Kind::String || !expRv || !recs) {
         failPlan.error = "Invalid author replace request shape";
@@ -592,7 +592,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         return packResult(failPlan);
     }
     const auto plan = editor::author::planAuthorReplace(
-        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, *recs);
+        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs));
     return packResult(plan);
 }
 
