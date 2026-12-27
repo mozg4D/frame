@@ -1682,6 +1682,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
         std::vector<u32> aliasToSource;
     };
     std::unordered_map<Guid128, ImportedAliasRecord, Guid128Hash> importedMeshAliasesByEntityGuid;
+    const auto* pointTracks = doc.globalParameters ? doc.globalParameters->findKey("pointTracks") : nullptr;
+    const bool needPointAliases = !scene.animation().pointTracks().empty() ||
+                                  (pointTracks && pointTracks->kind == FrameValue::Kind::Array && !pointTracks->arrayVal.empty());
 
     std::unordered_map<Guid128, EntityId, Guid128Hash> entityByGuid;
     for (size_t idx : order) {
@@ -1740,7 +1743,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 importedVertexAliases.resize(vc);
                 for (u32 v = 0; v < vc; ++v) importedVertexAliases[v].push_back(v);
             } else {
-                const std::vector<Vec3f> authoredPositions = cm.positions;
+                // Reuse this snapshot for the ordered output, including unreferenced vertices.
+                std::vector<Vec3f> orderedPositions = cm.positions;
                 cm.computeCreaseNormals(cornerUvs);
                 importedVertexAliases.resize(vc);
                 for (size_t corner = 0; corner < obj.indices.size(); ++corner) {
@@ -1754,7 +1758,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 // This also retains unused authored vertices, which a shading
                 // pass must not silently delete from a HASH source mesh.
                 std::vector<u32> remap(cm.positions.size(), kInvalidU32);
-                std::vector<Vec3f> orderedPositions = authoredPositions;
                 std::vector<Vec3f> orderedNormals(vc, Vec3f{0.0f, 1.0f, 0.0f});
                 std::vector<Vec2f> orderedUvs;
                 if (!cm.uvs.empty()) orderedUvs.resize(vc);
@@ -3176,18 +3179,25 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (!importedVertexAliases.empty() && meshIdx < outMeshes.size()) {
                 const auto& mesh = outMeshes[meshIdx];
-                std::vector<u32> sourceIndices(mesh.positions.size(), kInvalidU32);
-                for (u32 source = 0; source < importedVertexAliases.size(); ++source) {
-                    for (u32 alias : importedVertexAliases[source]) if (alias < sourceIndices.size()) sourceIndices[alias] = source;
-                }
-                importedMeshAliasesByEntityGuid[desc.guid] = ImportedAliasRecord{
-                    meshIdx, importedVertexAliases.size(), sourceIndices
-                };
                 FrameValue count{}; count.kind = FrameValue::Kind::Int; count.intVal = static_cast<i64>(importedVertexAliases.size());
                 FrameValue signature{}; signature.kind = FrameValue::Kind::String; signature.strVal = std::to_string(meshTopologySignature(mesh));
                 FrameValue map{}; map.kind = FrameValue::Kind::TypedBytes; map.typedVal.arrayKind = 4u;
-                map.typedVal.bytes.resize(sourceIndices.size() * sizeof(u32));
-                if (!sourceIndices.empty()) std::memcpy(map.typedVal.bytes.data(), sourceIndices.data(), map.typedVal.bytes.size());
+                // Fill the layout bytes directly. Only point animation needs a second
+                // typed view after all owners have been created and remapped.
+                auto& bytes = map.typedVal.bytes;
+                bytes.assign(mesh.positions.size() * sizeof(u32), 0xffu);
+                for (u32 source = 0; source < importedVertexAliases.size(); ++source) {
+                    for (u32 alias : importedVertexAliases[source]) {
+                        if (alias < mesh.positions.size()) std::memcpy(bytes.data() + alias * sizeof(u32), &source, sizeof(source));
+                    }
+                }
+                if (needPointAliases) {
+                    auto& binding = importedMeshAliasesByEntityGuid[desc.guid];
+                    binding.meshIndex = meshIdx;
+                    binding.sourceCount = importedVertexAliases.size();
+                    binding.aliasToSource.resize(mesh.positions.size());
+                    if (!bytes.empty()) std::memcpy(binding.aliasToSource.data(), bytes.data(), bytes.size());
+                }
                 layout.objectVal.emplace_back("count", std::move(count));
                 layout.objectVal.emplace_back("topology", std::move(signature));
                 layout.objectVal.emplace_back("aliases", std::move(map));
