@@ -21250,9 +21250,45 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(sc.isAlive(id) && bus.log().back().result.affectedEntity == id &&
               !bus.log().back().result.projection && bus.log().back().result.message == "Created Group",
               "A group descriptor never enters the command log");
+        const auto list = executeFrameAiJson(R"({"op":"listTools"})", bus, sc);
+        for (const std::string name : {"scene.create", "scene.update"}) {
+            const auto schema = executeFrameAiJson(
+                R"({"op":"getSchema","tool":")" + name + R"("})", bus, sc);
+            const auto start = schema.find(R"("inputSchema":)");
+            const auto end = schema.rfind('}');
+            CHECK(start != std::string::npos && end != std::string::npos &&
+                  schema.find(R"("params":{"type":"object")", start) < end &&
+                  list.find(schema.substr(start, end - start)) != std::string::npos,
+                  "Scene discovery reports the schema enforced before dispatch");
+        }
         const auto status = bus.dispatch("scene.update", {{"id", id}, {"name", std::string("Menu")}});
         CHECK(status.ok && !status.projection && status.message == "Updated entity",
               "Direct command dispatch keeps a small status without projecting the branch");
+    }
+    {
+        SceneStore sc;
+        CommandBus bus;
+        bool bound = false;
+        bus.registerCommand({"fixture.status", "Unstructured status", {}}, [](const CommandArgs&) {
+            return CommandResult{true, "123"};
+        });
+        bus.registerCommand({"fixture.read", "Read previous status", {{"text", ArgType::String, true},
+                {"whole", ArgType::Any, true}, {"again", ArgType::String, true}}},
+            [&](const CommandArgs& args) {
+                const auto* value = CommandBus::getArg<std::string>(args, "text");
+                const auto* whole = CommandBus::getArg<std::string>(args, "whole");
+                const auto* again = CommandBus::getArg<std::string>(args, "again");
+                bound = value && *value == "123" && whole && *whole == R"({"message":"123"})" &&
+                        again && *again == *value;
+                return CommandResult{bound, "Checked"};
+            });
+        const auto reply = executeFrameAiJson(
+            R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"fixture.status","as":"s"},)"
+            R"({"name":"fixture.read","args":{"text":{"$ref":"s.message"},"whole":{"$ref":"0"},)"
+            R"("again":{"$ref":"s.message"}}}]}})", bus, sc);
+        CHECK(bound && reply.find(R"("result":{"message":"123"})") != std::string::npos &&
+              reply.find(R"("completed":2)") != std::string::npos,
+              "Batch references see the same status object as the public receipt");
     }
     {
         Mat4d local = Mat4d::translation({0x1p54, -11., 7.});

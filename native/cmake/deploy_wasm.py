@@ -45,6 +45,25 @@ updated, count = re.subn(r"const editorCommands=.*?; // generated", lambda _:
 if count != 1:
     raise SystemExit("Expected one embedded editor registry")
 
+inputs = re.findall(r'commandInputs = R"inputs\((.*?)\)inputs";', header, re.S)
+if len(inputs) != 1:
+    raise SystemExit("Expected one command input table")
+updated, count = re.subn(r"const commandInputs=.*?; // generated", lambda _:
+    "const commandInputs=" + json.dumps(json.loads(inputs[0]), separators=(",", ":")) + "; // generated", updated)
+if count != 1:
+    raise SystemExit("Expected one embedded command input table")
+
+literal = re.findall(r"batchLiteralPath\[\]\s*=\s*\{([^{}]+)\};", header)
+if len(literal) != 1:
+    raise SystemExit("Expected one literal batch argument path")
+path = json.loads("[" + literal[0] + "]")
+if not path or not all(isinstance(segment, str) for segment in path):
+    raise SystemExit("Invalid literal batch argument path")
+updated, count = re.subn(r"const batchLiteralPath=.*?; // generated", lambda _:
+    "const batchLiteralPath=" + json.dumps(path, separators=(",", ":")) + "; // generated", updated)
+if count != 1:
+    raise SystemExit("Expected one embedded literal batch argument path")
+
 out = root / "wasm/frame-core.wasm"
 out.parent.mkdir(exist_ok=True)
 if not out.exists() or out.read_bytes() != module:

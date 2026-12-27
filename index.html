@@ -74113,6 +74113,8 @@ return splinePipelinePromise;
           }
         }
       }
+      const batchLiteralPath=["authorData.replace","records","","payload","definition"]; // generated
+      const commandInputs={"authorData.get":{"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},"authorData.inspect":{"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},"authorData.replace":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["epoch","revision"]},"records":{"type":"array","items":{},"maxItems":512}},"additionalProperties":false,"required":["owner","expected","records"]},"fields.list":{"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},"fields.read":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},"fields.readBatch":{"type":"object","properties":{"reads":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},"maxItems":128,"minItems":1},"epoch":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["reads"]},"fields.write":{"type":"object","properties":{"writes":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":4096},"value":{},"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["owner","field","value","epoch","revision"]},"maxItems":128,"minItems":1}},"additionalProperties":false,"required":["writes"]},"scene.create":{"type":"object","properties":{"type":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"inputs":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":128},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["type"]},"scene.update":{"type":"object","properties":{"id":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"visible":{"type":"boolean"},"enabled":{"type":"boolean"},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["id"]}}; // generated
       const register = (name, description, inputSchema, readOnly, run) =>
         tools.set(name,
         {
@@ -74126,14 +74128,31 @@ return splinePipelinePromise;
       const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"edit.history":["Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",{"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
-        function collect(value){
-          if(!value || typeof value!=='object')return;
+        // Retain only paths to substitutions. Neither a literal subtree nor
+        // an argument without substitutions needs rebuilding at dispatch.
+        function collect(value,depth){
+          if(!value || typeof value!=='object' || depth===batchLiteralPath.length)return;
           if(Object.hasOwn(value,'$ref')){
             if(typeof value.$ref!=='string' || Object.keys(value).length!==1)
               fail('INVALID_ARGUMENT','Malformed batch reference');
             tokens.push([2,value.$ref]);
-          }else for(const child of Object.values(value))collect(child);
+            return value.$ref;
+          }
+          let plan;
+          if(Array.isArray(value)){
+            const next=depth && batchLiteralPath[depth]==='' ? depth+1 : 0;
+            for(let i=0;i<value.length;i++){
+              const child=collect(value[i],next);
+              if(child!==undefined)(plan??=[]).push([i,child]);
+            }
+          }else for(const key of Object.keys(value)){
+            const next=depth && key && batchLiteralPath[depth]===key ? depth+1 : 0;
+            const child=collect(value[key],next);
+            if(child!==undefined)(plan??=[]).push([key,child]);
+          }
+          return plan;
         }
+        const plans=[];
         for(const command of a.commands){
           const tool=tools.get(command.name);
           if(!tool)fail('INVALID_ARGUMENT','unknown tool: '+command.name);
@@ -74141,37 +74160,37 @@ return splinePipelinePromise;
             fail('INVALID_ARGUMENT','Batch references belong inside arguments');
           tokens.push([0,command.name]);
           if(command.as!==undefined)tokens.push([1,command.as]);
-          collect(command.args);
+          plans.push(collect(command.args,command.name===batchLiteralPath[0]?1:0));
           validate(tool.inputSchema,command.args||{},'arguments',true);
         }
         const error=FrameWasmCore.checkBatch(tokens,a.atomic);
         if(error)fail('INVALID_ARGUMENT',error);
+        return plans;
       }
-      function batchReference(value,results){
-        if(Array.isArray(value))return value.map(v=>batchReference(v,results));
-        if (value && typeof value === 'object') {
-          if (Object.keys(value).length === 1 && typeof value.$ref === 'string') {
-            const [key, ...path] = value.$ref.split('.');
-            if (!results.has(key))
-              fail('INVALID_ARGUMENT', 'Unknown batch result: ' + key);
-            let result = results.get(key);
-            for (const field of path) {
-              if (!result || !Object.hasOwn(result, field))
-                fail('INVALID_ARGUMENT', 'Unknown batch result path: ' + value.$ref);
-              result = result[field];
-            }
-            return copy(result);
+      function batchReference(value,plan,results){
+        if(plan===undefined)return value;
+        if(typeof plan==='string'){
+          const [key,...path]=plan.split('.');
+          if(!results.has(key))fail('INVALID_ARGUMENT','Unknown batch result: '+key);
+          let result=results.get(key);
+          for(const field of path){
+            if(!result || typeof result!=='object' || !Object.hasOwn(result,field) ||
+               (Array.isArray(result) && field==='length'))
+              fail('INVALID_ARGUMENT','Unknown batch result path: '+plan);
+            result=result[field];
           }
-          return Object.fromEntries(Object.entries(value).map(
-              ([k, v]) => [k, batchReference(v, results)]
-            ));
+          return result;
         }
-        return value;
+        // call() snapshots the resolved arguments. Never edit shared input
+        // objects, including a placeholder also used as literal schema data.
+        const out=Array.isArray(value)?value.slice():{...value};
+        for(const [key,child] of plan)out[key]=batchReference(value[key],child,results);
+        return out;
       }
       let atomicGroupCounter = 0;
       register('api.batch',...editorCommands['api.batch'],false,async(a, _, context) => {
         const atomic = !!a.atomic;
-        preflightBatch(a);
+        const plans=preflightBatch(a);
         const preSeq = atomic && typeof transformSequence !== 'undefined' ? transformSequence : 0;
         const originalObjects = atomic && elementMode === 'object' ?
           [...selected].map(id => node(id)?.nativeHash || id) : null;
@@ -74209,7 +74228,7 @@ return splinePipelinePromise;
           const command = a.commands[index];
           try {
             context.sessionGuard?.();
-            const value = await call(command.name, batchReference(command.args || {}, named),
+            const value = await call(command.name, batchReference(command.args || {}, plans[index], named),
               context.bridgeGuard,
               context.sessionGuard,
               true
@@ -74716,7 +74735,7 @@ return splinePipelinePromise;
           sceneFrameDirty = true;
         }
       );
-      const dataOwner=strMax(32),dataRevision=intRange(0,Number.MAX_SAFE_INTEGER-1),dataJSON={};
+      const dataOwner=strMax(32);
       const dataTool=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);Object.assign(tools.get(name),{authoringData:true,dataOnly:readOnly});};
       const programTarget=reqObj({owner:dataOwner,id:strExact(32)},'owner','id');
       const programTool=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);Object.assign(tools.get(name),{dataOnly:true});};
@@ -74801,45 +74820,35 @@ return splinePipelinePromise;
         false,
         a => FrameScenePrograms.terminateContext(a)
       );
-      const ownerOnlySchema = reqObj({ owner: dataOwner }, 'owner');
-      dataTool('authorData.get','Read inert scene/object author records without activating plugins or settling GPU work.',ownerOnlySchema,true,a=>FrameAuthorData.get(a.owner));
-      dataTool('authorData.inspect','Inspect inert author records and exact typed reference availability.',ownerOnlySchema,true,a=>FrameAuthorData.inspect(a.owner));
+      dataTool('authorData.get','Read inert scene/object author records without activating plugins or settling GPU work.',commandInputs['authorData.get'],true,a=>FrameAuthorData.get(a.owner));
+      dataTool('authorData.inspect','Inspect inert author records and exact typed reference availability.',commandInputs['authorData.inspect'],true,a=>FrameAuthorData.inspect(a.owner));
       dataTool('authorData.replace',
         'Replace native author records atomically with revision checks. Sources stay inert; ready program descriptors reconcile asynchronously outside this transaction.',
-        reqObj({
-            owner: dataOwner,
-            expected: reqObj({ epoch: str, revision: dataRevision }, 'epoch', 'revision'),
-            records: array(dataJSON, 512)
-          }, 'owner', 'expected', 'records'),
+        commandInputs['authorData.replace'],
         false,
         a => FrameAuthorData.replace(a.owner, a.expected, a.records)
       );
       dataTool('fields.list',
         'Discover native metadata and scalar/enum parameters, including declared units/ranges and authoring access, without loading plugins.',
-        ownerOnlySchema,
+        commandInputs['fields.list'],
         true,
         a => FrameFields.list(a.owner)
       );
-      const ownerFieldSchema = reqObj({ owner: dataOwner, field: strMax(128) }, 'owner', 'field');
       dataTool('fields.read',
         'Read native metadata or a current scalar/enum parameter; observation is not simulation completion.',
-        ownerFieldSchema,
+        commandInputs['fields.read'],
         true,
         a => FrameFields.read(a.owner, a.field)
       );
       dataTool('fields.readBatch',
         'Read up to 128 ordered native fields in one synchronous epoch/frame observation; per-item availability, bounded output, no settlement.',
-        reqObj({ reads: nonEmpty(ownerFieldSchema, 128), epoch: str }, 'reads'),
+        commandInputs['fields.readBatch'],
         true,
         a => FrameFields.readBatch(a.reads, a.epoch)
       );
       dataTool('fields.write',
         'Write metadata and declared non-animated scalar parameters with epoch/revision CAS; preflight every target before one native Undo transaction.',
-        reqObj({
-            writes: nonEmpty(reqObj({
-                  owner: dataOwner, field: str, value: dataJSON, epoch: str, revision: dataRevision
-                }, 'owner', 'field', 'value', 'epoch', 'revision'), 128)
-          }, 'writes'),
+        commandInputs['fields.write'],
         false,
         a => FrameFields.write(a.writes)
       );
@@ -74980,7 +74989,7 @@ return splinePipelinePromise;
       );
       register('scene.create',
         'Create a primitive, editable spline, group, Target, light or generator. New groups and Targets start at the parent origin. Explicit names are preserved. Omitted names use the final parameters. Parent and inputs accept object IDs or hashes.',
-        reqObj({ type: str, name: str, parent: str, inputs: array(str, 128), params: anyParams }, 'type'),
+        commandInputs['scene.create'],
         false,
         async a => {
         await FramePlugins.ensureType(a.type);
@@ -75629,7 +75638,7 @@ return splinePipelinePromise;
         }
       );
       register('scene.update', 'Update metadata and parameters in one Undo. Target references resolve to a HASH. The final parent and reference must not create a transform cycle.',
-        reqObj({ id: str, name: str, parent: str, visible: bool, enabled: bool, params: anyParams }, 'id'),
+        commandInputs['scene.update'],
         false,
         async a => {
           const n = resolve(a.id);

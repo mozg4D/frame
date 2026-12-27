@@ -877,8 +877,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             (op == Operation::Connect && result.projection == ResultType::PromotedObjects);
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
-            if (!scene.isAlive(result.affectedEntity) ||
-                !describesBranch(scene.kinds()[scene.toDense(result.affectedEntity)])) return;
+            const auto id = result.affectedEntity;
+            if (!scene.isAlive(id)) return;
+            if (!describesBranch(scene.kinds()[scene.toDense(id)])) {
+                // Non-branch creation already supplies this descriptor. Match
+                // it for updates before a later batch step reads the result.
+                if (op == Operation::Update) {
+                    const auto hint = lookupMeshStorageHint(state.get(), scene.guids()[scene.toDense(id)].toHex());
+                    result.message = formatCanonicalEntityJson(scene, meshes, id, false, hint);
+                }
+                return;
+            }
         }
         const auto ids = promoted ? scene.selectionOrder() : std::span<const EntityId>(&result.affectedEntity, 1);
         const auto [cam, vw, vh] = activePane(*state);

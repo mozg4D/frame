@@ -76,6 +76,26 @@ constexpr const CommandSpec* commandSpec(std::string_view name) {
     return nullptr;
 }
 
+// Canonical command arguments. Public batches validate these before any
+// effect and again after binding. The native bus also has separate low-level
+// forms, so inclusion here does not change its history or reply policies.
+inline constexpr std::string_view commandInputs = R"inputs({
+  "authorData.get": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
+  "authorData.inspect": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
+  "authorData.replace": {"type":"object","properties":{"owner":{"type":"string","maxLength":32},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["epoch","revision"]},"records":{"type":"array","items":{},"maxItems":512}},"additionalProperties":false,"required":["owner","expected","records"]},
+  "fields.list": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
+  "fields.read": {"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},
+  "fields.readBatch": {"type":"object","properties":{"reads":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},"maxItems":128,"minItems":1},"epoch":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["reads"]},
+  "fields.write": {"type":"object","properties":{"writes":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":4096},"value":{},"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["owner","field","value","epoch","revision"]},"maxItems":128,"minItems":1}},"additionalProperties":false,"required":["writes"]},
+  "scene.create": {"type":"object","properties":{"type":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"inputs":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":128},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["type"]},
+  "scene.update": {"type":"object","properties":{"id":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"visible":{"type":"boolean"},"enabled":{"type":"boolean"},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["id"]}
+})inputs";
+
+// JSON Schema owns every $ref inside its definition. This is the only
+// author record variant with a definition field (validRecordPayload).
+// The empty segment consumes one array index. Shared with the web registry.
+inline constexpr std::string_view batchLiteralPath[] = {"authorData.replace","records","","payload","definition"};
+
 enum class Token : uint32_t { Command = 0, Alias = 1, Reference = 2 };
 struct BatchSymbols {
     std::unordered_map<std::string_view, uint32_t> aliases;

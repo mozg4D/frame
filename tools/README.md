@@ -43,10 +43,25 @@ Generator `evaluation.report.diagnostics` exposes `generatedFamily`, `knownSurfa
 Use `frameAI.batch(commands, options)` or `frameAI.call('api.batch', {commands, ...options})`. Both reserve one FIFO slot. Supply 1 to 1000 entries of the form `{name, args?, as?}`. The public API requires `name`. The Windows pipe also has a separate `op:"batch"` transport with its own `tool` spelling.
 
 - Each `as` must be unique and match `[A-Za-z][A-Za-z0-9_]*`. Inside an argument use `{$ref:'parent.hash'}`, `{$ref:'0.hash'}` or `{$ref:'lifted.objects.0.hash'}`. Reference objects have exactly one field. The root names a strictly earlier result. Numeric roots use zero-based decimal indices without leading zeros.
+- Follow dotted paths through object keys and zero-based array indices. For an array named `items`, use `items.0` for its first element. Array paths such as `items.length` and `items.01` fail at the consuming step, as do character offsets into strings. A reference to a whole result supplies the value in its `result` field. Returned values are never interpreted a second time.
+- In `authorData.replace`, the JSON Schema under `records[i].payload.definition` is literal data. Every nested `$ref` there keeps its exact value, even when it names an earlier command. To reuse an entire schema from a previous result, reference the containing `payload` or record.
 - Invalid aliases, forward or undeclared references, malformed placeholders, unknown commands, nested batches, coordination calls and invalid direct argument shapes fail before the first edit. Resolved values and paths are checked during execution. A failed command supplies no result for subsequent references.
 - Results contain `ok`, `completed` and ordered `{index,name,ok,result|error}` entries. An ordinary batch keeps completed edits with their individual Undo steps. It stops at the first runtime error unless `continueOnError:true` is set. An invoked batch with a runtime failure returns a receipt. Preflight rejection fails the call itself.
 
 Set `atomic:true` for a single Undo across reversible edits. Only eligible commands can run. Combining this option with `continueOnError:true` fails preflight. A runtime failure adds `failedIndex`. Check `rolledBack` before relying on restoration. Confirmed rollback resets `completed` to zero and preserves the previous Redo branch. The Hub's `frame_batch` shortcut currently forwards only `calls` and `stopOnError`.
+
+For example, this ordinary batch creates an empty group and renames it using the exact revision read in the second step. Field writes use their own Undo entry. After replacing the document, read the new epoch and revision before writing again.
+
+```js
+await frameAI.call('api.batch', {commands: [
+  {name:'scene.create', as:'part', args:{type:'group', name:'Draft'}},
+  {name:'fields.read', as:'current', args:{owner:{$ref:'part.hash'}, field:'name'}},
+  {name:'fields.write', args:{writes:[{
+    owner:{$ref:'part.hash'}, field:'name', value:'Housing',
+    epoch:{$ref:'current.epoch'}, revision:{$ref:'current.revision'}
+  }]}}
+]});
+```
 
 Wait for an active gesture to finish on `BUSY`. Ordinary API calls execute once per submission. After a lost response use `collab.run` with the original session, request ID and arguments for requests originally issued through that route. For a direct call, inspect the current scene before deciding whether to issue another edit.
 
