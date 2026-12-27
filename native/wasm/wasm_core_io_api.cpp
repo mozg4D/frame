@@ -546,14 +546,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPtr, uint32_t fvLen) {
     setLastError("");
-    auto packResult = [](const editor::author::AuthorReplacePlan& plan) -> uint32_t {
+    auto packResult = [](editor::author::AuthorReplacePlan&& plan) -> uint32_t {
         hash::FrameValue res{};
         res.kind = hash::FrameValue::Kind::Object;
+        res.objectVal.reserve(plan.changed ? 6u : 4u);
         hash::FrameValue stV{}; stV.kind = hash::FrameValue::Kind::Int; stV.intVal = static_cast<i64>(plan.status);
         hash::FrameValue cdV{}; cdV.kind = hash::FrameValue::Kind::String;
         const char* code = editor::author::statusErrorCode(plan.status);
         cdV.strVal = code ? code : "";
-        hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = plan.error;
+        hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = std::move(plan.error);
         hash::FrameValue chV{}; chV.kind = hash::FrameValue::Kind::Bool; chV.boolVal = plan.changed;
         res.objectVal.emplace_back("status", std::move(stV));
         res.objectVal.emplace_back("code", std::move(cdV));
@@ -561,7 +562,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         res.objectVal.emplace_back("changed", std::move(chV));
         if (plan.changed) {
             writeReplayLimit(res, plan.replayLimit);
-            res.objectVal.emplace_back("next", plan.nextEnvelope);
+            res.objectVal.emplace_back("next", std::move(plan.nextEnvelope));
         }
         std::vector<uint8_t> out;
         if (!hash::encodeFrameValue(res, out)) {
@@ -574,15 +575,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
     failPlan.status = editor::author::AuthorStatus::InvalidArgument;
     if (fvLen == 0u || fvLen > 32u * 1024u * 1024u || !fvPtr || !validInputBytes(fvPtr, fvLen)) {
         failPlan.error = "Invalid author replace buffer";
-        return packResult(failPlan);
+        return packResult(std::move(failPlan));
     }
     hash::FrameValue req{};
     if (!hash::decodeFrameValue({fvPtr, fvLen}, req, &failPlan.error) || req.kind != hash::FrameValue::Kind::Object) {
         if (failPlan.error.empty()) failPlan.error = "Invalid author replace request";
-        return packResult(failPlan);
+        return packResult(std::move(failPlan));
     }
     const auto* prev = req.findKey("previous");
-    const auto* alloc = req.findKey("allocated");
+    auto* alloc = req.findKeyMut("allocated");
     const auto* curEp = req.findKey("currentEpoch");
     const auto* expEp = req.findKey("expectedEpoch");
     const auto* expRv = req.findKey("expectedRevision");
@@ -590,13 +591,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
     if (!prev || !curEp || curEp->kind != hash::FrameValue::Kind::String ||
         !expEp || expEp->kind != hash::FrameValue::Kind::String || !expRv || !recs) {
         failPlan.error = "Invalid author replace request shape";
-        return packResult(failPlan);
+        return packResult(std::move(failPlan));
     }
     std::vector<std::string> allocatedIds;
     if (alloc && alloc->kind == hash::FrameValue::Kind::Array) {
         allocatedIds.reserve(alloc->arrayVal.size());
-        for (const auto& item : alloc->arrayVal) {
-            if (item.kind == hash::FrameValue::Kind::String) allocatedIds.push_back(item.strVal);
+        for (auto& item : alloc->arrayVal) {
+            if (item.kind == hash::FrameValue::Kind::String) allocatedIds.push_back(std::move(item.strVal));
         }
     }
     u64 expectedRev = 0u;
@@ -615,11 +616,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
     }
     if (!validExpRev) {
         failPlan.error = "expected requires integer revision";
-        return packResult(failPlan);
+        return packResult(std::move(failPlan));
     }
-    const auto plan = editor::author::planAuthorReplace(
-        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs), authorReplayLimit(req));
-    return packResult(plan);
+    return packResult(editor::author::planAuthorReplace(
+        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs), authorReplayLimit(req)));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {
