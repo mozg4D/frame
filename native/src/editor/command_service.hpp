@@ -149,6 +149,8 @@ struct Receipt {
     bool ok() const { return failedIndex < 0; }
 };
 struct CommandService {
+    static constexpr const char* busyMessage = "Finish the active editor gesture first";
+    bool blocked(Operation op, bool gesture) const { return owner_ || (gesture && op != Operation::Inspect); }
     // Hosts wake FIFO waiters (the JS promise queue or the single desktop
     // event loop). Only the active ticket can advance or release a transaction.
     uint32_t open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy);

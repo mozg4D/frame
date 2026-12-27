@@ -1058,6 +1058,13 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
         }
     }
+    // Public admission follows schema validation and precedes both owner
+    // lookup and activity. The bus still owns the actual transaction ticket.
+    if (!ticket) {
+        const auto op = operationFor(toolName);
+        if (op && bus.service.blocked(*op, bus.busy()))
+            return {false, CommandService::busyMessage, {}, "BUSY"};
+    }
     CommandArgs cargs;
     if (argsV) {
         if (argsV->kind != JsonVal::Kind::Object) {
@@ -1339,7 +1346,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         }
         const auto ticket = bus.service.open(Operation::Batch, static_cast<uint32_t>(listArr.aVal.size()),
                                              atomic, !stopOnError, bus.busy());
-        if (!ticket) return reject("Finish the active editor gesture first", "BUSY");
+        if (!ticket) return reject(CommandService::busyMessage, "BUSY");
         struct Release {
             CommandService& service;
             uint32_t ticket;
@@ -1429,6 +1436,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     };
     const auto dispatchBatch = [&](JsonVal& commands, bool stopOnError, bool atomic) {
         if (commands.aVal.empty() || commands.aVal.size() > 1000) return reject("arguments.commands has invalid length");
+        if (op == "call" && bus.service.blocked(Operation::Batch, bus.busy()))
+            return reject(CommandService::busyMessage, "BUSY");
         if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
         // Invalid options never enter the public batch handler. Step preflight
         // runs inside it and can fail with an attributed command event.

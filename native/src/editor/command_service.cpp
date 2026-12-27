@@ -119,7 +119,7 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
 
 uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy) {
     // Reads may observe a live gesture, but cannot steal another command or batch ticket.
-    if (owner_ || (busy && op != Operation::Inspect) || !count || count > 1000 || (atomic && keepGoing)) return 0;
+    if (blocked(op, busy) || !count || count > 1000 || (atomic && keepGoing)) return 0;
     if (op != Operation::Batch) {
         if (count != 1 || atomic || keepGoing) return 0;
         bool known = false;

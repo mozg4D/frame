@@ -162,7 +162,7 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     const bool direct = managed && !batchTicket;
     const auto ticket = direct ? service.open(*operation, 1, false, false, busy()) : batchTicket;
     if (managed && (!service.owns(ticket) || (!direct && busy())))
-        return {false, "Finish the active editor gesture first", {}, "BUSY"};
+        return {false, CommandService::busyMessage, {}, "BUSY"};
     struct Release {
         CommandService& service;
         uint32_t ticket;

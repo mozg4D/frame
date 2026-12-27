@@ -8560,6 +8560,26 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         SceneClipboard clip;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
+        {
+            // A held gesture fences valid outer requests before owner lookup
+            // or batch preflight. Neither rejection is command activity.
+            const auto events = bus.dispatch("collab.events").message;
+            bus.gestureActive = [] { return true; };
+            for (const auto request : {
+                    R"({"op":"call","tool":"scene.update","args":{"id":"ffffffffffffffffffffffffffffffff","name":"Busy"}})",
+                    R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.create","args":{"type":"group"}}]}})",
+                    R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.removed"}]}})"}) {
+                const auto denied = editor::executeFrameAiJson(request, bus, sc);
+                CHECK(denied.find(R"("code":"BUSY")") != std::string::npos, "Gesture blocks lookup and step preflight");
+            }
+            const auto malformed = editor::executeFrameAiJson(
+                R"({"op":"call","tool":"scene.update","args":{"id":false}})", bus, sc);
+            CHECK(malformed.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos,
+                  "Validate the public input schema before gesture admission");
+            CHECK(!events.empty() && bus.dispatch("collab.events").message == events && sc.count() == 0,
+                  "Pre-dispatch gesture refusals leave scene and collaboration events untouched");
+            bus.gestureActive = {};
+        }
         // BUG-P003: undeclared argument rejected without mutating scene
         CHECK(bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Retained")}}).ok, "Setup group");
         const std::string badNew = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.new\",\"args\":{\"qaUnexpected\":true}}", bus, sc);
