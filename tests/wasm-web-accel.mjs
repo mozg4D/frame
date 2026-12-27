@@ -1675,7 +1675,25 @@ async function main() {
                 assertBitExact(actual.cells, expected.cells, `${label} incidence.cells`);
                 assertBitExact(actual.offsets, expected.offsets, `${label} incidence.offsets`);
             };
-            const assertFastPatchExact = (actual, expected, label) => {
+            // The historical oracle takes each segment's stored first endpoint.
+            // A reversed edge can then hide an extreme corner. Measure both
+            // endpoints independently of edge order, winding or the WASM walk.
+            function meanOuterDiagonal(data, fills) {
+                let sum = 0;
+                for (const {loops} of fills) {
+                    const lo = [Infinity,Infinity,Infinity], hi = lo.map(x=>-x);
+                    for (const {edge} of loops[0]) {
+                        const {a,b} = data.segments[edge];
+                        for (const id of [a,b]) for (let i=0;i<3;i++) {
+                            lo[i] = Math.min(lo[i], data.vertices[id][i]);
+                            hi[i] = Math.max(hi[i], data.vertices[id][i]);
+                        }
+                    }
+                    sum += Math.hypot(...hi.map((x,i)=>x-lo[i]));
+                }
+                return sum / fills.length;
+            }
+            const assertFastPatchExact = (actual, expected, label, average = expected.avgPatchSize) => {
                 assert.equal(actual.mode, expected.mode, `${label} mode`);
                 assert.equal(actual.subdiv, expected.subdiv, `${label} subdiv`);
                 assert.equal(actual.rawSubdiv, expected.rawSubdiv, `${label} rawSubdiv`);
@@ -1687,7 +1705,7 @@ async function main() {
                 assert.equal(actual.gpuCellCount, expected.gpuCellCount, `${label} gpuCellCount`);
                 assert.equal(actual.uniqueEdges, expected.uniqueEdges, `${label} uniqueEdges`);
                 assert.equal(actual.knotCount, expected.knotCount, `${label} knotCount`);
-                assert.ok(Math.abs(actual.avgPatchSize - expected.avgPatchSize) <= 1e-12, `${label} avgPatchSize`);
+                assert.ok(Math.abs(actual.avgPatchSize - average) <= 1e-12, `${label} avgPatchSize`);
                 assert.deepEqual(actual.cageVertIds, expected.cageVertIds, `${label} cageVertIds`);
                 assert.deepEqual(actual.cageEdgeIds, expected.cageEdgeIds, `${label} cageEdgeIds`);
                 assertBitExact(actual.edgeEndpoints, expected.edgeEndpoints, `${label} edgeEndpoints`);
@@ -1724,6 +1742,18 @@ async function main() {
                 return { data: d, resolved: { fills } };
             };
 
+            // A 3-4-5 triangle keeps its full extent when the closing edge
+            // is stored in reverse. Its highest point then ends two edges.
+            const right = makeLoopCage([[0,0,0],[3,0,0],[0,4,0]]);
+            const closing = right.resolved.fills[0].loops[0][2];
+            const edge = right.data.segments[closing.edge];
+            for (const reversed of [false,true]) {
+                if (reversed) [edge.a,edge.b] = [edge.b,edge.a];
+                closing.reversed = reversed;
+                assert.equal(meanOuterDiagonal(right.data, right.resolved.fills), 5);
+                for (const host of [core,loader])
+                    assert.equal(host.compileFastPatchTopology(right.data, right.resolved, {mode:'cad'}).avgPatchSize, 5);
+            }
             const fpCases = [];
             // 2-, 3-, 4-, 5-sided curved cells in both CAD & Organic
             const digon = makeLoopCage([[0,0,0],[20,0,0]], [[[6,-10,5],[-6,-10,5]], [[-6,10,0],[6,10,0]]]);
@@ -1867,7 +1897,9 @@ async function main() {
                 assert.equal(uResolved.fills.length, 2304, 'unique-patches.hash should contain 2,304 cells');
                 const bFpJs = bench(() => fpOracle.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
                 const bFpWasm = bench(() => core.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
-                assertFastPatchExact(bFpWasm.res, bFpJs.res, 'unique-patches.hash 2304-cell CAD');
+                const average = meanOuterDiagonal(uData, uResolved.fills);
+                assert.ok(average > bFpJs.res.avgPatchSize, 'Fixture must expose a missed extreme vertex');
+                assertFastPatchExact(bFpWasm.res, bFpJs.res, 'unique-patches.hash 2304-cell CAD', average);
                 results.push({ name: 'FastPatch Topology (2,304 cells)', jsMs: bFpJs.ms, wasmMs: bFpWasm.ms });
             }
 

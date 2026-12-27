@@ -1394,10 +1394,19 @@ function legacyFailureSource(source){
 }
 function fixture(source,{polygon=false,failAtAllocation=0}={}){
  const rows=[{id:'source',nativeHash:'source',type:polygon?'mesh':'spline',parent:null,params:{},enabled:true,visible:true}],scene={meshes:[],curveReplicas:[]},splineDisplays=new Map(),released=[],disposed=[],counts={pose:[]};let serial=0;
- const node=id=>id==null?undefined:rows.find(n=>n.id===id),byHash=id=>rows.find(n=>n.nativeHash===id),renderer={device:{queue:{writeBuffer(){}}}},make=(_r,mesh)=>(label,size)=>{if(failAtAllocation&&serial+1===failAtAllocation)throw Object.assign(new RangeError('could not allocate replica staging buffer'),{frameReplicaCapacity:true});const b={id:++serial,label,size};mesh.buffers.push(b);return b;};
+ const node=id=>id==null?undefined:rows.find(n=>n.id===id),byHash=id=>rows.find(n=>n.nativeHash===id);
+ const renderer={device:{queue:{writeBuffer(b,offset,data){b.written=Array.from(data);}}},connected:{init:{}}};
+ const allocate=(_device,{label,size})=>{
+   if(failAtAllocation&&serial+1===failAtAllocation)
+     throw Object.assign(new RangeError('could not allocate replica staging buffer'),{frameReplicaCapacity:true});
+   return {id:++serial,label,size};
+ };
+ const make=(_r,mesh)=>(label,size)=>{const b=allocate(null,{label,size});mesh.buffers.push(b);return b;};
  if(polygon)scene.meshes.push({hashId:'source',vertexCount:3,count:3,triangleCount:1,positions:{},indices:{},normals:{},renderIndices:{},version:1,geometryRevision:1,localBoundsMin:[0,0,0],localBoundsMax:[1,1,1],boundsMin:[0,0,0],boundsMax:[1,1,1],connected:{flags:{},range:{}},normalCount:1,buffers:[],replicaFlags:{}});else splineDisplays.set('source',{hash:'source'});
- const K={generators:new Set(),states:new Map(),generatorSources:()=>[]},env={FrameWasmCore,nodes:rows,scene,renderer,node,polygonGenerator:()=>false,classifiedSurfaceWire:()=>false,draw:()=>{},FM:{I:identity,inv:identity,mul:a=>a.slice(),fromEuler:identity,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]),translation:p=>{const m=identity();m.splice(12,3,...p);return m;}},objectReference:id=>byHash(id)||node(id),meshLocalMatrix:m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,objectRelativeFrame:identity,objectWorld:identity,objectPivot:identity,frameSoloContains:()=>true,FramePlugins:{owner:()=>null},FrameSpline:K,window:{FrameSpline:K},splineDisplays,replicaPlacements:new Map(),surfaceSamplers:new Map(),disposeSurfaceSampler(){},selectionScope:'components',objectSelection:[],objectDescendants:()=>[],syncPoseWorld:meshes=>{counts.pose.push((meshes||scene.meshes).map(m=>m.hashId));return false;},objectBoundsUnion:()=>null,replicaBuilding:false,splineLoadBatch:false,appearanceSignature:'',deferHoverMaps(){},replicaResources:()=>[],gpuLeases:new Map(),meshAllocator:make,GPUBufferUsage:{UNIFORM:1,COPY_DST:2,STORAGE:4,COPY_SRC:8},meshRenderGroups(){},disposeMesh:mesh=>{disposed.push(mesh);for(const b of mesh.buffers)released.push(b);},releaseGPU:b=>released.push(b),publishTopology:()=>{for(const [i,m]of scene.meshes.entries())m.faceBase=i;},clearFeatureDraws(){},clearPickGroups(){},refreshMaterialOwners(){},poseSplineLoadMesh(){}};
- const sync=Function(...Object.keys(env),source+';return syncReplicas;')(...Object.values(env));return {rows,node,scene,splineDisplays,released,disposed,counts,sync};
+ const K={generators:new Set(),states:new Map(),generatorSources:()=>[]},env={FrameWasmCore,nodes:rows,scene,renderer,node,polygonGenerator:()=>false,classifiedSurfaceWire:()=>false,draw:()=>{},FM:{I:identity,inv:identity,mul:a=>a.slice(),fromEuler:identity,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]),translation:p=>{const m=identity();m.splice(12,3,...p);return m;}},objectReference:id=>byHash(id)||node(id),meshLocalMatrix:m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,objectRelativeFrame:identity,objectWorld:identity,objectPivot:identity,frameSoloContains:()=>true,FramePlugins:{owner:()=>null},FrameSpline:K,window:{FrameSpline:K},splineDisplays,replicaPlacements:new Map(),surfaceSamplers:new Map(),disposeSurfaceSampler(){},selectionScope:'components',objectSelection:[],objectDescendants:()=>[],syncPoseWorld:meshes=>{counts.pose.push((meshes||scene.meshes).map(m=>m.hashId));return false;},objectBoundsUnion:()=>null,replicaBuilding:false,splineLoadBatch:false,appearanceSignature:'',deferHoverMaps(){},replicaResources:()=>[],gpuLeases:new Map(),meshAllocator:make,GPUBufferUsage:{UNIFORM:1,COPY_DST:2,STORAGE:4,COPY_SRC:8},meshRenderGroups:(gpu,m)=>pose(gpu,m),makeGPUBuffer:allocate,writePoseUniform(){},computeGroup:(_gpu,_pipeline,resources)=>resources,disposeMesh:mesh=>{disposed.push(mesh);for(const b of mesh.buffers)released.push(b);},releaseGPU:b=>released.push(b),publishTopology:()=>{for(const [i,m]of scene.meshes.entries())m.faceBase=i;},clearFeatureDraws(){},clearPickGroups(){},refreshMaterialOwners(){},poseSplineLoadMesh(){}};
+ // Pose storage is eager. The connected selection range is allocated only on traversal.
+ const [sync,pose,seed]=Function(...Object.keys(env),source+';return [syncReplicas,poseUniform,connectedSeedGroup];')(...Object.values(env));
+ return {rows,node,scene,splineDisplays,released,disposed,counts,sync,seed:m=>seed(renderer,m,{closest:{}})};
 }
 function oldCurves(hash,count){const display={hash:'uSource'};return Array.from({length:count},(_,i)=>({curve:true,hashId:hash,replicaKey:hash+':old:'+i,display,buffers:[]}));}
 function addUnrelated(f,faces){const u=owner('U','cloner');u.params['count x']=1;f.rows.push(u,{id:'uSource',nativeHash:'uSource',type:'mesh',parent:'U',params:{},enabled:true,visible:true});f.scene.meshes.push({hashId:'U',replicaKey:'U:old:0',replicaMatrix:identity(),triangleCount:faces,buffers:[]});}
@@ -1416,11 +1425,30 @@ function matrixFailureCase(source){
 async function replicaFailedPathChecks({html:providedHTML}={}){
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  FrameWasmCore=await loadActualBrowserFrameWasmCore();
- const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),source=actualSyncSource(html),legacy=legacyFailureSource(source),checks=[],details=[];
+ const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),source=[actualSyncSource(html),
+   extractFunction(html,'poseUniform'),extractFunction(html,'connectedSeedGroup')].join('\n'),
+   legacy=legacyFailureSource(source),checks=[],details=[];
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(error){checks.push({name,pass:false,error:error.stack});}};
  test('Legacy nested matrix failure fails to report cause on failed nested owner Q',()=>{const {f,q,p}=matrixFailureCase(legacy);assert.equal(q.splineError,undefined);assert.equal(p.splineError,undefined);details.push({legacyMatrixFailureCopies:f.scene.curveReplicas.length});});
  test('Legacy nested partial failure duplicates retained objects',()=>{const f=duplicateCase(legacy,{polygon:false,failAtAllocation:3});assert.equal(f.qRows,5);assert.equal(f.qUnique,3);assert.equal(f.q.splineError,undefined);details.push({legacyPartialCopies:f.occurrences,duplicatedRows:f.qRows,uniqueRows:f.qUnique});});
  test('Failed nested matrix capacity owner preserves prior rows while independent owner succeeds',()=>{const {f,q,n,p}=matrixFailureCase(source);assert.match(q.splineError,/Cloner placements exceed/);assert.equal(n.splineError,q.splineError);assert.equal(p.splineError,undefined);assert.deepEqual(f.scene.curveReplicas.map(m=>m.hashId),['Q','Q','P','P']);});
+ test('Polygon ranges are owned and initialized on first connected selection only',()=>{
+   const f=fixture(source,{polygon:true});f.rows[0].parent='Q';f.rows.push(owner('Q','cloner'));f.sync();
+   const copies=f.scene.meshes.filter(m=>m.hashId==='Q');
+   assert.equal(copies.length,2);
+   for(const m of copies){
+     assert.equal(m.connected.range,null);
+     assert.deepEqual(m.buffers,[m.objectFrame]);
+     assert.equal(m.objectFrame.label,'object affine frame');
+   }
+   const [a,b]=copies, range=f.seed(a).at(-1);
+   assert.equal(range.label,'instance face range');
+   assert.equal(range.size,16);
+   assert.deepEqual(range.written,[a.faceBase,a.triangleCount,0,0]);
+   assert.equal(f.seed(a).at(-1),range);
+   assert.deepEqual(a.buffers,[a.objectFrame,range]);
+   assert.equal(b.connected.range,null);
+ });
  test('Polygon recoverable capacity overflow preserves existing live rows without duplication',()=>{const nested=duplicateCase(source,{polygon:true}),direct=duplicateCase(source,{polygon:true,target:'Q'});assert.equal(nested.qRows,2);assert.equal(nested.qUnique,2);assert.equal(nested.q.splineError,direct.q.splineError);assert.match(nested.q.splineError,/Native occurrence faces exceed 32-bit viewport IDs/);assert.equal(nested.f.disposed.length,0);});
  for(const polygon of [false,true])test((polygon?'Polygon':'Curve')+' nested non-recoverable partial failure matches direct-owner retirement and releases prior resources once',()=>{const nested=duplicateCase(source,{polygon,nonRecoverable:true}),direct=duplicateCase(source,{polygon,target:'Q',nonRecoverable:true});assert.equal(nested.occurrences,0);assert.equal(nested.qRows,0);assert.equal(nested.q.splineError,direct.q.splineError);assert.match(nested.q.splineError,/Instance requires an independent source/);assert.deepEqual(nested.f.released.map(b=>b.id),direct.f.released.map(b=>b.id));assert.equal(new Set(nested.f.released).size,nested.f.released.length);assert.equal(nested.f.released.length,2);assert.equal(nested.f.disposed.length,polygon?2:0);});
  for(const polygon of [false,true])test((polygon?'Polygon':'Curve')+' newly allocated partial resources are discarded once and never published',()=>{const result=duplicateCase(source,{polygon,newRows:true,failAtAllocation:3});assert.equal(result.qRows,0);assert.equal(result.occurrences,0);assert.equal(result.f.released.length,2);assert.equal(new Set(result.f.released).size,2);assert.equal(result.f.disposed.length,polygon?3:0);});
