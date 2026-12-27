@@ -779,6 +779,29 @@ static FV envelopeFields(u32 version, u64 revision, FV records, FV retired) {
     return out;
 }
 
+template<class Envelope>
+static auto orderedRecords(Envelope& envelope) {
+    std::vector<decltype(&envelope.records.begin()->second)> order;
+    order.reserve(envelope.records.size());
+    for (auto& [_, record] : envelope.records) order.push_back(&record);
+    heapSort(order, [](const auto* a, const auto* b) {
+        if (a->ordinal != b->ordinal) return a->ordinal < b->ordinal;
+        return a->id < b->id;
+    });
+    return order;
+}
+
+std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope) {
+    return orderedRecords(envelope);
+}
+
+bool reindexAuthorRecords(AuthorEnvelope& envelope, size_t first) {
+    static_assert(kMaxAuthorRecords < AuthorRecord::kUnordered);
+    if (first > kMaxAuthorRecords || envelope.records.size() > kMaxAuthorRecords - first) return false;
+    for (auto* record : orderedRecords(envelope)) record->ordinal = static_cast<u16>(first++);
+    return true;
+}
+
 FV authorEnvelopeFields(const AuthorEnvelope& envelope, FV records) {
     FV retired;
     if (!envelope.retired.empty()) {

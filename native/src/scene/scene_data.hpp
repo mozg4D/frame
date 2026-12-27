@@ -331,6 +331,10 @@ struct AuthorRecord {
     std::vector<u8>          rawDataValue;    // Verbatim encoded FrameValue for payload.data (structured objects/arrays/primitives)
     std::vector<u8>          rawRefsValue;    // Verbatim encoded FrameValue for refs array
     f64                      payloadVersion = 1.0;
+    // The records array already carries its order on the wire. Old object
+    // maps have no array positions and use the ID tie-break instead.
+    static constexpr u16 kUnordered = 0xffffu;
+    u16 ordinal = kUnordered;
 };
 
 struct AuthorEnvelope {
@@ -338,6 +342,17 @@ struct AuthorEnvelope {
     u64                                           revision = 0;
     std::unordered_map<std::string, AuthorRecord> records;
     std::unordered_set<std::string>               retired; // Tombstones (never reused within document!)
+
+    u16 ordinalForWrite(const std::string& id) const {
+        if (const auto it = records.find(id); it != records.end()) return it->second.ordinal;
+        // Individual deletes and subset copies can leave gaps.
+        u16 next = 0;
+        for (const auto& [_, row] : records) {
+            if (row.ordinal == AuthorRecord::kUnordered) return AuthorRecord::kUnordered;
+            if (row.ordinal >= next) next = static_cast<u16>(row.ordinal + 1u);
+        }
+        return next;
+    }
 };
 
 class AuthorDataStore {
@@ -388,6 +403,7 @@ public:
             }
         }
         AuthorEnvelope& env = (existingIt != envelopes_.end()) ? existingIt->second : envelopes_[ownerGuid];
+        rec.ordinal = env.ordinalForWrite(rec.id);
         rec.revision = env.revision + 1;
         env.records[rec.id] = std::move(rec);
         ++env.revision;

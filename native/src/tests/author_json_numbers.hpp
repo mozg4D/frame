@@ -6,6 +6,44 @@
 namespace frame::tests {
 
 template<class Check>
+void authorRecordOrder(Check check, const hash::FrameValue& sample) {
+    using namespace editor::author;
+    AuthorEnvelope stored;
+    stored.revision = 1;
+    hash::FrameValue rows;
+    rows.kind = hash::FrameValue::Kind::Array;
+    auto id = [](size_t n) {
+        const auto digits = std::to_string(n);
+        return std::string(32 - digits.size(), '0') + digits;
+    };
+    for (size_t i = 0; i < kMaxAuthorRecords; ++i) {
+        const auto key = id(kMaxAuthorRecords - i);
+        auto& item = stored.records[key];
+        item.id = key;
+        item.ordinal = static_cast<u16>(i);
+        rows.arrayVal.emplace_back(sample).findKeyMut("id")->strVal = key;
+    }
+    const auto previous = authorEnvelopeFields(stored, rows);
+    std::reverse(rows.arrayVal.begin(), rows.arrayVal.end());
+    const auto plan = planAuthorReplace(previous, {}, "e", "e", 1, rows);
+    const auto ordered = orderedAuthorRecords(stored);
+    check(plan.status == AuthorStatus::Ok && !plan.changed && ordered.size() == kMaxAuthorRecords &&
+          ordered.front()->id == id(kMaxAuthorRecords) && ordered.back()->id == id(1),
+          "G11-06 reordering alone keeps all 512 records and their original order");
+    check(!reindexAuthorRecords(stored, 1) && ordered.front()->ordinal == 0 &&
+          ordered.back()->ordinal == kMaxAuthorRecords - 1, "G11-06 refuse ordinal overflow before changes");
+    stored.records.erase(id(2));
+    check(stored.ordinalForWrite(id(1)) == kMaxAuthorRecords - 1 && reindexAuthorRecords(stored, 1) &&
+          stored.records.at(id(kMaxAuthorRecords)).ordinal == 1 &&
+          stored.records.at(id(1)).ordinal == kMaxAuthorRecords - 1, "G11-06 compact a sparse incoming subset");
+    AuthorEnvelope legacy;
+    legacy.records[id(2)].id = id(2);
+    legacy.records[id(1)].id = id(1);
+    check(reindexAuthorRecords(legacy) && legacy.records.at(id(1)).ordinal == 0 &&
+          legacy.records.at(id(2)).ordinal == 1, "G11-06 map-only records retain deterministic ID order");
+}
+
+template<class Check>
 void authorJsonNumbers(Check check) {
     using namespace editor::ai_detail;
     auto wire = [](std::string_view json) {
@@ -63,6 +101,7 @@ void authorJsonNumbers(Check check) {
     const auto* opaque = row.findKey("payload")->findKey("data");
     auto payload = editor::author::opaquePayloadFields("x", 1, *opaque);
     row = editor::author::authorRecordFields(item, item.id, item.kind, std::move(payload), *row.findKey("refs"));
+    authorRecordOrder(check, row);
     check(hash::encodeFrameValue(editor::author::authorEnvelopeFields(stored, std::move(rows)), bytes) &&
           bytes == expected, "G11-06 stored author fields match Web request bytes");
 

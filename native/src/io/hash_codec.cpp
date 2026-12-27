@@ -1302,6 +1302,8 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                         }
                     }
                 }
+                if (env.records.size() < author_rules::kMaxRecordsPerOwner)
+                    ar.ordinal = static_cast<u16>(env.records.size());
                 env.records[ar.id] = std::move(ar);
             }
         } else if (recsVal->kind == FrameValue::Kind::Object) {
@@ -1329,12 +1331,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
 
     FrameValue recsArr{}; recsArr.kind = FrameValue::Kind::Array;
     recsArr.arrayVal.reserve(env.records.size());
-    std::vector<std::pair<std::string_view, const AuthorRecord*>> orderedRecs;
-    orderedRecs.reserve(env.records.size());
-    for (const auto& [rid, ar] : env.records) orderedRecs.emplace_back(rid, &ar);
-    std::sort(orderedRecs.begin(), orderedRecs.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (const auto& [ridView, arPtr] : orderedRecs) {
+    for (const auto* arPtr : editor::author::orderedAuthorRecords(env)) {
         const AuthorRecord& ar = *arPtr;
         std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
                                   ? ar.kind : std::string("opaque");
@@ -1424,7 +1421,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                                                          std::move(dataVal));
             }
         }
-        recsArr.arrayVal.push_back(editor::author::authorRecordFields(ar, std::string(ridView), std::move(kindStr),
+        recsArr.arrayVal.push_back(editor::author::authorRecordFields(ar, ar.id, std::move(kindStr),
                                                                       std::move(pv), std::move(refsArr)));
     }
     return editor::author::authorEnvelopeFields(env, std::move(recsArr));

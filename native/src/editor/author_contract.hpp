@@ -70,6 +70,8 @@ hash::FrameValue opaquePayloadFields(std::string format, f64 version, std::optio
 hash::FrameValue authorRecordFields(const AuthorRecord& record, std::string id, std::string kind,
                                     hash::FrameValue payload, hash::FrameValue refs);
 hash::FrameValue authorEnvelopeFields(const AuthorEnvelope& envelope, hash::FrameValue records);
+std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope);
+bool reindexAuthorRecords(AuthorEnvelope& envelope, size_t first = 0);
 
 // Canonical reference remapping, envelope merge, and transitive closure.
 bool remapAuthorRefsArray(hash::FrameValue& refsArr,

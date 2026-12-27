@@ -1974,10 +1974,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
             << ",\"data\":{\"records\":[";
         if (env) {
-            std::vector<const AuthorRecord*> ordered;
-            ordered.reserve(env->records.size());
-            for (const auto& [rk, rv] : env->records) ordered.push_back(&rv);
-            std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
+            const auto ordered = author::orderedAuthorRecords(*env);
             for (size_t i = 0; i < ordered.size(); ++i) {
                 if (i > 0) oss << ",";
                 const AuthorRecord& r = *ordered[i];
@@ -2042,11 +2039,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         auto mkStr = [](std::string s) { FV x{}; x.kind = K::String; x.strVal = std::move(s); return x; };
         FV recs{}; recs.kind = K::Array;
         recs.arrayVal.reserve(env.records.size());
-        std::vector<const AuthorRecord*> ordered;
-        ordered.reserve(env.records.size());
-        for (const auto& [_, r] : env.records) ordered.push_back(&r);
-        std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
-        for (const AuthorRecord* r : ordered) {
+        for (const AuthorRecord* r : author::orderedAuthorRecords(env)) {
             FV refs{}; refs.kind = K::Array;
             if (!r->rawRefsValue.empty()) {
                 hash::FrameValue decoded{};
@@ -2113,6 +2106,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         hash::encodeFrameValue(*payload, rec.rawDataValue);
                     }
                 }
+                rec.ordinal = static_cast<u16>(env.records.size());
                 env.records.emplace(rec.id, std::move(rec));
             }
         }
@@ -2168,11 +2162,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             refsOut += ",\"references\":[";
             bool firstRef = true;
             if (env) {
-                std::vector<const AuthorRecord*> ordered;
-                ordered.reserve(env->records.size());
-                for (const auto& [rk, rv] : env->records) ordered.push_back(&rv);
-                std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
-                for (const AuthorRecord* r : ordered) {
+                for (const AuthorRecord* r : author::orderedAuthorRecords(*env)) {
                     hash::FrameValue refsVal{};
                     bool okRefs = false;
                     if (!r->rawRefsValue.empty()) {
@@ -2346,6 +2336,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!afterEnv.records.contains(rec.id) && afterEnv.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) {
                 return {false, "Owner authorData record limit (512) reached"};
             }
+            rec.ordinal = afterEnv.ordinalForWrite(rec.id);
             rec.revision = ++afterEnv.revision;
             afterEnv.records[rec.id] = std::move(rec);
             std::string err;
