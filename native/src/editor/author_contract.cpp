@@ -386,6 +386,18 @@ bool validateRecordCore(const FV& rec, std::string& outError, bool nativeHash = 
     return validRecordPayload(rec, *refs, outError);
 }
 
+// The native map reader consumes a string in data or source. Accepting a
+// canonical record here would silently discard payload, revision and refs.
+bool validNativeMapEntry(const FV& value) {
+    if (!hasOnlyKeys(value, {"kind", "format", "data", "source"})) return false;
+    const FV* kind = value.findKey("kind");
+    const FV* format = value.findKey("format");
+    const FV* data = value.findKey("data");
+    const FV* source = value.findKey("source");
+    if ((kind && kind->kind != K::String) || (format && format->kind != K::String)) return false;
+    return data ? !source && data->kind == K::String : source && source->kind == K::String;
+}
+
 bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash = false) {
     if (!hasOnlyKeys(env, {"version", "revision", "records", "retired"})) {
         outError = "Invalid author data shape";
@@ -396,8 +408,9 @@ bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash 
     const FV* recs = env.findKey("records");
     u64 verNum = 0u, revNum = 0u;
     const bool legacyMap = nativeHash && recs && recs->kind == K::Object;
-    if ((!ver ? !legacyMap : !asSafeNonNegInt(*ver, verNum) || verNum != 1u) ||
-        (!rev ? !legacyMap : !asSafeNonNegInt(*rev, revNum, true)) ||
+    if ((!legacyMap && (!ver || !rev)) ||
+        (ver && (!asSafeNonNegInt(*ver, verNum) || verNum != 1u)) ||
+        (rev && !asSafeNonNegInt(*rev, revNum, true)) ||
         !recs || (!legacyMap && recs->kind != K::Array)) {
         outError = "Invalid author data envelope";
         return false;
@@ -413,7 +426,7 @@ bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash 
         std::string_view rid;
         if (legacyMap) {
             const auto& [key, value] = recs->objectVal[i];
-            if (!author_rules::isValidAuthorRecordId(key) || value.kind != K::Object) {
+            if (!author_rules::isValidAuthorRecordId(key) || !validNativeMapEntry(value)) {
                 outError = "Invalid author record";
                 return false;
             }
