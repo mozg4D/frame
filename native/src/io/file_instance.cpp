@@ -1,6 +1,7 @@
 #include "io/file_instance.hpp"
 
 #include "core/utf8_path.hpp"
+#include "editor/author_contract.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
 #include "io/gltf_io.hpp"
@@ -375,6 +376,31 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     return true;
 }
 
+// Each file is a separate authoring namespace. Its scene references belong to
+// the local file root, even if the host has a record with exactly the same ID.
+bool localizeEnvelope(AuthorEnvelope& env, const editor::author::StringMap& owners,
+                      const editor::author::StringMap& rootIds, const std::string& fileRoot) {
+    for (auto& [id, record] : env.records) {
+        if (record.refsJson.empty() && record.rawRefsValue.empty()) continue;
+        editor::author::remapAuthorRecordRefsInPlace(record, owners, rootIds, true);
+        hash::FrameValue refs;
+        if (!hash::decodeFrameValue(record.rawRefsValue, refs) || refs.kind != hash::FrameValue::Kind::Array ||
+            refs.arrayVal.size() != record.refsJson.size()) return false;
+        bool scoped = false;
+        for (size_t i = 0; i < refs.arrayVal.size(); ++i) {
+            auto& ref = refs.arrayVal[i];
+            auto* owner = ref.findKeyMut("owner");
+            if (!owner || owner->kind != hash::FrameValue::Kind::String || owner->strVal != "scene") continue;
+            owner->strVal = fileRoot;
+            record.refsJson[i].clear();
+            if (!editor::author::appendFrameValueJson(ref, record.refsJson[i])) return false;
+            scoped = true;
+        }
+        if (scoped && !hash::encodeFrameValue(refs, record.rawRefsValue)) return false;
+    }
+    return true;
+}
+
 bool localizeExternalFileRecursive(const std::filesystem::path& path,
                                    const std::filesystem::path& containmentRoot,
                                    SceneStore& dstScene,
@@ -459,11 +485,45 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         return (it != guidMap.end()) ? it->second : g;
     };
 
+    editor::author::StringMap owners, rootIds;
+    std::string fileRoot;
+    const auto installEnvelope = [&](Guid128 guid, AuthorEnvelope env) {
+        if (!localizeEnvelope(env, owners, rootIds, fileRoot)) {
+            if (outError) *outError = "Invalid author references in linked file";
+            visitedChain.erase(key);
+            return false;
+        }
+        dstScene.authorData().restoreEnvelope(guid, std::move(env));
+        return true;
+    };
+    if (!tmpScene.authorData().empty()) {
+        owners.reserve(guidMap.size());
+        for (const auto& [from, to] : guidMap) owners.emplace_back(from.toHex(), to.toHex());
+        editor::author::sortStringMap(owners);
+        // Match the web file definition. Keep source records inert under their
+        // own group instead of merging them into the host's scene or placement.
+        EntityCreateDesc root{};
+        root.kind = EntityKind::Group;
+        root.name = pathToUtf8(path.stem());
+        root.parent = dstParent;
+        root.guid = dstScene.allocateFreshGuid();
+        fileRoot = root.guid.toHex();
+        dstParent = dstScene.createEntity(root);
+        outCreated.push_back(dstParent);
+        if (const auto* env = tmpScene.authorData().find(Guid128{})) {
+            rootIds.reserve(env->records.size());
+            for (const auto& [id, record] : env->records) rootIds.emplace_back(id, id);
+            editor::author::sortStringMap(rootIds);
+            if (!installEnvelope(root.guid, *env)) return false;
+        }
+        if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{dstScene.snapshotEntity(dstParent)});
+    }
+
     // 5. Recreate every entity locally in dstScene, recursively localizing nested FileInstances!
     std::vector<EntityId> createdBySlot(tn, EntityId::invalid());
     for (u32 slot : order) {
         const EntityId tid = tmpScene.entityIds()[slot];
-        const EntitySnapshot snap = tmpScene.snapshotEntity(tid);
+        EntitySnapshot snap = tmpScene.snapshotEntity(tid);
         const u32 pSlot = tmpScene.parentSlots()[slot];
         const EntityId resolvedParent = (pSlot != kInvalidU32 && pSlot < tn && createdBySlot[pSlot].isValid())
                                             ? createdBySlot[pSlot]
@@ -575,25 +635,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
             }
             dstScene.setMaterialTags(newEid, std::move(mtags));
         }
-        if (const AuthorEnvelope* env = tmpScene.authorData().find(snap.guid)) {
-            for (const auto& [rid, recOrig] : env->records) {
-                (void)rid;
-                AuthorRecord rec = recOrig;
-                for (std::string& rf : rec.refsJson) {
-                    for (const auto& [oldG, newG] : guidMap) {
-                        const std::string oh = oldG.toHex();
-                        const std::string nh = newG.toHex();
-                        size_t pos = 0;
-                        while ((pos = rf.find(oh, pos)) != std::string::npos) {
-                            rf.replace(pos, oh.size(), nh);
-                            pos += nh.size();
-                        }
-                    }
-                }
-                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
-                dstScene.authorData().replace(d.guid, std::move(rec));
-            }
-        }
+        if (snap.hasAuthorData && !installEnvelope(d.guid, std::move(snap.authorEnvelope))) return false;
         if (recordUndo) {
             hist.ops.push_back(HistoryEntityCreateOp{dstScene.snapshotEntity(newEid)});
         }
@@ -652,26 +694,35 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         return false;
     }
 
-    const EntitySnapshot origSnap = scene.snapshotEntity(instanceId);
-    const EntityId origParent     = scene.parentOf(instanceId);
-
     HistoryEntry hist{};
     hist.label = "Make Editable (File Instance)";
-
-    // Create a local Group carrying the FileInstance's exact name, parent, local frame & pivot
-    EntityCreateDesc gd{};
-    gd.name        = origSnap.name;
-    gd.kind        = EntityKind::Group;
-    gd.parent      = origParent;
-    gd.local       = origSnap.local;
-    gd.pivot       = origSnap.pivot;
-    gd.colorRgba8  = origSnap.colorRgba8;
-    gd.flags       = origSnap.flags;
-    const EntityId localGroup = scene.createEntity(gd);
-    const Guid128 localGroupGuid = scene.guids()[scene.toDense(localGroup)];
-    outCreated.push_back(localGroup);
+    // The placement keeps its GUID, local records and incoming references.
+    // Stage the replacement before child creation in history, but keep the
+    // live File Instance intact until all recursive reads have succeeded.
+    EntitySnapshot group = scene.snapshotEntity(instanceId);
     if (recordUndo) {
-        hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(localGroup)});
+        HistoryEntityDeleteOp remove{group};
+        for (EntityId child : scene.childrenOf(instanceId)) {
+            const u32 cs = scene.toDense(child);
+            remove.detachedChildren.push_back(scene.guids()[cs]);
+            remove.detachedChildLocals.push_back(scene.localFrames()[cs]);
+        }
+        hist.ops.emplace_back(std::move(remove));
+    }
+    group.kind = EntityKind::Group;
+    group.hasInstance = false;
+    group.instanceParams = {};
+    group.meshIndex = kInvalidU32;
+    group.localSphere = {};
+    group.hasGroupPivot = true;
+    group.flags |= kEntitySelected;
+    if (recordUndo) {
+        hist.ops.push_back(HistoryEntityCreateOp{group});
+        for (EntityId child : scene.childrenOf(instanceId)) {
+            const u32 cs = scene.toDense(child);
+            hist.ops.push_back(HistoryReparentOp{scene.guids()[cs], {}, group.guid,
+                                                 scene.localFrames()[cs], scene.localFrames()[cs]});
+        }
     }
 
     const size_t matsBefore   = scene.materials().size();
@@ -686,7 +737,7 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
     }
 
     const auto containmentRoot = computeContainmentRoot(sceneBaseDir, resolved);
-    if (!localizeExternalFileRecursive(resolved, containmentRoot, scene, meshes, jobs, localGroup,
+    if (!localizeExternalFileRecursive(resolved, containmentRoot, scene, meshes, jobs, instanceId,
                                        visitedChain, outCreated, hist, recordUndo, outError)) {
         // Atomically roll back created entities, meshes, imported materials, and added textures on failure (C-17 / C-61).
         for (auto it = outCreated.rbegin(); it != outCreated.rend(); ++it) {
@@ -718,19 +769,20 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         hist.ops.insert(hist.ops.begin(), std::make_move_iterator(matOps.begin()), std::make_move_iterator(matOps.end()));
     }
 
-    // Reparent any existing children of the original Instance onto the new Group, then remove original Instance
-    for (EntityId ch : scene.childrenOf(instanceId)) {
-        if (recordUndo) {
-            const u32 cs = scene.toDense(ch);
-            hist.ops.push_back(HistoryReparentOp{scene.guids()[cs], origSnap.guid, localGroupGuid,
-                                                 scene.localFrames()[cs], scene.localFrames()[cs]});
-        }
-        scene.reparentEntity(ch, localGroup, false, false);
-    }
-    if (recordUndo) {
-        hist.ops.push_back(HistoryEntityDeleteOp{origSnap});
-    }
+    // Destruction detaches children in world space. Preserve their authored
+    // local frames exactly, including existing children and imported roots.
+    std::vector<std::pair<EntityId, SceneFrame>> children;
+    for (EntityId child : scene.childrenOf(instanceId))
+        children.emplace_back(child, scene.localFrames()[scene.toDense(child)]);
+    const bool isolated = scene.isEntityIsolated(instanceId);
     scene.destroyEntity(instanceId);
+    const EntityId localGroup = scene.restoreEntitySnapshot(group);
+    for (const auto& [child, local] : children) {
+        scene.reparentEntity(child, localGroup, false, false);
+        scene.setLocalTransform(child, local);
+    }
+    if (isolated && !scene.isIsolated()) scene.setIsolated({&localGroup, 1});
+    outCreated.insert(outCreated.begin(), localGroup);
     scene.selectSingle(localGroup);
     if (recordUndo && !hist.ops.empty()) {
         scene.commitHistory(std::move(hist));
