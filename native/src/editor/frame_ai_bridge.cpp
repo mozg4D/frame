@@ -564,16 +564,25 @@ bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool legacy) {
 // once, then bind just those leaves without copying whole argument trees.
 struct BatchLeaf { JsonVal* value; BatchBinding binding{}; };
 using BatchRefs = std::vector<BatchLeaf>;
+struct BatchStep {
+    BatchRefs refs;
+    uint32_t lastUse = 0;
+    CommandResult result;
+};
 
 // The public API checks argument shapes and malformed placeholders before
 // the shared command/alias/path checks. Remember the first protocol error
 // while walking the request once, without a second token stream.
 struct BatchChecks {
-    BatchSymbols symbols;
+    std::span<BatchStep> plan;
+    BatchSymbols symbols{};
     const char* firstError = nullptr;
     const char* check(Token type, std::string_view value, uint32_t index, bool atomic, bool legacy,
                       BatchBinding* binding = nullptr) {
-        if (!firstError) firstError = symbols.validate(type, value, index, atomic, binding);
+        if (!firstError) {
+            firstError = symbols.validate(type, value, index, atomic, binding);
+            if (!firstError && binding) plan[binding->source].lastUse = index;
+        }
         return legacy ? firstError : nullptr;
     }
 };
@@ -768,7 +777,7 @@ const JsonVal* sceneInputSchema(std::string_view name) {
     return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
 }
 
-CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const CommandResult> prevResults,
+CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const BatchStep> previous,
                             const SceneStore& scene, bool legacy) {
     const CommandResult* source = nullptr;
     JsonVal decoded;
@@ -840,11 +849,11 @@ CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const Com
         std::string_view ref;
         if (!extractRefSpec(*leaf, ref, legacy)) return {false, "Malformed batch reference", {}, "INVALID_ARGUMENT"};
         const auto [index, length] = binding;
-        if (index >= prevResults.size() || !prevResults[index].ok)
+        if (index >= previous.size() || !previous[index].result.ok)
             return {false, "Unknown batch result: " + std::string(ref.substr(0, length)), {}, "INVALID_ARGUMENT"};
         const auto field = length < ref.size() ? ref.substr(length + 1) : std::string_view{};
         JsonVal resolved;
-        if (!resolveSingleRef(prevResults[index], field, resolved))
+        if (!resolveSingleRef(previous[index].result, field, resolved))
             return {false, "Unknown batch result path: " + std::string(ref), {}, "INVALID_ARGUMENT"};
         *leaf = std::move(resolved);
     }
@@ -937,7 +946,7 @@ bool preflightBatchCall(JsonVal& callObj,
 CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& toolName,
                                  CommandBus& bus,
                                  SceneStore& scene,
-                                 const std::vector<CommandResult>* prevResults = nullptr,
+                                 std::span<const BatchStep> previous = {},
                                  uint32_t ticket = 0, bool legacy = false,
                                  std::span<const BatchLeaf> refs = {}) {
     const auto* foundSchema = bus.schema(toolName);
@@ -946,7 +955,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     }
 
     if (!refs.empty()) {
-        auto bound = bindBatchRefs(refs, *prevResults, scene, legacy);
+        auto bound = bindBatchRefs(refs, previous, scene, legacy);
         if (!bound.ok) return bound;
     }
 
@@ -1016,7 +1025,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     // or a missing owner can mask an invalid sibling. Unbound steps passed
     // these checks during preflight.
     const bool writes = toolName == "fields.write" && (!argsV || argsV->find("writes") || !argsV->find("name"));
-    if ((!prevResults && (typed || create || update || writes)) || !refs.empty()) {
+    if ((!ticket && (typed || create || update || writes)) || !refs.empty()) {
         if (const auto* schema = commandInputSchema(toolName, legacy)) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
@@ -1280,12 +1289,12 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         return "{\"ok\":false,\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
     };
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
-        std::vector<BatchRefs> refs(listArr.aVal.size());
+        std::vector<BatchStep> plan(listArr.aVal.size());
         {
-            BatchChecks checks;
+            BatchChecks checks{plan};
             for (size_t i = 0; i < listArr.aVal.size(); ++i) {
                 std::string err;
-                if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, checks, refs[i], atomic, op != "call", err))
+                if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, checks, plan[i].refs, atomic, op != "call", err))
                     return reject(err);
             }
             if (checks.firstError) return reject(checks.firstError);
@@ -1299,8 +1308,6 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             ~Release() { service.close(ticket); }
         } release{bus.service, ticket};
         Decision decision{};
-        std::vector<CommandResult> prevResults;
-        prevResults.reserve(listArr.aVal.size());
         JobSystem batchJobs(1);
         std::ostringstream oss;
         if (atomic && !scene.beginAtomicBatch(listArr.aVal.size())) {
@@ -1312,10 +1319,16 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const auto& c = listArr.aVal[i];
             const auto* command = c.find("name");
             if (!command) command = c.find("tool");
-            CommandResult r = invokeToolFromJson(c, command->sVal, bus, scene, &prevResults, ticket, op != "call", refs[i]);
-            // A large result can be consumed repeatedly. Release expanded
-            // arguments now, including on a partially bound, failed step.
-            for (const auto& leaf : refs[i]) *leaf.value = JsonVal{};
+            const auto& refs = plan[i].refs;
+            CommandResult r = invokeToolFromJson(c, command->sVal, bus, scene,
+                                                 std::span(plan).first(i), ticket, op != "call", refs);
+            // Numeric and named references share one source. Drop its second
+            // copy after the last consumer, even on a partially bound step.
+            for (const auto& leaf : refs) {
+                *leaf.value = JsonVal{};
+                auto& source = plan[leaf.binding.source];
+                if (source.lastUse == i) std::string{}.swap(source.result.message);
+            }
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
             decision = bus.service.step(ticket, r.ok);
@@ -1341,12 +1354,12 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             } else {
                 oss << serializeResult(r, scene);
             }
-            prevResults.push_back(std::move(r));
+            if (r.ok && plan[i].lastUse) plan[i].result = std::move(r);
             if (decision != Decision::Next) break;
         }
         bool rolledBack = false;
-        if (decision == Decision::Commit && !scene.commitAtomicBatch())
-            decision = bus.service.commitFailed(ticket);
+        const bool commitFailed = decision == Decision::Commit && !scene.commitAtomicBatch();
+        if (commitFailed) decision = bus.service.commitFailed(ticket);
         if (decision == Decision::Rollback) {
             rolledBack = scene.rollbackAtomicBatch();
             scene.evaluateHierarchy(batchJobs);
@@ -1365,11 +1378,11 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             oss << ",\"atomic\":true,\"rolledBack\":" << (rolledBack ? "true" : "false");
             if (failedIndex >= 0) oss << ",\"failedIndex\":" << failedIndex;
             if (!allOk && !rolledBack) oss << R"(,"message":"Atomic rollback incomplete")";
-            else if (!allOk && !prevResults.empty() && prevResults.back().ok)
+            else if (commitFailed)
                 oss << R"(,"message":"Cannot reserve atomic history for commit")";
         }
         oss << "}";
-        return oss.str();
+        return std::move(oss).str();
     };
     const auto dispatchBatch = [&](JsonVal& commands, bool stopOnError, bool atomic) {
         if (commands.aVal.empty() || commands.aVal.size() > 1000) return reject("arguments.commands has invalid length");
