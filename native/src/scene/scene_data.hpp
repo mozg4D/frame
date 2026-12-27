@@ -339,7 +339,6 @@ struct AuthorRecord {
 
 struct AuthorEnvelope {
     u32                                           version  = 1;
-    u32                                           replayLimit = kInvalidU32; // Active Undo branch only, never serialized.
     u64                                           revision = 0;
     std::unordered_map<std::string, AuthorRecord> records;
     std::unordered_set<std::string>               retired; // Tombstones (never reused within document!)
@@ -387,10 +386,6 @@ public:
         return past == absent_.end() ? 0 : past->second.size();
     }
     bool hasReservations(Guid128 owner) const { return reservedIds(owner) != 0; }
-
-    void clearReplayLimits() {
-        for (auto& [_, env] : envelopes_) env.replayLimit = kInvalidU32;
-    }
 
     const AuthorEnvelope* find(Guid128 ownerGuid) const {
         auto it = envelopes_.find(ownerGuid);

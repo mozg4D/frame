@@ -28,11 +28,12 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     before.records.emplace(old.id, old);
     auto after = before;
     after.records.emplace(fresh.id, fresh);
-    check(preflightAuthorTransition(before, after, error) == AuthorStatus::Ok,
+    u32 bound = kInvalidU32;
+    check(preflightAuthorTransition(before, after, error, bound) == AuthorStatus::Ok,
           "G21-01 one new ID fits with 4095 retired and one existing live ID");
     auto later = after;
     later.records.emplace(extra.id, extra);
-    check(preflightAuthorTransition(after, later, error) == AuthorStatus::LimitExceeded,
+    check(preflightAuthorTransition(after, later, error, bound) == AuthorStatus::LimitExceeded,
           "G21-01 a second addition must not invalidate the first inverse");
     AuthorDataStore store;
     store.restoreEnvelope(owner, after);
@@ -42,9 +43,8 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
           undone->retired.contains(fresh.id) && store.reservedIds() == 4097,
           "G21-01 the inverse retires exactly the fresh ID");
     store.eraseOwner(owner);
-    store.clearReplayLimits();
     check(store.empty() && store.hasReservations(owner) && store.reservedIds() == 4097,
-          "Deleting the owner and clearing history preserve all reservations");
+          "Deleting the owner preserves all reservations");
     store.restoreEnvelope(owner, before);
     const auto* restored = store.find(owner);
     check(restored && restored->retired.contains(fresh.id) && !store.replace(owner, fresh),
@@ -102,10 +102,11 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
         const auto* current = store.find(target);
         const AuthorEnvelope empty{};
         std::string error;
-        if (preflightAuthorTransition(current ? *current : empty, next, error) != AuthorStatus::Ok ||
+        auto limit = scene.authorReplayLimit(target);
+        if (preflightAuthorTransition(current ? *current : empty, next, error, limit) != AuthorStatus::Ok ||
             preflightAuthorLedger(store, target, &next, {}, error) != AuthorStatus::Ok) return false;
         HistoryEntry entry{};
-        scene.publishAuthorChange(&entry, target, std::move(next));
+        scene.publishAuthorChange(&entry, target, std::move(next), limit);
         scene.commitHistory(std::move(entry));
         return true;
     };
@@ -151,6 +152,15 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
           scene.undo() && scene.undo() && !store.get(owner, record.id) && scene.redo() &&
           store.get(owner, record.id) && scene.redo() && store.reservedIds() == 1,
           "A restored owner supports a second complete author and UI replay");
+    scene.coalesceUndoEntriesSince(0, "Author and name");
+    const EntityId roots[] = {id};
+    const auto copies = scene.duplicateEntities(roots);
+    check(copies.size() == 1 && scene.authorReplayLimit(owner) == kMaxAuthorRetired &&
+          scene.authorReplayLimit(scene.guids()[scene.toDense(copies.front())]) == kInvalidU32,
+          "Coalesced inverses constrain the original owner alone");
+    scene.clearHistory();
+    check(scene.authorReplayLimit(owner) == kInvalidU32 && store.reservedIds() == 2,
+          "Clearing history releases inverse bounds but preserves allocated IDs");
 }
 
 inline void duplicateSelectionHistory(void (*check)(bool, const char*)) {
@@ -234,7 +244,6 @@ inline void authorCopyCapacity(void (*check)(bool, const char*)) {
         store.restoreEnvelope(deleted, one);
         store.eraseOwner(deleted);
     }
-    one.replayLimit = 1;
     for (EntityId id : {parent, child}) store.restoreEnvelope(scene.guids()[scene.toDense(id)], one);
 
     if (!scene.beginAtomicBatch(1)) return check(false, "Begin provisional Duplicate");
@@ -248,7 +257,7 @@ inline void authorCopyCapacity(void (*check)(bool, const char*)) {
     if (created.size() != 1) return check(false, "Duplicate with two free namespaces");
     const Guid128 copy = scene.guids()[scene.toDense(created.front())];
     check(scene.count() == 4 && store.reservedOwners() == 4096 && store.find(copy) &&
-          store.find(copy)->replayLimit == kInvalidU32 && store.find(copy)->retired == one.retired,
+          scene.authorReplayLimit(copy) == kInvalidU32 && store.find(copy)->retired == one.retired,
           "Duplicate preserves tombstones but starts an independent history");
     check(scene.undo() && scene.count() == 2 && scene.selectedEntity() == parent &&
           store.reservedOwners() == 4096 && !store.find(copy) && store.hasReservations(copy),

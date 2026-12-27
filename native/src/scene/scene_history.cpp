@@ -11,18 +11,34 @@ using namespace store_detail;
 // Unified Chronological Undo / Redo Engine
 // =============================================================================
 
-void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next) {
+u32 SceneStore::authorReplayLimit(Guid128 owner) const {
+    // Skip unrelated entries, including large batches of geometry operations.
+    u32 limit = kInvalidU32;
+    const auto include = [&](const auto& entries) {
+        for (const auto& entry : entries) {
+            if (!entry.hasAuthor) continue;
+            for (const auto& op : entry.ops)
+                if (const auto* edit = std::get_if<HistoryAuthorOp>(&op); edit && edit->owner == owner)
+                    limit = std::min(limit, edit->inverseLimit);
+        }
+    };
+    include(undoStack_);
+    if (atomic_.active) include(atomic_.entries);
+    return limit;
+}
+
+void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next, u32 inverseLimit) {
     if (!history) {
         authorData_.restoreEnvelope(owner, std::move(next));
         return;
     }
-    auto& op = std::get<HistoryAuthorOp>(history->ops.emplace_back(HistoryAuthorOp{owner, std::move(next)}));
+    history->hasAuthor = true;
+    auto& op = std::get<HistoryAuthorOp>(history->ops.emplace_back(HistoryAuthorOp{owner, std::move(next), inverseLimit}));
     op.hadEnvelope = authorData_.exchangeEnvelope(owner, op.alternate);
 }
 
 void SceneStore::clearHistory() {
     if (atomic_.active) { atomic_.failed = true; return; }
-    authorData_.clearReplayLimits();
     const bool hadEntries = !undoStack_.empty() || !redoStack_.empty();
     for (const auto& entry : undoStack_) adjustHistoryTextureLeases(entry, false);
     for (const auto& entry : redoStack_) adjustHistoryTextureLeases(entry, false);
@@ -205,6 +221,7 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     for (size_t i = startDepth; i < undoStack_.size(); ++i) {
         auto& e = undoStack_[i];
         absorbedBytes += e.approxBytes();
+        combined.hasAuthor |= e.hasAuthor;
         for (auto& op : e.ops) combined.ops.push_back(std::move(op));
         absorbed.push_back(std::move(e));
     }
@@ -267,6 +284,7 @@ bool SceneStore::commitAtomicBatch() {
     u64 stagedBytes = 0;
     for (const auto& entry : entries) {
         ops += entry.ops.size();
+        combined.hasAuthor |= entry.hasAuthor;
         leases += entry.textureLeases.size();
         stagedBytes += entry.approxBytes();
     }

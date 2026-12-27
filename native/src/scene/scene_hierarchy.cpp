@@ -1691,7 +1691,6 @@ static bool prepareAuthorCopies(const AuthorDataStore& store, std::span<EntitySn
     for (auto& copy : copies) {
         if (!copy.hasAuthorData) continue;
         auto& envelope = copy.authorEnvelope;
-        envelope.replayLimit = kInvalidU32;
         for (auto& [_, rec] : envelope.records)
             remapAuthorRecordRefsInPlace(rec, owners, {}, false);
         if (validateAuthorCapacity(envelope, error) != AuthorStatus::Ok) return false;

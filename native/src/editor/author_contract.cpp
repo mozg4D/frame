@@ -983,7 +983,9 @@ AuthorStatus preflightReplay(const FV* before, size_t nextLive, size_t nextRetir
         error = "Author history cannot reserve retired IDs within the envelope limits";
         return AuthorStatus::LimitExceeded;
     }
-    replayLimit = static_cast<u32>(limit);
+    // Publish only this inverse's capacity. An older, tighter constraint
+    // must expire with the entry that owns it.
+    replayLimit = static_cast<u32>(capacity);
     return AuthorStatus::Ok;
 }
 
@@ -1032,7 +1034,8 @@ AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string&
         ? AuthorStatus::Ok : AuthorStatus::LimitExceeded;
 }
 
-AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvelope& after, std::string& error) {
+AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const AuthorEnvelope& after,
+                                       std::string& error, u32& replayLimit) {
     for (const auto& id : before.retired) {
         if (!after.retired.contains(id)) {
             error = "Author transition would discard a retired ID";
@@ -1053,8 +1056,7 @@ AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvel
     }
     if (auto status = validateAuthorCapacity(after, error); status != AuthorStatus::Ok) return status;
     const auto prior = authorEnvelopeValue(before);
-    after.replayLimit = before.replayLimit;
-    return preflightReplay(&prior, after.records.size(), after.retired.size(), after.replayLimit, error);
+    return preflightReplay(&prior, after.records.size(), after.retired.size(), replayLimit, error);
 }
 
 AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,

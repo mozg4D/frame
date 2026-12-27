@@ -110,11 +110,12 @@ bool computeAuthorClosure(const hash::FrameValue& root,
 std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
                                                  std::span<const AuthorEnvelope* const> objectEnvelopes);
 
-// History may add any allocated ID missing from a restored live set to its retired list.
-// Keep the tightest reachable limit on the active branch, outside the stored envelope.
+// The caller supplies the tightest retained Undo constraint. On success the
+// limit belongs to this step alone, so eviction releases exactly that bound.
 hash::FrameValue authorEnvelopeValue(const AuthorEnvelope& envelope);
 AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error);
-AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvelope& after, std::string& error);
+AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const AuthorEnvelope& after,
+                                       std::string& error, u32& replayLimit);
 void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& snapshot);
 void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope snapshot);
 // Added owners have fresh GUIDs. A replacement includes the owner's entire reservation set.

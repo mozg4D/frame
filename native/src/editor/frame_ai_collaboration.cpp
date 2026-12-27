@@ -1899,10 +1899,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, "FrameField saved"};
         });
 
-    auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after) {
+    auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after, u32 inverseLimit) {
         HistoryEntry history{};
         history.label = "Replace AuthorData";
-        scene.publishAuthorChange(&history, owner, std::move(after));
+        scene.publishAuthorChange(&history, owner, std::move(after), inverseLimit);
         scene.commitHistory(std::move(history));
     };
     auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
@@ -2177,18 +2177,17 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
                 const auto plan = author::planAuthorReplace(
                     prevFv, {}, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author), beforeEnv.replayLimit);
+                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author), scene.authorReplayLimit(guid));
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
                 }
                 if (!plan.changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
                 AuthorEnvelope afterEnv = frameValueToAuthorEnvelope(plan.nextEnvelope);
-                afterEnv.replayLimit = plan.replayLimit;
                 std::string validationError;
                 if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
                     status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
-                commitAuthorEnvelope(guid, std::move(afterEnv));
+                commitAuthorEnvelope(guid, std::move(afterEnv), plan.replayLimit);
                 return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             }
 
@@ -2235,11 +2234,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             rec.revision = ++afterEnv.revision;
             afterEnv.records[rec.id] = std::move(rec);
             std::string err;
-            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err);
+            auto limit = scene.authorReplayLimit(ownerG);
+            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err, limit);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
             if (const auto status = author::preflightAuthorLedger(scene.authorData(), ownerG, &afterEnv, {}, err);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            commitAuthorEnvelope(ownerG, std::move(afterEnv));
+            commitAuthorEnvelope(ownerG, std::move(afterEnv), limit);
             return {true, "AuthorData saved"};
         });
 }

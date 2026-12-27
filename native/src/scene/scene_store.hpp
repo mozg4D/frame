@@ -621,6 +621,7 @@ class SceneStore;
 struct HistoryAuthorOp {
     Guid128 owner{};
     AuthorEnvelope alternate;
+    u32 inverseLimit;
     bool hadEnvelope = false; // Atomic rollback distinguishes absence from an empty owner.
 };
 
@@ -679,6 +680,7 @@ struct HistoryEntry {
     std::vector<HistoryOp> ops;
     std::vector<Guid128>   textureLeases; // One reference per distinct image per contributing command.
     u64                    seq = 0u;      // Monotonic publish sequence for eviction-proof coalescing.
+    bool                   hasAuthor = false;
     u64 approxBytes() const;
 };
 
@@ -874,7 +876,8 @@ public:
     SceneDocStore&                  documentation() { return doc_; }
     const SceneDocStore&            documentation() const { return doc_; }
     // Call after the common transition and ledger preflight, before committing history.
-    void publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next);
+    u32 authorReplayLimit(Guid128 owner) const;
+    void publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next, u32 inverseLimit);
     AuthorDataStore&                authorData() { return authorData_; }
     const AuthorDataStore&          authorData() const { return authorData_; }
     FrameFieldsStore&               fields() { return fields_; }

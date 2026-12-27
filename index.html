@@ -13842,14 +13842,29 @@ const FrameAuthorData=(()=>{
    while (entry && entry.revision > revision) entry = entry.prior;
    return entry;
  }
- function rememberLimit(namespace, revision, limit) {
-   if (limit === undefined) return;
-   const prior = replayAt(namespace, revision - 1);
-   replayLimits.set(namespace, limit === prior?.limit ? prior : { revision, limit, prior });
+ function replayLimit(namespace, revision) {
+   let limit;
+   for (let entry = replayAt(namespace, revision); entry; entry = entry.prior)
+     if (limit === undefined || entry.limit < limit) limit = entry.limit;
+   return limit;
+ }
+ function rememberLimit(namespace, revision, limit, sequence) {
+   if (limit === undefined || sequence === 0) return;
+   replayLimits.set(namespace, { revision, limit, sequence, prior: replayAt(namespace, revision - 1) });
+ }
+ function retireReplayLimits(expired) {
+   for (const [owner, head] of replayLimits) {
+     if (expired(head.sequence)) replayLimits.delete(owner);
+     else for (let entry = head; entry.prior; entry = entry.prior) {
+       if (!expired(entry.prior.sequence)) continue;
+       entry.prior = undefined;
+       break;
+     }
+   }
  }
  function merge(current, incoming, mapping, rootMapping) {
    const req = {
-     replayLimit: replayAt('scene', current?.revision || 0)?.limit,
+     replayLimit: replayLimit('scene', current?.revision || 0),
      current: current === undefined || current === null ? null : json(current),
      incoming: incoming === undefined || incoming === null ? null : json(incoming),
      ownerMap: mapping ? [...mapping.entries()] : [],
@@ -13984,12 +13999,12 @@ const FrameAuthorData=(()=>{
    reserveNodes(target, nodes, rootValue);
  }
  function root(){return envelope(readRoot());}
- function setRoot(value) {
+ function setRoot(value, sequence) {
    const next = envelope(value), publish = reservationPlan([['scene', next]], allocations, true);
    if (frameValueKey(next) !== frameValueKey(root())) writeRoot(next);
    publish();
    if (mergeLimits.has(value)) {
-     rememberLimit('scene', next.revision, mergeLimits.get(value));
+     rememberLimit('scene', next.revision, mergeLimits.get(value), sequence);
      mergeLimits.delete(value);
    }
    notify('records');
@@ -14035,7 +14050,7 @@ const FrameAuthorData=(()=>{
    const req = {
      previous,
      allocated: extra ? [...ids] : [],
-     replayLimit: replayAt(value, previous.revision)?.limit,
+     replayLimit: replayLimit(value, previous.revision),
      currentEpoch: epoch,
      expectedEpoch: expected.epoch,
      expectedRevision: expected.revision,
@@ -14050,9 +14065,9 @@ const FrameAuthorData=(()=>{
        if (target) target.authorData = next;
        else writeRoot(next);
        publish();
-       rememberLimit(value, next.revision, res.replayLimit);
        if (!target) notify('records');
      }, false);
+   rememberLimit(value, next.revision, res.replayLimit, globalThis.frameHistorySequence?.(true));
    frameSyncEngineVisibility();
    return get(value);
  }
@@ -14131,6 +14146,7 @@ const FrameAuthorData=(()=>{
      error,
      rev,
      clearReplayLimits() { replayLimits.clear(); },
+     retireReplayLimits,
      retireFileOwners(owners) {
        const live = new Set(nodes);
        for (const n of owners)
@@ -14189,6 +14205,9 @@ const FrameAuthorData=(()=>{
      get generation() {
        return generation; },
      reset(runtime = false) {
+       // A batch can replay private changes while cancelling. It never
+       // publishes an Undo. Invalidate field observations in the same epoch.
+       if (globalThis.frameAtomicPending?.()) return this.changed(runtime);
        if (!runtime) ++fileRevision;
        epoch = crypto.randomUUID();
        generation = 0;
@@ -56871,7 +56890,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         g.frame = selectionFrame();
         g.scope = 'objects';
         if (g.clipboard) {
-          FrameAuthorData.setRoot(mergedAuthorData);
+          FrameAuthorData.setRoot(mergedAuthorData, transformSequence + 1);
           g.authorPublished = true;
         }
         return true;
@@ -57326,6 +57345,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(!sequence)return false;
       const group=window.frameHistoryGroup?.(sequence);
       const expired=seq=>(back?seq<=sequence:seq>=sequence)||group&&frameHistoryGroup(seq)===group;
+      if (back) FrameAuthorData.retireReplayLimits(expired);
       const seq=back?frameUIUndoSequence:frameUIRedoSequence;
       let n=0;
       while(n<seq.length&&expired(seq[n]))n++;
@@ -66624,7 +66644,7 @@ state.pending = false; }
           authorMapping,
           rootMapping
         );
-        FrameAuthorData.setRoot(mergedAuthorData);
+        FrameAuthorData.setRoot(mergedAuthorData, transformSequence + 1);
         authorPublished = true;
         commitObjectCopy(g);
         window.frameDocumentation.importText(mergedDocumentation);
