@@ -1615,6 +1615,24 @@ export async function loadFrameWasm(wasmSource) {
             return [get(0), get(3), get(6), get(9), get(12), row[15]];
         },
 
+        splineCopyPlan(rows) {
+            const n = rows.length;
+            if (!n || n % 2 || Object.prototype.toString.call(rows) !== '[object Uint32Array]' || rows.byteLength > 0xffffffff)
+                throw new Error('Invalid spline copy');
+            const large = rows.byteLength > 65536;
+            if (!large) {
+                ensureSplineScratch(n / 2);
+                new Uint32Array(mem.buffer, splineTPtr, n).set(rows);
+            }
+            const p = large ? allocBytes(rows) : splineTPtr;
+            try {
+                if (!ex.frame_wasm_spline_copy_plan(p, n / 2)) throw new Error('Invalid spline copy');
+                rows.set(new Uint32Array(mem.buffer, p, n));
+            } finally {
+                if (large) ex.frame_wasm_free(p);
+            }
+        },
+
         splineTangentEnds(rows, hard) {
             const n = rows.length;
             if (!n || n % 5 || rows.byteLength > 0xffffffff) throw new Error('Invalid tangent ends');

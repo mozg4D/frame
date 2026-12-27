@@ -3876,6 +3876,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split(double* row, double t, uint32
     return 1u;
 }
 
+// Compact local endpoint pairs in, ordered copy slots and flags out.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_copy_plan(uint32_t* rows, uint32_t count) {
+    if (!count || !readableRange(rows, count, 2u * sizeof(uint32_t), alignof(uint32_t))) return 0u;
+    return frame::spline_authoring::planSplineCopies({rows, size_t(count) * 2}) ? 1u : 0u;
+}
+
 // Hard and Equal need no strings, vertex positions or unselected handles.
 // Rows in spline scratch are [selection slot, hb/ha/in/out, x, y, z].
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_tangent_ends(double* rows, uint32_t count, uint32_t hard) {

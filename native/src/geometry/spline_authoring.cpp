@@ -1302,7 +1302,7 @@ namespace {
 // Walking numeric links keeps order independent of either map's iteration.
 struct SequenceGraph {
     struct Ends { u32 a, b; };
-    struct Incident { u32 first = kInvalidU32, second = kInvalidU32; };
+    struct Incident { u32 first = kInvalidU32, second = kInvalidU32; bool branch = false; };
     struct Step { u32 edge; bool reversed; };
     std::vector<Ends> edges;
     std::vector<Incident> vertices;
@@ -1316,7 +1316,7 @@ struct SequenceGraph {
             auto& refs = vertices[v];
             if (refs.first == kInvalidU32) refs.first = slot;
             else if (refs.second == kInvalidU32) refs.second = slot;
-            else branched = true;
+            else refs.branch = branched = true;
         }
     }
 
@@ -1324,8 +1324,8 @@ struct SequenceGraph {
     // a pair of parallel spans. A visited edge also terminates a short cycle.
     void walk(u32 vertex, std::vector<Step>& steps) {
         while (true) {
-            const auto [first, second] = vertices[vertex];
-            const u32 slot = !visited[first] ? first : second;
+            const auto& refs = vertices[vertex];
+            const u32 slot = !visited[refs.first] ? refs.first : refs.second;
             if (slot == kInvalidU32 || visited[slot]) return;
             visited[slot] = 1;
             const auto [a, b] = edges[slot];
@@ -1459,6 +1459,90 @@ SetSequenceResult applySequence(Cage& cage, const std::vector<Key>& keys, u32 ne
 }
 
 } // namespace
+
+bool planSplineCopies(std::span<u32> rows) {
+    if (rows.empty() || rows.size() % 2 || rows.size() > kInvalidU32) return false;
+    const auto count = static_cast<u32>(rows.size() / 2);
+    SequenceGraph graph;
+    graph.edges.reserve(count);
+    graph.vertices.resize(rows.size());
+    graph.visited.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        const u32 a = rows[2 * i], b = rows[2 * i + 1];
+        if (a >= rows.size() || b >= rows.size() || a == b) return false;
+        graph.connect(a, b);
+    }
+
+    // Set Sequence rejects an entire branched component. Those spans keep
+    // their own provisional sequences, including the distant ends of arms.
+    std::vector<u8> separate;
+    if (graph.branched) {
+        separate.resize(count);
+        std::vector<u32> pending;
+        auto mark = [&](u32 i) {
+            if (i != kInvalidU32 && !separate[i]) {
+                separate[i] = 1;
+                pending.push_back(i);
+            }
+        };
+        for (u32 i = 0; i < count; ++i) {
+            const auto [a, b] = graph.edges[i];
+            if (graph.vertices[a].branch || graph.vertices[b].branch) mark(i);
+        }
+        while (!pending.empty()) {
+            const auto [a, b] = graph.edges[pending.back()];
+            pending.pop_back();
+            for (u32 v : {a, b}) {
+                mark(graph.vertices[v].first);
+                mark(graph.vertices[v].second);
+            }
+        }
+    }
+
+    // Match the first endpoint discovered by insertion-order expansion
+    // from the seed. A drop in edge index costs one more sweep. Follow each
+    // arm once instead of repeatedly scanning the remaining selection.
+    struct End { u32 vertex, sweep, edge; };
+    auto follow = [&](u32 seed, u32 v) -> End {
+        u32 sweep = 0, prev = seed;
+        while (true) {
+            const auto& refs = graph.vertices[v];
+            if (refs.second == kInvalidU32) return {v, sweep, prev};
+            const u32 next = refs.first == prev ? refs.second : refs.first;
+            if (next == seed) return {kInvalidU32, 0, 0};
+            if (next < prev) ++sweep;
+            const auto [a, b] = graph.edges[next];
+            v = v == a ? b : a;
+            prev = next;
+        }
+    };
+    std::vector<SequenceGraph::Step> steps;
+    u32 out = 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (graph.visited[i]) continue;
+        if (graph.branched && separate[i]) {
+            rows[out++] = i;
+            rows[out++] = i;
+            continue;
+        }
+        const auto [a, b] = graph.edges[i];
+        const auto left = follow(i, a);
+        const bool closed = left.vertex == kInvalidU32;
+        u32 start = a;
+        if (!closed) {
+            const auto right = follow(i, b);
+            start = std::pair{left.sweep, left.edge} <= std::pair{right.sweep, right.edge}
+                ? left.vertex : right.vertex;
+        }
+        steps.clear();
+        graph.walk(start, steps);
+        for (const auto [edge, reversed] : steps) {
+            rows[out++] = edge | (reversed ? kCopyFlag : 0);
+            rows[out++] = i | (closed ? kCopyFlag : 0);
+        }
+    }
+    return true;
+}
 
 SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
                                         const std::vector<std::string>& segmentIds) {

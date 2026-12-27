@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -56,58 +57,6 @@ f32 distSqPtToSeg2D(Vec2f p, Vec2f a, Vec2f b, f32& outT) {
     const Vec2f q = a + ab * t;
     const Vec2f d = p - q;
     return d.x * d.x + d.y * d.y;
-}
-
-// Filtering a closed sequence does not leave an ordered open path: its last
-// surviving run can precede its first one. Keep each surviving run connected,
-// join that wraparound pair, and give disconnected runs their own identities.
-void repairSequenceRuns(SplineCageData& cage) {
-    std::vector<SplineSequence> repaired;
-    for (auto& seq : cage.sequences) {
-        struct Run { u32 first; u32 last; std::vector<u32> segments; };
-        std::vector<Run> runs;
-        for (size_t i = 0; i < seq.segments.size(); ++i) {
-            const u32 si = seq.segments[i];
-            if (si >= cage.segments.size()) continue;
-            const auto& seg = cage.segments[si];
-            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
-            if (!runs.empty() && (runs.back().last == seg.a || runs.back().last == seg.b)) {
-                auto& run = runs.back();
-                run.last = run.last == seg.a ? seg.b : seg.a;
-                run.segments.push_back(si);
-                continue;
-            }
-            u32 first = seg.a;
-            if (i == 0 && (seq.first == seg.a || seq.first == seg.b)) first = seq.first;
-            if (i + 1 < seq.segments.size() && seq.segments[i + 1] < cage.segments.size()) {
-                const auto& next = cage.segments[seq.segments[i + 1]];
-                const bool atA = next.a == seg.a || next.b == seg.a;
-                const bool atB = next.a == seg.b || next.b == seg.b;
-                if (atA != atB) first = atA ? seg.b : seg.a;
-            }
-            runs.push_back({first, first == seg.a ? seg.b : seg.a, {si}});
-        }
-        if (seq.closed && runs.size() > 1 && runs.back().last == runs.front().first) {
-            Run joined = std::move(runs.back());
-            runs.pop_back();
-            joined.segments.insert(joined.segments.end(), runs.front().segments.begin(), runs.front().segments.end());
-            joined.last = runs.front().last;
-            runs.front() = std::move(joined);
-        }
-        for (size_t i = 0; i < runs.size(); ++i) {
-            SplineSequence out;
-            out.id = i == 0 ? seq.id : nextIdStr(cage, "q");
-            out.first = runs[i].first;
-            out.closed = runs[i].first == runs[i].last && runs[i].segments.size() >= 2;
-            out.segments = std::move(runs[i].segments);
-            for (u32 si : out.segments) {
-                auto& owner = cage.segments[si].sequence;
-                if (owner.empty() || owner == seq.id) owner = out.id;
-            }
-            repaired.push_back(std::move(out));
-        }
-    }
-    cage.sequences = std::move(repaired);
 }
 
 } // namespace
@@ -1080,65 +1029,99 @@ u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
 }
 
 u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
-    // Frame contract: Spline vertex-group Ctrl copies segments with BOTH endpoints selected
-    std::vector<u32> segsToCopy;
-    if (!sel.segments.empty()) {
-        segsToCopy = sel.segments;
+    using namespace spline_authoring;
+    const bool byEdge = !sel.segments.empty();
+    std::vector<u32> edges;
+    if (byEdge) {
+        std::unordered_set<u32> seen;
+        for (u32 edge : sel.segments) {
+            if (edge >= cage.segments.size()) return 0;
+            if (seen.insert(edge).second) edges.push_back(edge);
+        }
     } else if (sel.vertices.size() >= 2) {
-        std::unordered_set<u32> vset(sel.vertices.begin(), sel.vertices.end());
+        const std::unordered_set<u32> selected(sel.vertices.begin(), sel.vertices.end());
         for (u32 i = 0; i < cage.segments.size(); ++i) {
-            if (vset.contains(cage.segments[i].a) && vset.contains(cage.segments[i].b)) {
-                segsToCopy.push_back(i);
-            }
+            const auto& e = cage.segments[i];
+            if (selected.contains(e.a) && selected.contains(e.b)) edges.push_back(i);
         }
     }
-    if (segsToCopy.empty()) return 0;
+    if (edges.empty()) return 0;
 
-    std::unordered_map<u32, u32> vClone;
-    auto cloneV = [&](u32 oldV) -> u32 {
-        auto it = vClone.find(oldV);
-        if (it != vClone.end()) return it->second;
-        const u32 nv = static_cast<u32>(cage.vertices.size());
-        cage.vertices.push_back({nextIdStr(cage, "v"), cage.vertices[oldV].pos});
-        vClone.emplace(oldV, nv);
-        return nv;
+    std::vector<u32> vertices, plan;
+    std::unordered_map<u32, u32> slot;
+    auto intern = [&](u32 v) {
+        const auto [it, added] = slot.try_emplace(v, static_cast<u32>(vertices.size()));
+        if (added) vertices.push_back(v);
+        return it->second;
     };
-
-    SplineSequence newSeq{};
-    newSeq.id = nextIdStr(cage, "q");
-    newSeq.closed = false;
-    std::vector<u32> newSegs;
-    newSegs.reserve(segsToCopy.size());
-
-    for (u32 si : segsToCopy) {
-        if (si >= cage.segments.size()) continue;
-        const SplineSegment src = cage.segments[si];
-        SplineSegment dup = src;
-        dup.id       = nextIdStr(cage, "s");
-        dup.a        = cloneV(src.a);
-        dup.b        = cloneV(src.b);
-        dup.sequence = newSeq.id;
-        if (newSeq.first == kInvalidU32) newSeq.first = dup.a;
-        const u32 nsi = static_cast<u32>(cage.segments.size());
-        cage.segments.push_back(std::move(dup));
-        newSeq.segments.push_back(nsi);
-        newSegs.push_back(nsi);
+    plan.reserve(2 * edges.size());
+    for (u32 i : edges) {
+        const auto& e = cage.segments[i];
+        if (e.a >= cage.vertices.size() || e.b >= cage.vertices.size()) return 0;
+        plan.push_back(intern(e.a));
+        plan.push_back(intern(e.b));
     }
-    if (newSegs.size() >= 2 &&
-        cage.segments[newSegs.front()].a == cage.segments[newSegs.back()].b) {
-        newSeq.closed = true;
-    }
-    if (!newSeq.segments.empty()) cage.sequences.push_back(std::move(newSeq));
-    repairSequenceRuns(cage);
+    if (!planSplineCopies(plan)) return 0;
 
-    const bool hadSegs = !sel.segments.empty();
+    // Vertex selections can include isolated controls. Keep their selection
+    // order, independent of the order used to trace connected components.
+    if (!byEdge) {
+        vertices.clear();
+        slot.clear();
+        for (u32 v : sel.vertices) {
+            if (v >= cage.vertices.size()) return 0;
+            intern(v);
+        }
+    }
+    const auto firstPoint = static_cast<u32>(cage.vertices.size());
+    const auto firstEdge = static_cast<u32>(cage.segments.size());
+    cage.nextId = syncSplineNextId(cage);
+    cage.vertices.reserve(cage.vertices.size() + vertices.size());
+    for (u32 v : vertices) cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), cage.vertices[v].pos});
+    const auto freeCount = cage.freeHandles.size();
+    for (size_t i = 0; i < freeCount; ++i) {
+        auto h = cage.freeHandles[i];
+        const auto it = slot.find(h.vertex);
+        if (it != slot.end()) {
+            h.vertex = firstPoint + it->second;
+            cage.freeHandles.push_back(h);
+        }
+    }
+
+    // Mint q,s pairs in selection order. Only the seed q of a joined
+    // component survives, just as in the browser's ID-based cage.
+    std::vector<std::string> owners;
+    owners.reserve(edges.size());
+    cage.segments.reserve(cage.segments.size() + edges.size());
+    for (u32 i : edges) {
+        auto copy = cage.segments[i];
+        owners.push_back(nextBase36Id(cage.nextId, 'q'));
+        copy.id = nextBase36Id(cage.nextId, 's');
+        copy.a = firstPoint + slot.at(copy.a);
+        copy.b = firstPoint + slot.at(copy.b);
+        cage.segments.push_back(std::move(copy));
+    }
+    u32 lastSeed = kInvalidU32;
+    for (size_t i = 0; i < plan.size(); i += 2) {
+        const u32 index = firstEdge + (plan[i] & ~kCopyFlag), seed = plan[i + 1] & ~kCopyFlag;
+        auto& copy = cage.segments[index];
+        if (plan[i] & kCopyFlag) {
+            std::swap(copy.a, copy.b);
+            std::swap(copy.ha, copy.hb);
+        }
+        if (seed != lastSeed) {
+            lastSeed = seed;
+            cage.sequences.push_back({std::move(owners[seed]), (plan[i + 1] & kCopyFlag) != 0, copy.a, {}});
+        }
+        auto& q = cage.sequences.back();
+        q.segments.push_back(index);
+        copy.sequence = q.id;
+    }
     sel.clear();
-    if (hadSegs) {
-        sel.segments = newSegs;
-    } else {
-        for (const auto& [oldV, newV] : vClone) insertUniqueSorted(sel.vertices, newV);
-    }
-    return static_cast<u32>(newSegs.size());
+    auto& selected = byEdge ? sel.segments : sel.vertices;
+    selected.resize(byEdge ? edges.size() : vertices.size());
+    std::iota(selected.begin(), selected.end(), byEdge ? firstEdge : firstPoint);
+    return static_cast<u32>(edges.size());
 }
 
 u32 extrudeSplinePatchCells(SplineCageData& cage,

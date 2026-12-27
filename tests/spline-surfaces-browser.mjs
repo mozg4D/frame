@@ -206,6 +206,58 @@ async function splineTopologyBrowserChecks(page){
     const last=await call('spline.delete',{id:spline.hash,segments:[edges[0].id]});assert.equal(last.removed,true);
     await call('edit.history',{action:'undo'});assert.deepEqual(await data(spline.hash),edited);
   });
+  await check('Ctrl-copy restores selection across history and saves the copied cycle',async()=>{
+    await call('scene.new');
+    const {hash:id}=await call('scene.create',{type:'spline'});
+    const seed=await page.evaluate(()=>{
+      const K=FrameSpline.K(), d=K.createSplineData();
+      const v=[[-40,-30,0],[40,-30,0],[40,30,0],[-40,30,0]].map(p=>K.addSplineVertex(d,p));
+      const edges=[[1,2],[1,0],[2,3],[3,0]].map(([a,b])=>K.addSplineSegment(d,K.addSplineSequence(d),v[a],v[b]));
+      d.segments[edges[1]].ha=[-7,2,0];d.segments[edges[1]].hb=[3,2,0];
+      d.segments[edges[1]].approximation={angle:7};
+      d.freeHandles[v[0]]={in:[-3.125,0,0],out:[2.75,0,0]};
+      d.version=4;
+      d.sourceCells=[{loops:[[1,0,2,3].map(i=>({edge:edges[i],reversed:i===1}))]}];
+      return {d,edges};
+    });
+    await call('spline.replace',{id,data:seed.d});
+    const original=await data(id);
+    await call('view.set',{index:2,single:true,mode:'edge',focus:id,snap:false,quantize:false,pivot:false});
+    await call('scene.select',{ids:[id],mode:'edge',components:seed.edges});
+    const selected=async()=>(await call('scene.inspect')).selection.components;
+    const before=await selected();
+    assert.deepEqual(before,seed.edges);
+    await call('diagnostics.frame',{frames:1});
+    const xy=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested);
+    await timed('Prepare and publish a copied cycle',async()=>{
+      await page.keyboard.down('Control');
+      try {
+        await page.mouse.move(...xy);await page.mouse.down();
+        await page.mouse.move(xy[0]+32,xy[1],{steps:6});await page.mouse.up();
+      } finally {await page.keyboard.up('Control');}
+      await page.waitForFunction(()=>!frameEngine.transforming&&!FrameSpline.isEditing());
+      await call('scene.inspect');
+    });
+    const edited=await data(id), copied=await selected();
+    assert.equal(copied.length,4);
+    assert.ok(copied.every(k=>edited.segments[k]&&!original.segments[k]));
+    assert.equal(edited.sequences.length,5);
+    const cycle=edited.sequences.at(-1);
+    assert.ok(cycle.closed);
+    assert.deepEqual(cycle.segments,[0,2,3,1].map(i=>copied[i]));
+    assert.deepEqual(edited.sourceCells,original.sourceCells);
+    assert.equal(Object.keys(edited.freeHandles).length,2);
+    assert.equal(edited.segments[copied[1]].approximation.angle,7);
+    await call('edit.history',{action:'undo'});
+    assert.deepEqual(await data(id),original);
+    assert.deepEqual(await selected(),before);
+    await call('edit.history',{action:'redo'});
+    assert.deepEqual(await data(id),edited);
+    assert.deepEqual(await selected(),copied);
+    const {base64}=await call('scene.export',{includeData:true});
+    await call('scene.open',{name:'cycle-copy.hash',base64});
+    assert.deepEqual(await data(id),edited);
+  });
   return {pass:true,checks,timings};
 }
   return {splineTopologyEditChecks, splineTopologyBrowserChecks};

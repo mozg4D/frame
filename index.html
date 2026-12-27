@@ -29457,6 +29457,61 @@ if (drawing) {
     }
     return true;
   }
+  function copySplineEdges(d, base, vertices, edges, K0) {
+    // Only compact local endpoint slots cross the boundary. The plan also
+    // applies to Shift's new frontier before the host replaces its cap.
+    const slots = new Map(), rows = new Uint32Array(edges.size * 2);
+    let at = 0;
+    for (const id of edges) {
+      const e = base.segments[id];
+      for (const v of [e.a, e.b]) {
+        if (!slots.has(v)) slots.set(v, slots.size);
+        rows[at++] = slots.get(v);
+        vertices.add(v);
+      }
+    }
+    globalThis.frameWasm.splineCopyPlan(rows);
+
+    const map = new Map(), created = [], edgeCopies = new Map(), start = d.sequences.length;
+    for (const v of vertices) {
+      const copy = K0.addSplineVertex(d, base.vertices[v]);
+      map.set(v, copy);
+      if (base.freeHandles[v]) d.freeHandles[copy] = structuredClone(base.freeHandles[v]);
+    }
+    for (const id of edges) {
+      const q = K0.addSplineSequence(d), e = base.segments[id];
+      const copy = K0.addSplineSegment(d, q, map.get(e.a), map.get(e.b), e.ha, e.hb);
+      const span = d.segments[copy];
+      if (e.soft !== undefined) span.soft = e.soft;
+      if (e.boundary !== undefined) span.boundary = e.boundary;
+      if (e.approximation) span.approximation = structuredClone(e.approximation);
+      created.push(copy);
+      edgeCopies.set(id, copy);
+    }
+
+    // The first selected span of each path supplies its sequence ID. Seeds
+    // increase, so compact only the provisional tail, keeping older IDs live.
+    let write = start, last = -1, q;
+    for (let i = 0; i < rows.length; i += 2) {
+      const span = d.segments[created[rows[i] & 0x7fffffff]], seed = rows[i + 1] & 0x7fffffff;
+      if (rows[i] >>> 31) {
+        [span.a, span.b] = [span.b, span.a];
+        [span.ha, span.hb] = [span.hb, span.ha];
+      }
+      if (last !== seed) {
+        last = seed;
+        q = d.sequences[start + seed];
+        d.sequences[write++] = q;
+        q.closed = !!(rows[i + 1] >>> 31);
+        q.first = span.a;
+        q.segments.length = 0;
+      }
+      span.sequence = q.id;
+      q.segments.push(span.id);
+    }
+    d.sequences.length = write;
+    return {map, created, edgeCopies};
+  }
   function prepareDragTopology(g,kind){
     if (g.topology || g.plan.handles.length || g.plan.free.length)
       return;
@@ -29468,53 +29523,10 @@ if (drawing) {
     }
     const inferredCells = kind === 'extrude' ?
       cells(base).flatMap((c, i) => c.loops.every(l => l.every(r => edges.has(r.edge))) ? ['cell:' + i] : []) :
-      [], map = new Map(), created = [], edgeCopies = new Map();
-    if(vertices.size===1&&!edges.size)return;
-    if(canvas.dataset.elementMode==='vertex'&&vertices.size===2&&edges.size===1&&kind!=='copy')kind='extrude';
-    if (edges.size) {
-      for (const id of edges) {
-        const e = base.segments[id];
-        vertices.add(e.a);
-        vertices.add(e.b);
-      }
-      for (const v of vertices) {
-        map.set(v, K0.addSplineVertex(d, base.vertices[v].slice()));
-        if (base.freeHandles[v])
-          d.freeHandles[map.get(v)] = structuredClone(base.freeHandles[v]);
-      }
-      for (const id of edges) {
-        const q = K0.addSplineSequence(d);
-        const e = base.segments[id], copy = K0.addSplineSegment(d, q, map.get(e.a), map.get(e.b),
-          e.ha.slice(),
-          e.hb.slice()
-        );
-        Object.assign(d.segments[copy],
-          { soft: e.soft, boundary: e.boundary, approximation: structuredClone(e.approximation) }
-        );
-        created.push(copy);
-        edgeCopies.set(id, copy);
-      }
-      const remaining = new Set(created);
-      while (remaining.size) {
-        const seed = remaining.values().next().value, group = [seed], vs =
-          new Set([d.segments[seed].a, d.segments[seed].b]);
-        remaining.delete(seed);
-        for (let changed = true; changed;) {
-          changed = false;
-          for (const id of remaining) {
-            const e = d.segments[id];
-            if (vs.has(e.a) || vs.has(e.b)) {
-              group.push(id);
-              vs.add(e.a);
-              vs.add(e.b);
-              remaining.delete(id);
-              changed = true;
-            }
-          }
-        }
-        K0.setSegmentsAsSequence(d, group);
-      }
-      if (kind === 'extrude') {
+      [];
+    if (!edges.size) return;
+    const {map, created, edgeCopies} = copySplineEdges(d, base, vertices, edges, K0);
+    if (kind === 'extrude') {
         // The cap topology is replaced here, before deletion reaches the WASM kernel.
         delete d.sourceCells;d.version=2;
         const cells = FrameSpline.cells(base),
@@ -29554,8 +29566,7 @@ if (drawing) {
         g.capEdges = chosen.size ? new Set(created) : null;
       }
 
-      edit.selection=new Set(canvas.dataset.elementMode==='vertex'?[...map.values()]:created);
-  } else return;
+    edit.selection=new Set(canvas.dataset.elementMode==='vertex'?[...map.values()]:created);
   window.frameEngine.noteSplineTopology(g.n.nativeHash, edgeCopies);
   cellCache.delete(d);
   g.topology = true;
@@ -39300,6 +39311,18 @@ const FrameWasmCore=(()=>{
     splineSplit(a,ha,hb,b,t,motion=false){
       requireReady();ensureSplineScratch(16);stats.splineAuthorOps++;
       return spHelpers.splineSplit(ex,mem,spTPtr,a,ha,hb,b,t,motion);
+    },
+    splineCopyPlan(rows){
+      requireReady();stats.splineAuthorOps++;
+      const n=rows.length;
+      if(!n||n%2||Object.prototype.toString.call(rows)!=='[object Uint32Array]'||rows.byteLength>0xffffffff)throw Error('Invalid spline copy');
+      const large=rows.byteLength>65536;
+      if(!large){ensureSplineScratch(n/2);new Uint32Array(mem.buffer,spTPtr,n).set(rows);}
+      const p=large?allocCopy(rows):spTPtr;
+      try{
+        if(!ex.frame_wasm_spline_copy_plan(p,n/2))throw Error('Invalid spline copy');
+        rows.set(new Uint32Array(mem.buffer,p,n));
+      }finally{if(large)ex.frame_wasm_free(p);}
     },
     splineTangentEnds(rows,hard){
       requireReady();stats.splineAuthorOps++;

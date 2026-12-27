@@ -92,6 +92,13 @@ bool setSplineSoft(SplineCageData& cage,
                    bool soft = true,
                    const SoftAnchor* anchor = nullptr);
 
+// One row per copied edge, in selection order. Input [endpoint slot A, B]
+// uses compact local slots < 2 * edge count. Output is in path order:
+// [source slot | reversed, seed slot | closed]. A branched component keeps
+// each span separate. Invalid input is rejected before writing any rows.
+inline constexpr u32 kCopyFlag = 1u << 31;
+bool planSplineCopies(std::span<u32> rows);
+
 struct SetSequenceResult {
     bool ok = false;
     std::string reason;

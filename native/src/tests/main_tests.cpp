@@ -6029,6 +6029,39 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
               "U4 cancellation restores original free handles");
     }
 
+    // The native gizmo must save the original selection for its caller
+    // and commit both geometry and handle ownership in a single history item.
+    {
+        SceneStore scene;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Spline;
+        desc.splineData.cage = spline_edit::makeSquareSpline(1, 1, 0, 2);
+        desc.splineData.cage.freeHandles = {{0, {-0.125, 0, 0}, {0.25, 0, 0}}};
+        const auto id = scene.createEntity(desc);
+        scene.evaluateHierarchy(jobs);
+        ViewportCamera camera(ViewKind::Right);
+        camera.setOrthoCenterAndHalfHeight({0, 0, 0}, 2.0);
+        camera.updateMatrices(16.0f / 9.0f, {0, 0, 0});
+        spline_edit::SplineSelection selected, prior;
+        selected.segments = {0,1,2,3};
+        editor::TransformGizmo gizmo;
+        CHECK(gizmo.beginSplineDragEx(scene, id, selected, camera, 1280, 720, 1.0f, 640, 360,
+              true, false, editor::GizmoPart::MoveScreen), "Ctrl-copy begins on the native gizmo");
+        gizmo.updateSplineDrag(scene, selected, camera, 1280, 720, 685, 345);
+        CHECK(gizmo.endSplineDrag(scene, selected, nullptr, &prior) &&
+              prior.segments == std::vector<u32>({0,1,2,3}) && selected.segments == std::vector<u32>({4,5,6,7}),
+              "Ctrl-copy retains before and after selection for native history");
+        const auto& after = scene.splineData(id)->cage;
+        CHECK(after.segments.size() == 8 && after.freeHandles.size() == 2 && after.sequences.back().closed,
+              "Native Ctrl-copy commits a detached cycle and its free handle");
+        const auto next = after.nextId;
+        CHECK(scene.undo() && scene.isAlive(id) && scene.splineData(id)->cage.segments.size() == 4 &&
+              scene.splineData(id)->cage.freeHandles.size() == 1, "One native Undo restores the original cycle");
+        CHECK(scene.redo() && scene.isAlive(id) && scene.splineData(id)->cage.nextId == next &&
+              scene.splineData(id)->cage.segments.size() == 8 && scene.splineData(id)->cage.freeHandles.size() == 2,
+              "Native Redo restores the copied IDs and handle");
+    }
+
     // U4. The absolute Soft thresholds are specified in millimetres.
     {
         SplineCageData cage;
@@ -7571,6 +7604,56 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         std::vector<u32> capCells;
         const u32 extCells = spline_edit::extrudeSplinePatchCells(cage, std::array<u32, 1>{0u}, {0.0, 0.5, 0.0}, capCells);
         CHECK(extCells >= 4 && capCells.size() == 1, "extrudeSplinePatchCells builds perimeter walls & moved cap cell");
+
+        // Copy order differs from traversal. Keep the seed's ID, reverse the
+        // second handle pair when needed and keep unrelated records untouched.
+        SplineCageData copySource{};
+        copySource.vertices = {{"v1", {0,0,0}}, {"v2", {1,0,0}}, {"v3", {2,1,0}}, {"v4", {0,2,0}}};
+        copySource.segments = {{"s5", 1, 2, {}, {}, "q9"}, {"s6", 1, 0, {7,0,0}, {-4,0,0}, "qa"},
+                               {"s7", 2, 3, {}, {}, "qb"}, {"s8", 3, 0, {}, {}, "qc"}};
+        copySource.sequences = {{"q9", false, 1, {0}}, {"qa", false, 1, {1}},
+                                {"qb", false, 2, {2}}, {"qc", false, 3, {3}}};
+        copySource.freeHandles.push_back({0, {-3.125, 0, 0}, {2.75, 0, 0}});
+        copySource.segments[1].hasSoft = copySource.segments[1].soft = true;
+        copySource.segments[1].hasBoundary = true;
+        copySource.segments[1].approxAngle = 13;
+        SplineCell sourceCell{};
+        sourceCell.loops.push_back({{1,true},{0,false},{2,false},{3,false}});
+        copySource.sourceCells.push_back(std::move(sourceCell));
+        spline_edit::SplineSelection copySel{};
+        copySel.segments = {0,1,2,3};
+        auto copied = copySource;
+        CHECK(spline_edit::duplicateSplineSelection(copied, copySel) == 4 &&
+              copySel.segments == std::vector<u32>({4,5,6,7}) && copied.sequences.size() == 5 &&
+              copied.sequences.back().closed && copied.sequences.back().segments == std::vector<u32>({4,6,7,5}) &&
+              copied.sequences.back().id == "qh" && copied.nextId == 25,
+              "Ctrl-copy joins scrambled components using selection-ordered base36 IDs");
+        CHECK(copied.segments[5].a == 6 && copied.segments[5].b == 4 && copied.segments[5].ha.x == -4 &&
+              copied.segments[5].hb.x == 7 && copied.segments[5].soft && copied.segments[5].hasBoundary &&
+              !copied.segments[5].boundary && copied.segments[5].approxAngle == 13 &&
+              copied.freeHandles.size() == 2 && copied.freeHandles[1].vertex == 6 &&
+              copied.freeHandles[1].in.x == -3.125 && copied.freeHandles[1].out.x == 2.75,
+              "Ctrl-copy detaches free handles and retains segment metadata while reversing");
+        CHECK(copied.sourceCells.size() == 1 && copied.sourceCells[0].loops[0][0].edge == 1 &&
+              copied.sourceCells[0].loops[0][0].reversed && copied.segments[1].ha.x == 7 &&
+              copied.sequences[0].id == "q9" && copied.sequences[0].segments == std::vector<u32>({0}),
+              "Ctrl-copy leaves authored cell references and source sequences intact");
+        CHECK(spline_edit::duplicateSplineSelection(copied, copySel) == 4 &&
+              copySel.segments == std::vector<u32>({8,9,10,11}) && copied.freeHandles.size() == 3 &&
+              copied.sequences.back().closed && copied.sequences.back().segments == std::vector<u32>({8,10,11,9}),
+              "Ctrl-copy can immediately repeat on the remapped segment selection");
+        copySel.clear();
+        copySel.vertices = {0,1,2};
+        auto byPoint = copySource;
+        CHECK(spline_edit::duplicateSplineSelection(byPoint, copySel) == 2 &&
+              copySel.vertices == std::vector<u32>({4,5,6}) && copySel.segments.empty() &&
+              byPoint.sequences.back().first == 6 && byPoint.sequences.back().segments == std::vector<u32>({4,5}) &&
+              byPoint.freeHandles.back().vertex == 4,
+              "Ctrl-copy by vertex keeps the new vertex selection and both-end spans");
+        copySel.segments = {0,99};
+        CHECK(!spline_edit::duplicateSplineSelection(copySource, copySel) && copySource.nextId == 1 &&
+              copySource.segments.size() == 4 && copySel.segments == std::vector<u32>({0,99}),
+              "Stale copy selection cannot partially clone a component");
 
         // A rejected edit must not even advance a stale nextId. Joining a
         // reversed pair inside a closed run keeps the seam and cell winding.
