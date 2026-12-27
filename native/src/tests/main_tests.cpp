@@ -22705,6 +22705,49 @@ static void testPortableUngroup(JobSystem& jobs) {
           "F27 indirect generator cycles reject all inputs before publication and preserve Redo");
     CHECK(commands.dispatch("scene.create", {{"type", std::string("lathe")},
               {"inputs", std::vector{nested}}}).ok, "F27 shape inputs follow nested native Instances");
+
+    // The old branch A -> J -> I reaches I through J, an Instance of I.
+    // Moving both rows to a generator under a reference to A releases both
+    // child edges. Testing I alone would retain A -> J and reject the edit.
+    for (const auto kind : {EntityKind::Instance, EntityKind::Cloner}) for (bool reverse : {false, true}) {
+        SceneStore doc;
+        CommandBus api;
+        registerCoreSceneCommands(api, doc);
+        auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        auto world = [&](EntityId id) { return doc.liveWorldFrame(doc.toDense(id)); };
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        d.local = SceneFrame::fromMm(editor::PackedFrame{1,0,0, .5,1,0, .25,.5,1, 12.25,4,-2});
+        const auto branch = doc.createEntity(d);
+        d.parent = branch;
+        const auto child = doc.createEntity(d);
+        d.kind = EntityKind::Instance;
+        d.instanceParams.sourceGuid = guid(child);
+        const auto ref = doc.createEntity(d);
+        d.parent = EntityId::invalid();
+        d.kind = kind;
+        if (kind == EntityKind::Instance) d.instanceParams.sourceGuid = guid(branch);
+        else d.clonerParams.targetGuid = guid(branch);
+        const auto parent = doc.createEntity(d);
+        doc.selectSingle(parent);
+        const auto original = doc.orderedGuids();
+        const auto a = world(child), b = world(ref);
+        const auto rows = reverse ? std::vector{ref, child} : std::vector{child, ref};
+        const auto made = api.dispatch("scene.create", {{"type", std::string("symmetry")}, {"parent", parent},
+                                                       {"inputs", rows}});
+        CHECK(made.ok && doc.isAlive(made.affectedEntity), "F27 both old parents are released before testing links");
+        if (!made.ok || !doc.isAlive(made.affectedEntity)) continue;
+        const auto id = guid(made.affectedEntity);
+        auto published = [&] {
+            const auto now = doc.findByGuid(id);
+            return doc.isAlive(now) && doc.parentOf(now) == parent && doc.childrenOf(now) == rows &&
+                   doc.selectedEntity() == now && world(child) == a && world(ref) == b;
+        };
+        CHECK(published() && doc.undoDepth() == 1 && doc.historyBytes(), "F27 one ordered creation preserves shear");
+        CHECK(doc.undo() && doc.orderedGuids() == original && doc.selectedEntity() == parent &&
+              doc.parentOf(child) == branch && doc.parentOf(ref) == branch && world(child) == a && world(ref) == b &&
+              doc.redo() && published(), "F27 both generator input orders replay parents, frames and focus");
+    }
 }
 
 static void testReplayAdmission(JobSystem& jobs) {

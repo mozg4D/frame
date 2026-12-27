@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <utility>
-#include <unordered_set>
 
 namespace frame::editor {
 namespace {
@@ -45,12 +44,7 @@ std::vector<EntityId> generatorInputs(const SceneStore& scene,
         }
         return roots;
     }
-    std::vector<EntityId> roots;
-    std::unordered_set<u32> seen;
-    roots.reserve(inputs.size());
-    for (const auto id : inputs)
-        if (scene.isAlive(id) && seen.insert(id.raw).second) roots.push_back(id);
-    return roots;
+    return {inputs.begin(), inputs.end()};
 }
 
 CommandResult wrapChildren(SceneStore& scene, EntityCreateDesc& d, std::span<const EntityId> children,
@@ -58,22 +52,10 @@ CommandResult wrapChildren(SceneStore& scene, EntityCreateDesc& d, std::span<con
     if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive"};
     d.parent = parent;
     auto beforeSelection = scene.captureSelection();
-    const EntityId owner = scene.createEntity(d, SceneStore::Insert::Front);
-    const Guid128 parentGuid = scene.guids()[scene.toDense(owner)];
     HistoryEntry hist{};
     hist.label = "Create " + label;
-    hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(owner)});
-    for (EntityId child : children) {
-        if (!scene.isAlive(child) || child == owner || scene.isAncestorOf(child, owner)) continue;
-        const u32 slot = scene.toDense(child);
-        const auto oldParent = scene.parentSlots()[slot];
-        const Guid128 oldGuid = oldParent != kInvalidU32 ? scene.guids()[oldParent] : Guid128{};
-        const Guid128 guid = scene.guids()[slot];
-        const auto local = scene.localFrames()[slot];
-        if (scene.reparentEntity(child, owner, true, false)) {
-            hist.ops.push_back(HistoryReparentOp{guid, oldGuid, parentGuid, local, scene.localFrames()[scene.toDense(child)]});
-        }
-    }
+    const auto owner = scene.createGeneratorWithInputs(d, children, hist);
+    if (!owner.isValid()) return {false, "Invalid generator inputs, dependency cycle or frame", {}, "INVALID_ARGUMENT"};
     if (markCad) scene.markCadDirty();
     commitCreationWithSelection(scene, std::move(hist), owner, std::move(beforeSelection));
     return {true, "Created " + d.name, owner};

@@ -1142,6 +1142,8 @@ public:
                                            std::optional<Guid128> reference = std::nullopt) const;
     bool                  wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const;
     bool                  wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const;
+    EntityId              createGeneratorWithInputs(const EntityCreateDesc& desc, std::span<const EntityId> inputs,
+                                                     HistoryEntry& history);
     bool                  isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEntity,
                                               std::optional<EntityId> proposedParent = std::nullopt) const;
     bool                  freezeTargetsForRemovedEntities(std::span<const EntityId> removedIds,
@@ -1495,7 +1497,8 @@ private:
         std::vector<EntityId> owners;
     };
     bool readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner = EntityId::invalid(),
-                         EntityId parent = EntityId::invalid(), std::optional<Guid128> reference = {}) const;
+                         EntityId parent = EntityId::invalid(), std::optional<Guid128> reference = {},
+                         const std::unordered_set<u32>* adopted = nullptr) const;
     SceneFrame evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal = nullptr) const;
     bool freezeDeletedTargets(std::span<const EntityId> ids, std::span<const u8> removed,
                               TransformDeltaEntry& delta) const;
@@ -1738,7 +1741,10 @@ private:
     // Conservative across Undo, Redo and deletion. All keys ever assigned
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
-    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
+    bool inputsCreateInstanceCycle(std::span<const EntityId> inputs, EntityId parent) const;
+    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local, const EntityCreateDesc* pending = nullptr) const;
+    void publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
+                            const SceneFrame* parentWorld = nullptr);
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
     struct CopyPlacement;
     std::vector<EntityId> duplicateRoots(std::span<const EntityId> roots, bool recordUndo,

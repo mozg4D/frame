@@ -1662,21 +1662,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const bool shapeInputs = patchGenerator || t == "lathe" || t == "sweep";
                 if (!shapeInputs && t != "extrude" && t != "unite" && t != "boolean" && t != "cloner" && t != "symmetry")
                     return {false, "inputs require a generator", {}, "INVALID_ARGUMENT"};
-                std::unordered_set<u32> seen;
-                if (inputs->size() > 1) seen.reserve(inputs->size());
                 for (EntityId inp : *inputs) {
                     if (!inp.isValid() || !scene.isAlive(inp)) return {false, "Input entity not alive", {}, "NOT_FOUND"};
-                    if (inputs->size() > 1 && !seen.insert(inp.raw).second)
-                        return {false, "Duplicate generator input", {}, "INVALID_ARGUMENT"};
                     if (shapeInputs && !acceptsShapeInput(scene, inp))
                         return {false, "Generator inputs must contain native splines, spline Instances or groups", {}, "INVALID_ARGUMENT"};
-                    // The pending owner adds no references on the path to its parent.
-                    // Test each proposed move now, before wrapChildren can commit a partial input list.
-                    if (parentArg && parentArg->isValid() && scene.parentOf(inp) != *parentArg &&
-                        (*parentArg == inp || scene.isAncestorOf(inp, *parentArg) ||
-                         scene.wouldReparentCreateInstanceCycle(inp, *parentArg) ||
-                         scene.wouldReparentCreateTargetCycle(inp, *parentArg)))
-                        return {false, "Generator parent would create a dependency cycle", {}, "INVALID_ARGUMENT"};
                 }
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};

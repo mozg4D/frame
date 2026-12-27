@@ -258,7 +258,7 @@ std::vector<EntityId> SceneStore::subtreeOf(EntityId root) const {
 // Unrelated rows do not need scratch. A parent's path is shared by all its
 // children and remains finite even when the proposed edit would cycle.
 bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner, EntityId parent,
-                                 std::optional<Guid128> reference) const {
+                                 std::optional<Guid128> reference, const std::unordered_set<u32>* adopted) const {
     using Row = editor::TargetRow;
     if ((owner.isValid() && !isAlive(owner)) || (parent.isValid() && !isAlive(parent))) return false;
     auto& [rows, owners] = graph;
@@ -308,7 +308,8 @@ bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId own
     }
     if (rows.empty()) return true;
     for (size_t i = 0; i < owners.size(); ++i) {
-        const auto next = owners[i] == owner ? parent : parentOf(owners[i]);
+        const bool moved = owners[i] == owner || (adopted && adopted->contains(owners[i].raw));
+        const auto next = moved ? parent : parentOf(owners[i]);
         if (next.isValid() && !(evaluate && kinds_[handles_.toDense(next)] == EntityKind::Cloner)) {
             const auto index = slot(next);
             rows[i].parent = index;
@@ -392,24 +393,12 @@ bool SceneStore::isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEnt
 }
 
 bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const {
-    if ((instanceParams_.empty() && clonerParams_.empty()) || !isAlive(id)) return false;
-    if (!newParent.isValid()) return false;
-    if (!isAlive(newParent)) return true;
-    if (id == newParent || isAncestorOf(id, newParent)) return true;
+    return isAlive(id) && inputsCreateInstanceCycle({&id, 1}, newParent);
+}
 
-    // Reparenting `id` under `newParent` adds edge `newParent -> id`.
-    // Two invalid configurations must be rejected:
-    //  1) Forward cycle: an ancestor of `newParent` (incl. `newParent`) is reachable from `id`
-    //     via child edges (subtree of `id`) + Instance/Cloner target edges.
-    //  2) Reverse containment: an ancestor of `newParent` (incl. `newParent`) is an Instance/Cloner whose
-    //     reference graph (following Instance/Cloner target and child edges, excluding old edge into `id`)
-    //     reaches any node in `subtreeOf(id)` (e.g., Source/Target moved under its own Instance/Cloner).
-    std::unordered_set<u32> ancestors;
-    std::vector<EntityId> ancestorList;
-    for (EntityId anc = newParent; anc.isValid() && isAlive(anc); anc = parentOf(anc)) {
-        if (!ancestors.insert(anc.raw).second) break;
-        ancestorList.push_back(anc);
-    }
+bool SceneStore::inputsCreateInstanceCycle(std::span<const EntityId> inputs, EntityId newParent) const {
+    if (inputs.empty() || !newParent.isValid() || (instanceParams_.empty() && clonerParams_.empty())) return false;
+    if (!isAlive(newParent)) return true;
     auto pushRefEdges = [&](EntityId cur, std::vector<EntityId>& q, std::unordered_set<u32>& vis) {
         if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
             const EntityId ref = findByGuid(it->second.sourceGuid);
@@ -420,43 +409,45 @@ bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParen
             if (ref.isValid() && isAlive(ref) && vis.insert(ref.raw).second) q.push_back(ref);
         }
     };
-    {
-        std::vector<EntityId> queue{id};
-        std::unordered_set<u32> visited{id.raw};
-        for (size_t qi = 0; qi < queue.size(); ++qi) {
-            const EntityId cur = queue[qi];
-            if (ancestors.contains(cur.raw)) return true;
-            pushRefEdges(cur, queue, visited);
-            for (EntityId ch : childrenOf(cur)) {
-                if (ch == id) continue;
-                if (visited.insert(ch.raw).second) queue.push_back(ch);
-            }
-        }
+    std::unordered_set<u32> ancestors;
+    std::vector<EntityId> reverse;
+    std::unordered_set<u32> reverseSeen;
+    for (EntityId anc = newParent; anc.isValid() && isAlive(anc); anc = parentOf(anc)) {
+        if (!ancestors.insert(anc.raw).second) break;
+        pushRefEdges(anc, reverse, reverseSeen);
     }
-    std::unordered_set<u32> idSubtree;
-    for (EntityId sub : subtreeOf(id)) idSubtree.insert(sub.raw);
-    for (EntityId anc : ancestorList) {
-        std::vector<EntityId> seeds;
-        if (const auto it = instanceParams_.find(anc.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
-            if (const EntityId src = findByGuid(it->second.sourceGuid); src.isValid() && isAlive(src)) seeds.push_back(src);
-        }
-        if (const auto cit = clonerParams_.find(anc.raw); cit != clonerParams_.end() && cit->second.targetGuid.isValid()) {
-            if (const EntityId tgt = findByGuid(cit->second.targetGuid); tgt.isValid() && isAlive(tgt)) seeds.push_back(tgt);
-        }
-        if (seeds.empty()) continue;
-        std::vector<EntityId> queue;
-        std::unordered_set<u32> visited;
-        for (EntityId s : seeds) {
-            if (visited.insert(s.raw).second) queue.push_back(s);
-        }
-        for (size_t qi = 0; qi < queue.size(); ++qi) {
-            const EntityId cur = queue[qi];
-            if (idSubtree.contains(cur.raw)) return true;
-            pushRefEdges(cur, queue, visited);
-            for (EntityId ch : childrenOf(cur)) {
-                if (ch == id) continue; // `id` is detaching from its old parent
-                if (visited.insert(ch.raw).second) queue.push_back(ch);
-            }
+
+    // Every input becomes a child of the same owner. Reachability from
+    // their union already includes both ends of any released internal edge.
+    std::vector<EntityId> queue(inputs.begin(), inputs.end());
+    std::unordered_set<u32> visited;
+    for (auto id : inputs) visited.insert(id.raw);
+    for (size_t i = 0; i < queue.size(); ++i) {
+        const auto cur = queue[i];
+        if (ancestors.contains(cur.raw)) return true;
+        pushRefEdges(cur, queue, visited);
+        for (auto child : childrenOf(cur))
+            if (visited.insert(child.raw).second) queue.push_back(child);
+    }
+    if (reverse.empty()) return false;
+
+    // A destination Instance or Cloner must not refer back into an input.
+    // A reference still follows its target, but *all* old parent edges to
+    // the moving roots have been cut, regardless of their argument order.
+    queue.assign(inputs.begin(), inputs.end());
+    visited.clear();
+    for (auto id : inputs) visited.insert(id.raw);
+    for (size_t i = 0; i < queue.size(); ++i)
+        for (auto child : childrenOf(queue[i]))
+            if (visited.insert(child.raw).second) queue.push_back(child);
+    for (size_t i = 0; i < reverse.size(); ++i) {
+        const auto cur = reverse[i];
+        if (visited.contains(cur.raw)) return true;
+        pushRefEdges(cur, reverse, reverseSeen);
+        for (auto child : childrenOf(cur)) {
+            // From outside the moving subtrees a child in the union can
+            // only be a moving root. Its former parent no longer owns it.
+            if (!visited.contains(child.raw) && reverseSeen.insert(child.raw).second) reverse.push_back(child);
         }
     }
     return false;
@@ -1088,7 +1079,8 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     }
 }
 
-bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal) const {
+bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal,
+                                    const EntityCreateDesc* pending) const {
     // Read the live authoring paths even before hierarchy evaluation. No
     // scene-sized copy or rank scan is needed for direct parent assignment.
     std::vector<editor::ParentFrame> path;
@@ -1106,6 +1098,11 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& aft
     };
     if (!append(slot, true)) return false;
     const auto split = path.size();
+    if (pending) {
+        // createEntity appends a fresh dense slot. Its Browser order is independent.
+        const bool cut = pending->kind == EntityKind::Cloner;
+        path.push_back({count(), cut ? 1u : 0u, cut ? SceneFrame{}.packedMm() : pending->local.packedMm()});
+    }
     if (!append(newParentSlot, false)) return false;
     const std::span<const editor::ParentFrame> rows(path);
     editor::ParentChange change{};
@@ -1122,18 +1119,65 @@ bool SceneStore::installParentFrame(u32 slot, const editor::ParentEdit& edit, bo
     if (!editor::writeParent(state, edit, inverse)) return false;
     const u32 parent = state.parent.isValid() ? handles_.toDense(findByGuid(state.parent)) : kInvalidU32;
     if (state.parent.isValid() && parent == kInvalidU32) return false;
+    publishParentFrame(slot, parent, state.local, deferWorld);
+    return true;
+}
+
+void SceneStore::publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
+                                    const SceneFrame* parentWorld) {
     parentSlots_[slot] = parent;
-    localTransforms_[slot] = state.local;
+    localTransforms_[slot] = local;
     // Replay and promotion publish many links before evaluating the tree.
     if (!deferWorld)
         worldTransforms_[slot] = parent != kInvalidU32 && kinds_[parent] != EntityKind::Cloner
-            ? SceneFrame::compose(liveWorldFrame(parent), state.local) : state.local;
+            ? SceneFrame::compose(parentWorld ? *parentWorld : liveWorldFrame(parent), local) : local;
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_; ++cadStructureRevision_;
     ++transformRevision_;
-    return true;
+}
+
+EntityId SceneStore::createGeneratorWithInputs(const EntityCreateDesc& desc, std::span<const EntityId> inputs,
+                                               HistoryEntry& history) {
+    const auto parent = desc.parent;
+    if ((parent.isValid() && !isAlive(parent)) || !history.ops.empty()) return {};
+    const auto destination = parent.isValid() ? handles_.toDense(parent) : kInvalidU32;
+    std::unordered_set<u32> adopted;
+    if (inputs.size() > 1) adopted.reserve(inputs.size());
+    for (auto id : inputs)
+        if (!isAlive(id) || (inputs.size() > 1 && !adopted.insert(id.raw).second)) return {};
+    if (inputsCreateInstanceCycle(inputs, parent)) return {};
+    if (parent.isValid() && !inputs.empty() && !targetParams_.empty()) {
+        // The pending owner is not a Target. Its only dependency is its parent.
+        TargetGraph graph;
+        if (!readTargetGraph(graph, false, inputs.front(), parent, {}, &adopted) ||
+            (!graph.rows.empty() && !editor::validTargetLinks(graph.rows))) return {};
+    }
+
+    // Prepare every local from the same live paths, including shear and
+    // Cloner frame cuts. Nothing has been inserted if any input fails.
+    history.ops.reserve(inputs.size() + 2);
+    history.ops.emplace_back(HistoryEntityCreateOp{});
+    for (const auto child : inputs) {
+        const auto slot = handles_.toDense(child);
+        SceneFrame local;
+        if (!prepareParentFrame(slot, destination, local, &desc)) return {};
+        const auto prior = parentSlots_[slot];
+        history.ops.emplace_back(HistoryReparentOp{guids_[slot], prior == kInvalidU32 ? Guid128{} : guids_[prior],
+                                                    {}, localTransforms_[slot], local});
+    }
+
+    const auto owner = createEntity(desc, Insert::Front);
+    const auto ownerSlot = handles_.toDense(owner);
+    std::get<HistoryEntityCreateOp>(history.ops.front()).snap = snapshotEntity(owner);
+    const auto world = liveWorldFrame(ownerSlot);
+    for (size_t i = 1; i < history.ops.size(); ++i) {
+        auto& edit = std::get<HistoryReparentOp>(history.ops[i]).edit;
+        edit.after.parent = guids_[ownerSlot];
+        publishParentFrame(handles_.toDense(findByGuid(edit.owner)), ownerSlot, edit.after.local, false, &world);
+    }
+    return owner;
 }
 
 bool SceneStore::updateTargetPlacement(EntityId id, EntityId parent, Guid128 reference, HistoryEntry& entry) {

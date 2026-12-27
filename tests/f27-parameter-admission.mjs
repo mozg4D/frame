@@ -363,18 +363,48 @@ async function editor(host, call) {
     const row = (await call('scene.inspect')).objects.find(n=>n.hash===selected.hash);
     assert.ok(!row.parent,host+' omitted inputs must leave selected objects in place');
   }
+  const capture = async()=>{
+    const {objects,selection} = await call('scene.inspect');
+    const {undoDepth,redoDepth} = await history('status');
+    return {rows:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),
+      selected:selection.objects,undoDepth,redoDepth};
+  };
+  // A -> J -> I stops reaching I as soon as both siblings leave A. The
+  // same edit must work with either input first, including on history replay.
+  for (const type of ['instance','cloner']) for (const reverse of [false,true]) {
+    await call('scene.new');
+    const a = await call('scene.create',{type:'cube'});
+    const i = await call('scene.create',{type:'cube',parent:a.hash});
+    const j = await call('scene.create',{type:'instance',parent:a.hash,params:{object:i.hash}});
+    const p = await call('scene.create',type==='instance' ? {type,params:{object:a.hash}} :
+      {type,inputs:[],params:{type:'object',object:a.hash}});
+    const inputs = reverse ? [j.hash,i.hash] : [i.hash,j.hash];
+    const before = await capture();
+    const parent = (state,hash)=>state.rows.find(r=>r.hash===hash)?.parent;
+    for (const id of inputs) assert.equal(parent(before,id),a.hash);
+    const owner = await call('scene.create',{type:'symmetry',parent:p.hash,inputs});
+    const after = await capture();
+    const label = host+' generator under '+type+' reversed='+reverse;
+    assert.equal(parent(after,owner.hash),p.hash,label);
+    assert.deepEqual(after.rows.filter(r=>r.parent===owner.hash).map(r=>r.hash),inputs,label);
+    assert.equal(after.undoDepth,before.undoDepth+1,label);
+    assert.deepEqual(after.selected,[owner.hash],label);
+    for (const row of before.rows) {
+      const now = after.rows.find(r=>r.hash===row.hash);
+      assert.equal(now.parent,inputs.includes(row.hash) ? owner.hash : row.parent,label);
+      assert.deepEqual(now.worldMatrix,row.worldMatrix,label);
+    }
+    await history('undo');
+    assert.deepEqual(await capture(),{...before,redoDepth:1},label+' Undo');
+    await history('redo');
+    assert.deepEqual(await capture(),after,label+' Redo');
+  }
   // The public bridge supplies an empty list for omitted inputs. Deliberately
   // select two operands so a fallback to menu selection cannot pass unnoticed.
   for (const count of process.argv.includes('--with-d0') ? [0,1,-1] : [0,1]) {
     await call('scene.new');
     const a = await call('scene.create',{type:'cube'}), b = await call('scene.create',{type:'cube'});
     await call('scene.select',{ids:[a.hash,b.hash]});
-    const capture = async()=>{
-      const {objects,selection} = await call('scene.inspect');
-      const {undoDepth,redoDepth} = await history('status');
-      return {rows:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),
-        selected:selection.objects,undoDepth,redoDepth};
-    };
     const before = await capture();
     const args = count<0 ? {type:'boolean'} : {type:'boolean',inputs:count ? [a.hash] : []};
     const made = await call('scene.create',args);
