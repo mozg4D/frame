@@ -8,7 +8,7 @@ import unittest
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
-                   require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_author_links, require_curve_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -269,6 +269,29 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_patch_links(*args[:i], names - {name}, *args[i+1:])
 
+    def test_curve_plot_links(self):
+        impl = 'frame::anim::CurvePlot::normalizeAndTriangulate'
+        abi = 'frame_wasm_curves_dependency'
+        args = [{impl}, set(), {'curves_dependency.cpp'}, {abi}, [abi], {abi}]
+        self.assertEqual(require_curve_links(*args)['desktop'], impl)
+        for i in (0, 2, 3, 4, 5):
+            with self.assertRaises(ValueError):
+                require_curve_links(*args[:i], set(), *args[i+1:])
+
+    def test_polygon_crease_link_evidence(self):
+        pc = {'frame::CanonicalMesh::computeCreaseNormals'}
+        obj = {'canonical_mesh.cpp'}
+        abi = {'frame_wasm_poly_crease_cos', 'frame_wasm_poly_crease_normals'}
+        def check(desktop, units, functions, exports, refs):
+            return require_crease_links(desktop, set(), units, functions, exports, refs)
+        args = [pc, obj, abi, abi, abi]
+        proof = check(*args)
+        self.assertEqual(set(proof['wasmExports']), abi)
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    check(*args[:i], required - {name}, *args[i+1:])
+
     def test_zoom_links(self):
         pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor'}
         abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1'}
@@ -361,16 +384,21 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(has_lto_position_helper(good.replace('UPositionChange@23@@', 'UOther@23@@')))
         self.assertFalse(has_lto_position_helper(good.replace('??placePosition@editor@frame@@', '??other@editor@frame@@')))
 
-    def test_fields_link_proof_requires_objects_consumer_and_wasm_exports(self):
-        pc = {'frame::editor::ai_detail::registerCollaborationAndData'}
+        pc = {'frame::editor::ai_detail::registerCollaborationAndData',
+              'frame::editor::ai_detail::validateCanonicalParams'}
         web = {'frame::editor::fields::validateWriteBatch'}
-        objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp'}
+        objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'}
         abis = ['frame_wasm_field_validate_text_v1',
                 'frame_wasm_field_write_preflight_v1',
-                'frame_wasm_field_native_options_v1']
+                'frame_wasm_field_native_options_v1',
+                'frame_wasm_field_validate_number_v1']
         proof = require_fields_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmBatchStandalone'])
+        with self.assertRaises(ValueError):
+            require_fields_links(pc - {proof['parameterConsumer']}, web, objects, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_fields_links(pc, web, objects, set(abis), abis, set(abis[:-1]))
         with self.assertRaises(ValueError):
             require_fields_links(set(), web, objects, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):

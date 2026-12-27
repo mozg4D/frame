@@ -33,7 +33,11 @@ DECISIONS = {
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable admission and transaction policy': 'commands',
+    'portable preflight': 'commands',
+    'portable polygon crease cosine': 'creaseCosine',
+    'portable Curves dependency plot': 'curvePlot',
     'portable fields contract': 'fieldsContract',
+    'portable numeric parameter validation': 'fieldsContract',
     'portable authorData contract': 'authorContract',
     'portable Scene Doc literal search': 'docSearch',
     'portable Scene Doc replacement guard': 'docEdit',
@@ -44,6 +48,8 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'curves.inspect': 'host axis choices, Time mode and rendering',
+    'api.batch': 'host result traversal, command execution and journal replay',
     'Cursor zoom': 'host input, depth sampling and publication',
     'Spline Split': 'host split insertion and history',
     'spline.lineCut': 'host cut visibility and publication',
@@ -69,6 +75,20 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3af', WEB, 'o.integer && !Number.isSafeInteger(value)', 'Independent parameter integer check'),
+    ('U3af', WEB, 'function frameCurvesTriangulate2D(', 'Browser dependency triangulation'),
+    ('U3af', 'native/src/ui/editor_ui_helpers.cpp', 'buildCurvesDelaunay2D(', 'Desktop dependency triangulation'),
+    ('U3af', WEB, 'mesh.creasePolicy===0?0.7193398', 'JS normal uniform cosine'),
+    ('U3af', WEB, 'policy===0?0.7193398:angle===90', 'Separate Fast Patch LOD cosine'),
+    ('U3af', 'native/wasm/frame_wasm_loader.mjs', 'creaseCos: Math.cos(angle', 'Standalone polygon threshold calculation'),
+    ('U3af', WEB, 'const dataOwner=strMax(32),dataRevision=', 'Inline author and field schemas'),
+    ('U3af', WEB, "reqObj({ type: str, name: str, parent: str, inputs: array(str, 128), params: anyParams }", 'JS scene creation argument schema'),
+    ('U3af', 'native/src/editor/frame_ai_values.cpp', 'bool validateCanonicalParamsKeys(', 'Independent desktop parameter name lists'),
+    ('U3af', 'native/src/editor/frame_ai_collaboration.cpp', 'return scene.structureRevision() + scene.transformRevision()', 'Additive collaboration revision'),
+    ('U3af', 'native/src/editor/frame_ai_tools.cpp', 'std::abs((*meshes)[mc.meshIndex].creaseAngleDeg - mc.creaseAngleDeg) > 1e-4f', 'Approximate crease history comparison'),
+    ('U3af', 'native/src/geometry/canonical_mesh.cpp', 'std::cos((creaseDegD + 1e-5)', 'Shifted desktop crease threshold'),
+    ('U3af', WEB, 'named.set(String(index), value)', 'JS batch index and alias table'),
+    ('U3af', 'native/src/editor/frame_ai_bridge.cpp', 'symbols->resolve(target,', 'Desktop batch result lookup during dispatch'),
     ('NAV-14', WEB, 'pendingWheel.x=event.clientX', 'Pending tick uses the last cursor location for every input'),
     ('U3ae', WEB, 'const next=depth/factor', 'JS perspective cursor shift'),
     ('U3ae', WEB, 'function emptyGridPoint(', 'JS guide intersection'),
@@ -208,7 +228,8 @@ def architecture(rows, links, sources, index):
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
             + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)')
             + locate(sources, WEB, 'function encodeWireRaster(', 'fn shortRow(', 'fn rasterEdge(',
-                     'out.draw(3,Math.ceil(row.edges/16))', 'if(stable)target.bundle=out.finish()', 'fn wirePair(',
+                     'out.draw(3,Math.ceil(row.edges/16))', 'out.draw(3,Math.ceil(row.edges/2),0,256)',
+                     'fn wirePair(', 'if(stable)target.bundle=out.finish()', 'let stride=1u<<shift;',
                      'function topologyGroups(', 'edgeKinds: edgeAdjacency', 'fn emitsEdge(')
             + locate(sources, 'render/visbuf_renderer.cpp', 'const bool isPureWireOrIso ='),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),

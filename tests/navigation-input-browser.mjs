@@ -412,12 +412,14 @@ async function cornerAdjacency(page) {
       }
       if (order !== indices) continue;
       const normals = () => call('diagnostics.normals', {id:hash, corners:[0,4]});
-      for (const step of ['initial','soften','undo','redo']) {
-        if (step === 'soften') await call('scene.update', {id:hash, params:{'crease angle':100}});
-        if (step === 'undo' || step === 'redo') await call('edit.history', {action:step});
+      // Both nearby angles round to 90 in Float32. Compute the threshold before
+      // narrowing and make the tie smooth on both GPU storage backends.
+      for (const [step,soft] of [['initial',false],[100,true],['undo',false],['redo',true],
+                                 [89.999999,false],[90,true],[90.000001,true]]) {
+        if (typeof step === 'number') await call('scene.update', {id:hash, params:{'crease angle':step}});
+        else if (step !== 'initial') await call('edit.history', {action:step});
         const n = await normals(), [a,b] = n.samples;
         const dot = a.normal.reduce((s,x,i) => s + x * b.normal[i], 0);
-        const soft = step === 'soften' || step === 'redo';
         check(storage + ' crease after ' + step, !n.invalidAliases && !n.logicalVertexMismatches &&
           a.vertex === b.vertex && (soft ? dot > .9999 : Math.abs(dot) < .0001), {dot,n});
       }

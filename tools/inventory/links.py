@@ -311,6 +311,26 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     return result
 
 
+def require_curve_links(pc, web, objects, functions, exports, refs):
+    impl = 'frame::anim::CurvePlot::normalizeAndTriangulate'
+    abi = 'frame_wasm_curves_dependency'
+    if ('curves_dependency.cpp' not in objects or impl not in pc
+            or abi not in functions & set(exports) & refs):
+        raise ValueError('Missing linked dependency plot or browser consumer')
+    return dict(desktop=impl, wasmExport=abi, wasmStandalone=impl in web)
+
+
+def require_crease_links(pc, web, objects, functions, exports, refs):
+    impl = 'frame::polygonCreaseCos'
+    consumer = 'frame::CanonicalMesh::computeCreaseNormals'
+    abi = ['frame_wasm_poly_crease_cos', 'frame_wasm_poly_crease_normals']
+    if ('canonical_mesh.cpp' not in objects or consumer not in pc
+            or not set(abi) <= functions & set(exports) & refs):
+        raise ValueError('Missing polygon crease consumers or WASM entry points')
+    return dict(implementation=impl, desktop=consumer, wasmExports=abi,
+                desktopStandalone=impl in pc, wasmStandalone=impl in web)
+
+
 def require_zoom_links(pc, web, objects, functions, exports, refs):
     linked = functions & set(exports) & refs
     result = {}
@@ -371,14 +391,18 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
             'frame_wasm_field_write_preflight_v1',
-            'frame_wasm_field_native_options_v1')
+            'frame_wasm_field_native_options_v1',
+            'frame_wasm_field_validate_number_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
-    if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp'} - objects
+    checker = 'frame::editor::ai_detail::validateCanonicalParams'
+    if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'} - objects
+            or checker not in pc
             or consumer not in pc
             or not set(abis) <= (functions & set(exports) & refs)):
         raise ValueError('Missing portable fields contract link evidence')
     return dict(desktop=consumer,
                 wasmExports=list(abis),
+                parameterConsumer=checker,
                 classifyStandalone='frame::editor::fields::classifyField' in pc,
                 batchStandalone='frame::editor::fields::validateWriteBatch' in pc,
                 nameStandalone='frame::editor::fields::validateNativeNameUtf8' in pc,
@@ -610,12 +634,12 @@ def link_report(registry, sources, desktop, wasm_dir):
     if ('position.cpp' not in objects or (position[0] not in pc and not position_helper)
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
-    command_abi = ['frame_wasm_' + name + '_v1' for name in
-                   ('batch_check', 'command_open', 'command_step', 'command_close')]
+    command_abi = ['frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
+                   'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1']
     command_symbols = ['frame::editor::BatchSymbols::validate', 'frame::editor::CommandService::step']
     if ('command_service.cpp' not in objects or not set(command_symbols) <= pc or
             not set(command_abi) <= functions & set(exports) & refs or
-            'frame_wasm_atomic_commands' in exports):
+            {'frame_wasm_batch_check_v1', 'frame_wasm_atomic_commands'} & set(exports)):
         raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
@@ -630,6 +654,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
+                   curvePlot=require_curve_links(pc, web, objects, functions, exports, refs),
+                   creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    **require_spline_links(pc, web, objects, functions, exports, refs),

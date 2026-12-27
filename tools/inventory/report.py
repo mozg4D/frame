@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U3ae'
+STAGE = 'U3af'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -228,7 +228,7 @@ def run(args):
             raise ValueError('Review changed U1 inventory: links code/wasm identity')
         for link_key in ('shippedText', 'sameCode', 'sameWasm', 'frameExports', 'libraries',
                          'commands', 'parentAssignment', 'cameraOrientation', 'pointProjection', 'patchDetail',
-                         'cursorZoom', 'navigationPlane', 'splineSplit', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
+                         'cursorZoom', 'navigationPlane', 'creaseCosine', 'curvePlot', 'splineSplit', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
                          'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract',
                          'docSearch', 'docEdit', 'docRefs', 'docAppend',
