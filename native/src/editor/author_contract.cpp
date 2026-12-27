@@ -1054,6 +1054,42 @@ AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvel
     return preflightReplay(&prior, after.records.size(), after.retired.size(), after.replayLimit, error);
 }
 
+AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,
+                                   std::span<const AuthorEnvelope* const> addedOwners, std::string& error) {
+    size_t owners = store.reservedOwners(), ids = store.reservedIds();
+    const auto add = [&](const AuthorEnvelope& env) {
+        if (env.records.size() > kMaxAuthorRecords || env.retired.size() > kMaxAuthorRetired) {
+            error = "Author identity reservation owner limit";
+            return false;
+        }
+        owners += env.identityCount() != 0;
+        ids += env.identityCount();
+        if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
+            error = "Author identity reservation document limit";
+            return false;
+        }
+        return true;
+    };
+    if (replacement) {
+        const size_t prior = store.reservedIds(owner);
+        if (prior > replacement->identityCount()) {
+            error = "Author transition would discard reserved IDs";
+            return AuthorStatus::Conflict;
+        }
+        owners -= prior != 0;
+        ids -= prior;
+        if (!add(*replacement)) return AuthorStatus::LimitExceeded;
+    }
+    for (const auto* env : addedOwners) {
+        if (env && !add(*env)) return AuthorStatus::LimitExceeded;
+    }
+    if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
+        error = "Author identity reservation document limit";
+        return AuthorStatus::LimitExceeded;
+    }
+    return AuthorStatus::Ok;
+}
+
 void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope restored) {
     if (const auto* current = store.find(owner)) {
         for (const auto& id : current->retired)

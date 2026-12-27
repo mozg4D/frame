@@ -1899,36 +1899,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, "FrameField saved"};
         });
 
-    using AuthorAllocations = std::unordered_map<std::string, std::unordered_set<std::string>>;
-    auto syncAuthorReservations = [&scene, state]() {
-        if (state->authorReservationDocGen != scene.documentGeneration()) {
-            state->authorAllocations.clear();
-            state->authorReservationDocGen = scene.documentGeneration();
-        }
-        // Observe committed/restored records only. Proposed IDs are reserved by
-        // the successful writer after the entire envelope has passed preflight.
-        for (const auto& [owner, envelope] : scene.authorData().all()) {
-            auto& ids = state->authorAllocations[owner.toHex()];
-            for (const auto& [id, _] : envelope.records) ids.insert(id);
-            ids.insert(envelope.retired.begin(), envelope.retired.end());
-            if (ids.empty()) state->authorAllocations.erase(owner.toHex());
-        }
-    };
-    auto authorAllocationPlan = [state](Guid128 owner, const AuthorEnvelope& envelope, AuthorAllocations& next,
-                                       std::string& error) -> bool {
-        next = state->authorAllocations;
-        auto& ids = next[owner.toHex()];
-        for (const auto& [id, _] : envelope.records) ids.insert(id);
-        ids.insert(envelope.retired.begin(), envelope.retired.end());
-        if (ids.empty()) next.erase(owner.toHex());
-        size_t count = 0;
-        for (const auto& [_, allocated] : next) {
-            if (allocated.size() > 4608u) { error = "Author identity reservation owner limit"; return false; }
-            count += allocated.size();
-        }
-        if (next.size() > 4096u || count > 65536u) { error = "Author identity reservation document limit"; return false; }
-        return true;
-    };
     auto authorEnvelopeBytes = [](const AuthorEnvelope& envelope) -> u64 {
         u64 size = sizeof(AuthorEnvelope);
         for (const auto& [id, record] : envelope.records) {
@@ -1939,31 +1909,20 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         for (const auto& id : envelope.retired) size += sizeof(std::string) + id.size();
         return size;
     };
-    auto commitAuthorEnvelope = [&scene, state, authorEnvelopeBytes](Guid128 owner, const AuthorEnvelope& before,
-                                                                    const AuthorEnvelope& after, const std::string& label) {
-        scene.authorData().restoreEnvelope(owner, after);
-        const SceneStore* origScene = &scene;
-        auto restore = [origScene, state, owner](SceneStore& self, const AuthorEnvelope& envelope) {
-            // Runtime reservations deliberately outlive this restoration and persist
-            // as retired tombstones across HASH save/reopen; a new observation epoch
-            // prevents CAS tokens from surviving ABA.
-            AuthorEnvelope restored = envelope;
-            if (&self == origScene && state) {
-                state->collabDocEpoch = self.allocateFreshGuid().toHex();
-                if (const auto allocIt = state->authorAllocations.find(owner.toHex());
-                    allocIt != state->authorAllocations.end()) {
-                    for (const auto& id : allocIt->second) {
-                        if (!restored.records.contains(id)) restored.retired.insert(id);
-                    }
-                }
-            }
-            author::restoreAuthorHistory(self.authorData(), owner, std::move(restored));
-        };
+    auto commitAuthorEnvelope = [&scene, authorEnvelopeBytes](Guid128 owner, const AuthorEnvelope& before,
+                                                              AuthorEnvelope after) {
+        // Keep history independent of a particular API session. syncCollab observes
+        // historyReplayRevision on both Undo and Redo to rotate the CAS epoch.
         HistoryCustomOp operation{};
         operation.approxBytes = authorEnvelopeBytes(before) + authorEnvelopeBytes(after) + 256u;
-        operation.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
-        operation.sceneRedoFn = [restore, after](SceneStore& self) { restore(self, after); };
-        scene.commitHistory(HistoryEntry{label, {std::move(operation)}});
+        operation.sceneUndoFn = [owner, before](SceneStore& self) {
+            author::restoreAuthorHistory(self.authorData(), owner, before);
+        };
+        operation.sceneRedoFn = [owner, after](SceneStore& self) {
+            author::restoreAuthorHistory(self.authorData(), owner, after);
+        };
+        scene.authorData().restoreEnvelope(owner, std::move(after));
+        scene.commitHistory(HistoryEntry{"Replace AuthorData", {std::move(operation)}});
     };
     auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
         const AuthorEnvelope* env = scene.authorData().find(ownerGuid);
@@ -2207,10 +2166,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
         [&scene, state, syncCollab, parseMiniJson, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
-         frameValueToAuthorEnvelope,
-         syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+         frameValueToAuthorEnvelope, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            syncAuthorReservations();
+            const AuthorEnvelope emptyEnvelope{};
             const auto* owStr   = CommandBus::getArg<std::string>(args, "owner");
             const auto* expStr  = CommandBus::getArg<std::string>(args, "expected");
             const auto* recsStr = CommandBus::getArg<std::string>(args, "records");
@@ -2234,15 +2192,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     return {false, "records must be an array of at most 512 records", {}, "INVALID_ARGUMENT"};
                 }
                 const AuthorEnvelope* curPtr = scene.authorData().find(guid);
-                const AuthorEnvelope beforeEnv = curPtr ? *curPtr : AuthorEnvelope{};
+                const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
                 const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
-                std::vector<std::string> allocIds;
-                if (const auto allocIt = state->authorAllocations.find(guid.toHex());
-                    allocIt != state->authorAllocations.end()) {
-                    allocIds.assign(allocIt->second.begin(), allocIt->second.end());
-                }
                 const auto plan = author::planAuthorReplace(
-                    prevFv, allocIds, state->collabDocEpoch, ep->sVal,
+                    prevFv, {}, state->collabDocEpoch, ep->sVal,
                     static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author), beforeEnv.replayLimit);
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
@@ -2252,12 +2205,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 AuthorEnvelope afterEnv = frameValueToAuthorEnvelope(plan.nextEnvelope);
                 afterEnv.replayLimit = plan.replayLimit;
                 std::string validationError;
-                AuthorAllocations allocations;
-                if (!authorAllocationPlan(guid, afterEnv, allocations, validationError)) {
-                    return {false, validationError, {}, "LIMIT_EXCEEDED"};
-                }
-                commitAuthorEnvelope(guid, beforeEnv, afterEnv, "Replace AuthorData");
-                state->authorAllocations = std::move(allocations);
+                if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
+                    status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
+                commitAuthorEnvelope(guid, beforeEnv, std::move(afterEnv));
                 return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             }
 
@@ -2285,14 +2235,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (expRevArg && *expRevArg < 0) {
                 return {false, "AuthorData expectedRevision must be nonnegative"};
             }
-            syncAuthorReservations();
             const auto* before = scene.authorData().find(ownerG);
-            const AuthorEnvelope beforeEnv = before ? *before : AuthorEnvelope{};
+            const AuthorEnvelope& beforeEnv = before ? *before : emptyEnvelope;
             if (expRevArg && static_cast<u64>(*expRevArg) != beforeEnv.revision) return {false, "CAS revision mismatch"};
             if (rec.id.empty() || rec.id.size() > 128u) return {false, "Invalid authorData record id"};
-            const auto allocated = state->authorAllocations.find(ownerG.toHex());
-            if (beforeEnv.retired.contains(rec.id) || (!beforeEnv.records.contains(rec.id) &&
-                allocated != state->authorAllocations.end() && allocated->second.contains(rec.id))) {
+            if (beforeEnv.retired.contains(rec.id)) {
                 return {false, "Record id is permanently retired in this document"};
             }
             const auto old = beforeEnv.records.find(rec.id);
@@ -2307,12 +2254,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             rec.revision = ++afterEnv.revision;
             afterEnv.records[rec.id] = std::move(rec);
             std::string err;
-            AuthorAllocations allocations;
             if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            if (!authorAllocationPlan(ownerG, afterEnv, allocations, err)) return {false, err, {}, "LIMIT_EXCEEDED"};
-            commitAuthorEnvelope(ownerG, beforeEnv, afterEnv, "Replace AuthorData");
-            state->authorAllocations = std::move(allocations);
+            if (const auto status = author::preflightAuthorLedger(scene.authorData(), ownerG, &afterEnv, {}, err);
+                status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
+            commitAuthorEnvelope(ownerG, beforeEnv, std::move(afterEnv));
             return {true, "AuthorData saved"};
         });
 }

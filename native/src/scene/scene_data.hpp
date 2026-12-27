@@ -354,19 +354,39 @@ struct AuthorEnvelope {
         }
         return next;
     }
+
+    size_t identityCount() const { return records.size() + retired.size(); }
 };
 
 class AuthorDataStore {
 public:
     static constexpr size_t kMaxRecordsPerOwner = author_rules::kMaxRecordsPerOwner;
     static constexpr size_t kMaxRetiredPerOwner = author_rules::kMaxRetiredPerOwner;
+    static constexpr size_t kMaxReservedOwners = 4096;
+    static constexpr size_t kMaxReservedIds = 65536;
+
+    static constexpr bool withinLedgerLimits(size_t owners, size_t ids) {
+        return owners <= kMaxReservedOwners && ids <= kMaxReservedIds;
+    }
 
     void clear() {
         envelopes_.clear();
+        absent_.clear();
+        reservedOwners_ = reservedIds_ = 0;
         ++globalCasGeneration_;
     }
 
     bool empty() const { return envelopes_.empty(); }
+
+    size_t reservedOwners() const { return reservedOwners_; }
+    size_t reservedIds() const { return reservedIds_; }
+    size_t reservedIds(Guid128 owner) const {
+        if (!reservedOwners_) return 0;
+        if (const auto* env = find(owner)) return env->identityCount();
+        auto past = absent_.find(owner);
+        return past == absent_.end() ? 0 : past->second.size();
+    }
+    bool hasReservations(Guid128 owner) const { return reservedIds(owner) != 0; }
 
     void clearReplayLimits() {
         for (auto& [_, env] : envelopes_) env.replayLimit = kInvalidU32;
@@ -395,23 +415,36 @@ public:
             if (outError) *outError = "CAS revision mismatch";
             return false;
         }
+        const bool added = existingIt == envelopes_.end() || !existingIt->second.records.contains(rec.id);
         if (existingIt != envelopes_.end()) {
             const AuthorEnvelope& curEnv = existingIt->second;
             if (curEnv.retired.count(rec.id)) {
                 if (outError) *outError = "Record id is permanently retired in this document";
                 return false;
             }
-            const bool isNew = (curEnv.records.find(rec.id) == curEnv.records.end());
-            if (isNew && curEnv.records.size() >= kMaxRecordsPerOwner) {
+            if (added && curEnv.records.size() >= kMaxRecordsPerOwner) {
                 if (outError) *outError = "Owner authorData record limit (512) reached";
                 return false;
             }
         }
-        AuthorEnvelope& env = (existingIt != envelopes_.end()) ? existingIt->second : envelopes_[ownerGuid];
+        const auto prior = reservedIds(ownerGuid);
+        if (added && !withinLedgerLimits(reservedOwners_ + (prior == 0), reservedIds_ + 1)) {
+            if (outError) *outError = "Author identity reservation document limit";
+            return false;
+        }
+        if (auto past = absent_.find(ownerGuid); past != absent_.end()) {
+            if (prior > kMaxRetiredPerOwner || past->second.contains(rec.id)) {
+                if (outError) *outError = "Cannot reuse a retired author identity";
+                return false;
+            }
+            envelopes_[ownerGuid].retired = std::move(past->second);
+            absent_.erase(past);
+        }
+        AuthorEnvelope& env = envelopes_[ownerGuid];
         rec.ordinal = env.ordinalForWrite(rec.id);
-        rec.revision = env.revision + 1;
+        rec.revision = ++env.revision;
         env.records[rec.id] = std::move(rec);
-        ++env.revision;
+        if (added) updateCounts(prior, env.identityCount());
         ++globalCasGeneration_;
         return true;
     }
@@ -436,20 +469,54 @@ public:
     u64 globalCasGeneration() const { return globalCasGeneration_; }
     const std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash>& all() const { return envelopes_; }
 
-    // Restores a complete persisted envelope verbatim (version, revision, records, retired tombstones)
+    // Live envelopes own their reservations. Only absent owners need a separate
+    // set. Restoring an older snapshot must retain every later, inactive ID.
     void restoreEnvelope(Guid128 ownerGuid, AuthorEnvelope env) {
+        const size_t prior = reservedIds(ownerGuid);
+        if (auto past = absent_.find(ownerGuid); past != absent_.end()) {
+            for (const auto& [id, _] : env.records) past->second.erase(id);
+            env.retired.merge(past->second);
+            absent_.erase(past);
+        }
+        const size_t count = env.identityCount();
         envelopes_[ownerGuid] = std::move(env);
+        updateCounts(prior, count);
         ++globalCasGeneration_;
     }
 
     bool eraseOwner(Guid128 ownerGuid) {
-        if (envelopes_.erase(ownerGuid) == 0u) return false;
+        auto it = envelopes_.find(ownerGuid);
+        if (it == envelopes_.end()) return false;
+        auto& env = it->second;
+        if (env.identityCount()) {
+            auto& ids = absent_[ownerGuid];
+            ids = std::move(env.retired);
+            ids.reserve(ids.size() + env.records.size());
+            for (const auto& [id, _] : env.records) ids.insert(id);
+        }
+        envelopes_.erase(it);
         ++globalCasGeneration_;
         return true;
     }
 
+    // Only for an unpublished owner during cancellation or failed import.
+    void discardOwner(Guid128 ownerGuid) {
+        const size_t prior = reservedIds(ownerGuid);
+        if (envelopes_.erase(ownerGuid) || absent_.erase(ownerGuid)) {
+            updateCounts(prior, 0);
+            ++globalCasGeneration_;
+        }
+    }
+
 private:
+    void updateCounts(size_t prior, size_t count) {
+        reservedIds_ = reservedIds_ - prior + count;
+        reservedOwners_ = reservedOwners_ - (prior != 0) + (count != 0);
+    }
+
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> envelopes_;
+    std::unordered_map<Guid128, std::unordered_set<std::string>, Guid128Hash> absent_;
+    size_t reservedOwners_ = 0, reservedIds_ = 0;
     u64 globalCasGeneration_ = 1;
 };
 

@@ -114,6 +114,9 @@ hash::FrameValue authorEnvelopeValue(const AuthorEnvelope& envelope);
 AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error);
 AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvelope& after, std::string& error);
 void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope snapshot);
+// Added owners have fresh GUIDs. A replacement includes the owner's entire reservation set.
+AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,
+                                   std::span<const AuthorEnvelope* const> addedOwners, std::string& error);
 
 struct AuthorReplacePlan {
     AuthorStatus     status = AuthorStatus::Ok;

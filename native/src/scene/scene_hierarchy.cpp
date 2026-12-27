@@ -1133,7 +1133,8 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
         if (snap.hasPhysicsTag)         physicsTags_[restored.raw] = snap.physicsTag;
         if (!snap.curvatureTags.empty()) curvatureTags_[restored.raw] = snap.curvatureTags;
         if (snap.hasQuadPatchTag)       quadPatchTags_[restored.raw] = snap.quadPatchTag;
-        if (snap.hasAuthorData)         authorData_.restoreEnvelope(snap.guid, snap.authorEnvelope);
+        if (snap.hasAuthorData || authorData_.hasReservations(snap.guid))
+            authorData_.restoreEnvelope(snap.guid, snap.authorEnvelope);
         if (!snap.fields.empty())       fields_.restoreOwnerFields(snap.guid, snap.fields);
         if (!snap.opaqueObjectParams.empty()) {
             opaqueObjectParams_[restored.raw] = snap.opaqueObjectParams;
@@ -1176,6 +1177,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         const u32 slot = static_cast<u32>(entityIds_.size());
         const EntityId id = handles_.allocate(slot);
         const Guid128 guid = rec.guid.isValid() ? rec.guid : allocateFreshGuid();
+        if (authorData_.hasReservations(guid)) authorData_.restoreEnvelope(guid, {});
 
         entityIds_.push_back(id);
         guids_.push_back(guid);
@@ -2765,7 +2767,7 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     else quadPatchTags_.erase(target.raw);
     if (snap.hasMorphTag) morphTags_[target.raw] = snap.morphTag;
     else morphTags_.erase(target.raw);
-    if (snap.hasAuthorData) authorData_.restoreEnvelope(guids_[sl], snap.authorEnvelope);
+    if (snap.hasAuthorData) editor::author::restoreAuthorHistory(authorData_, guids_[sl], snap.authorEnvelope);
     if (!snap.fields.empty()) fields_.restoreOwnerFields(guids_[sl], snap.fields);
     markDirtySlot(sl);
     markCadDirty();

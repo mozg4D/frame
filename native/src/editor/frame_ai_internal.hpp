@@ -328,10 +328,6 @@ struct FrameAiSessionState {
     // therefore survives document replacement and never rewinds or wraps.
     u64                                             typedFieldCasGeneration = 0;
     bool                                            typedFieldCasExhausted = false;
-    // Identity reservations are runtime document state: Undo can restore data,
-    // but cannot make an already allocated author identity available again.
-    u64                                             authorReservationDocGen = ~u64{0};
-    std::unordered_map<std::string, std::unordered_set<std::string>> authorAllocations;
 };
 
 
