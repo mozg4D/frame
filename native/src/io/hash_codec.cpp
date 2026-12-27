@@ -5882,30 +5882,36 @@ bool exportSceneToHash(const SceneStore& scene,
                                        plaBind->aliasToKey.size() == cm.positions.size() &&
                                        plaBind->publishedIndices == cm.indices;
             const std::vector<Vec3f>* authoringPositions = hasPolyMorph ? &morph->restPositions : &cm.positions;
-            std::vector<Vec3f> plaLogicalPositions;
+            std::vector<Vec3f> logicalPositions;
             if (usePlaBinding) {
-                plaLogicalPositions.assign(plaBind->keyCount, Vec3f{0.0f, 0.0f, 0.0f});
+                logicalPositions.assign(plaBind->keyCount, Vec3f{0.0f, 0.0f, 0.0f});
                 for (const auto& pt : scene.animation().pointTracks()) {
                     if (!pt.isSpline && pt.targetGuid == oid && !pt.keys.empty() &&
                         pt.keys.front().positions.size() == plaBind->keyCount) {
-                        plaLogicalPositions = pt.keys.front().positions;
+                        logicalPositions = pt.keys.front().positions;
                         break;
                     }
                 }
                 for (size_t alias = 0; alias < plaBind->aliasToKey.size(); ++alias) {
                     const u32 key = plaBind->aliasToKey[alias];
-                    if (key < plaLogicalPositions.size()) plaLogicalPositions[key] = cm.positions[alias];
+                    if (key < logicalPositions.size()) logicalPositions[key] = cm.positions[alias];
+                }
+            } else if (sourceVertexMap.empty() && !hasPolyMorph) {
+                auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                // A topology tolerance cannot establish shading provenance. Decline
+                // the entire proposed remap if it would move an authored corner.
+                if (topo.logicalVertexCount() > 0u && topo.logicalVertexCount() < cm.positions.size() &&
+                    std::equal(cm.positions.begin(), cm.positions.end(), topo.vertToLogical.begin(),
+                               [&](Vec3f point, u32 v) {
+                                   const auto& logical = topo.logicalPositions[v];
+                                   return point.x == logical.x && point.y == logical.y && point.z == logical.z;
+                               })) {
+                    sourceVertexMap = std::move(topo.vertToLogical);
+                    logicalPositions = std::move(topo.logicalPositions);
                 }
             }
-            mesh_edit::LogicalMeshTopology exportTopo{};
-            const bool weldForExport = !usePlaBinding && sourceVertexMap.empty() && !hasPolyMorph && [&]() {
-                exportTopo = mesh_edit::LogicalMeshTopology::build(cm);
-                return exportTopo.logicalVertexCount() > 0u && exportTopo.logicalVertexCount() < cm.positions.size();
-            }();
-            const size_t exportVertexCount = usePlaBinding ? plaLogicalPositions.size()
-                                           : (weldForExport ? exportTopo.logicalPositions.size() : sourceVertexCount);
-            const std::vector<Vec3f>& exportPositions = usePlaBinding ? plaLogicalPositions
-                                                      : (weldForExport ? exportTopo.logicalPositions : *authoringPositions);
+            const size_t exportVertexCount = logicalPositions.empty() ? sourceVertexCount : logicalPositions.size();
+            const auto& exportPositions = logicalPositions.empty() ? *authoringPositions : logicalPositions;
             RawHashRecord posRec{address(oid, K::positions), RecordType::Float32, 0, {}};
             posRec.payload.resize(exportVertexCount * 12);
             for (size_t v = 0; v < exportVertexCount; ++v) {
@@ -5924,9 +5930,7 @@ bool exportSceneToHash(const SceneStore& scene,
             for (size_t corner = 0; corner < cm.indices.size(); ++corner) {
                 const u32 index = usePlaBinding
                                       ? plaBind->aliasToKey[cm.indices[corner]]
-                                      : (weldForExport
-                                             ? exportTopo.vertToLogical[cm.indices[corner]]
-                                             : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]));
+                                      : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]);
                 std::memcpy(idxRec.payload.data() + corner * sizeof(u32), &index, sizeof(u32));
             }
             emitOwned(std::move(idxRec));

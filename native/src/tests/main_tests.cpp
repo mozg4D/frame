@@ -18659,6 +18659,27 @@ static void testSharedPwaCore(JobSystem& jobs) {
         }
         CHECK(foundTetObj, "HASH round-trip found CreasedTet");
 
+        // A fallback weld must never collapse the short side of a thin triangle.
+        auto& thin = hMs[0];
+        for (const f64 angle : {100., 44.}) {
+            thin = {};
+            thin.positions = {{0,0,0}, {1,0,0}, {0,1e-6f,0}, {0,0,1}};
+            thin.indices = {0,1,2, 1,0,3};
+            thin.creaseAngleDeg = angle;
+            thin.computeCreaseNormals();
+            thin.recomputeBounds();
+            hSc.setMeshIndex(eid, 0u, thin.sphere);
+            hash::HashDocument saved{};
+            CHECK(hash::exportSceneToHash(hSc, hMs, hBytes, 1000.0, true) && hash::decodeHashBytes(hBytes, saved),
+                  "HASH saves and decodes a thin polygon with or without split aliases");
+            const auto found = std::find_if(saved.objects.begin(), saved.objects.end(),
+                                            [](const auto& obj) { return obj.name == "CreasedTet"; });
+            CHECK(found != saved.objects.end() && found->indices == thin.indices &&
+                  found->positions.size() == thin.positions.size() * 3u &&
+                  found->positions[3u * found->indices[2] + 1u] == static_cast<f32>(static_cast<f64>(1e-6f) * 1000.),
+                  "HASH declines a proximity remap that would alter exact corner coordinates");
+        }
+
         // 3. Asymmetric UV-seam addPointOnEdge matches tests/polygon-tools-cpu.mjs (t=0.19 on edge 0:1).
         for (bool firstReversed : {false, true}) {
             CanonicalMesh qm{};
