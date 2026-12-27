@@ -37,6 +37,14 @@ void frameValueRoundTrip(Check check) {
     nested.arrayVal.back().objectVal.emplace_back("label", FrameValue{});
     check(!hash::encodeFrameValue(nested, corrupt) || !hash::decodeFrameValue(corrupt, invalid),
           "G11-01 reject duplicate key after tag 8 expansion");
+    // A tag 12 key and a tag 7 value become the next value and key.
+    const std::vector<u8> sharedText{10, 2, 12, 1, 0, 0xd8, 7, 0, 8, 1, 8, 0};
+    FrameValue swapped;
+    check(hash::decodeFrameValue(sharedText, swapped) && swapped.objectVal.size() == 2 &&
+          swapped.objectVal[0].first == "\xed\xa0\x80" && swapped.objectVal[1].first.empty() &&
+          swapped.objectVal[1].second.strVal == swapped.objectVal[0].first &&
+          hash::encodeFrameValue(swapped, corrupt) && corrupt == sharedText,
+          "G11-01 interning crosses keys and values without changing string tags");
     for (size_t i = 0; i < values.arrayVal.size(); ++i) {
         const auto id = std::to_string(i);
         values.arrayVal[i].strVal.replace(0, id.size(), id);

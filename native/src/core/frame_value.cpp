@@ -151,14 +151,16 @@ constexpr u64 kMaxSafeInt = 9007199254740991ull;
 
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
     size_t at = 0;
-    std::vector<std::string> strings;
+    // Arrays resize and objects reserve all their slots before decoding any
+    // child. Literal strings and deferred destinations stay in those slots.
+    std::vector<const std::string*> strings;
     constexpr size_t kLimit = 256u * 1024u * 1024u;
     const size_t maxDecodedBytes = std::max<size_t>(std::min(bytes.size(), kLimit / 32u) * 32u, 64u * 1024u);
     // A replace request can intern both old and new text. Each UTF-16 code
     // unit takes at most three UTF-8 bytes. Only tag 8 can use this reserve.
     const size_t copyReserve = std::min(3u * author_rules::kMaxAuthorBytes, kLimit - maxDecodedBytes);
     size_t copiedBytes = 0;
-    std::vector<std::pair<std::string*, size_t>> deferred;
+    std::vector<std::pair<std::string*, const std::string*>> deferred;
     size_t totalDecodedBytes = 0u;
     auto chargeCount = [&](u64 count, size_t elemBytes) -> bool {
         if (elemBytes == 0u) return true;
@@ -191,7 +193,36 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         return false;
     };
 
-    auto visit = [&](auto& self, FrameValue& dst, int depth, bool key = false) -> bool {
+    auto readText = [&](u8 tag, std::string& dst) -> const std::string* {
+        u64 n = 0;
+        if (!readUint(n)) return nullptr;
+        if (tag == 8) {
+            if (n >= strings.size()) return nullptr;
+            const auto* text = strings[static_cast<size_t>(n)];
+            const size_t credit = std::min(text->size(), copyReserve - copiedBytes);
+            copiedBytes += credit;
+            if (!chargeCount(text->size() - credit, 1u)) return nullptr;
+            // Validate keys against the literal even when the owning copy
+            // waits for the rest of the stream to pass validation.
+            if (copiedBytes > maxDecodedBytes) deferred.emplace_back(&dst, text);
+            else dst = *text;
+            return text;
+        }
+        if (tag == 7) {
+            if (n > bytes.size() - at || !chargeCount(n, 1u)) return nullptr;
+            dst.assign(reinterpret_cast<const char*>(bytes.data() + at), static_cast<size_t>(n));
+            if (!fvIsStrictUtf8(dst)) return nullptr;
+            at += static_cast<size_t>(n);
+        } else if (tag == 12) {
+            if (n > (bytes.size() - at) / 2) return nullptr;
+            dst = fvUtf16ToUtf8(bytes.data() + at, static_cast<size_t>(n));
+            if (!chargeCount(dst.size(), 1u)) return nullptr;
+            at += static_cast<size_t>(n) * 2;
+        } else return nullptr;
+        strings.push_back(&dst);
+        return &dst;
+    };
+    auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
         if (depth > 128) return false;
         u8 tag = 0;
         if (!readByte(tag)) return false;
@@ -222,43 +253,11 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 at += 8;
                 return true;
             }
-            case 7: {
-                u64 n = 0;
-                if (!readUint(n) || n > bytes.size() - at) return false;
-                if (!chargeCount(n, 1u)) return false;
+            case 7:
+            case 8:
+            case 12:
                 dst.kind = FrameValue::Kind::String;
-                dst.strVal.assign(reinterpret_cast<const char*>(bytes.data() + at), static_cast<size_t>(n));
-                if (!fvIsStrictUtf8(dst.strVal)) return false;
-                at += static_cast<size_t>(n);
-                strings.push_back(dst.strVal);
-                return true;
-            }
-            case 8: {
-                u64 idx = 0;
-                if (!readUint(idx) || idx >= strings.size()) return false;
-                const auto& text = strings[static_cast<size_t>(idx)];
-                const size_t credit = std::min(text.size(), copyReserve - copiedBytes);
-                copiedBytes += credit;
-                if (!chargeCount(text.size() - credit, 1u)) return false;
-                dst.kind = FrameValue::Kind::String;
-                // Avoid materializing large expansions until the entire input
-                // passes validation. Keys are needed now for duplicate checks.
-                if (!key && copiedBytes > maxDecodedBytes)
-                    deferred.emplace_back(&dst.strVal, static_cast<size_t>(idx));
-                else
-                    dst.strVal = text;
-                return true;
-            }
-            case 12: {
-                u64 n = 0;
-                if (!readUint(n) || n > (bytes.size() - at) / 2) return false;
-                dst.kind = FrameValue::Kind::String;
-                dst.strVal = fvUtf16ToUtf8(bytes.data() + at, static_cast<size_t>(n));
-                if (!chargeCount(dst.strVal.size(), 1u)) return false;
-                at += static_cast<size_t>(n) * 2;
-                strings.push_back(dst.strVal);
-                return true;
-            }
+                return readText(tag, dst.strVal) != nullptr;
             case 9: {
                 u64 n = 0;
                 if (!readUint(n) || n > bytes.size() - at) return false;
@@ -276,16 +275,15 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 if (!chargeCount(n, 2u * sizeof(void*))) return false;
                 dst.kind = FrameValue::Kind::Object;
                 dst.objectVal.reserve(static_cast<size_t>(n));
-                std::unordered_set<std::string> seenKeys;
-                seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
+                std::unordered_set<std::string_view> seenKeys;
+                if (n > 1) seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
                 for (u64 i = 0; i < n; ++i) {
-                    FrameValue keyVal{};
-                    if (!self(self, keyVal, depth + 1, true) || keyVal.kind != FrameValue::Kind::String) return false;
-                    if (!seenKeys.insert(keyVal.strVal).second) return false;
-                    // Like arrays, objects reserve all slots before visiting
-                    // their children so deferred destinations stay stable.
-                    auto& item = dst.objectVal.emplace_back(std::move(keyVal.strVal), FrameValue{});
-                    if (!self(self, item.second, depth + 1)) return false;
+                    u8 keyTag = 0;
+                    if (!readByte(keyTag)) return false;
+                    auto& [key, value] = dst.objectVal.emplace_back();
+                    const auto* text = readText(keyTag, key);
+                    if (!text || (n > 1 && !seenKeys.insert(*text).second)) return false;
+                    if (!self(self, value, depth + 1)) return false;
                 }
                 return true;
             }
@@ -340,13 +338,13 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         if (outError) *outError = "Failed to decode FrameValue binary tree";
         return false;
     }
-    for (const auto& [dest, idx] : deferred) *dest = strings[idx];
+    for (const auto& [dest, text] : deferred) *dest = *text;
     return true;
 }
 
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
-    std::unordered_map<std::string, u64> strings;
+    std::unordered_map<std::string_view, u64> strings;
 
     auto writeUint = [&](u64 n) {
         do {
@@ -357,14 +355,12 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
         } while (n);
     };
     auto writeText = [&](const std::string& s) {
-        auto it = strings.find(s);
-        if (it != strings.end()) {
+        const auto [it, inserted] = strings.try_emplace(s, strings.size());
+        if (!inserted) {
             outBytes.push_back(8);
             writeUint(it->second);
             return;
         }
-        const u64 id = strings.size();
-        strings.emplace(s, id);
         if (fvIsStrictUtf8(s)) {
             outBytes.push_back(7);
             writeUint(s.size());
