@@ -87,3 +87,47 @@ test('B2-06 author wire operations honor byte ranges in local and cross-realm vi
   assert.equal(frameWasm.authorValidateText('forbidden', 'constructor'), true);
   assert.equal(frameWasm.authorValidateText('unknown', 'constructor'), false);
 });
+
+test('B2-07 field and owner checks are scoped to one batch and one text kind', () => {
+  const nodes = nodesFor(128);
+  nodes[0].type = 'cube';
+  nodes[0].params = {'size x': 15};
+  const definitions = {cube: ['Cube', 'native', {'size x': 1}]};
+  const {FrameFields: fields} = authorRuntime({nodes, definitions});
+  const traced = Object.create(frameWasm);
+  const calls = [];
+  for (const key of ['validateFieldText', 'authorValidateText']) {
+    Object.defineProperty(traced, key, {value(mode, text) {
+      calls.push([key, mode, text]);
+      return frameWasm[key](mode, text);
+    }});
+  }
+  const owner = nodes[0].nativeHash;
+  const repeated = Array(128).fill({owner, field: 'param:size x'});
+  const requests = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
+  globalThis.frameWasm = traced;
+  try {
+    for (let i = 0; i < 2; i++) {
+      calls.length = 0;
+      const items = fields.readBatch(repeated).items;
+      assert.ok(items.every(r => r.value === 15));
+      assert.notEqual(items[0], items[1]);
+      assert.deepEqual(calls, [
+        ['authorValidateText', 1, owner], ['validateFieldText', 1, 'param:size x']
+      ]);
+    }
+    const writes = fields.readBatch(requests).items;
+    calls.length = 0;
+    assert.deepEqual(fields.write(writes), writes);
+    assert.equal(calls.filter(([k, mode]) => k === 'validateFieldText' && mode === 1).length, 1);
+    assert.equal(calls.filter(([k, mode]) => k === 'validateFieldText' && mode === 0).length, 128);
+    assert.throws(() => fields.readBatch([{owner, field: 'name'}, {owner: 'name', field: owner}]),
+      {code: 'INVALID_ARGUMENT'});
+    assert.throws(() => fields.readBatch([{owner, field: 'name'}, {owner, field: 'bad\ud800'}]),
+      {code: 'INVALID_ARGUMENT'});
+    assert.throws(() => fields.write([writes[0], {...writes[1], field: 'bad\ud800'}]),
+      {code: 'INVALID_ARGUMENT'});
+  } finally {
+    globalThis.frameWasm = frameWasm;
+  }
+});

@@ -14318,10 +14318,21 @@ const FrameFields=(()=>{
  // Sizes come from the same cached WASM catalog used by scene.create.
  // Only known built-in families can populate this map. Never expose its arrays.
  const hardwareSizes = new Map();
+ function checkedText(text, seen, owner = false) {
+   if (typeof text !== 'string') return false;
+   if (seen?.has(text)) return true;
+   const valid = owner ? globalThis.frameWasm.authorValidateText(1, text) :
+     globalThis.frameWasm.validateFieldText(1, text);
+   if (valid) seen?.add(text);
+   return valid;
+ }
  function descriptor(n,field,observation=context()){
+   return describe(n,field,observation);
+ }
+ function describe(n,field,observation,checked){
   if(Object.hasOwn(specs,field))return {...specs[field],value:n[field],epoch:observation.epoch,revision:FrameAuthorData.generation,availability:'available'};
   const unavailable={epoch:observation.epoch,observedFrame:observation.observedFrame,revision:null,availability:'unsupported-field',schemaAvailable:false};
-  if(typeof field!=='string'||!field.startsWith('param:')||!globalThis.frameWasm.validateFieldText(1,field))return unavailable;
+  if(typeof field!=='string'||!field.startsWith('param:')||!checkedText(field,checked))return unavailable;
   const key=field.slice(6),source=schema(n);if(!key||key==='object'||!source)return unavailable;
   const definition=data(source.fields,key);let type,choices;
   if (key === 'size' && !source.plugin && ['bolt','nut','washer'].includes(source.type)) {
@@ -14445,21 +14456,21 @@ const FrameFields=(()=>{
  function readBatch(reads, epoch) {
    if (!Array.isArray(reads) || !reads.length || reads.length > limits.requests)
      FrameAuthorData.error('Invalid field batch');
+   const requested = new Set(), checked = new Set();
    for (const r of reads)
      if (!r || Object.keys(r).some(k => !['owner', 'field'].includes(k)) ||
-       typeof r.owner !== 'string' || !globalThis.frameWasm.authorValidateText(1, r.owner) ||
-       typeof r.field !== 'string' || !globalThis.frameWasm.validateFieldText(1, r.field))
+       !checkedText(r.owner, requested, true) || !checkedText(r.field, checked))
      FrameAuthorData.error('Invalid field batch item');
    const observation = context();
    if (epoch !== undefined && epoch !== observation.epoch)
      FrameAuthorData.error('Field observation epoch changed', 'CONFLICT');
-   const index = ownersFor(new Set(reads.map(r => r.owner))),
+   const index = ownersFor(requested),
      items = reads.map(({ owner, field }) => {
        const matches = index.get(owner) || [];
        return {
          owner,
          field,
-         ...matches.length === 1 ? descriptor(matches[0], field, observation) :
+         ...matches.length === 1 ? describe(matches[0], field, observation, checked) :
            {
            epoch: observation.epoch, observedFrame: observation.observedFrame,
            availability: matches.length ? 'ambiguous-owner' : 'missing-owner'
@@ -14471,8 +14482,9 @@ const FrameFields=(()=>{
  function write(writes) {
    if (!Array.isArray(writes) || !writes.length || writes.length > limits.requests)
      FrameAuthorData.error('Invalid field write batch');
-   const reqOwners = new Set();
-   for (const w of writes) if (w && typeof w === 'object' && !Array.isArray(w) && typeof w.owner === 'string') reqOwners.add(w.owner);
+   const reqOwners = new Set(), checked = new Set();
+   for (const w of writes)
+     if (w && typeof w === 'object' && !Array.isArray(w)) checkedText(w.owner, reqOwners, true);
    const index = ownersFor(reqOwners), unique = new Set(), plans = new Map(), rows = [];
    const W_DUP=1,W_MISS=2,W_AMB=4,W_UNSUP=8,W_RW=16,W_ANIM=32,W_EPOCH=64,W_REV=128,W_AVAIL=256,
          W_META=512,W_NAME=1024,W_VAL=2048,W_TYPE=4096,W_MIN=8192,W_MAX=16384,W_INT=32768,
@@ -14484,8 +14496,7 @@ const FrameFields=(()=>{
        rows.push({ flags: W_BADOWN, valueKind: 0, numValue: 0, minVal: 0, maxVal: 0 });
        continue;
      }
-     const ownerOk = typeof w.owner === 'string' && globalThis.frameWasm.authorValidateText(1, w.owner);
-     const fieldOk = typeof w.field === 'string' && globalThis.frameWasm.validateFieldText(1, w.field);
+     const ownerOk = reqOwners.has(w.owner), fieldOk = checkedText(w.field, checked);
      if (!ownerOk) flags |= W_BADOWN;
      if (!fieldOk) flags |= W_BADFLD;
      const key = ownerOk && fieldOk ? w.owner + ':' + w.field : '';
@@ -14495,7 +14506,7 @@ const FrameFields=(()=>{
      if (ownerOk && matches.length === 0) flags |= W_MISS;
      else if (ownerOk && matches.length > 1) flags |= W_AMB;
      if (ownerOk && fieldOk && matches.length === 1) {
-       const n = matches[0], state = descriptor(n, w.field, observation);
+       const n = matches[0], state = describe(n, w.field, observation, checked);
        if (state.availability === 'unsupported-field') flags |= W_UNSUP;
        else {
          if (state.access === 'read-write') flags |= W_RW;
