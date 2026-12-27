@@ -6,6 +6,7 @@
 // --capacity checks growth after scoping using the shared hash-author-import fixture.
 // Add --cpu for the standalone admission oracle only.
 // --ledger leaves one document identity free before localizing several owners.
+// --ledger-rollback admits the file, cancels a batch and spends all spare identities.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
@@ -55,7 +56,7 @@ async function admissionOracle() {
   }
 }
 
-async function ledgerDestination() {
+async function ledgerDestination(free) {
   const {H} = await import('./hash-codec-fixture.mjs');
   const {K,T,address} = H, chunks = [];
   const id = n => n.toString(16).padStart(32,'0');
@@ -68,7 +69,7 @@ async function ledgerDestination() {
   for (const owner of owners) {
     await add(address(owner,'type'),T.bytes,new Uint8Array([0]));
     await add(address(owner,'name'),T.text,'Reserved ' + owner);
-    const data = {version:1,revision:1,records:[],retired:owner === owners.at(-1) ? retired.slice(1) : retired};
+    const data = {version:1,revision:1,records:[],retired:owner === owners.at(-1) ? retired.slice(free) : retired};
     await add(address(owner,'parameters'),T.value,{version:1,tags:[],animation:[],authorData:data});
   }
   return Buffer.from(await new Blob(chunks).arrayBuffer()).toString('base64');
@@ -90,6 +91,15 @@ async function exercise(call, install) {
       expected:{epoch:previous.epoch, revision:previous.data.revision}});
   };
   const history = action => call('edit.history', {action});
+  const cancelConversion = async link => {
+    const rollback = await call('api.batch',{atomic:true,commands:[
+      {name:'scene.convert',args:{id:link}},
+      {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
+    ]});
+    compare('First step actually localized', rollback.results?.[0]?.ok, true);
+    compare('Failure follows localization', rollback.failedIndex, 1);
+    compare('Later refusal rolls back', rollback.rolledBack, true);
+  };
   const save = async () => (await call('scene.export', {format:'hash', includeData:true})).base64;
   const depths = async () => {
     const {undoDepth,redoDepth} = await history('status');
@@ -184,29 +194,35 @@ async function exercise(call, install) {
   assert.deepEqual(active.retired,[retiredId]);
   const bytes = await save();
   await call('scene.new');
-  if (process.argv.includes('--ledger')) {
-    await call('scene.open',{name:'g22-ledger.hash',base64:await ledgerDestination()});
+  // Six identities for the imported definition and six for a local copy.
+  const cancel = process.argv.includes('--ledger-rollback');
+  const free = cancel ? 12 : process.argv.includes('--ledger') ? 1 : 0;
+  if (free) {
+    await call('scene.open',{name:'g22-ledger.hash',base64:await ledgerDestination(free)});
     let reserved = 0;
     for (const o of await objects()) reserved += (await data(o.hash)).retired.length;
-    assert.equal(reserved,65535);
+    assert.equal(reserved,65536-free);
   }
   const file = await install(bytes);
-  if (process.argv.includes('--ledger')) {
-    const link = await create('instance','Over document limit',{params:{file}});
+  if (free) {
+    const link = await create('instance','Document limit',{params:{file}});
     await call('scene.update',{id:link,name:'Redo probe'});
     await history('undo');
     const before = await depths();
-    await assert.rejects(call('scene.convert',{id:link}),e => !/busy|finish the native/i.test(e.message));
+    if (cancel) await cancelConversion(link);
+    else await assert.rejects(call('scene.convert',{id:link}),e => !/busy|finish the native/i.test(e.message));
     compare('Document limit preserves placement', (await objects()).find(o => o.hash === link)?.type,'instance');
     compare('Document limit preserves history',await depths(),before);
     await history('redo');
     compare('Document limit preserves pending Redo',(await objects()).find(o => o.hash === link)?.name,'Redo probe');
     await call('scene.delete',{ids:[link]});
-    await replace('scene',[record(rootId,'Final available identity')]);
-    compare('Refusal consumes no identities',(await data('scene')).records[0]?.id,rootId);
+    const ids = Array.from({length:free},(_,i) => (i+1).toString(16).padStart(32,'a'));
+    await replace('scene',ids.map(id => record(id,'Available identity')));
+    const replacements = async () => (await data('scene')).records.map(r => r.id).sort();
+    compare('Refusal consumes no identities',await replacements(),ids);
     await history('undo');
     await history('redo');
-    compare('Last identity survives replay',(await data('scene')).records[0]?.id,rootId);
+    compare('Final identities survive replay',await replacements(),ids);
     return;
   }
   if (process.argv.includes('--stale')) {
@@ -297,13 +313,7 @@ async function exercise(call, install) {
     await call('scene.update',{id:owner,name:'Rollback probe'});
     await history('undo');
     const ready = await depths();
-    const rollback = await call('api.batch',{atomic:true,commands:[
-      {name:'scene.convert',args:{id:link}},
-      {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
-    ]});
-    compare('First step actually localized', rollback.results?.[0]?.ok, true);
-    compare('Failure follows localization', rollback.failedIndex, 1);
-    compare('Later refusal rolls back', rollback.rolledBack, true);
+    await cancelConversion(link);
     await checkLocal('Cancelled localization','instance');
     compare('Rollback preserves pending Redo', await depths(), ready);
     await history('redo');
