@@ -69099,7 +69099,8 @@ state.pending = false; }
     }
     function syncFastPatchLodScene(gpu,triChanged,rebuildReplicas,lodOnly=false){
       if(!gpu||!scene)return;
-      if(gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
+      // View LOD keeps the owners. Each bundle block rechecks bindings, indices and counts before replay.
+      if(!lodOnly&&gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
       if(navigationScene?.scene===scene)navigationScene.ready=false;
       retireOrderedReplicas(gpu);
       retireNavigationAtlas(gpu);

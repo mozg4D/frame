@@ -1673,6 +1673,45 @@ check('Whole-object bounds update coarse culling without re-encoding affine reso
 check('Replacing the mesh list and shrinking a live list cannot replay retired objects',()=>{const f=fixture();f.run();f.meshes.pop();f.parity();assert.equal(f.run().draws.length,512);f.env.scene.meshes=f.meshes.slice();const old=f.r.geometryBundles,n=f.env.builds;f.run();assert.equal(f.r.geometryBundles,old);assert.equal(f.env.builds,n,'unchanged published occurrence list preserves commands');f.env.scene.meshes=[...f.env.scene.meshes].reverse();f.run();assert(f.env.builds>n);});
 check('Perspective and orthographic surface modes own bounded independent command variants',()=>{const f=fixture();for(const view of [0,1,2,3])for(const mode of ['solid','solid-wire','solid-isoparms']){f.env.viewIndex=view;f.env.shadingMode=mode;f.parity();}assert.equal(f.r.geometryBundles.variants.size,6);});
 check('Component mode and small scenes keep the ordinary renderer',()=>{const f=fixture();f.env.elementMode='vertex';assert.equal(f.run().result,null);assert.equal(f.env.builds,0);assert.equal(fixture(255).run().result,null);});
+check('View-only patch changes rebuild only affected blocks and invalidate stale ranges in each variant', () => {
+  const f=fixture(), {env,r,meshes}=f;
+  const nav={scene:env.scene,ready:true};
+  let topology=0, rebuilds=0;
+  Object.assign(env,{
+    navigationScene:nav, retireOrderedReplicas() {}, retireNavigationAtlas() {},
+    syncReplicas() { rebuilds++; }, publishTopology() { topology++; }
+  });
+  const sync=Function('env','with(env){'+extractFunction(html,'syncFastPatchLodScene')+';return syncFastPatchLodScene;}')(env);
+  const modes=['solid','solid-isoparms'];
+  for(const mode of modes){env.shadingMode=mode;f.parity();}
+  const cache=r.geometryBundles, initial=env.builds;
+  const patch=meshes[63];
+  patch.count=12;
+  patch.triangleCount=4;
+  patch.shadingBindGroup=f.resource();
+  patch.renderIndices=f.resource();
+  meshes[81].material=true;
+  meshes[81].materialGroup=f.resource();
+  r.surfaceScene=env.scene;
+  sync(r,true,false,true);
+  assert.equal(nav.ready,false);
+  assert.equal(topology,1);
+  assert.equal(r.surfaceScene,null);
+  for(const mode of modes){env.shadingMode=mode;f.parity();}
+  assert.equal(env.builds-initial,4,'Two 64-owner blocks per variant');
+  assert.equal(r.geometryBundles,cache);
+  const before=env.builds;
+  patch.renderIndices=f.resource();
+  sync(r,false,false,true);
+  f.parity();
+  assert.equal(env.builds-before,1);
+  assert.equal(topology,1);
+  assert.equal(rebuilds,0);
+  sync(r,true,true,false);
+  assert.equal(rebuilds,1);
+  assert.equal(r.geometryBundles,null);
+  f.parity();
+});
 check('Full-scene bundle admission avoids rebuilding instance groups while other renderer routes retain them',()=>{
  for(const shading of ['solid','solid-wire','solid-isoparms']){const f=fixture(256);f.env.shadingMode=shading;f.meshes[0].replicaMatrix={};const row=f.geometry();assert.equal(row.replicaCalls,0,shading);assert.equal(row.visible,256);assert.equal(row.draws.length,256);}
  for(const configure of [f=>f.env.elementMode='vertex',f=>{delete f.r.device.createRenderBundleEncoder;}]){const f=fixture(256);f.meshes[0].replicaMatrix={};configure(f);assert.equal(f.geometry().replicaCalls,1);}
