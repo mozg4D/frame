@@ -1107,7 +1107,7 @@ public:
     SplinePatchOptions splinePatchOptions(EntityId id) const;
     using AutoLodView = patch_lod::View;
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
-    bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
+    bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views, bool componentEdit = false);
     bool restoreSplinePatchFullLod();
     bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only = EntityId::invalid());
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
@@ -1647,7 +1647,7 @@ private:
     bool            interactiveTransformActive_ = false;
     std::unordered_set<u32> pendingAutoLodEntities_;
     std::vector<AutoLodView> lastLodViews_;
-    std::array<u64, 5> lastLodRevisions_{};
+    std::array<u64, 6> lastLodRevisions_{};
     std::unordered_map<u32, u64> meshSlotRev_;
     struct ParamSolidCacheEntry {
         parametric::ParamSolidDesc desc{};

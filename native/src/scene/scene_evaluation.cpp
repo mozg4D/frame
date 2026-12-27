@@ -265,21 +265,29 @@ bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64
     return updateSplinePatchAutoLodViews({&view, 1});
 }
 
-bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> views) {
-    if (resolvedSplineSummaries_.empty() || views.empty()) return false;
-    const std::array revisions{structureRevision_, transformRevision_, visibilityRevision_, materialRevision_, cadGeneratorRevision_};
+bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> views, bool componentEdit) {
+    if (resolvedSplineSummaries_.empty() || (views.empty() && !componentEdit)) return false;
+    const std::array revisions{structureRevision_, transformRevision_, visibilityRevision_, materialRevision_,
+                               cadGeneratorRevision_, componentEdit ? selectionRevision_ : u64{0}};
     if (revisions == lastLodRevisions_ &&
         std::equal(views.begin(), views.end(), lastLodViews_.begin(), lastLodViews_.end())) return false;
     lastLodViews_.assign(views.begin(), views.end());
     lastLodRevisions_ = revisions;
 
-    const auto masked = [&](EntityId id) {
+    std::unordered_set<u32> editing;
+    if (componentEdit) for (EntityId id : selectionOrder()) {
+        editing.insert(id.raw);
+        if (const EntityId p = parentOf(id); p.isValid()) editing.insert(p.raw);
+    }
+    const auto needsFull = [&](EntityId id) {
+        if (componentEdit && editing.contains(id.raw)) return true;
         auto it = materialTags_.find(id.raw);
         if (it != materialTags_.end())
             for (const auto& tag : it->second) if (!tag.faceIndices.empty()) return true;
         return false;
     };
     const auto measure = [&](patch_lod::Profile profile, const Mat4d& world, BoundingSphere4f sphere) {
+        if (views.empty()) return 0u; // Freeze unedited surfaces during camera input.
         const auto scale = world.maxAxisScale();
         const auto center = world.transformPoint({sphere.x, sphere.y, sphere.z});
         return patch_lod::select(profile, center * 1000, sphere.r * scale * 1000, scale, views);
@@ -293,7 +301,7 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
         if (!source || source->lod.full <= 1) continue;
         auto& tier = visible[occ.sourceId.raw];
         if (tier == source->lod.full) continue;
-        tier = masked(occ.ownerId) ? source->lod.full
+        tier = needsFull(occ.ownerId) ? source->lod.full
             : std::max(tier, measure(source->lod, occ.world, occ.localSphere));
     }
 
@@ -306,13 +314,14 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
         const auto found = visible.find(raw);
         auto level = found != visible.end() ? found->second
             : measure(surface.lod, placedEntityWorld(id, worldTransforms_[slot].metres()), localSpheres_[slot]);
-        if (masked(id)) level = surface.lod.full;
+        if (needsFull(id)) level = surface.lod.full;
         for (u32 p = parentSlots_[slot]; p != kInvalidU32; p = parentSlots_[p]) {
             if ((flags_[p] & kEntityEnabled) && (kinds_[p] == EntityKind::Boolean || kinds_[p] == EntityKind::Unite)) {
                 level = surface.lod.full;
                 break;
             }
         }
+        if (!level) continue;
         if (level == surface.lod.full) level = 0;
         if (surface.requestedLod == level) continue;
         surface.requestedLod = level;

@@ -13338,8 +13338,11 @@ int main(int argc, char** argv) {
         // Keep full tessellation locked while DXR realtime render is active so settling never causes BLAS rebuilds or resets.
         if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
             !gizmo.isSplineDragging() && !gizmo.isComponentDragging()) {
-            if (anyPaneWantsDxr || editMode != mesh_edit::EditMode::Object) {
+            const bool componentEdit = editMode != mesh_edit::EditMode::Object;
+            if (anyPaneWantsDxr) {
                 scene.restoreSplinePatchFullLod();
+            } else if (!navSettledForLod && componentEdit) {
+                scene.updateSplinePatchAutoLodViews({}, true);
             } else if (navSettledForLod) {
                 std::vector<SceneStore::AutoLodView> lodViews;
                 lodViews.reserve(8u);
@@ -13362,7 +13365,7 @@ int main(int argc, char** argv) {
                         for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(dw.panes[pi].cam, dh);
                     }
                 }
-                if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews);
+                if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews, componentEdit);
             }
         }
         scene.setInteractiveTransformActive(gizmo.isDragging() || splineDirectDragActive);

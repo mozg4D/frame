@@ -5103,6 +5103,22 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
               "Another visible pane restores full detail");
         CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
               "Coalesced detail changes publish only the final mesh");
+        const EntityId other = cSc.createEntity(spDesc);
+        cSc.evaluateHierarchy(jobs);
+        cSc.evaluateCadGenerators(cMeshes, creb);
+        const auto far = std::span(pair).first(1);
+        CHECK(cSc.updateSplinePatchAutoLodViews(far) && cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 2,
+              "Two independent surfaces settle to distant levels");
+        cSc.selectSingle(spId);
+        CHECK(cSc.updateSplinePatchAutoLodViews({}, true) && cSc.evaluateCadGenerators(cMeshes, creb) &&
+              creb.size() == 1 && creb.front() == spMeshIdx && cSc.splinePatchOptions(other).lodScale < 1,
+              "During navigation only the component target returns to full detail");
+        CHECK(!cSc.updateSplinePatchAutoLodViews(far, true), "Settlement keeps the edited patch pinned");
+        cSc.selectSingle(other);
+        CHECK(cSc.updateSplinePatchAutoLodViews(far, true) && cSc.splinePatchOptions(other).lodScale == 1 &&
+              cSc.splinePatchOptions(spId).lodScale < 1, "Changing selection moves the edit lock without a camera change");
+        CHECK(cSc.updateSplinePatchAutoLodViews(far) && cSc.splinePatchOptions(other).lodScale < 1,
+              "Object mode releases the edit lock even at a stationary camera");
     }
 
     // 4. Curvature-Guided QEM Retopology, Isotropic Remesh, Loop Subdivide, Taubin Smooth & Plane Slice
