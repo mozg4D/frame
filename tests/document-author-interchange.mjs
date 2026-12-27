@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {guid,history,save,stamp} from './document-author-checks.mjs';
 import {authorValueInterchange} from './document-author-values.mjs';
 import {authorSubsetInterchange} from './document-author-subset.mjs';
-import {authorTransferInterchange,authorTransferOrder} from './document-author-transfers.mjs';
+import {authorTransferInterchange,authorTransferOrder,authorTransferCost} from './document-author-transfers.mjs';
 import {authorVectorInterchange} from './document-author-vectors.mjs';
 import {authorStringOrderInterchange} from './document-author-string-order.mjs';
 import {authorNumberTypes} from './document-author-numbers.mjs';
@@ -33,7 +33,10 @@ const checks={
   transferOrder:authorTransferOrder
 };
 export async function authorInterchange(web,native,filter,page){
-  if(filter==='cost')return {cost:{Web:await authorCost(web),EXE:await authorCost(native)}};
+  if(filter==='cost'||filter==='transferCost'){
+    const measure=filter==='cost'?authorCost:authorTransferCost;
+    return {[filter]:{Web:await measure(web),EXE:await measure(native)}};
+  }
   if(filter==='fullHistory')return {fullHistory:await authorFullHistoryRollback(web,native)};
   const routes=page?{...checks,browserCopy:()=>authorBrowserCopy(web,page)}:checks;
   const names=filter?filter.split(','):Object.keys(routes);

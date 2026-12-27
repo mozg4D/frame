@@ -211,3 +211,37 @@ export function authorTransferOrder(web,desktop){
     console.log('PASS',label);
   });
 }
+
+// --author-only --only=transferCost. Export includes returning and releasing
+// the HASH bytes. Validation and setup happen outside each timed call.
+export async function authorTransferCost(call){
+  const n=128,group=guid(8000);
+  const records=Array.from({length:n},(_,i)=>sourceRecord(7000+i,[ref(guid(7000+(i+1)%n))],'Inert '+i+' '+'t'.repeat(256)));
+  const input=await authorFile({root:envelope(1,records),groups:[{hash:group,name:'Transfer',
+    authorData:envelope(4,[sourceRecord(8000,[ref(guid(7000))])])}]});
+  const samples={copy:[],paste:[],undo:[],redo:[],part:[]};
+  for(let i=-3;i<12;i++){
+    await call('scene.open',input);
+    await call('scene.select',{ids:[group]});
+    const time=async(key,op)=>{
+      const t=performance.now(),answer=await op();
+      if(i>=0)samples[key].push(performance.now()-t);
+      return answer;
+    };
+    await time('copy',()=>call('edit.copy'));
+    await time('paste',()=>call('edit.paste'));
+    assert.equal((await call('authorData.get',{owner:'scene'})).data.records.length,n*2);
+    await time('undo',()=>history(call,'undo'));
+    assert.equal((await call('authorData.get',{owner:'scene'})).data.records.length,n);
+    await time('redo',()=>history(call,'redo'));
+    const state=await call('authorData.get',{owner:'scene'});
+    assert.equal(state.data.records.length,n*2);
+    const part=await time('part',()=>save(call,{ids:[group]}));
+    if(i===11){
+      await call('scene.open',part);
+      assert.deepEqual((await call('authorData.get',{owner:'scene'})).data.records,records);
+    }
+  }
+  await call('scene.new');
+  return samples;
+}
