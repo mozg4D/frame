@@ -55,6 +55,24 @@ bool descendantsWorldFinite(const SceneStore& scene, EntityId root, const Mat4d&
     return true;
 }
 
+// Both edits retain the same owner and component representation across
+// replay. The restored object may have a different transient EntityId.
+HistoryCustomOp splineSelectionHistory(SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state,
+                                       CompSelSnap before, CompSelSnap after) {
+    const auto restore = makeRestoreCompSel(scene, state);
+    const auto bytes = [](const CompSelSnap& s) {
+        u64 size = sizeof(s) + s.owners.capacity() * sizeof(Guid128) +
+            s.components.capacity() * sizeof(std::string) + s.mode.capacity() + 1;
+        for (const auto& key : s.components) size += key.capacity() + 1;
+        return size;
+    };
+    HistoryCustomOp op{};
+    op.approxBytes += bytes(before) + bytes(after);
+    op.sceneUndoFn = [restore, snap = std::move(before)](SceneStore& self) { restore(self, snap); };
+    op.sceneRedoFn = [restore, snap = std::move(after)](SceneStore& self) { restore(self, snap); };
+    return op;
+}
+
 } // namespace
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -3085,61 +3103,62 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     bus.registerCommand(
         {"spline.delete", "Delete specified spline vertices or segments (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"vertices", ArgType::Any, false}, {"segments", ArgType::Any, false}}},
-        [&scene, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+        [&scene, state, resolveEditableSpline, captureCompSel](const CommandArgs& args) -> CommandResult {
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
-            SplineNodeData next = *sd;
+            // Resolve requested IDs in one pass per collection. The native
+            // command bus also accepts indices for its in-process callers.
+            auto resolve = [&](const char* field, const auto& items, char prefix, std::vector<u32>& indices) {
+                if (!args.contains(field)) return true;
+                const auto* text = CommandBus::getArg<std::string>(args, field);
+                SimpleJson list{};
+                if (!text || !parseSimpleJson(*text, list) || list.k != SimpleJson::K::Arr) return false;
+                std::unordered_set<std::string_view> names;
+                for (const auto& entry : list.a) {
+                    i64 index = -1;
+                    if (entry.asExactInt(index)) {
+                        if (index < 0 || static_cast<size_t>(index) >= items.size()) return false;
+                        indices.push_back(static_cast<u32>(index));
+                    } else if (entry.k == SimpleJson::K::Str && !entry.s.empty()) {
+                        names.insert(entry.s);
+                    } else return false;
+                }
+                for (u32 i = 0; i < items.size() && !names.empty(); ++i) {
+                    const auto& key = items[i].id;
+                    if (key.empty() ? names.erase(prefix + std::to_string(i)) : names.erase(key)) indices.push_back(i);
+                }
+                return names.empty();
+            };
             spline_edit::SplineSelection sel{};
-            if (const auto* vStr = CommandBus::getArg<std::string>(args, "vertices"); vStr && !vStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "vertices must be a JSON array"};
-                for (const auto& el : arr.a) {
-                    i64 iv = -1;
-                    if (el.asExactInt(iv)) {
-                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) return {false, "Spline vertex index out of range"};
-                        sel.vertices.push_back(static_cast<u32>(iv));
-                    } else if (el.k == SimpleJson::K::Str) {
-                        bool matched = false;
-                        for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
-                            const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
-                            if (vk == el.s || next.cage.vertices[i].id == el.s) { sel.vertices.push_back(i); matched = true; break; }
-                        }
-                        if (!matched) return {false, "Unknown spline vertex: " + el.s};
-                    } else {
-                        return {false, "Invalid spline vertex reference"};
-                    }
-                }
+            if (!resolve("vertices", sd->cage.vertices, 'v', sel.vertices) ||
+                !resolve("segments", sd->cage.segments, 'e', sel.segments) || sel.empty()) {
+                return {false, "Choose existing spline vertices or segments", {}, "INVALID_ARGUMENT"};
             }
-            if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments"); sStr && !sStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "segments must be a JSON array"};
-                for (const auto& el : arr.a) {
-                    i64 iv = -1;
-                    if (el.asExactInt(iv)) {
-                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) return {false, "Spline segment index out of range"};
-                        sel.segments.push_back(static_cast<u32>(iv));
-                    } else if (el.k == SimpleJson::K::Str) {
-                        bool matched = false;
-                        for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                            const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                            if (sk == el.s || next.cage.segments[i].id == el.s) { sel.segments.push_back(i); matched = true; break; }
-                        }
-                        if (!matched) return {false, "Unknown spline segment: " + el.s};
-                    } else {
-                        return {false, "Invalid spline segment reference"};
-                    }
-                }
+
+            SplineNodeData next = *sd;
+            spline_edit::deleteSplineSelection(next.cage, sel, true);
+            const auto guid = scene.guids()[scene.toDense(id)].toHex();
+            const bool removed = next.cage.segments.empty();
+            const bool selected = scene.selectedEntity() == id || scene.selectedEntity() == reqId;
+            std::optional<HistoryCustomOp> selection;
+            if (selected && getLiveSelectionMode(state) != "object" && !state->selectedComponents.empty()) {
+                auto before = captureCompSel();
+                CompSelSnap after{before.owners, before.mode, {}};
+                selection = splineSelectionHistory(scene, state, std::move(before), std::move(after));
             }
-            if (sel.empty()) return {false, "Specify vertices or segments to delete"};
-            const u32 removed = spline_edit::deleteSplineSelection(next.cage, sel, true);
-            if (next.cage.segments.empty()) {
-                // AGENTS.md Component Delete: deleting the last spline segment removes its source owner in the same transaction!
-                scene.deleteEntitiesWithUndo(std::span<const EntityId>(&id, 1), true);
-                return {true, "Deleted last spline segment and owner", reqId};
+            const bool clearComponents = selection.has_value();
+            if (removed) {
+                if (!scene.deleteEntitiesWithUndo(std::span<const EntityId>(&id, 1), true, std::move(selection)))
+                    return {false, "Cannot remove the last spline segment and its owner"};
+            } else {
+                scene.setSplineData(id, std::move(next), true, std::move(selection));
             }
-            scene.setSplineData(id, next, true);
-            return {true, "Deleted " + std::to_string(removed) + " spline element(s)", reqId};
+            if (clearComponents) {
+                state->selectedComponents.clear();
+                state->selectionScope = "objects";
+            }
+            return {true, "{\"id\":" + jsonEscapeStr(guid) + ",\"removed\":" + (removed ? "true}" : "false}"), reqId};
         });
 
     bus.registerCommand(
@@ -3213,16 +3232,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     CompSelSnap after{before.owners, mode, {}};
                     if (mode == "edge") after.components = cut.segments;
                     if (mode == "vertex") after.components = cut.vertices;
-                    const auto restore = makeRestoreCompSel(scene, state);
-                    const auto bytes = [](const CompSelSnap& s) {
-                        u64 size = sizeof(s) + s.owners.capacity() * sizeof(Guid128) +
-                            s.components.capacity() * sizeof(std::string) + s.mode.capacity() + 1;
-                        for (const auto& id : s.components) size += id.capacity() + 1;
-                        return size;
-                    };
-                    op.approxBytes += bytes(before) + bytes(after);
-                    op.sceneUndoFn = [restore, snap = std::move(before)](SceneStore& self) { restore(self, snap); };
-                    op.sceneRedoFn = [restore, snap = std::move(after)](SceneStore& self) { restore(self, snap); };
+                    op = splineSelectionHistory(scene, state, std::move(before), std::move(after));
                     op.sceneRedoFn(scene);
                 }
                 commitSplineCut(scene, id, cut, std::move(op));

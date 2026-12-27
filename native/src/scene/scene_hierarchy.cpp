@@ -1759,7 +1759,8 @@ bool SceneStore::freezeDeletedTargets(std::span<const EntityId> ids, std::span<c
     return true;
 }
 
-bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees) {
+bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees,
+                                        std::optional<HistoryCustomOp> selection) {
     const u32 n = count();
     if (ids.empty() || n == 0u) return false;
     ScopedHistoryReplay pendingHistory(historyReplay_);
@@ -1868,6 +1869,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     HistoryEntry hist{};
     hist.label = "Delete";
     hist.ops.reserve(static_cast<size_t>(fullCount) + 4u);
+
+    // Replay component selection last on Undo, after owner lifetimes and
+    // object selection are restored. Keep it in the same bounded entry.
+    if (selection && selection->sceneUndoFn) hist.ops.push_back(std::move(*selection));
 
     // Record pre-delete selection BEFORE delete ops so Undo restores deleted objects SELECTED
     // (guaranteeing an immediate repeated Delete works per AGENTS.md:24!).

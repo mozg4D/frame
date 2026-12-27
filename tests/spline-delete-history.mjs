@@ -57,6 +57,9 @@ async function exercise(label,call){
   await history('undo');
   check('dissolve Undo',await inspect(),original);
   check('dissolve Undo selection',await selected(),['v2']);
+  await assert.rejects(del({vertices:['v2'],segments:['missing']}));
+  check('rejection before Redo',await inspect(),original);
+  check('selection before Redo',await selected(),['v2']);
   await history('redo');
   check('dissolve Redo',await inspect(),dissolved);
   check('dissolve Redo selection',await selected(),[]);
@@ -71,6 +74,8 @@ async function exercise(label,call){
   check('owner Undo',await exists(),true);
   check('owner Undo data',await inspect(),dissolved);
   check('owner Undo selection',await selected(),edges);
+  await assert.rejects(del({segments:[...edges,'missing']}));
+  check('owner selection before Redo',await selected(),edges);
   await history('redo');
   check('owner Redo',await exists(),false);
   check('owner Redo selection',await selected(),[]);
@@ -79,6 +84,37 @@ async function exercise(label,call){
   const saved=await call('scene.export',{format:'hash',includeData:true});
   await call('scene.open',{name:'spline-delete.hash',base64:saved.base64});
   check('reopened',await inspect(),dissolved);
+  // Empty component selection and independent object deletion must not
+  // inherit the edited owner's component IDs.
+  await select('edge',[]);
+  check('empty selection before remove',await selected(),[]);
+  await del({segments:edges});
+  await history('undo');
+  check('empty selection Undo',await selected(),[]);
+  check('empty selection owner',await inspect(),dissolved);
+  await history('redo');
+  check('empty selection Redo',await exists(),false);
+  check('empty selection Redo components',await selected(),[]);
+
+  await call('scene.new');
+  const group=(await call('scene.create',{type:'group'})).hash;
+  const hasGroup=async()=>(await call('scene.inspect')).objects.some(o=>o.hash===group);
+  await call('scene.delete',{ids:[group]});
+  check('ordinary remove',await hasGroup(),false);
+  await history('undo');
+  check('ordinary Undo',await hasGroup(),true);
+  await history('redo');
+  check('ordinary Redo',await hasGroup(),false);
+  const first=(await call('scene.create',{type:'spline'})).hash;
+  const second=(await call('scene.create',{type:'spline'})).hash;
+  for(const owner of [first,second])await call('spline.replace',{id:owner,data:shape});
+  await call('scene.select',{ids:[first],mode:'vertex',components:['v2']});
+  await call('spline.delete',{id:second,vertices:['v2']});
+  check('independent owner selection',await selected(),['v2']);
+  await history('undo');
+  check('independent owner Undo',await selected(),['v2']);
+  await history('redo');
+  check('independent owner Redo',await selected(),['v2']);
   console.log(label,{checks:checks-start,errors:errors.length-failed});
 }
 

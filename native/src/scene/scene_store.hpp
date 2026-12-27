@@ -1189,7 +1189,8 @@ public:
     u32                   ungroupSelected(bool recordUndo = true) { return ungroup(selectedEntities(), recordUndo); }
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true,
                                             std::string* authorError = nullptr);
-    bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false);
+    bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false,
+                                                 std::optional<HistoryCustomOp> selection = {});
     bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
     bool                  autoPivotSelected(bool recordUndo = true,
                                             const Vec3d* cameraEyeWorld = nullptr,

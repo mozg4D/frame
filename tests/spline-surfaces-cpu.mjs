@@ -20,7 +20,7 @@ function shapeCodec(html){
  const definitions={spline:['Spline','',{'angle approximation':10}]},defaults=fields=>({...fields});
  return Function('defaults','definitions',section(html,'function frameCellLoops(','// The cubic kernel')+';return createFrameSplineCodec(["spline"]);')(defaults,definitions);
 }
-function historyRuntime(html,data){
+function historyRuntime(html,data,initialKeys=null){
  // Execute the native transaction/snapshot/Undo/Redo functions. Only renderer,
  // materials, plugin hooks and unrelated authoring services are test doubles.
  const noop=()=>{},author={root:()=>({}),reset:noop,changed:noop,history:a=>a,restoreNodes:a=>a,reserveNodes:()=>noop,setRoot:noop,preflightHistory:noop};
@@ -30,8 +30,19 @@ function historyRuntime(html,data){
   frameSerializeChannels:()=>[],frameRestoreChannels:noop,frameChannelSelection:[],frameChannels:new Map(),frameTarget:()=>null,frameIsPLAPath:()=>false,frameGetTrack:()=>null,
   textureImages:new Map(),materialThumbnails:new Map(),renderMaterials:noop,render:noop,syncMaterial:noop,frameEvaluateAnimation:noop,frameRefreshAnimationUI:noop,
   FramePlugins:{dispatch:noop},frameSyncMaterials:noop,frameSelectEngineObjects:noop,$:()=>({dataset:{elementMode:'vertex'}}),undoStack:[],redoStack:[],fileOperationError:e=>{throw e;}};
+ if(initialKeys){
+  const methods=section(html,'    historyComponents(','    selectedControls,');
+  c.window.FrameSpline=Function('keys','frameNodeByHash',`
+    let edit={hash:'source-hash',selection:new Set(keys)};
+    const edits=new Map([[edit.hash,edit]]);
+    function refresh(){if(edit)edits.set(edit.hash,edit);}
+    return { ${methods}
+      request(){},selected:()=>[...(edit?.selection||[])],
+      clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
+    };`)(initialKeys,hash=>c.nodes.find(n=>n.nativeHash===hash));
+ }
  vm.createContext(c);vm.runInContext(section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameUndoUI(true),redo:()=>frameUndoUI(false),data:()=>nodes[0].splineData,stacks:()=>[undoStack.length,redoStack.length]};',c);
- return c.testHistory;
+ return Object.assign(c.testHistory,{spline:c.window.FrameSpline});
 }
 function splitFixture(K,curved=true){
  const data=K.createSplineData(),sequence=K.addSplineSequence(data),a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[10,0,0]);
@@ -69,6 +80,20 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     const after=normalize(history.data());await history.undo();check(label+' native Undo restores exact authored cage',()=>{assert.deepEqual(normalize(history.data()),before);assert.deepEqual([...history.stacks()],[0,1]);});await history.redo();check(label+' native Redo restores exact split cage',()=>assert.deepEqual(normalize(history.data()),after));
     check(label+' native HASH spline bytes roundtrip exactly',()=>{const bytes=codec.encode({type:'spline',params:{},data:history.data()}),decoded=codec.decode(bytes.slice());assert.deepEqual(normalize(decoded.data),after);assert.deepEqual(codec.encode(decoded),bytes);});
     const recordId=hash.address('a'.repeat(32),'spline'),bytes=codec.encode({type:'spline',params:{},data:history.data()}),packed=await hash.pack({id:recordId,type:hash.T.bytes,value:bytes}),index=await hash.index(packed.blob),read=await hash.read(packed.blob,index.get(recordId));check(label+' native HASH record pack/index/read retains authored spline bytes',()=>{assert.deepEqual(read,bytes);assert.deepEqual(normalize(codec.decode(read).data),after);});
+   }
+   for(const removed of [false,true]){
+    const {data,edge}=splitFixture(K), split=K.splitSplineSegment(data,edge,.5);
+    const h=historyRuntime(html,data,[split.right]);
+    h.commit(()=>{K.deleteSplineElements(data,{segments:[split.right]});h.spline.clear(removed);});
+    const label=removed?'Cleared editor':'Empty component selection';
+    await h.undo();
+    check(label+' restores prior selection in one Undo',()=>{
+      assert.deepEqual(h.spline.selected(),[split.right]);assert.deepEqual([...h.stacks()],[0,1]);
+    });
+    await h.redo();
+    check(label+' clears stale selection in one Redo',()=>{
+      assert.deepEqual(h.spline.selected(),[]);assert.deepEqual([...h.stacks()],[1,0]);
+    });
    }
    check('Split uses one WASM call, preserves tiny curves and handles motion frames',()=>{
     const {data:d,edge}=splitFixture(K,false);
