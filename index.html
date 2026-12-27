@@ -63516,7 +63516,18 @@ state.pending = false; }
       const retired=scene.meshes.filter(m=>hashes.has(m.hashId));scene.meshes=scene.meshes.filter(m=>!hashes.has(m.hashId));for(const mesh of retired)disposeMesh(mesh);frameSyncEngineVisibility();renderTree();
     }
     async function unpackInstance(owner){
-      await FrameFileSources.flush();await FrameSpline.flush();await replicaQueue;const source=objectReference(owner.params.object,owner);if(!source)throw Error(owner.fileError||'Instance source is missing');
+      await FrameFileSources.flush();
+      await FrameSpline.flush();
+      await replicaQueue;
+      // A failed reload retains the last complete definition for display.
+      // Do not turn that snapshot into authored objects while the link is broken.
+      const editableSource = n => {
+        const error = n.params.file && FrameFileSources.state(n).error;
+        if (error) throw Error(error);
+        return objectReference(n.params.object, n);
+      };
+      const source = editableSource(owner);
+      if (!source) throw Error(owner.fileError || 'Instance source is missing');
       const before = snapshot(), ownerHash = owner.nativeHash, sourceHash = source.nativeHash,
         objects = poseObjects(),
         byHash = new Map(objects.map(o => [o.hash, o])), wanted = new Set(), queue = [sourceHash],
@@ -63528,7 +63539,7 @@ state.pending = false; }
           wanted.add(id);
           const n = frameNodeByHash(id);
           if (n?.type === 'instance') {
-            const ref = objectReference(n.params.object, n);
+            const ref = editableSource(n);
             if (!ref) throw Error(n.fileError || 'Nested Instance source is missing');
             if (!wanted.has(ref.nativeHash)) {
               dependencyRoots.add(ref.nativeHash);
