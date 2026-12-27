@@ -41,6 +41,7 @@ export const jsCpuSuites = [
   'tests/animation-morph-cpu.mjs',
   'tests/scene-control-ai-cpu.mjs',
   'tests/document-author-values-cpu.mjs',
+  'tests/document-author-vectors.mjs',
   'tests/html-player-cpu.mjs',
   'tests/plugins-core-cpu.mjs',
   'tests/performance-cpu.mjs',

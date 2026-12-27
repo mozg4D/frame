@@ -51,6 +51,5 @@ export async function checkAuthor(call,owner,{revision,records,retired=[],status
 }
 
 export async function conflict(action){
-  // A page.evaluate error can lose its custom properties across the transport.
-  await assert.rejects(action,e=>e.code?e.code==='CONFLICT':/Author data changed|identity was retired/i.test(e.message));
+  await assert.rejects(action,{code:'CONFLICT'});
 }

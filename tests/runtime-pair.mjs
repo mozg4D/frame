@@ -15,6 +15,7 @@ import {explicitUngroup} from './ungroup-replay.mjs';
 import {historyBoundary} from './document-hierarchy.mjs';
 import {documentHash} from './document-hash.mjs';
 import {authorValueInterchange} from './document-author-values.mjs';
+import {authorVectorInterchange} from './document-author-vectors.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -1237,7 +1238,16 @@ try {
   api=await connectNativeBridge({executable,mode:'desktop',onDiagnostic:line=>{
     if(line.includes('[DX12] Adapter:')) { dx12=line; console.log(line); }
   }});
-  const web=(name,args={})=>session.page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  // Browser exceptions lose custom properties in the test transport. Preserve
+  // the public error code so a refusal cannot pass on a similar message.
+  const web=async(name,args={})=>{
+    const reply=await session.page.evaluate(async([n,a])=>{
+      try { return {result:await frameAI.call(n,a)}; }
+      catch(e) { return {error:{message:e?.message??String(e),code:e?.code}}; }
+    },[name,args]);
+    if(reply.error)throw Object.assign(Error(reply.error.message),{code:reply.error.code});
+    return reply.result;
+  };
   const native=(name,args={})=>api.call(name,args);
   const start=await web('diagnostics.frame');
   assert.ok(start.wasm.ready);
@@ -1271,9 +1281,10 @@ try {
   }
   if(!inventory && !process.argv.includes('--history-only')) {
     const values=await authorValueInterchange(web,native);
+    const vectors=await authorVectorInterchange(web,native);
     const dir=join(repoRoot,'tests/results/unified-core');
     await mkdir(dir,{recursive:true});
-    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values},null,2));
+    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values,vectors},null,2));
   }
   if(!inventory && !authorOnly && !process.argv.includes('--history-only')) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
