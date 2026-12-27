@@ -33,6 +33,11 @@ target_compile_features(frame_test_core PUBLIC cxx_std_23)
 get_target_property(FRAME_LISTED_CORE_SOURCES frame_test_core SOURCES)
 set(FRAME_NORMALIZED_CORE_SOURCES)
 foreach(source IN LISTS FRAME_LISTED_CORE_SOURCES)
+    # A platform-only generator expression has no path at configure time.
+    # The unconditional core inventory below still requires every portable file.
+    if(source MATCHES "^[$]<")
+        continue()
+    endif()
     file(REAL_PATH "${source}" normalized)
     list(APPEND FRAME_NORMALIZED_CORE_SOURCES "${normalized}")
 endforeach()
@@ -89,7 +94,12 @@ set(FRAME_CPU_SUITES
     RealWebCoreHashFixtures Stage38CoreCompleteness Stage39HtmlUiParity
     Stage310FullCoreParity Stage311CoreFidelityAndPerf
     NavigationHoverAndDeterminism QaParityAndRegressions Wave2CoreParity Wave3RenderAndNavParity
-    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity Stage62ModularExeAndHtmlPlayer CoreCoverageCombinations SurfaceCoverage AtomicHistory PortableUngroup AxisTravelBeltStockAndSurfaces)
+    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity GizmoAndCoordRegressions
+    Wave3QaParityAndPerf Wave4QaParity Wave5SceneControlAndFirstClicks
+    Wave6Cat1To3Parity Wave6Cat4To6Parity Wave6Cat7To9Parity Wave6Cat10To12Parity
+    Wave6Cat13To14Parity Wave6Cat15To17Parity Stage62ModularExeAndHtmlPlayer
+    CoreCoverageCombinations SurfaceCoverage AtomicHistory PortableUngroup AxisTravelBeltStockAndSurfaces
+    Wave5CoreUndoJobGeometryAndStep U3uSharedFieldsContract U3vUnifiedAuthorContractAndMerge)
 foreach(suite IN LISTS FRAME_CPU_SUITES)
     add_test(NAME "native.cpu.${suite}" COMMAND frame_core_tests
         "--suite=${suite}" "--repo-root=${FRAME_TEST_REPO_ROOT}")
