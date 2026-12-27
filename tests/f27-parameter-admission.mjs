@@ -122,18 +122,27 @@ async function cpu() {
 
   // Exercise the web predicates before the command reaches createOwner.
   const objects = new Map(), resolve = id=>objects.get(id);
-  const shapes = Function('objectReference',
+  const sceneRows = [];
+  const shapes = Function('objectReference','nodes',
     'const '+fragment("solids = new Set(['cube',", 'const special=new Set(') +
     fragment("supported.add('unite')","const source=()=>document.getElementById('frame-spline-kernel')") +
     fragment('function acceptsInput(n)', 'function profileNode(n)') +
-    ';return {generators,acceptsInput};')(resolve);
-  const inspectInputs = Function('FrameSpline','resolve','refs','descendants','fail',
-    'return a=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(', 'const pending = {')+
-    'return inputs;}')(shapes,resolve,ids=>ids.map(resolve),()=>[],(code,message)=>{throw Object.assign(Error(message),{code});});
+    fragment('function dependencyValid(', 'function addGenerator(') +
+    ';return {generators,acceptsInput,dependencyValid};')(resolve,sceneRows);
+  const constraints = Function('nodes','node','objectReference',
+    fragment('function frameTargetRows(', 'function frameTargetValid(') +
+    ';return frameConstraintHierarchyValid;')(sceneRows,resolve,resolve);
+  const inspectInputs = Function('FrameSpline','resolve','refs','descendants','frameConstraintHierarchyValid','fail',
+    'return (a,checked={})=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(',
+      "const placement = a.type === 'infinite'")+
+    'return inputs;}')(shapes,resolve,ids=>ids.map(resolve),()=>[],constraints,(code,message)=>{throw Object.assign(Error(message),{code});});
   for (const [id,type,object] of [
     ['box','cube'], ['group','group'], ['empty','instance'], ['alias','instance','box'],
-    ['nested','instance','alias'], ['cycle','instance','cycle'], ['camera','render'], ['other','cloner']
+    ['nested','instance','alias'], ['cycle','instance','cycle'], ['camera','render'],
+    ['other','cloner','alias'], ['aim','target','box']
   ]) objects.set(id,{id,type,params:{object}});
+  // A deliberately broken alias is exercised separately by acceptsInput.
+  sceneRows.push(...[...objects.values()].filter(n=>n.id!=='cycle'));
   assert.deepEqual(inspectInputs({type:'boolean'}),[]);
   assert.deepEqual(inspectInputs({type:'boolean',inputs:[]}),[]);
   assert.deepEqual(inspectInputs({type:'boolean',inputs:['box']}),[objects.get('box')]);
@@ -146,10 +155,20 @@ async function cpu() {
     inspectInputs({type,inputs:['box','camera']});
     assert.throws(()=>inspectInputs({type,inputs:['box','camera','box']}),{code:'INVALID_ARGUMENT'});
     assert.throws(()=>inspectInputs({type,inputs:['box'],parent:'box'}),{code:'INVALID_ARGUMENT'});
+    for (const id of ['nested','other','aim']) {
+      assert.throws(()=>inspectInputs({type,inputs:['camera',id],parent:'box'}),{code:'INVALID_ARGUMENT'});
+      inspectInputs({type,inputs:['camera',id],parent:'group'});
+    }
   }
   for (const type of ['cube','instance','group','target'])
     assert.throws(()=>inspectInputs({type,inputs:['box']}),{code:'INVALID_ARGUMENT'});
-  console.log('PASS generator inputs, hierarchy and instance chains');
+  assert.throws(()=>inspectInputs({type:'cloner',parent:'box'},{type:'object',object:'alias'}),
+    {code:'INVALID_ARGUMENT'});
+  inspectInputs({type:'cloner',parent:'group'},{type:'object',object:'alias'});
+  const move = new Map([['other','box']]);
+  assert.equal(shapes.dependencyValid(move),false);
+  assert.equal(shapes.dependencyValid(move,new Map([['other','group']])),true);
+  console.log('PASS generator inputs, hierarchy and Instance, Cloner and Target paths');
 
   const kernel = Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
   const previous = globalThis.FrameSpline;
@@ -279,6 +298,8 @@ async function editor(host, call) {
   assert.equal((await call('scene.create',{type:'instance'})).params.object,'');
   const inst = await call('scene.create',{type:'instance',params:{object:'Source'}});
   assert.equal(inst.params.object,source.hash);
+  const aim = await call('scene.create',{type:'target',params:{object:source.hash}});
+  const indirect = await call('scene.create',{type:'cloner',inputs:[],params:{type:'object',object:inst.hash}});
   await call('scene.update',{id:inst.hash,name:'Changed',params:{object:''}});
   await history('undo');
   const snapshot = async()=>{
@@ -311,6 +332,9 @@ async function editor(host, call) {
     {type:'cube',inputs:[source.hash]}, {type:'instance',inputs:[source.hash]},
     {type:'cloner',inputs:[source.hash,inst.hash,source.hash]},
     {type:'sweep',inputs:[source.hash],parent:source.hash},
+    ...[inst.hash,indirect.hash,aim.hash].map(id=>({type:'symmetry',inputs:[id],parent:source.hash})),
+    {type:'cloner',inputs:[],parent:source.hash,params:{type:'object',object:inst.hash}},
+    {type:'cloner',inputs:[empty,inst.hash],parent:source.hash},
     ...['spline_patch','lathe','sweep'].map(type=>({type,inputs:[empty]}))
   ]) await reject('scene.create',args);
   assert.deepEqual(await snapshot(),pending,host+' generator input preflight');

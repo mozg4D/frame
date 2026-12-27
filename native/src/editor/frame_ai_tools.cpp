@@ -1670,8 +1670,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Duplicate generator input", {}, "INVALID_ARGUMENT"};
                     if (shapeInputs && !acceptsShapeInput(scene, inp))
                         return {false, "Generator inputs must contain native splines, spline Instances or groups", {}, "INVALID_ARGUMENT"};
-                    if (parentArg && parentArg->isValid() && (*parentArg == inp || scene.isAncestorOf(inp, *parentArg)))
-                        return {false, "Generator parent would create a hierarchy cycle", {}, "INVALID_ARGUMENT"};
+                    // The pending owner adds no references on the path to its parent.
+                    // Test each proposed move now, before wrapChildren can commit a partial input list.
+                    if (parentArg && parentArg->isValid() && scene.parentOf(inp) != *parentArg &&
+                        (*parentArg == inp || scene.isAncestorOf(inp, *parentArg) ||
+                         scene.wouldReparentCreateInstanceCycle(inp, *parentArg) ||
+                         scene.wouldReparentCreateTargetCycle(inp, *parentArg)))
+                        return {false, "Generator parent would create a dependency cycle", {}, "INVALID_ARGUMENT"};
                 }
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
@@ -1793,6 +1798,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* object = pView.find("object")) {
                     reference = resolveObjectReference(scene, object->s);
                     if (!reference) return {false, "Object reference does not exist", {}, "INVALID_ARGUMENT"};
+                    if (reference->isValid() && explicitParent.isValid() &&
+                        !scene.isInstanceLinkValid(EntityId::invalid(), scene.findByGuid(*reference), explicitParent))
+                        return {false, "Cloner parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
                 }
                 res = createCloner(scene, ClonerMode::Grid, sources, explicitParent, hasExplicitInputs);
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {

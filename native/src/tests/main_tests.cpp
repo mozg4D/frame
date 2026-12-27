@@ -22682,6 +22682,27 @@ static void testPortableUngroup(JobSystem& jobs) {
           rejectInput("sweep", {cloner}), "F27 shape input rejects unbound Instances and non-shape generators");
     const auto alias = editor::createInstance(families, first).affectedEntity;
     const auto nested = editor::createInstance(families, alias).affectedEntity;
+    const auto aim = families.createHierarchyOwner(EntityKind::Target, {}, "Aim", families.guids()[families.toDense(first)]);
+    auto linkedCloner = [&](EntityId parent) {
+        return commands.dispatch("scene.create", {{"type", std::string("cloner")}, {"parent", parent},
+            {"inputs", std::vector<EntityId>{}},
+            {"params", std::string(R"({"type":"object","object":")") + families.guids()[families.toDense(alias)].toHex() + R"("})"}});
+    };
+    const auto viaInstance = linkedCloner(EntityId::invalid());
+    CHECK(families.isAlive(aim) && viaInstance.ok, "F27 prepare indirect Target and Cloner sources");
+    CHECK(families.setNameWithUndo(nested, "Pending") && families.undo(), "F27 prepare indirect generator Redo");
+    const auto beforeCycle = families.orderedGuids();
+    const auto beforeDepth = families.undoDepth();
+    const auto beforeFocus = families.selectedEntity();
+    const auto badOwner = linkedCloner(first);
+    CHECK(!badOwner.ok && badOwner.code && std::string_view(badOwner.code) == "INVALID_ARGUMENT" &&
+          rejectInput("symmetry", {alias}, first) && rejectInput("cloner", {emptyInstance, nested}, first) &&
+          rejectInput("lathe", {nested}, first) && rejectInput("symmetry", {aim}, first) &&
+          rejectInput("symmetry", {viaInstance.affectedEntity}, first) && families.orderedGuids() == beforeCycle &&
+          families.undoDepth() == beforeDepth && families.selectedEntity() == beforeFocus &&
+          !families.parentOf(emptyInstance).isValid() && !families.parentOf(nested).isValid() &&
+          families.redo() && families.names()[families.toDense(nested)] == "Pending",
+          "F27 indirect generator cycles reject all inputs before publication and preserve Redo");
     CHECK(commands.dispatch("scene.create", {{"type", std::string("lathe")},
               {"inputs", std::vector{nested}}}).ok, "F27 shape inputs follow nested native Instances");
 }

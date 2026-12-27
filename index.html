@@ -18599,7 +18599,7 @@ function numberOptions(type,key){
   if(type==='unite'&&key==='smoothing')Object.assign(o,{min:0,prec:6});
   return o;
 }
-function frameTargetRows(owner,parent,reference){
+function frameTargetRows(owner,parent,reference,adopted){
   const evaluating=!owner;
   // Only Targets, their constrained owners and the parent paths above them
   // can take part in a constraint cycle. Include the pending creation here.
@@ -18624,6 +18624,8 @@ function frameTargetRows(owner,parent,reference){
   }
   for(let i=0;i<rows.length;i++){
     const row=rows[i],id=row.node===owner?parent:row.node.parent;
+    // A generator can take several inputs from different old parent paths.
+    if(adopted?.has(row.node.id)){row.parent=slot(owner);continue;}
     if(id==null)continue;
     const p=node(id);
     if(!p)return null;
@@ -18631,8 +18633,8 @@ function frameTargetRows(owner,parent,reference){
   }
   return rows;
 }
-function frameConstraintHierarchyValid(owner,parent,reference){
-  const rows=frameTargetRows(owner,parent,reference);
+function frameConstraintHierarchyValid(owner,parent,reference,adopted){
+  const rows=frameTargetRows(owner,parent,reference,adopted);
   return !!rows&&(!rows.length||globalThis.frameWasm.targetLinks(rows));
 }
 function frameTargetValid(target,ref){
@@ -28458,6 +28460,7 @@ window.FrameSpline=(()=>{
         ref = byId.get(reference) || byRef.get(reference) || (!references.has(n.id) &&
           n.params?.file ? objectReference('', n) : null),
         next = n.type === 'instance' ? (ref ? [ref] : []) : kids.get(n.id) || [];
+      if (n.type === 'cloner' && ref && reference !== 'Drop object' && !visit(ref)) return false;
       for (const c of next) if (!visit(c)) return false;
       active.delete(n.id);
       done.add(n.id);
@@ -75056,6 +75059,8 @@ return splinePipelinePromise;
           parents = new Map(inputs.map(n => [n.id, pending.id]));
         if (!FrameSpline.dependencyValid(parents, new Map(), [pending]))
           fail('INVALID_ARGUMENT', 'Instance/generator dependency cycle');
+        if (parent && parents.size && !frameConstraintHierarchyValid(pending,parent.id,undefined,parents))
+          fail('INVALID_ARGUMENT', 'Generator inputs would create a Target cycle');
         const placement = a.type === 'infinite' ? infinitePlacement() : null;
         const params=a.type==='target'&&a.params?.object!==undefined
           ?targetParameters(pending,pending.parent,a.params):checked;
