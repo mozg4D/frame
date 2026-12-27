@@ -17,7 +17,7 @@ namespace {
 using FV = hash::FrameValue;
 using K  = FV::Kind;
 
-constexpr bool isSafeIntDouble(f64 v) {
+bool isSafeIntDouble(f64 v) {
     return std::isfinite(v) && std::trunc(v) == v &&
            v >= -9007199254740991.0 && v <= 9007199254740991.0;
 }

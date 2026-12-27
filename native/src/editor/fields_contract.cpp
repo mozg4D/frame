@@ -15,7 +15,7 @@ namespace {
 
 using SV = std::string_view;
 
-constexpr bool isSafeIntegerDouble(f64 v) {
+bool isSafeIntegerDouble(f64 v) {
     return std::isfinite(v) && std::trunc(v) == v && v >= -9007199254740991.0 && v <= 9007199254740991.0;
 }
 
