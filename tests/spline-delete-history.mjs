@@ -1,12 +1,16 @@
-// Use --headless for PWA and --binary=... [--desktop] for Windows.
+// Use --headless for PWA, --desktop --binary=Frame.exe for Windows, or a CPU bridge.
 // Host modules come from the checkout under test, so a newer test can also
 // check an earlier candidate without copying product sources.
 import assert from 'node:assert/strict';
-import {resolve} from 'node:path';
+import {basename,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const load=file=>import(pathToFileURL(resolve('tests',file)));
 const {connectNativeBridge,option}=await load('native-test-harness.mjs');
+if(option('binary')&&!process.argv.includes('--desktop')){
+  assert(/^frame_core_bridge(?:\.exe)?$/i.test(basename(option('binary'))),
+    'Pass --desktop with an editor executable. CPU mode requires frame_core_bridge.');
+}
 const errors=[];
 let checks=0;
 const shape={
