@@ -1325,12 +1325,11 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
 }
 
 FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
-    auto makeDbl = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
     auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
 
     FrameValue ad{}; ad.kind = FrameValue::Kind::Object;
-    ad.objectVal.emplace_back("version", makeDbl(static_cast<f64>(std::max(env.version, 1u))));
-    ad.objectVal.emplace_back("revision", makeDbl(static_cast<f64>(env.revision)));
+    ad.objectVal.emplace_back("version", frameJsonNumber(std::max(env.version, 1u)));
+    ad.objectVal.emplace_back("revision", frameJsonNumber(static_cast<f64>(env.revision)));
 
     FrameValue recsArr{}; recsArr.kind = FrameValue::Kind::Array;
     std::vector<std::pair<std::string_view, const AuthorRecord*>> orderedRecs;
@@ -1343,7 +1342,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
         const AuthorRecord& ar = *arPtr;
         FrameValue rv{}; rv.kind = FrameValue::Kind::Object;
         rv.objectVal.emplace_back("id", makeStr(rid));
-        rv.objectVal.emplace_back("revision", makeDbl(static_cast<f64>(ar.revision)));
+        rv.objectVal.emplace_back("revision", frameJsonNumber(static_cast<f64>(ar.revision)));
         rv.objectVal.emplace_back("name", makeStr(ar.name));
         const std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
                                         ? ar.kind : std::string("opaque");
@@ -1403,7 +1402,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                             char* ne = nullptr;
                             const f64 nv = std::strtod(numBuf.c_str(), &ne);
                             if (!ne || ne == numBuf.c_str()) { okObj = false; break; }
-                            obj.objectVal.emplace_back(std::move(k), makeDbl(nv));
+                            obj.objectVal.emplace_back(std::move(k), frameJsonNumber(nv));
                             p += static_cast<size_t>(ne - numBuf.c_str());
                         }
                         skipWs();
@@ -1430,7 +1429,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                 pv = std::move(dataVal);
             } else {
                 pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
-                pv.objectVal.emplace_back("version", makeDbl(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
+                pv.objectVal.emplace_back("version", frameJsonNumber(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
                 if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal)) {
                     pv.objectVal.emplace_back("data", std::move(dataVal));
                 } else {
@@ -1439,7 +1438,7 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
             }
         } else {
             pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
-            pv.objectVal.emplace_back("version", makeDbl(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
+            pv.objectVal.emplace_back("version", frameJsonNumber(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
             FrameValue dataVal{};
             if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal)) {
                 pv.objectVal.emplace_back("data", std::move(dataVal));

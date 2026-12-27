@@ -2074,8 +2074,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 pv.objectVal.emplace_back("text", mkStr(r->payload));
             } else if (r->kind == "opaque" && !r->rawDataValue.empty()) {
                 pv.objectVal.emplace_back("format", mkStr(r->format));
-                FV dv{}; dv.kind = K::Double; dv.dblVal = r->payloadVersion;
-                pv.objectVal.emplace_back("version", std::move(dv));
+                pv.objectVal.emplace_back("version", hash::frameJsonNumber(r->payloadVersion));
                 FV data{};
                 if (hash::decodeFrameValue(r->rawDataValue, data)) pv.objectVal.emplace_back("data", std::move(data));
             } else if (!r->rawDataValue.empty()) {
