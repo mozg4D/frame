@@ -212,6 +212,38 @@ export function authorTransferOrder(web,desktop){
   });
 }
 
+// Per-step retained bytes come from the EXE history owner, without process
+// or GPU overhead. A no-reference control isolates the per-record storage.
+export async function authorReferenceStorage(call){
+  const rows=[],owner=guid(9300);
+  for(const [count,fanout] of [[1,0],[1,32],[128,0],[128,32],[512,0],[512,32]]){
+    const records=Array.from({length:count},(_,i)=>sourceRecord(4100+i,
+      Array.from({length:fanout},()=>({kind:'object',owner}))));
+    const seed={groups:[{hash:owner,name:'Self',authorData:envelope(1,records)}]};
+    await call('scene.open',await authorFile(seed));
+    await call('scene.select',{ids:[owner]});
+    const bytes=async()=> (await history(call,'status')).historyBytes;
+    const before=await bytes();
+    await call('scene.duplicate',{ids:[owner]});
+    const after=await bytes(),copied=(await call('scene.inspect')).selection.primary;
+    assert.ok(copied && copied!==owner);
+    await history(call,'undo');
+    const undo=await bytes();
+    await history(call,'redo');
+    const redo=await bytes();
+    const {data}=await call('authorData.get',{owner:copied});
+    assert.equal(data.records.length,count);
+    for(const record of data.records){
+      assert.equal(record.refs.length,fanout);
+      for(const ref of record.refs)assert.deepEqual(ref,{kind:'object',owner:copied});
+    }
+    assert.ok(Number.isSafeInteger(before)&&[after,undo,redo].every(n=>Number.isSafeInteger(n)&&n>before));
+    rows.push({count,fanout,duplicate:after-before,undo:undo-before,redo:redo-before});
+  }
+  await call('scene.new');
+  return rows;
+}
+
 // --author-only --only=transferCost. Export includes returning and releasing
 // the HASH bytes. Validation and setup happen outside each timed call.
 export async function authorTransferCost(call){
