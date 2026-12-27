@@ -43639,14 +43639,10 @@ window.frameEngine=(()=>{
         if(mesh.objectFrame)mesh.gpu.device.queue.writeBuffer(mesh.objectFrame,48,f,12,3);
       }
     }
-    function rebaseFloatingOrigin(newCenter){
+    function rebaseFloatingOrigin(newCenter,src){
       if(!scene?.center||!newCenter||!newCenter.every(Number.isFinite))return false;
       const oldCenter=scene.center.slice(),delta=[newCenter[0]-oldCenter[0],newCenter[1]-oldCenter[1],newCenter[2]-oldCenter[2]];
       const s=scene.scale,scaled=[delta[0]*s,delta[1]*s,delta[2]*s];
-      const st0=viewIndex===0?captureCamera():viewStates[0];
-      const src=typeof authoredPerspective!=='undefined'?authoredPerspective:null;
-      const keepAuthored=!!(src&&st0&&typeof normalizedPerspective==='function'&&src.scale===s&&src.roll===cameraRoll&&
-        src.center.every((x,k)=>x===oldCenter[k])&&src.state.every((v,k)=>v===st0[k]));
       scene.center=[newCenter[0],newCenter[1],newCenter[2]];
       const activeRot=rotatePoint(scaled);
       orbitOffset=[orbitOffset[0]+activeRot[0],orbitOffset[1]+activeRot[1],orbitOffset[2]+activeRot[2]];
@@ -43658,7 +43654,7 @@ window.frameEngine=(()=>{
         v[5]-=scaled[0];v[6]-=scaled[1];v[7]-=scaled[2];
         v[8]+=r[0];v[9]+=r[1];v[10]+=r[2];
       }
-      if(keepAuthored){
+      if(src){
         viewStates[0]=normalizedPerspective(src.values);
         if(viewIndex===0)restoreCamera(viewStates[0]);
       }
@@ -43673,13 +43669,14 @@ window.frameEngine=(()=>{
       if(!scene?.center)return false;
       if(floatingOriginScene!==scene){floatingOriginScene=scene;repackFloatingOriginMeshes();}
       if(drag||touchNavigation||editDrag||gizmoSession||boxDrag||coreNumeric)return false;
+      const src=authoredPerspective&&matchingPerspective(viewIndex===0?captureCamera():viewStates[0]);
       const anchor=frameViewKind(viewIndex)
         ?inverseView([-panX-orbitOffset[0],-panY-orbitOffset[1],-orbitOffset[2]]).map((v,k)=>v/scene.scale+scene.center[k])
-        :cameraFrame().position;
+        :viewIndex===0&&src?src.values.slice(8,11):cameraFrame().position;
       if(!anchor.every(Number.isFinite))return false;
       const dx=anchor[0]-scene.center[0],dy=anchor[1]-scene.center[1],dz=anchor[2]-scene.center[2];
       if(dx*dx+dy*dy+dz*dz<=FLOATING_ORIGIN_REBASE_RADIUS*FLOATING_ORIGIN_REBASE_RADIUS)return false;
-      return rebaseFloatingOrigin(anchor);
+      return rebaseFloatingOrigin(anchor,src);
     }
     function localMeshBox(mesh){return {min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax};}
     const animationSamples=new Map(),animationPending=new Map();let animationSerial=Promise.resolve();
@@ -65125,10 +65122,9 @@ state.pending = false; }
     }
     function nativeCamera(){
       viewStates[viewIndex]=captureCamera();
-      const state=viewStates[0]||defaultCamera(0),source=authoredPerspective;
+      const state=viewStates[0]||defaultCamera(0),source=matchingPerspective(state);
       let values;
-      if(source&&source.scale===scene.scale&&source.roll===cameraRoll&&
-          source.center.every((x,k)=>x===scene.center[k])&&source.state.every((v,k)=>v===state[k])){
+      if(source){
         // Do not re-derive an unchanged world eye from normalized offsets.
         values=source.values.slice();
       }else{
@@ -65154,6 +65150,11 @@ state.pending = false; }
       return new Float64Array([...values,mainActiveView,single?1:0,...modesChanged?viewShadings.slice(0,4).map(v=>viewShadingNames.indexOf(v)):[]]);
     }
     let authoredPerspective=null;
+    function matchingPerspective(state){
+      const src=authoredPerspective;
+      return src&&state&&src.scale===scene.scale&&src.roll===cameraRoll&&
+        src.center.every((x,k)=>x===scene.center[k])&&src.state.every((v,k)=>v===state[k])?src:null;
+    }
     function validNativeCamera(v) {
       return FrameWasmCore.validCamera(v);
     }
@@ -77936,10 +77937,8 @@ return splinePipelinePromise;
               right = [0, 0, 1]; up = [0, 1, 0]; forward = [1, 0, 0];
             }
           } else {
-            const cf = cameraFrame(), st = captureCamera(), src = authoredPerspective;
-            eyeMm = (src && src.scale === scene.scale && src.roll === cameraRoll &&
-                src.center.every((x, k) => x === scene.center[k]) && src.state.every((v, k) => v === st[k]))
-              ? src.values.slice(8, 11) : cf.position;
+            const cf = cameraFrame(), src = matchingPerspective(captureCamera());
+            eyeMm = src ? src.values.slice(8, 11) : cf.position;
             right = cf.right; up = cf.up; forward = cf.forward;
           }
           const param = isOrtho ? 1 / (zoom * scene.scale) : 1 / cameraFocal();

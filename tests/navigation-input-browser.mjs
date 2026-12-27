@@ -226,6 +226,15 @@ async function navigationInput(page) {
   check('Masked full-detail face remains attached after camera switches',
     mask.materials.findLast(m => m.samples[0].selected)?.material === red.uid, mask);
   assert.deepEqual(await geometry(), exact, 'A face mask does not edit the surface');
+  const away = near.slice();
+  away[8] += 500000.25;
+  const origin = () => page.evaluate(() => [...frameEngine.scene.center]);
+  for (const camera of [away, near, away, near]) {
+    await set(camera);
+    await settle(false);
+    assert.deepEqual(await origin(), camera.slice(8, 11), 'Rebase uses the authored eye exactly');
+  }
+  checks.push({name: 'Exact authored perspective on repeated origin changes', pass: true});
   return {checks, timings};
 }
 

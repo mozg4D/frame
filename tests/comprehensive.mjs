@@ -47,6 +47,8 @@ export const jsCpuSuites = [
   'tests/html-player-cpu.mjs',
   'tests/plugins-core-cpu.mjs',
   'tests/performance-cpu.mjs',
+  'tests/navigation-lod-cpu.mjs',
+  'tests/navigation-atlas-cpu.mjs',
   'tests/pro-w3c-html-core-contracts.mjs',
   'tests/native-test-harness.mjs',
 ];
@@ -128,6 +130,8 @@ if (['all', 'hardware'].includes(scope)) {
   stages.push({id: 'hardware.webgpu-stress', command: process.execPath,
     args: ['tests/run.mjs', '--headless', '--plugins=all', '--stress', ...(args.includes('--fixtures') ? ['--fixtures'] : [])], timeoutMs: 3600000, ...browserGate});
   node('shared.webgpu', 'tests/web-shared.mjs', ['--headless'], {timeoutMs: 600000, ...browserGate});
+  node('hardware.webgpu-navigation-lod', 'tests/replicas-instances-browser.mjs', ['--headless', '--only=navigationLod'], {timeoutMs: 600000, ...browserGate});
+  node('hardware.webgpu-navigation-input', 'tests/navigation-input-browser.mjs', ['--headless'], {timeoutMs: 600000, ...browserGate});
   node('hardware.polygon-gestures', 'tests/polygon-tools-browser.mjs', ['--headless', '--only=polygonToolGestures'], {timeoutMs: 600000, ...browserGate});
 }
 

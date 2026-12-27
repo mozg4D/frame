@@ -44,7 +44,8 @@ export async function webSyncContractChecks(options = {}) {
     // Build an isolated VM harness executing the actual index.html functions
     const fmSrc = extractBetween(html, 'const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=');
     const poseSrc = extractBetween(html, 'const POSE_WGSL=', 'let preserveSelectionTags=');
-    const writePoseSrc = extractBetween(html, 'function writePoseUniform(', 'function localMeshBox(');
+    const writePoseSrc = extractBetween(html, 'function writePoseUniform(', 'function localMeshBox(') +
+      extractBetween(html, 'let authoredPerspective=null;', 'function validNativeCamera(');
     const rotSrc = extractBetween(html, 'function rotatePoint(', 'function projectOrbitPoint(');
     const invSrc = extractBetween(html, 'function inverseView(', 'function matrixForDrag(');
     const camFrameSrc = extractBetween(html, 'function cameraFrame(', 'function cameraRay(');
