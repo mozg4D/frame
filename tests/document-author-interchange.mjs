@@ -13,6 +13,8 @@ import {authorBudgetInterchange} from './document-author-budget.mjs';
 import {authorDuplicateRefusal,authorDuplicateRollback,authorLedgerInterchange,
   authorDuplicateGroups,authorFullHistoryRollback,authorBrowserCopy} from './document-author-ledger.mjs';
 
+import {authorLinkedInterchange} from './document-linked-history.mjs';
+
 // Independently authored cases use the same throwing adapters and clean scenes.
 // A focused run can use --author-only --only=dictionary,stringOrder.
 const checks={
@@ -38,7 +40,8 @@ export async function authorInterchange(web,native,filter,page){
     return {[filter]:{Web:await measure(web),EXE:await measure(native)}};
   }
   if(filter==='fullHistory')return {fullHistory:await authorFullHistoryRollback(web,native)};
-  const routes=page?{...checks,browserCopy:()=>authorBrowserCopy(web,page)}:checks;
+  const routes=page?{...checks,browserCopy:()=>authorBrowserCopy(web,page),
+    linked:()=>authorLinkedInterchange(web,native,page)}:checks;
   const names=filter?filter.split(','):Object.keys(routes);
   const results={};
   for(const name of names){

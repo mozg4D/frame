@@ -88,6 +88,41 @@ async function both(call,{a,b,rows},mode,depth,label,opened=false){
   return {left,right};
 }
 
+async function switchSource(call,file,label){
+  await call('scene.open',await authorFile(destination));
+  const name='Switch source',id=await placement(call,name,file);
+  const update=params=>call('scene.update',{id,params});
+  const verify=async (object,path,depth)=>{
+    const rows=(await call('scene.inspect')).objects,row=rows.find(r=>r.hash===id);
+    assert.equal(rows.filter(r=>r.type==='instance').length,1,label+' instance count');
+    assert.deepEqual([row.name,row.params.object??'',row.params.file??''],[name,object,path],label+' source');
+    const {undoDepth,redoDepth}=await history(call,'status');
+    assert.deepEqual([undoDepth,redoDepth],depth,label+' history');
+  };
+  await history(call,'clear');
+  await update({object:key});
+  await verify(key,'',[1,0]);
+  await history(call,'undo');
+  await verify('',file,[0,1]);
+  const conflict={object:key,file};
+  await assert.rejects(call('scene.update',{id,name:'Rejected',params:conflict}),{code:'INVALID_ARGUMENT'});
+  await assert.rejects(call('scene.create',{type:'instance',params:conflict}),{code:'INVALID_ARGUMENT'});
+  await verify('',file,[0,1]);
+  await history(call,'redo');
+  await verify(key,'',[1,0]);
+  await update({file});
+  await verify('',file,[2,0]);
+  await history(call,'undo');
+  await verify(key,'',[1,1]);
+  await history(call,'redo');
+  await verify('',file,[2,0]);
+  await update({object:key,file:''});
+  await verify(key,'',[3,0]);
+  await call('scene.open',await save(call));
+  await verify(key,'',[0,0]);
+  console.log('PASS',label,'one-field and explicit source changes, conflict, replay and reopen');
+}
+
 async function exercise(call,file,label){
   await call('scene.open',await authorFile(destination));
   const first=await placement(call,'First link',file),second=await placement(call,'Second link',file);
@@ -161,6 +196,7 @@ export async function authorLinkedInterchange(web,desktop,page){
         await stream.close();
         await frameFiles.attachDirectory(folder);
       },{name,base64:input.base64});
+      await switchSource(from,file,'G22-02 '+writer);
       saved=await exercise(from,file,'G22-02 '+writer);
       await from('scene.new');
     }finally{

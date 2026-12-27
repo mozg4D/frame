@@ -166,10 +166,12 @@ try{
  },[instance.hash,duplicate.hash]);
  const unchanged=await object(instance.hash);
  check('Object and File together reject without replacing the linked source',conflict==='INVALID_ARGUMENT'&&unchanged.params.file==='part.hash'&&unchanged.params.object==='',conflict);
- await call('scene.update',{id:instance.hash,params:{file:'',object:duplicate.hash}});
- const switched=await object(instance.hash);
- check('Explicit File to Object switch keeps the chosen source',switched.params.file===''&&switched.params.object===duplicate.hash,switched.params);
- await call('edit.history',{action:'undo'});check('Undo restores linked source',(await object(instance.hash)).params.file==='part.hash');
+ for(const params of [{object:duplicate.hash},{file:'',object:duplicate.hash}]){
+  await call('scene.update',{id:instance.hash,params});
+  const switched=await object(instance.hash);
+  check('Assigning Object clears File and keeps the chosen source',switched.params.file===''&&switched.params.object===duplicate.hash,switched.params);
+  await call('edit.history',{action:'undo'});check('Undo restores linked source',(await object(instance.hash)).params.file==='part.hash');
+ }
  check('Undo retains current linked-source material identities',await page.evaluate(hash=>{const source=frameFiles.source(frameNodeByHash(hash));return nodes.filter(n=>n.fileSource===source.fileSource).some(n=>n.tags.some(t=>t.kind==='material'&&materials[t.material]?.name==='Linked red'));},instance.hash));
  const converted=await call('scene.connect',{ids:[instance.hash]});report.converted=converted;linked=await object(instance.hash);check('Make Editable unpacks to a placed native group',linked.type==='group'&&near(linked.matrix,placement),linked);
  check('Make Editable retains parametric source objects',(await inspect()).objects.some(n=>n.type==='cube'&&n.params['size x']===45&&!n.file));
