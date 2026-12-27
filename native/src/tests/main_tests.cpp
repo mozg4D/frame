@@ -23725,6 +23725,37 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         return Env{};
     };
 
+    // B3-HIST-01. Keep the command and number of entries fixed. Both names survive in history.
+    {
+        const auto renameCost = [&](size_t length) {
+            auto e = makeEnv();
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Group;
+            desc.name.assign(length, 'A');
+            const EntityId id = e.sc.createEntity(desc);
+            const auto guid = e.sc.guids()[e.sc.toDense(id)].toHex();
+            const auto read = e.run(R"({"op":"call","tool":"fields.read","args":{"owner":")" +
+                                    guid + R"(","field":"name"}})");
+            const auto epoch = extractStrField(read, "epoch", true);
+            const auto revision = std::to_string(extractU64Field(read, "revision", true));
+            const std::string next(length, 'B');
+            const auto before = e.sc.historyBytes();
+            const auto result = e.run(R"({"op":"call","tool":"fields.write","args":{"writes":[{"owner":")" +
+                guid + R"(","field":"name","epoch":")" + epoch + R"(","revision":)" + revision +
+                R"(,"value":")" + next + R"("}]}})");
+            const auto cost = e.sc.historyBytes() - before;
+            const auto& names = e.sc.names();
+            CHECK(result.find("\"ok\":true") != std::string::npos && e.sc.undoDepth() == 1u &&
+                  names[e.sc.toDense(id)] == next && e.sc.undo() && names[e.sc.toDense(id)] == desc.name &&
+                  e.sc.redo() && names[e.sc.toDense(id)] == next,
+                  "B3-HIST-01 both name lengths commit and replay exactly");
+            return cost;
+        };
+        const u64 small = renameCost(1u), large = renameCost(4096u);
+        CHECK(large >= small + 2u * (4096u - 32u),
+              "B3-HIST-01 history includes heap storage for both retained names");
+    }
+
     // 1. G1-01/02/06: duplicate, copy+paste (same-doc & cross-doc after scene.new) preserve rawRefsValue,
     //    authorData.inspect references, and authorData.replace no-op & add-sibling without phantom CONFLICT.
     {
