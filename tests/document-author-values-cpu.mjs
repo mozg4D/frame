@@ -1,0 +1,50 @@
+// Lightweight bridge and reservation controls. This does not exercise either
+// editor's scene file I/O. Run authorValueInterchange on the matching pair.
+import assert from 'node:assert/strict';
+import {authorRuntime} from './scene-data-runtime.mjs';
+import {isMainModule,runCPUSuite} from './test-policy.mjs';
+import {guid,stamp} from './document-author-checks.mjs';
+import {authorValueCases,editValue,valueRecord} from './document-author-values.mjs';
+
+function authorValue(fixture){
+  let root=null,commits=0;
+  const node={nativeHash:guid(2)},owner=fixture.object?node.nativeHash:'scene';
+  const {FrameAuthorData:data}=authorRuntime({nodes:[node],commit:fn=>{fn();commits++;}});
+  data.attach(()=>root,v=>root=v);
+  data.installed();
+  const record=valueRecord(fixture),initial=stamp(data.get(owner));
+  const expected={version:1,revision:1,records:[record]};
+  const write=(next,token=stamp(data.get(owner)))=>data.replace(owner,token,[structuredClone(next)]);
+  let written;
+  try{
+    written=write(record);
+  }catch(e){
+    assert.equal(commits,0,'Failed admission must not commit');
+    assert.deepEqual(data.get(owner).data,{version:1,revision:0,records:[]});
+    throw e;
+  }
+  assert.deepEqual(written.data,expected);
+  assert.deepEqual(data.get(owner).data,expected);
+  assert.throws(()=>write(editValue(record),initial),{code:'CONFLICT'});
+  assert.deepEqual(write(record).data,expected);
+  assert.equal(commits,1);
+  const edited=editValue(record);
+  assert.deepEqual(write(edited).data,{version:1,revision:2,records:[edited]});
+  assert.deepEqual(data.history(expected,data.get(owner).data,owner),expected);
+  assert.equal(commits,2);
+  return {checks:['write and read','stale and unchanged writes','edit and inverse envelope']};
+}
+
+export const authorValueCpuStages=authorValueCases.map(fixture=>({id:fixture.id,run:()=>authorValue(fixture)}));
+authorValueCpuStages.push({id:'G11-06-over-limit',run:()=>{
+  const node={nativeHash:guid(2)};
+  const {FrameAuthorData:data}=authorRuntime({nodes:[node]});
+  data.installed();
+  const initial=data.get(node.nativeHash);
+  // The values alone consume 4 MiB. Keys and envelope text exceed it.
+  const over=valueRecord({item:()=>'A'.repeat(8192)});
+  assert.throws(()=>data.replace(node.nativeHash,stamp(initial),[over]),{code:'INVALID_ARGUMENT'});
+  assert.deepEqual(data.get(node.nativeHash),initial);
+  return {checks:['over-limit text rejected before publication']};
+}});
+if(isMainModule(import.meta.url))await runCPUSuite('document-author-values-cpu',authorValueCpuStages,{cli:true});
