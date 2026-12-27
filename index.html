@@ -75083,15 +75083,16 @@ return splinePipelinePromise;
         if (parent && parents.size && !frameConstraintHierarchyValid(pending,parent.id,undefined,parents))
           fail('INVALID_ARGUMENT', 'Generator inputs would create a Target cycle');
         const placement = a.type === 'infinite' ? infinitePlacement() : null;
-        const params=a.type==='target'&&a.params?.object!==undefined
-          ?targetParameters(pending,pending.parent,a.params):checked;
-        if (a.type!=='target' && a.params?.object && a.params.object !== 'Drop object' && !nodes.some(
-            n => n.nativeHash === a.params.object || n.id === a.params.object ||
-              n.name === a.params.object
-          ))
-          fail('INVALID_ARGUMENT', 'Object reference does not exist');
+        // A display name can start resolving to the new owner as soon as it
+        // enters the Browser. Bind the existing object before that insertion.
+        const hasSource = a.type !== 'target' && a.params?.object && a.params.object !== 'Drop object';
+        const source = hasSource ? objectReference(a.params.object) : null;
+        if (hasSource && !source) fail('INVALID_ARGUMENT', 'Object reference does not exist');
+        const params = a.type === 'target' && a.params?.object !== undefined
+          ? targetParameters(pending, pending.parent, a.params)
+          : a.type === 'cloner' && source ? {...checked, object:source.nativeHash} : checked;
         setViewerMode('element', 'object');
-        const instanceSource = a.type === 'instance' ? objectReference(a.params?.object) : null;
+        const instanceSource = a.type === 'instance' ? source : null;
         const inputChanges = inputs.length && typeof prepareParentChange === 'function'
           ? inputs.map(child => prepareParentChange(child, a.type === 'cloner' ? null : parent))
           : null;
@@ -75710,17 +75711,24 @@ return splinePipelinePromise;
           for (const k of ['name', 'visible'])
             if (a[k] !== undefined) FrameFields.validate(k, a[k]);
           const checked = parameters(n.type, a.params || {}, n.params, n);
-          let instanceRef = null;
+          let source = null;
           if (n.type === 'instance' && a.params?.object) {
-            const ref = objectReference(a.params.object, a);
-            if (!ref || ref === n || descendants(n.id).includes(ref.id))
+            source = objectReference(a.params.object, a);
+            if (!source || source === n || descendants(n.id).includes(source.id))
               fail('INVALID_ARGUMENT', 'Invalid instance source');
-            instanceRef = ref;
+          } else if (n.type === 'cloner') {
+            const activate = checked.type === 'object' && n.params.type !== 'object';
+            const value = checked.object ?? (activate ? n.params.object : null);
+            if (value && value !== 'Drop object') {
+              source = objectReference(value);
+              if (!source) fail('NOT_FOUND', 'Cloner target object not found');
+            }
           }
           const parent = a.parent ? resolve(a.parent) : null;
           const nextParent=a.parent===undefined?n.parent:parent?.id??null;
           const bind=n.type==='target'&&a.params?.object!==undefined;
-          const params=bind?targetParameters(n,nextParent,a.params):(instanceRef?{...checked,object:instanceRef.nativeHash}:a.params&&checked);
+          const params = bind ? targetParameters(n,nextParent,a.params) :
+            source ? {...checked,object:source.nativeHash} : a.params && checked;
           let change = a.parent !== undefined ? prepareParentChange(n, parent) : null;
           if (a.parent !== undefined && (!change || !bind&&!frameConstraintHierarchyValid(n,nextParent)))
             fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');

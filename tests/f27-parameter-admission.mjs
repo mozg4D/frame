@@ -161,14 +161,31 @@ async function cpu() {
   assert.throws(()=>validate('cube',{diameter:2}),{code:'INVALID_ARGUMENT'});
   console.log('PASS PWA parameter admission and WASM fields.write',covered.size,'writable fields,',count,'values');
 
-  const checkRef = Function('nodes','fail','return a=>{'+
-    fragment("if (a.type!=='target' && a.params?.object", "setViewerMode('element', 'object');")+'}')(
-      [{id:'local',name:'Source',nativeHash:owner}],(code,message)=>{throw Object.assign(Error(message),{code});});
+  const refRows = [{id:'local',name:'Source',nativeHash:owner}];
+  const {createRef,updateRef} = Function('nodes','fail',
+    fragment('function createFrameNodeLookup(readNodes)', 'let frameLoadNodeIndex=null;')+
+    fragment('function objectReference(value, owner = null)', 'function frameSetObjectReference(')+
+    'return {createRef(a){const checked=a.params;'+
+    fragment("const hasSource = a.type !== 'target' && a.params?.object", "setViewerMode('element', 'object');")+
+    'return params;},updateRef(n,a){const checked=a.params;'+
+    fragment("let source = null;\n          if (n.type === 'instance' && a.params?.object)", 'let change = a.parent !== undefined')+
+    'return params;}}')(refRows,(code,message)=>{throw Object.assign(Error(message),{code});});
   for (const type of ['cloner','instance']) {
-    for (const object of [owner,'Source','local','Drop object','']) checkRef({type,params:{object}});
+    for (const object of [owner,'Source','local','Drop object','']) {
+      const args = {type,name:'Source',params:{object}};
+      const result = createRef(args);
+      if (type==='cloner' && object && object!=='Drop object') assert.equal(result.object,owner);
+      assert.equal(args.params.object,object);
+    }
     for (const object of ['Missing','b'.repeat(32)])
-      assert.throws(()=>checkRef({type,name:object,params:{object}}),{code:'INVALID_ARGUMENT'});
+      assert.throws(()=>createRef({type,name:object,params:{object}}),{code:'INVALID_ARGUMENT'});
   }
+  const replica = {id:'new',name:'Other',type:'cloner',params:{type:'matrix',object:'Source'}};
+  refRows.unshift(replica);
+  for (const params of [{type:'object'},{object:'Source'},{object:'local'}])
+    assert.equal(updateRef(replica,{name:'Source',params}).object,owner);
+  assert.equal(updateRef(replica,{params:{object:''}}).object,'');
+  assert.throws(()=>updateRef(replica,{params:{object:'Missing'}}),{code:'NOT_FOUND'});
   const fileChecks = [];
   plugins.parameterPatch = Function('FrameParameters','owner','FrameFileSources',
     fragment('function parameterPatch(n, changes = {}) {','function attributes(n) {')+';return parameterPatch;')(
@@ -456,6 +473,24 @@ async function editor(host, call) {
       ({hash,parent,worldMatrix,name,source:params?.object??'',mode:params?.type})),
       selected:selection.objects,undoDepth,redoDepth};
   };
+  await call('scene.new');
+  {
+    const source = await call('scene.create',{type:'cube',name:'Shared'});
+    const cloner = await call('scene.create',{type:'cloner',inputs:[],name:'Shared',
+      params:{type:'object',object:'Shared'}});
+    const target = async()=> (await capture()).rows.find(r=>r.hash===cloner.hash).source;
+    assert.equal(await target(),source.hash,host+' insertion cannot capture its own alias');
+    const other = await call('scene.create',{type:'cube',name:'Other'});
+    await call('scene.update',{id:cloner.hash,name:'Other',params:{object:'Other'}});
+    assert.equal(await target(),other.hash,host+' rename cannot capture its own alias');
+    await call('scene.update',{id:other.hash,name:'Renamed source'});
+    assert.equal(await target(),other.hash,host+' renamed target keeps its binding');
+    await history('undo');
+    await history('undo');
+    assert.equal(await target(),source.hash,host+' alias Undo');
+    await history('redo');
+    assert.equal(await target(),other.hash,host+' alias Redo');
+  }
   // Object placement cannot sample its own inputs. A dormant matrix target
   // is checked when activated and can be repaired in the same operation.
   await call('scene.new');
