@@ -776,42 +776,60 @@ bool editTangentsById(SplineCageData& cage, const std::vector<std::string>& vert
     return editTangents(cage, indices, mode, 1.0, anchor);
 }
 
+static bool assignTangent(Vec3d& h, Vec3d value) {
+    if (h.x == value.x && h.y == value.y && h.z == value.z) return false;
+    h = value;
+    return true;
+}
+
+bool TangentStar::add(Vec3d& h, bool outgoing, bool connected, TangentMode mode, f64 epsilon) {
+    if (mode == TangentMode::Hard) return assignTangent(h, {});
+    // A connected side masks its free handle even when the segment is hard.
+    bool& occupied = outgoing ? outgoing_ : incoming_;
+    if (connected) occupied = true;
+    else if (occupied) return false;
+    if (vlen(h) > epsilon) handles_.push_back(&h);
+    return false;
+}
+
+bool TangentStar::finish(f64 epsilon) {
+    if (handles_.size() < 2) return false;
+    bool changed = false;
+    if (handles_.size() == 2) {
+        const Vec3d axis = *handles_[0] - *handles_[1];
+        if (vlen(axis) < epsilon) return false;
+        changed |= assignTangent(*handles_[0], axis * 0.5);
+        changed |= assignTangent(*handles_[1], axis * -0.5);
+    } else {
+        f64 mean = 0.0;
+        for (auto* h : handles_) mean += vlen(*h);
+        mean /= static_cast<f64>(handles_.size());
+        for (auto* h : handles_) {
+            const f64 length = vlen(*h);
+            if (length != mean) changed |= assignTangent(*h, *h * (mean / length));
+        }
+    }
+    return changed;
+}
+
 bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
                   f64 unitsPerMm, const SoftAnchor* anchor) {
     bool anyChanged = false;
-    auto assign = [&](Vec3d& handle, const Vec3d& value) {
-        if (handle.x == value.x && handle.y == value.y && handle.z == value.z) return;
-        handle = value;
-        anyChanged = true;
-    };
     if (mode != TangentMode::Soft) {
-        // A connected side shadows its free handle even when the segment is hard.
-        struct Star {
-            bool incoming = false, outgoing = false;
-            std::vector<Vec3d*> handles;
-        };
         const f64 epsilon = 1e-12 * unitsPerMm;
-        std::unordered_map<u32, Star> stars;
+        std::unordered_map<u32, TangentStar> stars;
         stars.reserve(std::min(vertices.size(), cage.vertices.size()));
         for (u32 v : vertices) if (v < cage.vertices.size()) stars.try_emplace(v);
         if (stars.empty()) return false;
         auto visit = [&](u32 v, Vec3d& h, bool outgoing, SplineSegment* segment) {
             auto it = stars.find(v);
             if (it == stars.end()) return;
-            Star& star = it->second;
-            if (mode == TangentMode::Hard) {
-                if (segment && (!segment->hasSoft || segment->soft)) {
-                    segment->hasSoft = true;
-                    segment->soft = false;
-                    anyChanged = true;
-                }
-                assign(h, {});
-                return;
+            if (mode == TangentMode::Hard && segment && (!segment->hasSoft || segment->soft)) {
+                segment->hasSoft = true;
+                segment->soft = false;
+                anyChanged = true;
             }
-            bool& occupied = outgoing ? star.outgoing : star.incoming;
-            if (segment) occupied = true;
-            else if (occupied) return;
-            if (vlen(h) > epsilon) star.handles.push_back(&h);
+            anyChanged |= it->second.add(h, outgoing, segment != nullptr, mode, epsilon);
         };
         for (auto& s : cage.segments) {
             visit(s.a, s.ha, true, &s);
@@ -821,24 +839,7 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
             visit(f.vertex, f.in, false, nullptr);
             visit(f.vertex, f.out, true, nullptr);
         }
-        for (auto& entry : stars) {
-            auto& handles = entry.second.handles;
-            if (handles.size() < 2) continue;
-            if (handles.size() == 2) {
-                const Vec3d axis = *handles[0] - *handles[1];
-                if (vlen(axis) < epsilon) continue;
-                assign(*handles[0], axis * 0.5);
-                assign(*handles[1], axis * -0.5);
-                continue;
-            }
-            f64 mean = 0.0;
-            for (auto* h : handles) mean += vlen(*h);
-            mean /= static_cast<f64>(handles.size());
-            for (auto* h : handles) {
-                const f64 length = vlen(*h);
-                if (length != mean) assign(*h, *h * (mean / length));
-            }
-        }
+        for (auto& entry : stars) anyChanged |= entry.second.finish(epsilon);
         return anyChanged;
     }
 
@@ -953,7 +954,7 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
 
         auto writeHandle = [&](const IncRef& r, const Vec3d& v) {
             auto& s = cage.segments[r.segIdx];
-            assign(r.isStart ? s.ha : s.hb, v);
+            anyChanged |= assignTangent(r.isStart ? s.ha : s.hb, v);
         };
 
         if (a == 1u) {

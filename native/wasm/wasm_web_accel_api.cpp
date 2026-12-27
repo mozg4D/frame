@@ -3857,6 +3857,37 @@ static bool loadCp12(const double* cp12, frame::Vec3d out[4]) {
     return true;
 }
 
+// Hard and Equal need no strings, vertex positions or unselected handles.
+// Rows in spline scratch are [selection slot, hb/ha/in/out, x, y, z].
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_tangent_ends(double* rows, uint32_t count, uint32_t hard) {
+    if (!count || hard > 1 || !readableRange(rows, count, 5u * sizeof(double), alignof(double))) return 0u;
+    using namespace frame::spline_authoring;
+    const auto mode = hard ? TangentMode::Hard : TangentMode::Equal;
+    constexpr double epsilon = 1e-12; // millimetres
+    std::vector<frame::Vec3d> values(count);
+    std::unordered_map<uint32_t, TangentStar> stars;
+    stars.reserve(count / 2);
+    bool freeEnds = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* r = rows + 5u * i;
+        if (!(r[0] >= 0 && r[0] <= UINT32_MAX && std::trunc(r[0]) == r[0]) ||
+            !(r[1] >= 0 && r[1] <= 3 && std::trunc(r[1]) == r[1]) ||
+            !std::isfinite(r[2]) || !std::isfinite(r[3]) || !std::isfinite(r[4])) return 0u;
+        const auto side = static_cast<uint32_t>(r[1]);
+        if (side >= 2) freeEnds = true;
+        else if (freeEnds) return 0u;
+        values[i] = {r[2], r[3], r[4]};
+        stars[static_cast<uint32_t>(r[0])].add(values[i], (side & 1u) != 0, side < 2, mode, epsilon);
+    }
+    for (auto& entry : stars) entry.second.finish(epsilon);
+    for (const auto& h : values) {
+        if (!std::isfinite(h.x) || !std::isfinite(h.y) || !std::isfinite(h.z)) return 0u;
+        rows[2] = h.x; rows[3] = h.y; rows[4] = h.z;
+        rows += 5;
+    }
+    return 1u;
+}
+
 // In-place Float64 triples in the existing spline scratch area. Each row
 // carries the previous driver, current driver and one unselected sibling.
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_carry_handles(double* rows, uint32_t count) {

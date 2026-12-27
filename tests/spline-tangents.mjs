@@ -26,11 +26,18 @@ function editor(core) {
   return Function('globalThis',code+'\nreturn editSplineTangents;')({frameWasm:core});
 }
 function controls(core) {
-  let calls=0, edges=0;
+  let calls=0, edges=0, bytes=0, numeric=0;
   const edit=editor({splineTangents(part,...args) {
     calls++;
     edges=Object.keys(part.segments).length;
     return core.splineTangents(part,...args);
+  },splineTangentEnds(rows,hard) {
+    calls++;
+    numeric++;
+    bytes=rows.byteLength;
+    edges=0;
+    for(let j=1;j<rows.length;j+=5) if(rows[j]<2) edges++;
+    core.splineTangentEnds(rows, hard);
   }});
   const d=chain(1024), independent=d.segments.s9;
   d.segments.s1.boundary=true;
@@ -38,6 +45,7 @@ function controls(core) {
   edit(d,['v0','v0'],'equal');
   assert.equal(calls,1);
   assert.equal(edges,1);
+  assert.equal(bytes,120);
   assert.equal(d.segments.s9,independent);
   assert.equal(d.segments.s1.boundary,true);
   assert.equal(d.segments.s1.soft,undefined);
@@ -78,6 +86,25 @@ function controls(core) {
   edit(f,['v9'],'hard');
   assert.deepEqual(f.freeHandles.v9,{in:[0,0,0],out:[0,0,0]});
   assert.equal(calls,8);
+  assert.equal(numeric,7);
+  const bad=new Float64Array([0,2,1,0,0,0,0,2,0,0]);
+  assert.throws(()=>core.splineTangentEnds(bad,true),/Invalid tangent ends/);
+  assert.equal(bad[2],1);
+  for(const x of [NaN,Infinity,-1,1.5]) {
+    const invalid=new Float64Array([x,1,1,2,3]);
+    assert.throws(()=>core.splineTangentEnds(invalid,false),/Invalid tangent ends/);
+    assert.equal(invalid[4],3);
+  }
+  // Exercise the transient allocation above 64 KiB and return to small scratch.
+  const large=chain(1024);
+  edit(large,Object.keys(large.vertices),'equal');
+  assert.equal(bytes,2046*40);
+  near(large.segments.s1022.hb[0],-3);
+  near(large.segments.s1023.ha[0],3);
+  edit(large,['v1022'],'hard');
+  assert.equal(bytes,80);
+  near(large.segments.s1022.hb[0],0);
+  near(large.segments.s1023.ha[0],0);
 }
 function bench(edit,label) {
   for (const n of [64,256,1024]) for (const sparse of [true,false]) {
@@ -150,6 +177,12 @@ if (process.argv.includes('--headless')) {
     const old=execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024});
     const legacy=extractBetween(old,'  function tangentStar(d, v) {','  function menuItems(vertices = tangentVertices())');
     bench(Function(legacy+'\nreturn equalTangents;')(),'U3z JS');
+    if (option('packed')) {
+      assert.match(option('packed'),/^[a-f0-9]{7,40}$/);
+      const packed=execFileSync('git',['show',option('packed')+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024});
+      const sparse=extractBetween(packed,'  function editSplineTangents(d, vertices, action) {','  function menuItems(vertices = tangentVertices())');
+      bench(Function('globalThis',sparse+'\nreturn editSplineTangents;')({frameWasm:core}),'WASM with cage packing');
+    }
     bench(editor(core),'WASM including adapter');
   }
 }

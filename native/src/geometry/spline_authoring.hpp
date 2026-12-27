@@ -56,6 +56,16 @@ struct TangentCarry {
 
 enum class TangentMode { Hard, Soft, Equal };
 
+// Hard and Equal need only the selected handle ends. Collect connected
+// ends before free ends. All references remain valid until finish().
+class TangentStar {
+    bool incoming_ = false, outgoing_ = false;
+    std::vector<Vec3d*> handles_;
+public:
+    bool add(Vec3d& handle, bool outgoing, bool connected, TangentMode mode, f64 epsilon);
+    bool finish(f64 epsilon);
+};
+
 // One edit per selected vertex. The native cage uses metres, SSF1 uses millimetres.
 bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
                   f64 unitsPerMm, const SoftAnchor* anchor = nullptr);

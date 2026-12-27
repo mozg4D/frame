@@ -1603,6 +1603,23 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        splineTangentEnds(rows, hard) {
+            const n = rows.length;
+            if (!n || n % 5 || rows.byteLength > 0xffffffff) throw new Error('Invalid tangent ends');
+            const large = rows.byteLength > 65536;
+            if (!large) {
+                ensureSplineScratch(n);
+                f64().set(rows, splineTPtr >>> 3);
+            }
+            const p = large ? allocBytes(rows) : splineTPtr;
+            try {
+                if (!ex.frame_wasm_spline_tangent_ends(p, n / 5, +hard)) throw new Error('Invalid tangent ends');
+                rows.set(f64().subarray(p >>> 3, (p >>> 3) + n));
+            } finally {
+                if (large) ex.frame_wasm_free(p);
+            }
+        },
+
         splineCarryHandles(rows, count = rows.length / 9) {
             const n = count * 9;
             if (!Number.isInteger(count) || count < 1 || n > rows.length || count > 1024)

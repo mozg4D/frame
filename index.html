@@ -29863,7 +29863,37 @@ if (drawing) {
     return result;
   }
   function editSplineTangents(d, vertices, action) {
-    // Send one incident subgraph. Keep sequences, cells and unrelated attributes in place.
+    if (action === 'equal' || action === 'hard') {
+      // Keep arbitrary string IDs on this side. Only selected handle ends
+      // cross into the core, with segment ends before free ends for masking.
+      const slots = new Map(), refs = [], keys = ['hb','ha','in','out'];
+      for (const v of vertices) if (!slots.has(v)) slots.set(v, slots.size);
+      if (!slots.size) return;
+      for (const id in d.segments) {
+        const e = d.segments[id], a = slots.get(e.a), b = slots.get(e.b);
+        if (a !== undefined) refs.push(e, 1, a);
+        if (b !== undefined) refs.push(e, 0, b);
+      }
+      for (const [v, slot] of slots) {
+        const f = d.freeHandles[v];
+        if (f) refs.push(f, 2, slot, f, 3, slot);
+      }
+      if (!refs.length) return;
+      const rows = new Float64Array(refs.length / 3 * 5), hard = action === 'hard';
+      for (let i = 0, j = 0; i < refs.length; i += 3, j += 5) {
+        const side = refs[i+1], v = refs[i][keys[side]];
+        rows[j] = refs[i+2]; rows[j+1] = side;
+        rows[j+2] = v[0]; rows[j+3] = v[1]; rows[j+4] = v[2];
+      }
+      globalThis.frameWasm.splineTangentEnds(rows, hard);
+      for (let i = 0, j = 0; i < refs.length; i += 3, j += 5) {
+        const e = refs[i], side = refs[i+1];
+        e[keys[side]] = [rows[j+2], rows[j+3], rows[j+4]];
+        if (hard && side < 2) e.soft = false;
+      }
+      return;
+    }
+    // Soft uses chord positions and stable segment IDs for ordering.
     const ids = new Set(vertices);
     if (!ids.size) return;
     const part = {vertices:Object.create(null),segments:Object.create(null),freeHandles:Object.create(null)};
@@ -29883,7 +29913,7 @@ if (drawing) {
       const e = d.segments[id], updated = next.segments[id];
       if (ids.has(e.a)) e.ha = updated.ha;
       if (ids.has(e.b)) e.hb = updated.hb;
-      if (action !== 'equal') e.soft = updated.soft;
+      e.soft = updated.soft;
     }
     for (const v in next.freeHandles) d.freeHandles[v] = next.freeHandles[v];
   }
@@ -39249,6 +39279,18 @@ const FrameWasmCore=(()=>{
       else if(kind==='normalMap')stats.normalMapOps+=count;
       else if(kind==='unite')stats.uniteOps+=count;
       else if(kind==='boolean')stats.booleanOps+=count;
+    },
+    splineTangentEnds(rows,hard){
+      requireReady();stats.splineAuthorOps++;
+      const n=rows.length;
+      if(!n||n%5||rows.byteLength>0xffffffff)throw Error('Invalid tangent ends');
+      const large=rows.byteLength>65536;
+      if(!large){ensureSplineScratch(n);memF64.set(rows,spTPtr>>>3);}
+      const p=large?allocCopy(rows):spTPtr;
+      try{
+        if(!ex.frame_wasm_spline_tangent_ends(p,n/5,+hard))throw Error('Invalid tangent ends');
+        rows.set(new Float64Array(mem.buffer,p,n));
+      }finally{if(large)ex.frame_wasm_free(p);}
     },
     splineCarryHandles(rows,count=rows.length/9){
       requireReady();
