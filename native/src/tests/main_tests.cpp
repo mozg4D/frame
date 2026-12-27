@@ -23626,6 +23626,23 @@ static void testU3uSharedFieldsContract() {
               "G16-03 crease COW protects the deleted sibling");
         CHECK(scXh.undo() && scXh.meshIndices()[scXh.toDense(rawEid)] == sharedSlot, "G16-03 Undo rejoins the original slot");
         const size_t meshCount = xhMeshes.size();
+        // The former flat 768-byte estimate admitted a full 4096-byte name.
+        // Stage the inverse under a smaller budget and preserve the pending Redo.
+        const auto [nameEpoch, nameRevision] = parseEpochRev(readCrease(rawGuid));
+        const auto beforeBudget = scXh.historyBytes();
+        const auto nameLimit = beforeBudget + sizeof(HistoryEntry) + sizeof(HistoryOp) +
+                               scXh.selectedCount() * sizeof(Guid128) + 1024u;
+        CHECK(scXh.beginAtomicBatch(1, nameLimit), "G16-03 reserve the field transaction");
+        const std::string longName(4096, 'N');
+        const auto staged = runXh("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" +
+                                  rawGuid + "\",\"field\":\"name\",\"epoch\":\"" + nameEpoch +
+                                  "\",\"revision\":" + nameRevision + ",\"value\":\"" + longName + "\"}]}}");
+        CHECK(staged.find("\"ok\":true") != std::string::npos && scXh.names()[scXh.toDense(rawEid)] == longName &&
+              scXh.historyBytes() >= beforeBudget + sizeof(HistoryOp) + longName.size() &&
+              scXh.atomicBatchFailed() && !scXh.commitAtomicBatch(), "G16-03 charge the staged name before commit");
+        CHECK(scXh.rollbackAtomicBatch() && scXh.historyBytes() == beforeBudget &&
+              scXh.names()[scXh.toDense(rawEid)] == "MeshMix" && scXh.redoDepth() == 1,
+              "G16-03 field budget rollback restores the name and Redo");
         CHECK(writeAngle("30").find("\"ok\":true") != std::string::npos && xhMeshes.size() == meshCount &&
               scXh.redoDepth() == 1 && scXh.redo() && xhMeshes[sharedSlot].creaseAngleDeg == 30. &&
               xhMeshes[scXh.meshIndices()[scXh.toDense(rawEid)]].creaseAngleDeg == 44.1,

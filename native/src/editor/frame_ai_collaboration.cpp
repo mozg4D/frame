@@ -1,6 +1,7 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
+#include "scene/scene_store_internal.hpp"
 
 namespace frame::editor::ai_detail {
 
@@ -1367,6 +1368,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     std::optional<StockAssetParams> beforeStock, afterStock;
                     std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
                     bool touchedName = false, touchedVis = false, touchedParams = false, touchedMeshCrease = false;
+                    bool capturedParams = false;
+
+                    bool changed() const { return touchedName || touchedVis || touchedParams; }
+                    u64 nestedBytes() const {
+                        using namespace store_detail;
+                        u64 bytes = vectorHeapBytes(beforeMeshCrease) + vectorHeapBytes(afterMeshCrease);
+                        if (beforeName) bytes += stringHeapBytes(*beforeName);
+                        if (afterName) bytes += stringHeapBytes(*afterName);
+                        if (beforeSolid) bytes += solidHeapBytes(*beforeSolid) + solidHeapBytes(*afterSolid);
+                        if (beforePatch) bytes += patchUvHeapBytes(beforePatch->patchUV) + patchUvHeapBytes(afterPatch->patchUV);
+                        if (beforePlant) bytes += plantHeapBytes(*beforePlant) + plantHeapBytes(*afterPlant);
+                        if (beforeCamera) bytes += cameraHeapBytes(*beforeCamera) + cameraHeapBytes(*afterCamera);
+                        if (beforeStock) bytes += stockAssetHeapBytes(*beforeStock) + stockAssetHeapBytes(*afterStock);
+                        return bytes;
+                    }
                 };
                 // Borrow the parsed request for the duration of this synchronous command.
                 struct WriteRef {
@@ -1385,15 +1401,22 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::unordered_map<Guid128, OwnerBag, Guid128Hash> bags;
                 std::vector<Guid128> bagOrder;
 
-                auto getBag = [&](EntityId eid, Guid128 guid) -> OwnerBag& {
+                auto getBag = [&](const WriteRef& ref) -> OwnerBag& {
+                    const EntityId eid = ref.eid;
+                    const u32 sl = scene.toDense(eid);
+                    const Guid128 guid = scene.guids()[sl];
                     auto [it, inserted] = bags.try_emplace(guid);
                     OwnerBag& b = it->second;
                     if (inserted) {
                         b.guid = guid;
                         bagOrder.push_back(guid);
-                        const u32 sl = scene.toDense(eid);
-                        b.beforeName = scene.names()[sl];
-                        b.beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
+                    }
+                    // Metadata alone must not snapshot an owner's patch UVs or library slots.
+                    const auto& field = ref.field->sVal;
+                    if (field == "name") b.beforeName = scene.names()[sl];
+                    else if (field == "visible") b.beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
+                    else if (!b.capturedParams) {
+                        b.capturedParams = true;
                         if (const auto* ps = scene.paramSolidDesc(eid)) { b.beforeSolid = *ps; b.afterSolid = *ps; }
                         if (const auto* sp = scene.splinePatchParams(eid)) { b.beforePatch = *sp; b.afterPatch = *sp; }
                         if (const auto* up = scene.uniteParams(eid)) { b.beforeUnite = *up; b.afterUnite = *up; }
@@ -1521,7 +1544,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 // Apply a tree preset before its sibling fields in either input order.
                 for (const auto& ref : refs) {
                     if (ref.field->sVal != "param:type" || !scene.plantParams(ref.eid)) continue;
-                    OwnerBag& bag = getBag(ref.eid, scene.guids()[scene.toDense(ref.eid)]);
+                    OwnerBag& bag = getBag(ref);
                     const MiniJson* vl = ref.value;
                     auto& pl = *bag.afterPlant;
                     const auto pr = plants::parsePlantPreset(vl->sVal);
@@ -1537,7 +1560,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
 
                 for (const auto& ref : refs) {
-                    OwnerBag& bag = getBag(ref.eid, scene.guids()[scene.toDense(ref.eid)]);
+                    OwnerBag& bag = getBag(ref);
                     const MiniJson* fl = ref.field;
                     const MiniJson* vl = ref.value;
                     if (fl->sVal == "name" && vl->kind == MiniJson::Kind::String) {
@@ -1642,13 +1665,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     }
                 }
 
-                bool wrote = false;
-                for (const auto& g : bagOrder) {
-                    const auto& b = bags.at(g);
-                    if (b.touchedName || b.touchedVis || b.touchedParams) { wrote = true; break; }
-                }
-
-                if (wrote) {
+                size_t changedCount = 0;
+                for (const auto& g : bagOrder) if (bags.at(g).changed()) ++changedCount;
+                if (changedCount) {
                     // Allocate COW mesh slots upfront for any shared crease-angle owners.
                     std::vector<u32> creaseMeshLeases;
                     if (meshes) {
@@ -1672,9 +1691,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     }
 
                     std::vector<OwnerBag> changedBags;
+                    changedBags.reserve(changedCount);
                     for (const auto& g : bagOrder) {
-                        const auto& b = bags.at(g);
-                        if (b.touchedName || b.touchedVis || b.touchedParams) changedBags.push_back(b);
+                        auto& b = bags.at(g);
+                        if (b.changed()) changedBags.push_back(std::move(b));
                     }
 
                     auto applyBags = [meshes](SceneStore& targetScene, const std::vector<OwnerBag>& items, bool forward) {
@@ -1737,19 +1757,22 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         }
                     };
 
-                    applyBags(scene, changedBags, true);
+                    // Both callbacks use one immutable snapshot. The default callback
+                    // allowance covers the shared handle, not its vector or nested data.
+                    const auto items = std::make_shared<const std::vector<OwnerBag>>(std::move(changedBags));
                     HistoryCustomOp op{};
-                    op.approxBytes = changedBags.size() * 512u + 256u;
+                    op.approxBytes += store_detail::vectorHeapBytes(*items);
+                    for (const auto& b : *items) op.approxBytes += b.nestedBytes();
                     op.meshLeases = std::move(creaseMeshLeases);
-                    op.sceneUndoFn = [applyBags, items = changedBags](SceneStore& self) {
-                        applyBags(self, items, false);
-                    };
-                    op.sceneRedoFn = [applyBags, items = changedBags](SceneStore& self) {
-                        applyBags(self, items, true);
-                    };
-                    scene.commitHistory(HistoryEntry{"Fields Write", {std::move(op)}});
+                    op.sceneUndoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, false); };
+                    op.sceneRedoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, true); };
+                    HistoryEntry entry{};
+                    entry.label = "Fields Write";
+                    entry.ops.emplace_back(std::move(op));
+                    applyBags(scene, *items, true);
+                    scene.commitHistory(std::move(entry));
                     if (meshes && observeFieldRevisions() == state->fieldObservedRevisions) {
-                        for (const auto& b : changedBags) {
+                        for (const auto& b : *items) {
                             if (b.touchedMeshCrease) {
                                 state->fieldObservedReplayRev = scene.historyReplayRevision();
                                 ++state->fieldCasGeneration;
