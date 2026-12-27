@@ -56865,14 +56865,24 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const cut = drop?.cut || 0;
         await restoreStructure(cut ? [...objects.slice(0, cut), ...specs, ...objects.slice(cut)] :
           [...specs, ...currentObjects], selection);
+        if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         frameBatchDepth++;
         try {
           await FramePlugins.dispatch('afterCopy', specs.map(o => o.hash));
         } finally {
-          frameBatchDepth--; }
-        for (const mesh of scene.meshes)
-          if (!existingMeshes.has(mesh) && !g.copyCreated.includes(mesh))
-          g.copyCreated.push(mesh);
+          frameBatchDepth--;
+          if (scene === g.space) {
+            // A failing plugin can already have installed derived meshes.
+            for (const mesh of created) existingMeshes.add(mesh);
+            let resident;
+            for (const mesh of scene.meshes) {
+              if (existingMeshes.has(mesh)) continue;
+              resident ??= new Set(currentObjects.map(o => o.hash));
+              if (!resident.has(mesh.hashId)) created.push(mesh);
+            }
+          }
+        }
+        if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         g.roots = selectedRoots();
         g.before = snapshotFrames();
         g.frame = selectionFrame();
@@ -57219,10 +57229,24 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }
           await selectionQueue;
           await editSerial;
-          const g = { space: scene, clipboard: nativeClipboard, pasteParent };
-          await duplicateGizmoObjects(g);
-          commitObjectCopy(g);
-          await FrameSpline.flush();
+          const g = { space: scene, clipboard: nativeClipboard, pasteParent },
+            finishAuthoring = FrameAuthorData.begin();
+          try {
+            await duplicateGizmoObjects(g);
+            await FrameSpline.flush();
+            if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
+            commitObjectCopy(g);
+          } catch (error) {
+            if (g.copyCreated && !g.copyCommitted && g.space === scene) {
+              try { await cancelObjectCopy(g); }
+              catch (rollback) {
+                throw new AggregateError([error, rollback], 'Paste failed and rollback failed', { cause: error });
+              }
+            }
+            throw error;
+          } finally {
+            finishAuthoring();
+          }
           return selectedRoots();
         });
       objectActionQueue = task.catch(() => {});
@@ -57253,6 +57277,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function cancelObjectCopy(g){
       const set = new Set(g.copyCreated);
+      if (g.clipboard) {
+        // Spline evaluation can publish copied surfaces after the plugin hook.
+        const owners = new Set(g.copyMapping.values());
+        for (const mesh of scene.meshes) if (owners.has(mesh.hashId)) set.add(mesh);
+      }
       scene.meshes = scene.meshes.filter(m => !set.has(m));
       for (const mesh of set) {
         disposeMesh(mesh);
@@ -57265,10 +57294,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     function commitObjectCopy(g){
       if (!g.copyCreated) return;
-      releaseRedo();
-      metaUndo.push({
+      // A failed snapshot must leave Redo and the chronological sequence intact.
+      const action = {
           copy: true,
-          sequence: ++transformSequence,
           before: g.copyBefore,
           after: {
             objects: poseObjects().map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
@@ -57279,7 +57307,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
           created: g.copyCreated,
           hashes: g.copyCreated.map(m => m.hashId),
           archive: null
-        });
+        };
+      releaseRedo();
+      action.sequence = ++transformSequence;
+      metaUndo.push(action);
+      g.copyCommitted = true;
       trimMetadataHistory();
       const batch = window.frameAtomicPending?.();
       if (batch && g.rollbackAuthor) (batch.authorRollbacks ??= []).push(g.rollbackAuthor);
@@ -66356,7 +66388,7 @@ state.pending = false; }
         if (scene !== space || renderer !== gpu)
           throw Error('Scene or GPU changed during Merge');
       };
-      let before, specs = [], plan, catalog, data, preparedImages, published = false,
+      let before, rollbackAuthor, pendingCopy, specs = [], plan, catalog, data, preparedImages, published = false,
         importedDocumentation = '', documentationMapping = new Map(), importedAuthorData = null,
         rootMapping = new Map(), authorMapping = new Map(), authorPublished = false;
       try{
@@ -66588,6 +66620,7 @@ state.pending = false; }
         guard();
         await appearanceQueue;
         guard();
+        rollbackAuthor = FrameAuthorData.provisionalCopies(specs);
         space.meshes.push(...created);
         published = true;
         if (plan) uploadPolygonSets(plan, gpu);
@@ -66625,18 +66658,21 @@ state.pending = false; }
         );
         FrameAuthorData.setRoot(mergedAuthorData, transformSequence + 1);
         authorPublished = true;
+        pendingCopy = g;
         commitObjectCopy(g);
         window.frameDocumentation.importText(mergedDocumentation);
-        nativeSceneStats(file.name);
+        try { nativeSceneStats(file.name); }
+        catch (error) { editError(error); }
         lastImportReport = plan?.importReport || data?.importReport || null;
         status.hidden = true;
         return roots;
       }catch(error){
-        if(!before)throw error;
+        if (!before || pendingCopy?.copyCommitted) throw error;
         const same = scene === space && renderer === gpu, discard = new Set(created);
         if (same && published) {
+          const owners = new Set(specs.map(o => o.hash));
           for (const mesh of space.meshes)
-            if (!before.meshes.has(mesh)) discard.add(mesh);
+            if (owners.has(mesh.hashId) && !before.meshes.has(mesh)) discard.add(mesh);
           space.meshes = space.meshes.filter(m => !discard.has(m));
         }
         try {
@@ -66649,6 +66685,7 @@ state.pending = false; }
             if (published) {
               await restoreStructure(before.objects, before.selection);
               guard();
+              rollbackAuthor?.(authorPublished);
               restoreFrames(before.frames);
             }
             activeMaterial = before.appearance.activeMaterial;

@@ -67,4 +67,98 @@ for (const spare of [9,10]) {
     assert.equal(merge(plan)[0].authoring.authorData.records[0].refs[0].unresolved, true);
   }
 }
-console.log('PASS G7-03 closures and G15-03/04 remapped clipboard and HASH capacities');
+
+// An owner has already reached the ledger when afterCopy or the final history
+// snapshot fails. The old Redo branch and both identity namespaces must survive.
+const transferSource = ['async function duplicateGizmoObjects(', 'function pasteSelection(',
+  'async function cancelObjectCopy(', 'function commitObjectCopy(', 'async function mergeFile(']
+  .map(name=>fragment(name)).join('\n');
+async function transferFault(paste, fault, populated = false) {
+  const none = () => {}, resident = {hash:e,name:'Resident',type:0,matrix:[1],pivot:[2]};
+  const objects = [resident], selection = [e], scene = {records:new Map(),meshes:[]};
+  const owners = [], F = authorRuntime({nodes:owners}).FrameAuthorData;
+  let current = null, serial = 0, flushes = 0;
+  const unrelated = {hashId:e}, copied = {hashId:b};
+  F.attach(()=>current,value=>{current=value;});
+  if (populated) {
+    F.setRoot({version:1,revision:2,records:[record(e,[])],retired:[d]});
+    Object.assign(resident, owner([ref(e)]));
+    F.reserveObjects(objects)();
+  }
+  const previous = F.root(), retired = F.history(null,null);
+  const plan = {gpu:host.renderer,objects:[{hash:a,name:'Copied',type:0,...owner([ref(a)])}], roots:[a],
+    appearance:{faces:[],uvs:[]}, records:new Map([['root',{value:{authorData:{...root,records:[record(a,[])]}}}]])};
+  const redo = ['Pending'], undo = [], disposed = [], diagnostics = [], failed = Error(fault);
+  const native = {...host, scene, nodes:owners, FrameAuthorData:F,
+    FrameHash:{...host.FrameHash,newId:()=>[b,c][serial++]},
+    FramePlugins:{...host.FramePlugins,dispatch(){
+      if (fault === 'afterCopy') { scene.meshes.push(unrelated,copied); throw failed; }
+    }},
+    objectActionQueue:Promise.resolve(), nativeClipboard:plan, sharedClipboard:async()=>null,
+    clipboardSerial:null, selectionQueue:null, editSerial:null, appearanceQueue:null,
+    objectSelection:selection, selectedRoots:()=>selection, poseObjects:()=>objects,
+    snapshotFrames(){if (fault === 'snapshot' && current?.records.some(r=>r.id===c)) throw failed; return [];},
+    restoreStructure(rows, selected) {
+      F.reserveObjects(rows)();
+      objects.splice(0,objects.length,...rows);
+      selection.splice(0,selection.length,...selected);
+      owners.splice(0,owners.length,...rows.map(o=>({nativeHash:o.hash,authorData:o.authoring?.authorData})));
+    },
+    restoreFrames:none, frameBatchDepth:0, selectionFrame:none, copyAppearanceTags:()=>[], unitePasteParent:none,
+    releaseMorphState:none, disposeMesh:m=>disposed.push(m.hashId), metaUndo:undo, transformSequence:0,
+    releaseRedo:()=>{redo.length=0;}, trimMetadataHistory:none,
+    FrameSpline:{request:none,async flush(){
+      flushes++;
+      if (paste) assert.equal(F.busy, true);
+      if (fault === 'flush' || fault === 'success') scene.meshes.push(unrelated,copied);
+      if (fault === 'flush') throw failed;
+    }},
+    nativeDecodePlan:()=>plan, nativeIOStart:none, nativeIOEnd:none, cameraConfig:none,
+    captureMergeAppearance:()=>({selectedMaterials:[]}), restoreMergeAppearance:none, releaseMergeAppearance:none,
+    frameInstallMaterialState:none, appearanceLibrary:none, uploadPolygonSets:none, status:{},
+    activeMaterial:0, selectedMaterials:new Set(), syncMaterials:none, renderMaterials:none,
+    syncMaterial:none, refreshMaterialOwners:none, draw:none, editError:err=>diagnostics.push(err),
+    window:{frameDocumentation:{get:()=>({text:''}),importText:none}}, FrameDocumentation:{merge:()=>''},
+    nativeSceneStats(){if(fault==='stats')throw failed;},lastImportReport:null};
+  const replace = fault === 'stale' ?
+    ';const flush=FrameSpline.flush;FrameSpline.flush=async()=>{await flush();scene={meshes:[]};};' : '';
+  const run = new Function(...Object.keys(native),transferSource+replace+(paste?
+    ';return pasteSelection;':';return ()=>mergeFile({name:"transfer.hash"});'))(...Object.values(native));
+  if (fault === 'stats' || fault === 'success') {
+    assert.deepEqual(await run(), [b]);
+    assert.deepEqual(diagnostics, fault === 'stats' ? [failed] : []);
+    assert.equal(flushes, 1);
+    assert.equal(F.busy, false);
+    assert.deepEqual(undo[0].created, []);
+    assert.equal(undo.length, 1);
+    assert.deepEqual(redo, []);
+    assert.equal(current.records[0].id, c);
+    return;
+  }
+  await assert.rejects(run(), err=>fault === 'stale' ? err.name === 'AbortError' : err === failed);
+  assert.equal(flushes, fault === 'afterCopy' ? 0 : 1);
+  assert.equal(F.busy, false);
+  assert.deepEqual(redo, ['Pending']);
+  assert.deepEqual(undo, []);
+  if (fault === 'stale') {
+    assert.deepEqual(disposed, []);
+    assert.equal(objects.length, 2);
+    return;
+  }
+  assert.deepEqual(objects, [resident]);
+  assert.deepEqual(selection, [e]);
+  const derived = fault === 'afterCopy' || fault === 'flush';
+  assert.deepEqual(scene.meshes, derived ? [unrelated] : []);
+  assert.deepEqual(disposed, derived ? [b] : []);
+  assert.deepEqual(current, previous);
+  assert.deepEqual(F.history(null,null), retired);
+  assert.equal(F.restoreObjects([{hash:b}],[])[0].authoring, undefined);
+}
+for (const fault of ['afterCopy','flush','stale','success']) await transferFault(true,fault);
+for (const paste of [true,false]) {
+  await transferFault(paste,'snapshot');
+  await transferFault(paste,'snapshot',true);
+}
+await transferFault(false,'flush');
+await transferFault(false,'stats');
+console.log('PASS G7-03 closures and G15-03/04 clipboard and HASH admission, rollback and publication');
