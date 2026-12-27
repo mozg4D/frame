@@ -4699,12 +4699,13 @@ bool exportSceneToHash(const SceneStore& scene,
         }
 
         // Export authoring SPL1 spline/CAD/parametric/generator blobs (never baking away parametric authoring!)
-        auto writeSplineBlob = [&](const SplineAuthoringBlob& sb) {
+        auto writeSplineBlob = [&](const SplineAuthoringBlob& sb, const SplineCageData* cage = nullptr) {
             std::vector<u8> blobBytes;
-            if (encodeSplineBlob(sb, blobBytes)) {
+            if (cage ? encodeSplineBlob(sb.type, sb.params, cage, sceneToMmScale, blobBytes)
+                     : encodeSplineBlob(sb, blobBytes)) {
                 emit(address(oid, K::spline), RecordType::Bytes, blobBytes);
                 exportedAuthoringSpline = true;
-            }
+            } else validOutput = false;
         };
         if (kinds[i] == EntityKind::Spline) {
             if (const SplineNodeData* sd = scene.splineData(eids[i])) {
@@ -4715,10 +4716,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     sb.params.push_back({"subdivision", static_cast<f64>(sd->subdiv)});
                     sb.params.push_back({"auto lod", sd->autoLod});
                 }
-                SplineCageData mmCage = sd->cage;
-                rescaleSplineCage(mmCage, sceneToMmScale);
-                sb.data = std::move(mmCage);
-                writeSplineBlob(sb);
+                writeSplineBlob(sb, &sd->cage);
             }
         } else if (kinds[i] == EntityKind::SplinePatch) {
             SplineAuthoringBlob sb{};
@@ -4728,12 +4726,8 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"subdivision", static_cast<f64>(sp->subdiv)});
                 sb.params.push_back({"auto lod", sp->autoLod});
             }
-            if (const SplineNodeData* sd = scene.splineData(eids[i]); sd && !sd->cage.vertices.empty()) {
-                SplineCageData mmCage = sd->cage;
-                rescaleSplineCage(mmCage, sceneToMmScale);
-                sb.data = std::move(mmCage);
-            }
-            writeSplineBlob(sb);
+            const auto* sd = scene.splineData(eids[i]);
+            writeSplineBlob(sb, sd && !sd->cage.vertices.empty() ? &sd->cage : nullptr);
         } else if (kinds[i] == EntityKind::ParamSolid) {
             if (const auto* pd = scene.paramSolidDesc(eids[i])) {
                 writeSplineBlob(parametric::paramSolidToSplineBlob(*pd, sceneToMmScale));

@@ -100,7 +100,8 @@ async function exercise(write,read=write) {
   };
   try {
     await open(fixture);
-    for(let i=0;i<(pair?6:1);i++) {
+    const cycles=pair||process.argv.includes('--strict-mm')?6:1;
+    for(let i=0;i<cycles;i++) {
       const untouched=await save('untouched bytes '+i);
       await open(untouched,i%2?write:read);
       verify('untouched reopen '+i,await inspect());

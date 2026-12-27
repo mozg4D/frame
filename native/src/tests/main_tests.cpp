@@ -5764,7 +5764,9 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         auto& shape = object.spline.emplace();
         shape.type = type;
         shape.data = spline_edit::makeCircleSpline(10, 2);
-        shape.data->freeHandles = {{0, {-2, 0, 0}, {0, 7, 0}}};
+        constexpr f64 authoredZ = 1.123456789012345;
+        for (auto& v : shape.data->vertices) v.pos.z = authoredZ;
+        shape.data->freeHandles = {{0, {-2, 0, authoredZ}, {0, 7, 0}}};
         std::vector<CanonicalMesh> meshes;
         hash::HashImportResult imported{};
         CHECK(hash::importHashToScene(input, scene, meshes, jobs, imported, 0.001) && imported.rootEntities.size() == 1,
@@ -5779,9 +5781,37 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         CHECK(hash::exportSceneToHash(scene, meshes, bytes, 1000, true) && hash::decodeHashBytes(bytes, output) &&
               output.objects.size() == 1 && output.objects[0].spline && output.objects[0].spline->data &&
               output.objects[0].spline->data->freeHandles.size() == 1 &&
+              !output.objects[0].spline->data->vertices.empty() &&
+              output.objects[0].spline->data->vertices[0].pos.z == authoredZ &&
+              output.objects[0].spline->data->freeHandles[0].in.z == authoredZ &&
               std::abs(output.objects[0].spline->data->freeHandles[0].in.x + 2) < 1e-13 &&
               std::abs(output.objects[0].spline->data->freeHandles[0].out.y - 7) < 1e-13,
               "U4 free handles return to millimetres on export");
+        if (!node || node->cage.vertices.size() < 2) continue;
+        SplineNodeData edited = *node;
+        auto& cage = edited.cage;
+        const auto owner = imported.rootEntities.front();
+        cage.sequences.push_back({"unfinished", false, kInvalidU32, {}});
+        scene.setSplineData(owner, edited, false);
+        CHECK(hash::exportSceneToHash(scene, meshes, bytes) && hash::decodeHashBytes(bytes, output) &&
+              output.objects.size() == 1 && output.objects[0].spline && output.objects[0].spline->data &&
+              !output.objects[0].spline->data->sequences.empty() &&
+              output.objects[0].spline->data->sequences.back().id == "unfinished",
+              "U4 an empty authored sequence survives the native writer");
+        const auto valid = bytes;
+        cage.vertices[1].id = cage.vertices[0].id;
+        scene.setSplineData(owner, edited, false);
+        CHECK(!hash::exportSceneToHash(scene, meshes, bytes) && bytes == valid,
+              "U4 an unencodable cage must not publish a file missing the spline");
+        for (auto& v : cage.vertices) v.id.clear();
+        for (auto& e : cage.segments) { e.id.clear(); e.sequence.clear(); }
+        cage.sequences.clear();
+        const auto* first = &cage.vertices.front();
+        CHECK(encodeSplineBlob(type, {}, &cage, 1, bytes) && decodeSplineBlob(bytes, shape) &&
+              shape.data && !shape.data->sequences.empty() && !shape.data->vertices.empty() &&
+              !shape.data->vertices.front().id.empty() && first == &cage.vertices.front() &&
+              first->id.empty() && cage.sequences.empty(),
+              "U4 generate missing IDs and paths only in the serialized cage");
     }
 
     // U4. Carry all incident branches, including off-axis and free handles.

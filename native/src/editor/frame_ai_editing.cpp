@@ -2957,13 +2957,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return "e" + std::to_string(si);
             };
 
-            // Invert the exact scale used by replacement to avoid repeated
-            // rounding drift when an inspector writes the same values back.
-            auto mm = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v / 0.001; };
             std::ostringstream oss;
             oss.precision(std::numeric_limits<f64>::max_digits10);
             auto writeMm = [&](Vec3d v) {
-                oss << "[" << mm(v.x) << "," << mm(v.y) << "," << mm(v.z) << "]";
+                const auto p = splineMillimetres(v);
+                oss << "[" << p.x << "," << p.y << "," << p.z << "]";
             };
             oss << "{\"owner\":" << jsonEscapeStr(scene.guids()[ownerSl].toHex())
                 << ",\"id\":" << jsonEscapeStr(scene.guids()[srcSl].toHex())

@@ -1246,15 +1246,16 @@ bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes) {
     return true;
 }
 
-bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes, std::string* outError) {
+bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
+                      const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
     ByteWriter bw{outBytes};
-    if (blob.params.size() > 256) {
+    if (params.size() > 256) {
         if (outError) *outError = "Too many spline parameters";
         return false;
     }
-    bw.writeHeader(blob.type, static_cast<u16>(blob.params.size()));
-    for (const auto& p : blob.params) {
+    bw.writeHeader(type, static_cast<u16>(params.size()));
+    for (const auto& p : params) {
         if (!bw.writeString(p.key)) return false;
         if (std::holds_alternative<f64>(p.value)) {
             const f64 v = std::get<f64>(p.value);
@@ -1269,74 +1270,72 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
         }
     }
 
-    if (!blob.data.has_value()) {
-        bw.writeU8(0);
-        return true;
-    }
-    bw.writeU8(1);
-    SplineCageData d = *blob.data;
+    bw.writeU8(cage ? 1u : 0u);
+    if (!cage) return true;
 
-    // Canonical Web FrameSpline.decodeShape contract (index.html:23137-23140, BUG-P020):
-    // - Every vertex & segment must have a unique non-empty id;
-    // - Every segment must belong to exactly one valid sequence with matching seg.sequence == q.id,
-    //   contiguous chain (prev.b == next.a), q.first == seg[0].a, and (closed => last.b == q.first).
+    // Authoring normally supplies stable IDs and complete sequences. Only
+    // procedural or imported cages needing repairs require writable storage.
+    std::optional<SplineCageData> repaired;
+    const auto writable = [&]() -> SplineCageData& {
+        if (!repaired) repaired.emplace(*cage);
+        return *repaired;
+    };
     {
-        std::unordered_set<std::string> seenV, seenS, seenQ;
-        for (size_t i = 0; i < d.vertices.size(); ++i) {
-            if (d.vertices[i].id.empty()) {
-                d.vertices[i].id = "v" + std::to_string(i + 1u);
-                while (seenV.contains(d.vertices[i].id)) d.vertices[i].id += "_";
-            } else if (seenV.contains(d.vertices[i].id)) {
-                if (outError) *outError = "Duplicate spline vertex ID";
-                return false;
+        const auto& d = *cage;
+        std::unordered_set<std::string_view> ids;
+        auto identify = [&](auto member, char prefix) {
+            const auto& elements = d.*member;
+            ids.clear();
+            ids.reserve(elements.size());
+            for (size_t i = 0; i < elements.size(); ++i) {
+                const auto& id = elements[i].id;
+                if (id.empty()) {
+                    auto& name = (writable().*member)[i].id;
+                    name = prefix + std::to_string(i + 1u);
+                    while (ids.contains(name)) name += '_';
+                    ids.insert(name);
+                } else if (!ids.insert(id).second) {
+                    if (outError) *outError = prefix == 'v' ? "Duplicate spline vertex ID" : "Duplicate spline segment ID";
+                    return false;
+                }
             }
-            seenV.insert(d.vertices[i].id);
-        }
-        for (size_t i = 0; i < d.segments.size(); ++i) {
-            if (d.segments[i].id.empty()) {
-                d.segments[i].id = "s" + std::to_string(i + 1u);
-                while (seenS.contains(d.segments[i].id)) d.segments[i].id += "_";
-            } else if (seenS.contains(d.segments[i].id)) {
-                if (outError) *outError = "Duplicate spline segment ID";
-                return false;
-            }
-            seenS.insert(d.segments[i].id);
-        }
+            return true;
+        };
+        if (!identify(&SplineCageData::vertices, 'v') || !identify(&SplineCageData::segments, 's')) return false;
 
-        std::vector<u8> owned(d.segments.size(), 0u);
-        std::vector<SplineSequence> validSeqs;
-        validSeqs.reserve(d.sequences.size());
-        for (const auto& q : d.sequences) {
-            if (q.segments.empty() || q.id.empty() || seenQ.contains(q.id)) continue;
-            bool ok = true;
-            u32 prevB = kInvalidU32;
-            std::vector<u32> tmpUsed;
+        ids.clear();
+        std::vector<u8> owned(d.segments.size());
+        size_t accepted = 0;
+        for (size_t i = 0; i < d.sequences.size(); ++i) {
+            const auto& q = d.sequences[i];
+            if (q.id.empty() || ids.contains(q.id)) continue;
+            if (q.first != kInvalidU32 && q.first >= d.vertices.size()) continue;
+            u32 prev = q.first;
+            size_t matched = 0;
             for (u32 si : q.segments) {
-                if (si >= d.segments.size() || owned[si]) { ok = false; break; }
+                if (si >= d.segments.size() || owned[si]) break;
                 const auto& s = d.segments[si];
-                if (s.a >= d.vertices.size() || s.b >= d.vertices.size() || s.a == s.b) { ok = false; break; }
-                if (s.sequence != q.id) { ok = false; break; }
-                if (prevB != kInvalidU32 && prevB != s.a) { ok = false; break; }
-                prevB = s.b;
-                tmpUsed.push_back(si);
+                if (s.a != prev || s.a >= d.vertices.size() || s.sequence != q.id) break;
+                prev = s.b;
+                owned[si] = 1;
+                ++matched;
             }
-            if (!ok) continue;
-            const u32 firstV = d.segments[q.segments.front()].a;
-            if (q.first != firstV) continue;
-            if (q.closed && prevB != firstV) continue;
-            seenQ.insert(q.id);
-            for (u32 si : tmpUsed) owned[si] = 1u;
-            validSeqs.push_back(q);
+            if (matched != q.segments.size() || (q.closed && prev != q.first)) {
+                for (size_t k = 0; k < matched; ++k) owned[q.segments[k]] = 0;
+                continue;
+            }
+            ids.insert(q.id);
+            if (accepted != i) writable().sequences[accepted] = q;
+            ++accepted;
         }
+        if (accepted != d.sequences.size()) writable().sequences.resize(accepted);
         // Synthesize canonical sequences for any unowned segments (e.g. DXF/SVG/procedural cages).
         u32 nextSeqIdx = 1u;
         for (u32 i = 0; i < static_cast<u32>(d.segments.size()); ++i) {
             if (owned[i]) continue;
-            if (d.segments[i].a >= d.vertices.size() || d.segments[i].b >= d.vertices.size() ||
-                d.segments[i].a == d.segments[i].b) continue;
             std::string qid = "q" + std::to_string(nextSeqIdx++);
-            while (seenQ.contains(qid)) qid = "q" + std::to_string(nextSeqIdx++);
-            seenQ.insert(qid);
+            while (ids.contains(qid)) qid = "q" + std::to_string(nextSeqIdx++);
+            auto& fixed = writable();
             SplineSequence sq{};
             sq.id    = qid;
             sq.first = d.segments[i].a;
@@ -1344,7 +1343,7 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
             u32 endV = d.segments[i].b;
             for (;;) {
                 owned[cur] = 1u;
-                d.segments[cur].sequence = qid;
+                fixed.segments[cur].sequence = qid;
                 sq.segments.push_back(cur);
                 endV = d.segments[cur].b;
                 if (endV == sq.first) { sq.closed = true; break; }
@@ -1358,27 +1357,29 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
                 if (nextSeg == kInvalidU32) break;
                 cur = nextSeg;
             }
-            validSeqs.push_back(std::move(sq));
+            fixed.sequences.push_back(std::move(sq));
         }
-        d.sequences = std::move(validSeqs);
-        if (d.nextId == 0u) d.nextId = static_cast<u32>(d.vertices.size() + d.segments.size() + d.sequences.size() + 1u);
     }
 
+    const auto& d = repaired ? *repaired : *cage;
+    const auto writeVector = [&](Vec3d v) {
+        return bw.writeVec3d(scale == 1000.0 ? splineMillimetres(v) : v * scale);
+    };
     const u16 ver = (!d.sourceCells.empty() || d.version >= 3) ? 4u : (d.version ? d.version : 2u);
     bw.writeU16(ver);
-    bw.writeU32(d.nextId);
+    bw.writeU32(d.nextId ? d.nextId : static_cast<u32>(d.vertices.size() + d.segments.size() + d.sequences.size() + 1u));
     bw.writeF64(d.approxAngle);
 
     bw.writeU32(static_cast<u32>(d.vertices.size()));
     for (const auto& v : d.vertices) {
-        if (!bw.writeString(v.id) || !bw.writeVec3d(v.pos)) return false;
+        if (!bw.writeString(v.id) || !writeVector(v.pos)) return false;
     }
     bw.writeU32(static_cast<u32>(d.segments.size()));
     for (const auto& s : d.segments) {
-        if (!bw.writeString(s.id)) return false;
+        if (s.a >= d.vertices.size() || s.b >= d.vertices.size() || s.a == s.b || !bw.writeString(s.id)) return false;
         bw.writeU32(s.a);
         bw.writeU32(s.b);
-        if (!bw.writeVec3d(s.ha) || !bw.writeVec3d(s.hb) || !bw.writeString(s.sequence)) return false;
+        if (!writeVector(s.ha) || !writeVector(s.hb) || !bw.writeString(s.sequence)) return false;
         u8 flags = 0;
         if (s.hasSoft)     flags |= static_cast<u8>(1u | (s.soft ? 2u : 0u));
         if (s.hasBoundary) flags |= static_cast<u8>(4u | (s.boundary ? 8u : 0u));
@@ -1396,8 +1397,9 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
     }
     bw.writeU32(static_cast<u32>(d.freeHandles.size()));
     for (const auto& fh : d.freeHandles) {
+        if (fh.vertex >= d.vertices.size()) return false;
         bw.writeU32(fh.vertex);
-        if (!bw.writeVec3d(fh.in) || !bw.writeVec3d(fh.out)) return false;
+        if (!writeVector(fh.in) || !writeVector(fh.out)) return false;
     }
     if (ver >= 4) {
         bw.writeU32(static_cast<u32>(d.sourceCells.size()));

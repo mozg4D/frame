@@ -115,6 +115,12 @@ struct SplineCageData {
     std::vector<SplineCell>       sourceCells;
 };
 
+// Invert the same binary factor used on import. Multiplication by
+// 1000 can move an unedited coordinate on successive saves.
+inline Vec3d splineMillimetres(Vec3d v) {
+    return {v.x / 0.001, v.y / 0.001, v.z / 0.001};
+}
+
 // Convert an authored cage between length units. A free end and a segment
 // end are both vectors in the same local coordinates as their vertex.
 inline void rescaleSplineCage(SplineCageData& cage, f64 scale) {
@@ -203,7 +209,11 @@ struct SplinePatchOptions {
 
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
-bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes, std::string* outError = nullptr);
+bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
+                      const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError = nullptr);
+inline bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& bytes, std::string* error = nullptr) {
+    return encodeSplineBlob(blob.type, blob.params, blob.data ? &*blob.data : nullptr, 1.0, bytes, error);
+}
 // Plain Target records have no cage and at most one canonical object ID.
 bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes);
 
