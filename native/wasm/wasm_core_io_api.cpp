@@ -370,6 +370,20 @@ FRAME_WASM_EXPORT int32_t frame_wasm_field_validate_text_v1(uint32_t kind, const
     }
 }
 
+// FieldFlags describe a scalar declaration, not a batch write row.
+// Return FieldStatus so callers can distinguish type, range and precision.
+FRAME_WASM_EXPORT uint32_t frame_wasm_field_validate_number_v1(uint32_t flags, double value,
+                                                              double minimum, double maximum) {
+    using namespace editor::fields;
+    constexpr uint32_t allowed = kFieldHasMin | kFieldHasMax | kFieldIsInteger;
+    const bool hasMin = (flags & kFieldHasMin) != 0, hasMax = (flags & kFieldHasMax) != 0;
+    if ((flags & ~allowed) || !std::isfinite(minimum) || !std::isfinite(maximum) ||
+        (hasMin && hasMax && minimum > maximum))
+        return static_cast<uint32_t>(FieldStatus::InvalidArgument);
+    return static_cast<uint32_t>(validateNumericValue(hasMin, minimum, hasMax, maximum,
+                                                       (flags & kFieldIsInteger) != 0, value));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsPtr,
                                                                uint32_t count,
                                                                uint32_t* outFailedIndex) {

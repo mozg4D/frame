@@ -14291,15 +14291,20 @@ const FrameParameters=(()=>{
    const fields = definitions[type]?.[2], hardware = ['nut', 'washer', 'bolt'].includes(type);
    for (const [key, value] of Object.entries(changes)) {
      const spec = own(fields, key), o = options(type, key), dynamicHardwareSize = hardware && key === 'size';
-     if (typeof value === 'number' && !Number.isFinite(value) || spec !== undefined &&
+     if (spec !== undefined &&
          (Array.isArray(spec) ? (dynamicHardwareSize ? typeof value !== 'string' : !spec.includes(value)) :
            typeof value !== typeof spec) || typeof value === 'string' &&
          (value.length > 16384 || !value.isWellFormed()))
        FrameAuthorData.error('Invalid parameter ' + key);
-     if (o && typeof value === 'number' && (o.minimum !== undefined &&
-           value < o.minimum || o.maximum !== undefined && value > o.maximum ||
-           o.integer && !Number.isSafeInteger(value)))
-       FrameAuthorData.error('Parameter outside declared range: ' + key);
+     if (typeof value === 'number') {
+       const core = globalThis.frameWasm;
+       if (!core?.isReady?.() || typeof core.validateFieldNumber !== 'function')
+         FrameAuthorData.error('Parameter validation is not ready', 'NOT_READY');
+       const flags = (o?.minimum !== undefined ? 1 : 0) | (o?.maximum !== undefined ? 2 : 0) | (o?.integer ? 4 : 0);
+       const status = core.validateFieldNumber(flags, value, o?.minimum ?? 0, o?.maximum ?? 0);
+       if (status !== 0) FrameAuthorData.error((status === 12 ? 'Invalid parameter ' :
+         'Parameter outside declared range: ') + key);
+     }
    }
    return changes;
  }
@@ -40516,6 +40521,12 @@ const FrameWasmCore=(()=>{
       ensurePureAnimScratch(text.length*2+4,0,0);
       for(let i=0;i<text.length;i++)memDV.setUint16(paTextPtr+i*2,text.charCodeAt(i),true);
       return ex.frame_wasm_field_validate_text_v1(kCode>>>0,paTextPtr,text.length>>>0)===1;
+    },
+    validateFieldNumber(flags,value,minimum,maximum){
+      requireReady();stats.pureAnimOps++;
+      if(typeof flags!=='number'||(flags>>>0)!==flags||typeof value!=='number'||
+         typeof minimum!=='number'||typeof maximum!=='number')return 1;
+      return ex.frame_wasm_field_validate_number_v1(flags,value,minimum,maximum)>>>0;
     },
     preflightFieldWrites(rows){
       requireReady();stats.pureAnimOps++;

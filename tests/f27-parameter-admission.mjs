@@ -40,6 +40,53 @@ function* matrix() {
   yield ['tree','type',['oak','iris'],['unknown',1,null]];
 }
 
+async function checkNumbers(frameWasm, authorRuntime, FrameParameters) {
+  const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
+  const {readFile} = await import('node:fs/promises');
+  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  const scalar = loader.exports.frame_wasm_field_validate_number_v1;
+  const safe = Number.MAX_SAFE_INTEGER;
+  const values = [
+    [0, Number.MAX_VALUE, 0, 0, 0], [0, -Number.MIN_VALUE, 0, 0, 0],
+    [7, -0, 0, 1, 0], [7, 1, 0, 1, 0], [7, 0.5, 0, 1, 14],
+    [7, 1.5, 0, 1, 13], [7, -0.5, 0, 1, 13],
+    [1, -Number.MIN_VALUE, 0, 0, 13], [2, Number.MIN_VALUE, 0, 0, 13],
+    [4, -safe, 0, 0, 0], [4, safe, 0, 0, 0], [4, safe+1, 0, 0, 14], [4, -safe-1, 0, 0, 14],
+    [3, 0, 1, -1, 1], [8, 0, 0, 0, 1], [0x80000007, 0, 0, 1, 1]
+  ];
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    values.push([7, bad, 0, 1, 12], [1, 0, bad, 0, 1], [2, 0, 0, bad, 1]);
+  }
+  for (const [flags, value, min, max, status] of values) {
+    assert.equal(scalar(flags,value,min,max),status);
+    for (const core of [loader,frameWasm])
+      assert.equal(core.validateFieldNumber(flags,value,min,max),status);
+  }
+  for (const core of [loader,frameWasm]) {
+    for (const flags of [null,'3',1.5,-1,2**32])
+      assert.equal(core.validateFieldNumber(flags,0,0,1),1);
+    for (const args of [['0',0,1],[0,'0',1],[0,0,null]])
+      assert.equal(core.validateFieldNumber(3,...args),1);
+  }
+
+  const obj = {type:'plugin',fieldOptions:{gain:{minimum:-1,maximum:1,integer:true}}};
+  const {FrameParameters:custom} = authorRuntime({
+    definitions:{plugin:[null,null,{gain:0,plain:0}]},
+    FramePlugins:{owner:()=>({manifest:{objects:[obj]}})}
+  });
+  custom.validate('plugin',{gain:-1,plain:2.5});
+  for (const changes of [{gain:1.5},{gain:0.5},{gain:Infinity},{plain:NaN},{gain:'0'}])
+    assert.throws(()=>custom.validate('plugin',changes),{code:'INVALID_ARGUMENT'});
+  try {
+    for (const core of [undefined,{isReady:()=>false,validateFieldNumber:()=>0},{isReady:()=>true}]) {
+      globalThis.frameWasm = core;
+      assert.throws(()=>FrameParameters.validate('cube',{'size x':1}),{code:'NOT_READY'});
+      assert.throws(()=>custom.validate('plugin',{gain:0}),{code:'NOT_READY'});
+    }
+  } finally { globalThis.frameWasm = frameWasm; }
+  console.log('PASS scalar admission, bounds, integer precedence, plugin and startup',values.length,'ABI cases');
+}
+
 async function cpu() {
   const {authorRuntime,fragment,frameWasm,html} = await import('./scene-data-runtime.mjs');
   const {extractScript} = await import('./source-extract.mjs');
@@ -61,6 +108,7 @@ async function cpu() {
   const validate = Function('definitions','defaults','FramePlugins','FrameParameters','fail',
     fragment('function parameters(',"register('scene.catalogue'")+';return parameters;')(
       defs,defaults,plugins,FrameParameters,(code,message)=>{throw Object.assign(Error(message),{code});});
+  await checkNumbers(frameWasm,authorRuntime,FrameParameters);
   const covered = new Set();
   let count = 0;
   for (const [type,key,pass,fail] of matrix()) {

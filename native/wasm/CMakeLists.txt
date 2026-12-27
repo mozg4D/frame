@@ -191,6 +191,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_rescale_v1
     _frame_wasm_numeric_scrub_step_v1
     _frame_wasm_field_validate_text_v1
+    _frame_wasm_field_validate_number_v1
     _frame_wasm_field_write_preflight_v1
     _frame_wasm_field_native_options_v1
     _frame_wasm_author_validate_v1
