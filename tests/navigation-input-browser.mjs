@@ -259,7 +259,7 @@ async function navigationInput(page) {
 
 async function wireNavigation(page) {
   const {checks, timings, check, call} = await navigationHost(page);
-  const {src, nested} = await page.evaluate(navigationFixture, {count: 12});
+  const {src, nested} = await page.evaluate(navigationFixture, {count: 32});
   const small = {vertices: [-76,-20,70, 43,51,69, 46,-63,63], indices: [0,1,2]};
   const {hash} = await call('mesh.create', {...small, storage: 'texture'});
   const large = {vertices: [], indices: []};
@@ -292,6 +292,7 @@ async function wireNavigation(page) {
     return page.evaluate(raster, true);
   };
   const colors = new Set();
+  let selectedColor;
   try {
     for (const [shading, ids] of [['wireframe', []], ['wireframe', [nested]], ['isoparms', [hash]]]) {
       await call('view.set', {shading});
@@ -299,6 +300,7 @@ async function wireNavigation(page) {
       const before = await render(false), after = await render(true);
       check(shading + ' compute and tile pixels agree for ' + ids.length + ' selected',
         before === after, {before, after});
+      if (ids[0] === nested) selectedColor = before;
       colors.add(after);
     }
   } finally {
@@ -308,6 +310,26 @@ async function wireNavigation(page) {
     });
   }
   check('Selection and Isoparms change the visible result', colors.size === 3);
+  await call('view.set', {shading: 'wireframe'});
+  const reuse = await page.evaluate(async ({hash,nested}) => {
+    const call = (n,a) => frameAI.call(n,a);
+    const draw = async () => {
+      await call('diagnostics.frame', {frames: 3});
+      return frameEngine.renderer.wireRaster.targets.get(0).bundle;
+    };
+    const first = await draw();
+    await call('scene.select', {mode: 'object', ids: [nested]});
+    const selected = await draw();
+    await call('scene.update', {id: hash, visible: false});
+    const hidden = await draw();
+    await call('edit.history', {action: 'undo'});
+    const restored = await draw();
+    return {reused: !!first && first === selected, changed: !!hidden && hidden !== selected,
+      restored: !!restored && restored !== hidden};
+  }, {hash,nested});
+  check('Stable Wire draws reuse their bundle and changed visibility invalidates it',
+    reuse.reused && reuse.changed && reuse.restored, reuse);
+  check('Restored Wire bundle matches compute pixels', selectedColor === await page.evaluate(raster, true));
   return {checks, timings};
 }
 

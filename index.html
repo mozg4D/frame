@@ -50389,7 +50389,8 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
         for(const mesh of scene.meshes)drawMesh(mesh);
       }
       pass.end();
-      if(short?.length){
+      if(!short?.length){target.rows=target.bundle=null;}
+      else{
         if(!wire.tileView){
           wire.tile=makeWireIDTarget(r,4,4,'wire edge lanes');
           wire.tileView=wire.tile.createView();
@@ -50397,12 +50398,24 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
         const batch=encoder.beginRenderPass({colorAttachments:[
           {view:wire.tileView,loadOp:'clear',storeOp:'discard',clearValue:[0,0,0,0]}
         ]});
-        batch.setPipeline(wire.tiles);
-        batch.setBindGroup(0,target.global);
-        for(const row of short){
-          batch.setBindGroup(1,row.group);
-          batch.draw(3,Math.ceil(row.edges/16));
+        // Row identity includes all edge bindings and the draw count. A pose,
+        // color or selection change only updates the existing uniform buffers.
+        const rows=!include&&short.length>=32?short:null;
+        const stable=rows&&target.rows?.length===rows.length&&rows.every((row,i)=>row===target.rows[i]);
+        if(!stable){target.rows=rows;target.bundle=null;}
+        if(!target.bundle){
+          const out=stable?r.device.createRenderBundleEncoder({
+            label:'wire edge lanes',colorFormats:[wire.tile.format]
+          }):batch;
+          out.setPipeline(wire.tiles);
+          out.setBindGroup(0,target.global);
+          for(const row of short){
+            out.setBindGroup(1,row.group);
+            out.draw(3,Math.ceil(row.edges/16));
+          }
+          if(stable)target.bundle=out.finish();
         }
+        if(target.bundle)batch.executeBundles([target.bundle]);
         batch.end();
       }
       r.replicaDraws??=new Map();r.replicaDraws.set(viewIndex,{instances,calls,previewInstances:0});
