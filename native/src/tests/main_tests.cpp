@@ -23589,6 +23589,27 @@ static void testU3uSharedFieldsContract() {
         const u64 mRv2 = (mrv2P != std::string::npos) ? std::stoull(rdAfterPure.substr(mrv2P + rvK.size(), rdAfterPure.find_first_of(",}", mrv2P + rvK.size()) - (mrv2P + rvK.size()))) : 0ull;
         CHECK(pureCr.find("\"ok\":true") != std::string::npos && mRv2 == mRv1 + 1ull,
               "Pure crease angle write bumps revision by exactly 1");
+
+        // A deleted sibling retains the old slot until its history entry expires.
+        const u32 sharedSlot = scXh.meshIndices()[scXh.toDense(rawEid)];
+        md.meshIndex = sharedSlot;
+        const EntityId sibling = scXh.createEntity(md);
+        CHECK(scXh.deleteEntitiesWithUndo({&sibling, 1}), "G16-03 retain a deleted sibling in history");
+        const auto writeAngle = [&](const std::string& value) {
+            const auto [epoch, revision] = parseEpochRev(readCrease(rawGuid));
+            return runXh("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" +
+                         rawGuid + "\",\"field\":\"param:crease angle\",\"epoch\":\"" + epoch +
+                         "\",\"revision\":" + revision + ",\"value\":" + value + "}]}}");
+        };
+        CHECK(writeAngle("44.1").find("\"ok\":true") != std::string::npos &&
+              scXh.meshIndices()[scXh.toDense(rawEid)] != sharedSlot && xhMeshes[sharedSlot].creaseAngleDeg == 30.,
+              "G16-03 crease COW protects the deleted sibling");
+        CHECK(scXh.undo() && scXh.meshIndices()[scXh.toDense(rawEid)] == sharedSlot, "G16-03 Undo rejoins the original slot");
+        const size_t meshCount = xhMeshes.size();
+        CHECK(writeAngle("30").find("\"ok\":true") != std::string::npos && xhMeshes.size() == meshCount &&
+              scXh.redoDepth() == 1 && scXh.redo() && xhMeshes[sharedSlot].creaseAngleDeg == 30. &&
+              xhMeshes[scXh.meshIndices()[scXh.toDense(rawEid)]].creaseAngleDeg == 44.1,
+              "G16-03 exact repeat does not allocate and Redo restores the angle to its private slot");
     }
 }
 

@@ -1400,25 +1400,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         if (const auto* pl = scene.plantParams(eid)) { b.beforePlant = *pl; b.afterPlant = *pl; }
                         if (const auto* cp = scene.cameraParams(eid)) { b.beforeCamera = *cp; b.afterCamera = *cp; }
                         if (const auto* sa = scene.stockAssetParams(eid)) { b.beforeStock = *sa; b.afterStock = *sa; }
-                        if (meshes) {
-                            const u32 mi = scene.meshIndices()[sl];
-                            if (mi < meshes->size()) {
-                                b.beforeMeshCrease.push_back({guid, {mi, (*meshes)[mi].creaseAngleDeg}});
-                                b.afterMeshCrease.push_back({guid, {mi, (*meshes)[mi].creaseAngleDeg}});
-                            }
-                            if (scene.kinds()[sl] == EntityKind::StockAsset) {
-                                for (EntityId subId : scene.subtreeOf(eid)) {
-                                    if (!scene.isAlive(subId)) continue;
-                                    const u32 subSlot = scene.toDense(subId);
-                                    const u32 sm = scene.meshIndices()[subSlot];
-                                    if (sm < meshes->size()) {
-                                        const Guid128 sg = scene.guids()[subSlot];
-                                        b.beforeMeshCrease.push_back({sg, {sm, (*meshes)[sm].creaseAngleDeg}});
-                                        b.afterMeshCrease.push_back({sg, {sm, (*meshes)[sm].creaseAngleDeg}});
-                                    }
-                                }
-                            }
-                        }
                     }
                     return b;
                 };
@@ -1565,7 +1546,31 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         if (vl->bVal != *bag.beforeVis) { bag.afterVis = vl->bVal; bag.touchedVis = true; }
                     } else if (fl->sVal.starts_with("param:")) {
                         const std::string_view pName = std::string_view(fl->sVal).substr(6);
-                        if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == MiniJson::Kind::Number) {
+                        if (pName == "crease angle") {
+                            const f64 target = vl->nVal;
+                            if (bag.afterStock || bag.afterPlant) {
+                                f64& authored = bag.afterStock ? bag.afterStock->creaseAngleDeg : bag.afterPlant->creaseAngleDeg;
+                                if (authored == target) continue;
+                                authored = target;
+                                bag.touchedParams = true;
+                            }
+                            if (!meshes) continue;
+                            // Snapshot only angle changes. Other fields must not capture
+                            // or rebind generated mesh slots when their history replays.
+                            auto capture = [&](EntityId id) {
+                                const u32 slot = scene.toDense(id);
+                                const u32 mi = scene.meshIndices()[slot];
+                                if (mi >= meshes->size() || (*meshes)[mi].creaseAngleDeg == target) return;
+                                const Guid128 guid = scene.guids()[slot];
+                                bag.beforeMeshCrease.push_back({guid, {mi, (*meshes)[mi].creaseAngleDeg}});
+                                bag.afterMeshCrease.push_back({guid, {mi, target}});
+                                bag.touchedParams = bag.touchedMeshCrease = true;
+                            };
+                            if (bag.afterStock) {
+                                // subtreeOf already includes the root.
+                                for (EntityId id : scene.subtreeOf(ref.eid)) capture(id);
+                            } else capture(ref.eid);
+                        } else if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == MiniJson::Kind::Number) {
                             const f64 mm = (vl->nVal == 0.0) ? 0.0 : vl->nVal;
                             const f64 metersVal = mm * 0.001;
                             auto& ns = *bag.afterSolid;
@@ -1622,25 +1627,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                             else if (pName == "twig thickness" && vl->kind == MiniJson::Kind::Number && pl.twigThickness != vl->nVal) { pl.twigThickness = vl->nVal; bag.touchedParams = true; }
                             else if (pName == "leaf density" && vl->kind == MiniJson::Kind::Number && pl.density != vl->nVal) { pl.density = vl->nVal; bag.touchedParams = true; }
                             else if (pName == "leaf slenderness" && vl->kind == MiniJson::Kind::Number && pl.leafSlenderness != vl->nVal) { pl.leafSlenderness = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                                const f64 ang = vl->nVal;
-                                if (pl.creaseAngleDeg != ang) {
-                                    pl.creaseAngleDeg = ang;
-                                    for (auto& mc : bag.afterMeshCrease) {
-                                        if (mc.second.second != ang) { mc.second.second = ang; bag.touchedMeshCrease = true; }
-                                    }
-                                    bag.touchedParams = true;
-                                }
-                            }
-                        } else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                            const f64 ang = vl->nVal;
-                            if (bag.afterStock && bag.afterStock->creaseAngleDeg != ang) {
-                                bag.afterStock->creaseAngleDeg = ang;
-                                bag.touchedParams = true;
-                            }
-                            for (auto& mc : bag.afterMeshCrease) {
-                                if (mc.second.second != ang) { mc.second.second = ang; bag.touchedParams = true; bag.touchedMeshCrease = true; }
-                            }
                         }
                     }
                 }
@@ -1664,31 +1650,22 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
                 if (wrote) {
                     // Allocate COW mesh slots upfront for any shared crease-angle owners.
-                    std::vector<u32> cowMeshLeases;
+                    std::vector<u32> creaseMeshLeases;
                     if (meshes) {
                         for (const auto& g : bagOrder) {
                             auto& b = bags.at(g);
                             for (size_t ci = 0u; ci < b.afterMeshCrease.size(); ++ci) {
-                                const auto& [mg, pairVal] = b.afterMeshCrease[ci];
-                                const f64 targetAng = pairVal.second;
-                                const f64 beforeAng = b.beforeMeshCrease[ci].second.second;
-                                if (targetAng == beforeAng) continue;
-                                const EntityId meid = scene.findByGuid(mg);
+                                const EntityId meid = scene.findByGuid(b.afterMeshCrease[ci].first);
                                 if (!meid.isValid() || !scene.isAlive(meid)) continue;
                                 const u32 curMi = scene.meshIndices()[scene.toDense(meid)];
                                 if (curMi >= meshes->size()) continue;
-                                bool shared = false;
-                                for (u32 si = 0u; si < scene.count(); ++si) {
-                                    if (scene.entityIds()[si] != meid && scene.meshIndices()[si] == curMi) {
-                                        shared = true;
-                                        break;
-                                    }
-                                }
-                                if (shared) {
+                                // Deleted siblings still own their slots through history.
+                                creaseMeshLeases.push_back(curMi);
+                                if (isMeshSlotShared(scene, meid, curMi)) {
                                     const u32 newMi = static_cast<u32>(meshes->size());
                                     meshes->push_back((*meshes)[curMi]);
                                     b.afterMeshCrease[ci].second.first = newMi;
-                                    cowMeshLeases.push_back(newMi);
+                                    creaseMeshLeases.push_back(newMi);
                                 }
                             }
                         }
@@ -1763,7 +1740,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     applyBags(scene, changedBags, true);
                     HistoryCustomOp op{};
                     op.approxBytes = changedBags.size() * 512u + 256u;
-                    op.meshLeases = std::move(cowMeshLeases);
+                    op.meshLeases = std::move(creaseMeshLeases);
                     op.sceneUndoFn = [applyBags, items = changedBags](SceneStore& self) {
                         applyBags(self, items, false);
                     };
