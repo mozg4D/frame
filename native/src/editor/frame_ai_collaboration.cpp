@@ -941,19 +941,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (key == "twig thickness")   return setNum(pl->twigThickness);
             if (key == "leaf density")     return setNum(pl->density);
             if (key == "leaf slenderness") return setNum(pl->leafSlenderness);
-            if (key == "crease angle")     return setNum(static_cast<f64>(pl->creaseAngleDeg));
+            if (key == "crease angle")     return setNum(pl->creaseAngleDeg);
             return false;
         }
         if (const auto* sa = scene.stockAssetParams(eid)) {
             if (sa->kind == "car" && key == "color preset") return setStr(sa->preset.empty() ? "blue" : sa->preset);
             if (sa->kind == "human" && key == "type") return setStr(sa->preset.empty() ? "man" : sa->preset);
             if (sa->kind == "human" && key == "pose") return setStr(sa->pose.empty() ? "stand" : sa->pose);
-            if (key == "crease angle") return setNum(static_cast<f64>(sa->creaseAngleDeg));
+            if (key == "crease angle") return setNum(sa->creaseAngleDeg);
             return false;
         }
         if (typeName == "mesh" && key == "crease angle") {
             const u32 mi = scene.meshIndices()[scene.toDense(eid)];
-            if (meshes && mi < meshes->size()) return setNum(static_cast<f64>((*meshes)[mi].creaseAngleDeg));
+            if (meshes && mi < meshes->size()) return setNum((*meshes)[mi].creaseAngleDeg);
             return setNum(44.0);
         }
         return false;
@@ -1616,7 +1616,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                         else if (pName == "leaf density" && vl->kind == MiniJson::Kind::Number && pl.density != vl->nVal) { pl.density = vl->nVal; bag.touchedParams = true; }
                                         else if (pName == "leaf slenderness" && vl->kind == MiniJson::Kind::Number && pl.leafSlenderness != vl->nVal) { pl.leafSlenderness = vl->nVal; bag.touchedParams = true; }
                                         else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                                            const f32 ang = static_cast<f32>(vl->nVal);
+                                            const f64 ang = vl->nVal;
                                             if (pl.creaseAngleDeg != ang) {
                                                 pl.creaseAngleDeg = ang;
                                                 for (auto& mc : bag.afterMeshCrease) {
@@ -1626,7 +1626,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                             }
                                         }
                                     } else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                                        const f32 ang = static_cast<f32>(vl->nVal);
+                                        const f64 ang = vl->nVal;
                                         if (bag.afterStock && bag.afterStock->creaseAngleDeg != ang) {
                                             bag.afterStock->creaseAngleDeg = ang;
                                             bag.touchedParams = true;

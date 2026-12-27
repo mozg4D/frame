@@ -362,7 +362,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         << ",\"editable\":" << (editable ? "true" : "false")
         << ",\"pos\":[" << cleanZero(wp.x) << "," << cleanZero(wp.y) << "," << cleanZero(wp.z) << "]";
 
-    oss.precision(12);
+    // Keep parameter numbers at max_digits10 through scene inspection and command replies.
     // Direct generator sources (hashes of direct input children)
     oss << ",\"sources\":[";
     {
@@ -600,6 +600,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         } else if (k == EntityKind::Plant) {
             if (const auto* pp = scene.plantParams(eid)) {
                 addStr("type", plants::plantPresetId(pp->preset));
+                addNum("crease angle", pp->creaseAngleDeg);
                 addNum("height", pp->heightMm);
                 addNum("trunks", static_cast<f64>(pp->trunks));
                 addNum("spread", pp->spread);
@@ -615,11 +616,12 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             }
         } else if (k == EntityKind::StockAsset) {
             if (const auto* sap = scene.stockAssetParams(eid)) {
+                addNum("crease angle", sap->creaseAngleDeg);
                 if (sap->kind == "human") { addStr("type", sap->preset); addStr("pose", sap->pose); }
                 else { addStr("color preset", sap->preset); }
             }
         } else if (k == EntityKind::Mesh) {
-            if (meshes && mi < meshes->size()) addNum("crease angle", static_cast<f64>((*meshes)[mi].creaseAngleDeg));
+            if (meshes && mi < meshes->size()) addNum("crease angle", (*meshes)[mi].creaseAngleDeg);
         }
     }
     oss << "}";
@@ -1506,9 +1508,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         }
 
         if (extractJsonNumberField(pj, "crease angle", nv) || extractJsonNumberField(pj, "creaseAngle", nv)) {
-            const f32 angle = static_cast<f32>(std::clamp(nv, 0.0, 180.0));
+            const f64 angle = std::clamp(nv, 0.0, 180.0);
             if (const auto* ppCur = scene.plantParams(id)) {
-                if (std::abs(ppCur->creaseAngleDeg - angle) > 1e-4f) {
+                if (ppCur->creaseAngleDeg != angle) {
                     plants::PlantParams ppNext = *ppCur;
                     ppNext.creaseAngleDeg = angle;
                     scene.setPlantParams(id, ppNext, false);
@@ -1516,7 +1518,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
             if (const auto* sapCur = scene.stockAssetParams(id)) {
-                if (std::abs(sapCur->creaseAngleDeg - angle) > 1e-4f) {
+                if (sapCur->creaseAngleDeg != angle) {
                     StockAssetParams sapNext = *sapCur;
                     sapNext.creaseAngleDeg = angle;
                     scene.setStockAssetParams(id, sapNext, false);
@@ -1540,7 +1542,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 for (EntityId ownerId : creaseOwners) {
                     const u32 origMi = scene.meshIndices()[scene.toDense(ownerId)];
                     if (origMi >= meshes->size()) continue;
-                    if (std::abs((*meshes)[origMi].creaseAngleDeg - angle) > 1e-4f) {
+                    if ((*meshes)[origMi].creaseAngleDeg != angle) {
                         u32 targetMi = origMi;
                         if (isMeshSlotShared(scene, ownerId, origMi)) {
                             targetMi = static_cast<u32>(meshes->size());

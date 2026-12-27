@@ -1,6 +1,8 @@
 #include "frame_ai_internal.hpp"
 #include "editor/selection_tools.hpp"
 
+#include <iomanip>
+
 namespace frame::editor::ai_detail {
 namespace {
 
@@ -2129,7 +2131,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 cm.indices.push_back(static_cast<u32>(v));
             }
-            cm.creaseAngleDeg = static_cast<f32>(creaseDeg);
+            cm.creaseAngleDeg = creaseDeg;
             mesh_edit::recomputeCreaseNormalsPreservingUvs(cm);
             cm.recomputeBounds();
             const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
@@ -2227,7 +2229,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 << ",\"triangles\":" << tc
                 << ",\"logicalVertices\":" << topo.logicalVertexCount()
                 << ",\"edges\":" << topo.edgeCount()
-                << ",\"creaseAngleDeg\":" << cm.creaseAngleDeg
+                << ",\"creaseAngleDeg\":" << std::setprecision(std::numeric_limits<f64>::max_digits10)
+                << cm.creaseAngleDeg << std::setprecision(9)
                 << ",\"hasAuthoredUv\":" << (cm.hasAuthoredUv ? "true" : "false")
                 << ",\"boundaryEdges\":" << boundaryList.size()
                 << ",\"nonManifoldEdges\":" << nonManifoldList.size()
@@ -2272,7 +2275,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 oss << "],\"orientationWarnings\":0"
                     << ",\"signedVolume\":" << signedVolMm3
-                    << ",\"angle\":" << cm.creaseAngleDeg
+                    << ",\"angle\":" << std::setprecision(std::numeric_limits<f64>::max_digits10) << cm.creaseAngleDeg
                     << ",\"creaseMethod\":\"dihedral\"}";
             }
             oss << "}";

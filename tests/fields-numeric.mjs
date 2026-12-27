@@ -1,0 +1,159 @@
+// Run directly for the shipped WASM field adapter. Use --headless on a rebuilt release pair.
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+
+const next44 = 44.00000000000001;
+const owner = 'a'.repeat(32), missing = 'f'.repeat(32);
+const angle = 'param:crease angle';
+const row = ({owner, field, epoch, revision}, value) => ({owner, field, epoch, revision, value});
+
+async function cpuFields() {
+  const {authorRuntime, fragment} = await import('./scene-data-runtime.mjs');
+  const definitions = new Function(fragment('const boltLabels =') +
+    fragment('const approximation =', 'const generatorTypes =') + ';return definitions;')();
+  const params = {'crease angle': 44};
+  const nodes = [{id: 'mesh', nativeHash: owner, type: 'mesh', name: 'Fold', visible: true, params}];
+  let commits = 0;
+  const rt = authorRuntime({nodes, definitions,
+    FramePlugins: {owner: () => null, referenceField: () => false, parameterPatch: (_, p) => p},
+    commit(fn) { fn(); commits++; rt.FrameAuthorData.changed(); }
+  });
+  rt.FrameAuthorData.installed();
+  const fields = rt.FrameFields;
+  for (const value of [next44, 44, 44.1, 0, 180]) {
+    const before = fields.read(owner, angle);
+    const [after] = fields.write([row(before, value)]);
+    assert.equal(after.value, value);
+    assert.equal(after.revision, before.revision + 1);
+    assert.deepEqual(fields.write([row(after, value)]), [after]);
+    assert.throws(() => fields.write([row(before, value)]), {code: 'CONFLICT'});
+    assert.throws(() => fields.write([row(fields.read(owner, 'name'), 'Rejected'), row(after, 181)]),
+      {code: 'INVALID_ARGUMENT'});
+    assert.equal(nodes[0].name, 'Fold');
+    assert.deepEqual(fields.read(owner, angle), after);
+  }
+  assert.equal(commits, 5);
+  console.log('PASS G16-02/03, PWA field adapter, shipped WASM, exact repeats and CAS');
+}
+
+async function checkHistory(call, undo, redo) {
+  const status = await call('edit.history', {action: 'status'});
+  assert.deepEqual([status.undoDepth, status.redoDepth], [undo, redo]);
+}
+
+async function checkAngle(call, id, value) {
+  const read = await call('fields.read', {owner: id, field: angle});
+  assert.equal(read.value, value);
+  const scene = await call('scene.inspect');
+  assert.equal(scene.objects.find(o => o.hash === id).params['crease angle'], value);
+  const mesh = await call('mesh.inspect', {id, topology: true});
+  assert.equal(mesh.topology.angle, value);
+  const normals = await call('diagnostics.normals', {id, corners: [0, 4]});
+  const [a, b] = normals.cornerSamples ?? normals.samples.map(s => s.normal);
+  const dot = a.reduce((sum, x, i) => sum + x * b[i], 0);
+  assert.ok(value < 90 ? Math.abs(dot) < .001 : dot > .999, '90 degree fold, corner normal dot ' + dot);
+  return read;
+}
+
+async function angleCases(call) {
+  await call('scene.new');
+  const {hash: id} = await call('mesh.create', {name: 'Fold', creaseAngle: 44.1,
+    vertices: [0,0,0, 100,0,0, 0,100,0, 0,0,100], indices: [0,1,2, 1,0,3]});
+  const history = action => call('edit.history', {action});
+  const write = (...writes) => call('fields.write', {writes});
+  await checkAngle(call, id, 44.1);
+  await call('scene.update', {id, params: {'crease angle': 44}});
+  await history('clear');
+  const initial = await checkAngle(call, id, 44);
+  const [changed] = await write(row(initial, next44));
+  assert.equal(changed.value, next44);
+  assert.equal(changed.revision, initial.revision + 1);
+  await checkAngle(call, id, next44);
+  await history('undo');
+  const fresh = await checkAngle(call, id, 44);
+  await assert.rejects(write(row(initial, 30)), {code: 'CONFLICT'});
+  for (const bad of [-1, 181, '44', null]) {
+    await assert.rejects(write(row({...fresh, field: 'name'}, 'Rejected'), row(fresh, bad)),
+      {code: 'INVALID_ARGUMENT'});
+  }
+  assert.deepEqual(await write(row(fresh, 44)), [fresh]);
+  await call('scene.update', {id, params: {'crease angle': 44}});
+  assert.equal((await call('fields.read', {owner: id, field: 'name'})).value, 'Fold');
+  assert.deepEqual(await checkAngle(call, id, 44), fresh);
+  await checkHistory(call, 0, 1);
+  await history('redo');
+  let current = await checkAngle(call, id, next44);
+  for (const value of [0, 180, 44.1]) {
+    await write(row(current, value));
+    current = await checkAngle(call, id, value);
+  }
+  await checkHistory(call, 4, 0);
+  await call('scene.update', {id, params: {'crease angle': next44}});
+  await checkAngle(call, id, next44);
+  await call('scene.update', {id, params: {'crease angle': 44}});
+  await history('undo');
+  await checkAngle(call, id, next44);
+  await history('redo');
+  await checkAngle(call, id, 44);
+  await history('undo');
+  return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
+}
+
+export async function fieldsNumeric(web, native) {
+  const hosts = [['Web', web], ['Native', native]];
+  for (const [from, call] of hosts) {
+    const {id, file} = await angleCases(call);
+    assert.ok(file);
+    for (const [to, open] of hosts) {
+      await open('scene.new');
+      await open('scene.open', {name: 'fold.hash', base64: file});
+      const f = await checkAngle(open, id, next44);
+      await open('fields.write', {writes: [row(f, 180)]});
+      await checkAngle(open, id, 180);
+      await open('edit.history', {action: 'undo'});
+      await checkAngle(open, id, next44);
+      await open('edit.history', {action: 'redo'});
+      await checkAngle(open, id, 180);
+      console.log('PASS G16-02/03', from, 'to', to);
+    }
+  }
+}
+
+async function pair() {
+  const {launch, ready} = await import('../tools/browser.mjs');
+  const {repoRoot} = await import('./native-test-harness.mjs');
+  const {desktopHost} = await import('./ungroup-baseline-hosts.mjs');
+  const session = await launch({headless: true});
+  let desktop;
+  try {
+    const {page} = session;
+    await ready(page);
+    const adapter = await page.evaluate(() => {
+      const info = frameEngine.renderer.device.adapterInfo;
+      return {vendor: info.vendor, description: info.description, fallback: info.isFallbackAdapter, dpr: devicePixelRatio};
+    });
+    assert.ok(adapter.vendor && !adapter.fallback && !/software|swiftshader|llvmpipe/i.test(JSON.stringify(adapter)));
+    assert.equal(adapter.dpr, 1);
+    desktop = await desktopHost(repoRoot);
+    const web = async (name, args = {}) => {
+      const response = await page.evaluate(async ([name, args]) => {
+        try { return {result: await frameAI.call(name, args)}; }
+        catch ({code, message}) { return {error: {code, message}}; }
+      }, [name, args]);
+      if (response.error) throw Object.assign(Error(response.error.message), response.error);
+      return response.result;
+    };
+    const source = (await web('diagnostics.frame')).coreSourceId;
+    assert.ok(source);
+    assert.equal((await desktop.call('diagnostics.frame')).coreSourceId, source);
+    console.log(source, adapter, desktop.adapter);
+    await fieldsNumeric(web, desktop.call);
+  } finally {
+    try { await desktop?.close(); } finally { await session.close(); }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.includes('--headless')) await pair();
+  else await cpuFields();
+}
