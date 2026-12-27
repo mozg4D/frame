@@ -948,10 +948,6 @@ CellLoop cellLoopPath(const CellLoop& loop, size_t from, size_t to) {
     return result;
 }
 
-bool insertSplineCellPath(const SplineCageData& cage, std::vector<SplineCell>& cells,
-                          std::span<const SplineCellEdgeRef> path);
-
-
 std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
     return cage_resolver::resolveCageCells(cage);
 }
@@ -1564,9 +1560,28 @@ bool insertSplineCellPath(const SplineCageData& cage, std::vector<SplineCell>& c
 
 } // namespace
 
-bool insertSplineCellChord(const SplineCageData& cage, std::vector<SplineCell>& cells, u32 segment) {
-    const SplineCellEdgeRef ref{segment, false};
-    return insertSplineCellPath(cage, cells, std::span<const SplineCellEdgeRef>(&ref, 1));
+void connectSplineCellPaths(SplineCageData& cage, size_t firstEdge) {
+    if (cage.sourceCells.empty() || firstEdge >= cage.segments.size()) return;
+    std::vector<u8> boundary(cage.vertices.size());
+    for (const auto& cell : cage.sourceCells) for (const auto& loop : cell.loops) for (auto ref : loop) {
+        if (ref.edge >= firstEdge) return;
+        const auto& e = cage.segments[ref.edge];
+        boundary[e.a] = boundary[e.b] = 1;
+    }
+    // The planner emits oriented spans in stroke order per cell. Split at
+    // successive boundary hits. A gap or a loose end leaves an open span.
+    CellLoop path;
+    for (size_t i = firstEdge; i < cage.segments.size(); ++i) {
+        const auto& e = cage.segments[i];
+        if (!path.empty() && cage.segments[path.back().edge].b != e.a) path.clear();
+        if (path.empty() && !boundary[e.a]) continue;
+        path.push_back({static_cast<u32>(i), false});
+        if (!boundary[e.b]) continue;
+        if (insertSplineCellPath(cage, cage.sourceCells, path)) {
+            for (auto ref : path) boundary[cage.segments[ref.edge].a] = 1;
+        }
+        path.clear();
+    }
 }
 
 namespace {

@@ -2,6 +2,7 @@
 #include "mcp_bridge_client.hpp"
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
+#include "editor/selection_tools.hpp"
 #include <cstring>
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
@@ -507,6 +508,11 @@ int main(int argc, char** argv) {
     };
     std::function<bool(ViewportCamera&, u32&, u32&, render::ShadingMode*)> activeDetachedViewport;
     std::function<bool(const ViewportCamera&)>                             setDetachedViewportCam;
+    auto isSurfaceSnapShadingMode = [](render::ShadingMode m) -> bool {
+        return m != render::ShadingMode::Wireframe &&
+               m != render::ShadingMode::IsoparmsOnly &&
+               m != render::ShadingMode::Off;
+    };
     auto activeViewportForApi = [&](ViewportCamera& outCam, u32& outW, u32& outH, render::ShadingMode* outShade = nullptr) {
         if (activeDetachedViewport && activeDetachedViewport(outCam, outW, outH, outShade)) return;
         outCam = panes[activePaneIdx].cam;
@@ -549,6 +555,13 @@ int main(int argc, char** argv) {
             else if (m == "polygon") editMode = mesh_edit::EditMode::Polygon;
             else                     editMode = mesh_edit::EditMode::Object;
         }
+    };
+    hostViewport.surfaceShaded = [&]() {
+        ViewportCamera cam{};
+        u32 w = 0, h = 0;
+        render::ShadingMode mode{};
+        activeViewportForApi(cam, w, h, &mode);
+        return isSurfaceSnapShadingMode(mode);
     };
     hostViewport.mainPerspective = &panes[0].cam;
     hostViewport.evaluateHierarchy = [&]() {
@@ -4764,11 +4777,6 @@ int main(int argc, char** argv) {
         case 8u: return render::ShadingMode::RenderIsoparms;
         default: return render::ShadingMode::SolidIsoparms;
         }
-    };
-    auto isSurfaceSnapShadingMode = [](render::ShadingMode m) -> bool {
-        return m != render::ShadingMode::Wireframe &&
-               m != render::ShadingMode::IsoparmsOnly &&
-               m != render::ShadingMode::Off;
     };
     auto activeViewportShadingRef = [&]() -> render::ShadingMode& {
         if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
@@ -11464,42 +11472,57 @@ int main(int argc, char** argv) {
                                 statusBanner          = "Spline Line Cut: click end point across curve";
                                 handledSplineClick    = true;
                             } else if (const auto* sd = scene.splineData(activeSplineId)) {
-                                const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
-                                const Mat4d invW = Mat4d::inverseAffine(sw);
-                                const Aabb3f cageBox = spline_edit::computeCageAabb(sd->cage);
-                                const Vec3f cCtr = (cageBox.min.x <= cageBox.max.x) ? cageBox.center() : Vec3f{0.0f, 0.0f, 0.0f};
-                                const Vec3d refW = sw.transformPoint(Vec3d{cCtr.x, cCtr.y, cCtr.z});
-                                const Vec3f cf = activeCam.forward();
-                                const Vec3d planeN{cf.x, cf.y, cf.z};
-                                auto unprojOnPlane = [&](Vec2f sp, Vec3d& outLocal) -> bool {
-                                    Vec3d rO{}, rD{};
-                                    activeCam.screenToWorldRay(sp.x, sp.y, pw, ph, rO, rD);
-                                    const f64 den = dot(rD, planeN);
-                                    if (std::abs(den) < 1e-8) return false;
-                                    outLocal = invW.transformPoint(rO + rD * (dot(refW - rO, planeN) / den));
-                                    return true;
-                                };
-                                Vec3d cutA{}, cutB{};
-                                if (isMorphTopologyLocked(activeSplineId)) {
-                                    statusBanner = "Morph active: switch to Modelling mode for topology edits";
-                                } else if (unprojOnPlane(splineLineCutStartPx, cutA) && unprojOnPlane({lx, ly}, cutB)) {
-                                    SplineNodeData next = *sd;
-                                    const Vec3d viewDirL = normalize(invW.transformVector(planeN));
-                                    bool isPatchSurface = (scene.kinds()[scene.toDense(activeSplineId)] == EntityKind::SplinePatch);
-                                    for (EntityId p = scene.parentOf(activeSplineId); !isPatchSurface && p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
-                                        if (scene.kinds()[scene.toDense(p)] == EntityKind::SplinePatch) isPatchSurface = true;
+                                spline_line_cut::Options options{};
+                                options.line = {{splineLineCutStartPx.x, splineLineCutStartPx.y}, {lx, ly}};
+                                if (editMode == mesh_edit::EditMode::Edge && !splineSel.segments.empty()) {
+                                    options.hasSegmentsFilter = true;
+                                    for (u32 edge : splineSel.segments) {
+                                        if (edge < sd->cage.segments.size()) options.segments.push_back(sd->cage.segments[edge].id);
                                     }
-                                    const std::span<const u32> restricted =
-                                        (editMode == mesh_edit::EditMode::Edge && !splineSel.segments.empty())
-                                            ? std::span<const u32>(splineSel.segments)
-                                            : std::span<const u32>{};
-                                    const u32 cuts = spline_edit::splineLineCut(next.cage, cutA, cutB, viewDirL, restricted, isPatchSurface);
-                                    if (cuts > 0) {
-                                        scene.setSplineData(activeSplineId, next, true);
-                                        statusBanner = "Spline Line Cut: split " + std::to_string(cuts) + " segment(s)";
-                                    } else {
-                                        statusBanner = "Spline Line Cut: no intersection";
+                                } else if (editMode == mesh_edit::EditMode::Polygon && !selectedPatchCells.empty()) {
+                                    options.hasCellsFilter = true;
+                                    options.cells = selectedPatchCells;
+                                }
+                                if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
+                                const bool depth = meshLineCutVisibleOnly && isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
+                                spline_line_cut::Result cut{};
+                                std::string error;
+                                if (!editor::cutSplineInView(scene, activeSplineId, assets.canonical, activeCam, pw, ph,
+                                                             depth, std::move(options), cut, error)) {
+                                    statusBanner = error;
+                                } else if (!cut.changed) {
+                                    statusBanner = "Spline Line Cut: no intersection";
+                                } else {
+                                    const Guid128 guid = scene.guids()[scene.toDense(activeSplineId)];
+                                    const auto restore = [&splineSel, &splineSelOwner, &selectedPatchCells, &editMode, host = &scene,
+                                                          guid, mode = editMode](SceneStore& self, const spline_edit::SplineSelection& sel,
+                                                                                 const std::vector<u32>& cells) {
+                                        if (host != &self) return;
+                                        splineSelOwner = self.findByGuid(guid);
+                                        splineSel = sel;
+                                        selectedPatchCells = cells;
+                                        editMode = mode;
+                                    };
+                                    spline_edit::SplineSelection added{};
+                                    if (editMode == mesh_edit::EditMode::Vertex) {
+                                        for (size_t i = sd->cage.vertices.size(); i < cut.data.vertices.size(); ++i)
+                                            added.vertices.push_back(static_cast<u32>(i));
+                                    } else if (editMode == mesh_edit::EditMode::Edge) {
+                                        const size_t start = cut.data.segments.size() - cut.segments.size();
+                                        for (size_t i = start; i < cut.data.segments.size(); ++i)
+                                            added.segments.push_back(static_cast<u32>(i));
                                     }
+                                    HistoryCustomOp selection{};
+                                    selection.approxBytes += sizeof(restore) * 2 + sizeof(added) * 2 + sizeof(selectedPatchCells) +
+                                        sizeof(u32) * (splineSel.vertices.size() + splineSel.segments.size() + selectedPatchCells.size() +
+                                                       added.vertices.capacity() + added.segments.capacity());
+                                    selection.sceneUndoFn = [restore, sel = splineSel, cells = selectedPatchCells](SceneStore& self) {
+                                        restore(self, sel, cells);
+                                    };
+                                    selection.sceneRedoFn = [restore, sel = std::move(added)](SceneStore& self) { restore(self, sel, {}); };
+                                    selection.sceneRedoFn(scene);
+                                    editor::commitSplineCut(scene, activeSplineId, cut, std::move(selection));
+                                    statusBanner = "Spline Line Cut: " + std::to_string(cut.vertices.size()) + " new vertices";
                                 }
                                 splineLineCutHasStart = false;
                                 splineLineCutActive   = false;

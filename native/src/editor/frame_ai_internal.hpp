@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -325,6 +326,42 @@ struct FrameAiSessionState {
     bool                                            typedFieldCasExhausted = false;
 };
 
+
+inline std::optional<u32> splineCellIndex(std::string_view token) {
+    if (!token.starts_with("cell:")) return {};
+    u32 cell = 0;
+    const auto* end = token.data() + token.size();
+    const auto [ptr, ec] = std::from_chars(token.data() + 5, end, cell);
+    if (ec != std::errc{} || ptr != end) return {};
+    return cell;
+}
+
+inline void refreshTransforms(SceneStore& scene, const FrameAiSessionState& state) {
+    if (!scene.hasDirtyTransforms()) return;
+    if (state.viewport.evaluateHierarchy) {
+        state.viewport.evaluateHierarchy();
+    } else {
+        JobSystem jobs(1);
+        scene.evaluateHierarchy(jobs);
+    }
+}
+
+struct ActivePane {
+    ViewportCamera camera;
+    u32 width, height;
+};
+
+inline ActivePane activePane(const FrameAiSessionState& state) {
+    ActivePane v{state.activeViewCam, state.activeViewW, state.activeViewH};
+    if (state.viewport.getActive) state.viewport.getActive(v.camera, v.width, v.height);
+    else if (!state.activeViewSingle) {
+        v.width /= 2u;
+        v.height /= 2u;
+    }
+    v.width = std::max(v.width, 1u);
+    v.height = std::max(v.height, 1u);
+    return v;
+}
 
 struct CompSelSnap {
     std::vector<Guid128>     owners;

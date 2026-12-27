@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/selection_tools.hpp"
 
 namespace frame::editor::ai_detail {
 namespace {
@@ -3154,89 +3155,105 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         });
 
     bus.registerCommand(
-        {"spline.lineCut", "Cut spline segments with a projected line segment (1 Undo)",
+        {"spline.lineCut", "Cut an editable spline with a finite polyline in active viewport screen coordinates (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"line", ArgType::Any, true},
           {"visibleOnly", ArgType::Bool, false}, {"useSelection", ArgType::Bool, false}, {"segments", ArgType::Any, false}}},
-        [&scene, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+        [&scene, state, meshes, resolveEditableSpline, captureCompSel](const CommandArgs& args) -> CommandResult {
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
-            const auto* lStr = CommandBus::getArg<std::string>(args, "line");
-            if (!lStr || lStr->empty()) return {false, "line requires 2 finite points"};
-            SimpleJson lJson{};
-            if (!parseSimpleJson(*lStr, lJson) || lJson.k != SimpleJson::K::Arr) {
-                return {false, "line must be a valid JSON array of 2 finite points"};
+            const auto* line = CommandBus::getArg<std::string>(args, "line");
+            SimpleJson list{};
+            if (!line || !parseSimpleJson(*line, list) || list.k != SimpleJson::K::Arr ||
+                list.a.size() < 2 || list.a.size() > 1000) {
+                return {false, "Line Cut requires 2 to 1000 screen points", {}, "INVALID_ARGUMENT"};
             }
-            std::vector<f64> nums;
-            if (lJson.a.size() == 2u && lJson.a[0].k == SimpleJson::K::Arr && lJson.a[1].k == SimpleJson::K::Arr) {
-                const size_t dim = lJson.a[0].a.size();
-                if ((dim != 2u && dim != 3u) || lJson.a[1].a.size() != dim) {
-                    return {false, "line points must both have 2 or 3 finite coordinates"};
+            spline_line_cut::Options options{};
+            options.line.reserve(list.a.size());
+            for (const auto& pt : list.a) {
+                if (pt.k != SimpleJson::K::Arr || pt.a.size() != 2 ||
+                    pt.a[0].k != SimpleJson::K::Num || pt.a[1].k != SimpleJson::K::Num ||
+                    !std::isfinite(pt.a[0].n) || !std::isfinite(pt.a[1].n)) {
+                    return {false, "Expected finite [x,y] screen points", {}, "INVALID_ARGUMENT"};
                 }
-                for (const auto& pt : lJson.a) {
-                    for (const auto& el : pt.a) {
-                        if (el.k != SimpleJson::K::Num || !std::isfinite(el.n)) {
-                            return {false, "line coordinates must be finite numbers"};
-                        }
-                        nums.push_back(el.n);
-                    }
-                }
-            } else if (lJson.a.size() == 4u || lJson.a.size() == 6u) {
-                for (const auto& el : lJson.a) {
-                    if (el.k != SimpleJson::K::Num || !std::isfinite(el.n)) {
-                        return {false, "line coordinates must be finite numbers"};
-                    }
-                    nums.push_back(el.n);
-                }
-            } else {
-                return {false, "line requires 2 points ([x0,y0,x1,y1] or [[x0,y0],[x1,y1]])"};
+                options.line.push_back({pt.a[0].n, pt.a[1].n});
             }
-            Vec3d a{-2, 0, 0}, b{2, 0, 0};
-            if (nums.size() >= 6u) {
-                a = {nums[0] * 0.001, nums[1] * 0.001, nums[2] * 0.001};
-                b = {nums[3] * 0.001, nums[4] * 0.001, nums[5] * 0.001};
-            } else {
-                a = {nums[0] * 0.001, nums[1] * 0.001, 0.0};
-                b = {nums[2] * 0.001, nums[3] * 0.001, 0.0};
-            }
-            SplineNodeData next = *sd;
-            std::vector<u32> allowedSegs;
-            if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments"); sStr && !sStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "segments must be a JSON array"};
-                for (const auto& el : arr.a) {
-                    i64 iv = -1;
-                    if (el.asExactInt(iv)) {
-                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) return {false, "Spline segment index out of range"};
-                        allowedSegs.push_back(static_cast<u32>(iv));
-                    } else if (el.k == SimpleJson::K::Str) {
-                        bool matched = false;
-                        for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                            const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                            if (sk == el.s || next.cage.segments[i].id == el.s) { allowedSegs.push_back(i); matched = true; break; }
-                        }
-                        if (!matched) return {false, "Unknown spline segment: " + el.s};
-                    } else {
-                        return {false, "Invalid spline segment reference"};
-                    }
+            const auto* useSel = CommandBus::getArg<bool>(args, "useSelection");
+            const auto mode = getLiveSelectionMode(state);
+            const bool selected = scene.selectedEntity() == id || scene.selectedEntity() == reqId;
+            if (args.contains("segments")) {
+                const auto* segs = CommandBus::getArg<std::string>(args, "segments");
+                SimpleJson array{};
+                if (!segs || !parseSimpleJson(*segs, array) || array.k != SimpleJson::K::Arr || array.a.size() > 200000)
+                    return {false, "Expected spline segment IDs", {}, "INVALID_ARGUMENT"};
+                options.hasSegmentsFilter = true;
+                options.segments.reserve(array.a.size());
+                for (auto& v : array.a) {
+                    if (v.k != SimpleJson::K::Str) return {false, "Expected a spline segment ID", {}, "INVALID_ARGUMENT"};
+                    options.segments.push_back(std::move(v.s));
                 }
-            } else if (const auto* useSel = CommandBus::getArg<bool>(args, "useSelection"); useSel && *useSel &&
-                       state->selectionMode == "edge" && scene.selectedEntity() == id) {
-                for (const auto& tok : state->selectedComponents) {
-                    for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                        const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                        if (sk == tok || std::to_string(i) == tok) { allowedSegs.push_back(i); break; }
+            } else if ((!useSel || *useSel) && selected && !state->selectedComponents.empty()) {
+                if (mode == "edge") {
+                    options.hasSegmentsFilter = true;
+                    options.segments = state->selectedComponents;
+                } else if (mode == "polygon") {
+                    for (const auto& tok : state->selectedComponents) {
+                        const auto cell = splineCellIndex(tok);
+                        if (!cell) return {false, "Invalid selected spline cell"};
+                        options.cells.push_back(*cell);
                     }
+                    options.hasCellsFilter = !options.cells.empty();
                 }
             }
-            const bool isPatchSurface =
-                (scene.kinds()[scene.toDense(reqId)] == EntityKind::SplinePatch) ||
-                (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch) ||
-                (scene.parentOf(id).isValid() && scene.kinds()[scene.toDense(scene.parentOf(id))] == EntityKind::SplinePatch) ||
-                next.isSurfacePatch;
-            const u32 cuts = spline_edit::splineLineCut(next.cage, a, b, Vec3d{0, 0, -1}, allowedSegs, isPatchSurface);
-            if (cuts > 0u) scene.setSplineData(id, next, true);
-            return {true, "{\"cuts\":" + std::to_string(cuts) + "}", reqId};
+
+            refreshTransforms(scene, *state);
+            const auto [camera, width, height] = activePane(*state);
+            const auto* visible = CommandBus::getArg<bool>(args, "visibleOnly");
+            const auto shading = scene.savedViewShading(static_cast<u8>(state->activeViewIndex));
+            const bool testDepth = (!visible || *visible) && (state->viewport.surfaceShaded ?
+                state->viewport.surfaceShaded() : (shading < 3 || shading > 5));
+            spline_line_cut::Result cut{};
+            std::string error;
+            if (!cutSplineInView(scene, id, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{},
+                                 camera, width, height, testDepth, std::move(options), cut, error)) {
+                return {false, error};
+            }
+            if (cut.changed) {
+                HistoryCustomOp op{};
+                if (selected && mode != "object") {
+                    CompSelSnap before = captureCompSel();
+                    CompSelSnap after{before.owners, mode, {}};
+                    if (mode == "edge") after.components = cut.segments;
+                    if (mode == "vertex") after.components = cut.vertices;
+                    const auto restore = makeRestoreCompSel(scene, state);
+                    const auto bytes = [](const CompSelSnap& s) {
+                        u64 size = sizeof(s) + s.owners.capacity() * sizeof(Guid128) +
+                            s.components.capacity() * sizeof(std::string) + s.mode.capacity() + 1;
+                        for (const auto& id : s.components) size += id.capacity() + 1;
+                        return size;
+                    };
+                    op.approxBytes += bytes(before) + bytes(after);
+                    op.sceneUndoFn = [restore, snap = std::move(before)](SceneStore& self) { restore(self, snap); };
+                    op.sceneRedoFn = [restore, snap = std::move(after)](SceneStore& self) { restore(self, snap); };
+                    op.sceneRedoFn(scene);
+                }
+                commitSplineCut(scene, id, cut, std::move(op));
+            }
+            std::string reply = "{\"id\":" + jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex()) +
+                ",\"changed\":" + (cut.changed ? "true" : "false");
+            const auto append = [&](const std::vector<std::string>& ids) {
+                reply += "[";
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    if (i) reply += ",";
+                    reply += jsonEscapeStr(ids[i]);
+                }
+                reply += "]";
+            };
+            reply += ",\"vertices\":";
+            append(cut.vertices);
+            reply += ",\"segments\":";
+            append(cut.segments);
+            return {true, reply + "}", id};
         });
 
     bus.registerCommand(

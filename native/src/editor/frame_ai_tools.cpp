@@ -4,6 +4,7 @@
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
+#include "geometry/cage_resolver.hpp"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -2315,13 +2316,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (mode != "vertex" && mode != "edge" && mode != "polygon") {
                             return {false, "Spline components require vertex, edge, or polygon mode"};
                         }
-                        const auto strList = parseJsonStringList(inner);
-                        if (strList.empty()) return {false, "Invalid spline component list"};
-                        for (const auto& ck : strList) {
+                        SimpleJson components{};
+                        if (!parseSimpleJson(s, components) || components.k != SimpleJson::K::Arr || components.a.empty())
+                            return {false, "Invalid spline component list"};
+                        size_t cellCount = 0;
+                        if (mode == "polygon") {
+                            // Display cell ordinals come from the shared resolver, including
+                            // cages without explicit loops. The native cage is in metres.
+                            cage_resolver::ResolveOptions options{};
+                            options.tolerance *= 0.001;
+                            cage_resolver::ResolveResult resolved;
+                            if (!cage_resolver::resolveCage(sd->cage, options, resolved, nullptr))
+                                return {false, "Cannot resolve spline cells"};
+                            cellCount = resolved.fills.size();
+                        }
+                        for (const auto& component : components.a) {
+                            if (component.k != SimpleJson::K::Str) return {false, "Expected spline component IDs"};
+                            const auto& ck = component.s;
                             bool ok = false;
-                            if (mode == "polygon" && ck.rfind("cell:", 0) == 0) {
-                                const long ci = std::strtol(ck.c_str() + 5, nullptr, 10);
-                                ok = (ci >= 0 && static_cast<size_t>(ci) < sd->cage.sourceCells.size());
+                            if (mode == "polygon") {
+                                const auto cell = splineCellIndex(ck);
+                                ok = cell && *cell < cellCount;
                             } else if (mode == "edge") {
                                 for (const auto& sg : sd->cage.segments) if (sg.id == ck) { ok = true; break; }
                             } else {

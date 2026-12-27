@@ -24,6 +24,14 @@ function chain(n) {
 }
 
 for(const K of [web,loader]){
+  const a=chain(1),b=chain(2);
+  b.d.approximation.angle=23;
+  b.d.segments[b.ids[1]].approximation={angle:7};
+  const mixed=K.merge([a.d,b.d]);
+  assert.equal(mixed.segments['c0:'+a.ids[0]].approximation,undefined);
+  assert.equal(mixed.segments['c1:'+b.ids[0]].approximation.angle,23);
+  assert.equal(mixed.segments['c1:'+b.ids[1]].approximation.angle,7);
+  assert.equal(b.d.segments[b.ids[0]].approximation,undefined);
   for(const t of [0,5e-5,0.5,1]){
     const {d,ids}=chain(1),r=K.splitSplineSegment(d,ids[0],t);
     assert.equal(r.t,Math.min(.999999,Math.max(1e-6,t)));
@@ -33,7 +41,7 @@ for(const K of [web,loader]){
 console.log('PASS browser and standalone loader Split controls');
 
 if(process.argv.includes('--bench')){
-  const base='7ffd63caef1063802d28940fc1d83d6e149143cf';
+  const base='3021d9e8ed2bf39536d2a326ad01fce30a30de44'; // Last published JS split.
   const old=kernel(execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024}));
   let seed=8384;
   const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32)-.5;

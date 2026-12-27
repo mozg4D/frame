@@ -856,7 +856,8 @@ public:
     void setClonerParams(EntityId id, const ClonerParams& p, bool recordUndo = false);
     void setLightParams(EntityId id, const LightParams& p, bool recordUndo = false);
     void setCameraParams(EntityId id, const CameraParams& p, bool recordUndo = false);
-    void setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo = false);
+    void setSplineData(EntityId id, SplineNodeData data, bool recordUndo = false,
+                       std::optional<HistoryCustomOp> selection = {});
     void restoreSplineDataNoUndo(EntityId id,
                                  const SplineNodeData& d,
                                  EntityKind restoreKind,

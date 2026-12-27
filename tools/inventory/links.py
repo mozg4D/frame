@@ -279,9 +279,11 @@ def require_patch_links(pc, web, objects, functions, exports, refs):
 
 
 def require_spline_links(pc, web, objects, functions, exports, refs):
-    """Separate tangent tools, coupled drags and authored boundary checks."""
+    """Require both the desktop caller and the live WASM consumer of each spline operation."""
     linked = functions & set(exports) & refs
     operations = {
+        'splineSplit': ('spline_authoring::splitSpan', 'spline_authoring::splitSegment', ['split']),
+        'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
         'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
@@ -292,7 +294,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     for key, (decision, caller, names) in operations.items():
         decision, caller = 'frame::' + decision, 'frame::' + caller
         abi = ['frame_wasm_spline_' + name for name in names]
-        if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp'} - objects or
+        if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'} - objects or
                 {decision, caller} - pc or set(abi) - linked):
             raise ValueError('Missing linked spline operation ' + key)
         result[key] = dict(implementation=decision, desktop=caller, wasmExports=abi,

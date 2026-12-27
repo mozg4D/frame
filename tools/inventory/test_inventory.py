@@ -28,15 +28,18 @@ class InventoryTests(unittest.TestCase):
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
-              'validSplineBoundaries', 'decodeSplineBlob')}
-        objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp'}
+              'spline_authoring::splitSpan', 'spline_authoring::splitSegment',
+              'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
+        objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence', 'split', 'line_cut')}
         rows = require_spline_links(pc, set(), objects, abi, abi, abi)
-        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary'})
+        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut'})
         for name in abi:
             with self.assertRaisesRegex(ValueError, 'Missing linked spline'):
                 require_spline_links(pc, set(), objects, abi, abi, abi - {name})
+        with self.assertRaisesRegex(ValueError, 'splineCut'):
+            require_spline_links(pc - {'frame::editor::cutSplineInView'}, set(), objects, abi, abi, abi)
         with self.assertRaisesRegex(ValueError, 'splineBoundary'):
             require_spline_links(pc - {'frame::validSplineBoundaries'}, set(), objects, abi, abi, abi)
 

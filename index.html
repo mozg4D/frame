@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-u5IRifFRvd3BLCoM+I47UNPUtK3R/bqFDxSWpI0FaKw=">
-<meta name="frame-version" content="2026 27 dec 23:49">
+<meta name="frame-wasm" content="sha256-nHeOpgXxnIwm5yO2Q1MJ0KjGM1hZAfsihlfeeFYWgSM=">
+<meta name="frame-version" content="2026 28 dec 00:14">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1482,8 +1482,12 @@ function Ze(e,t){
     for (const [n, s] of Object.entries(t.vertices))
       e.vertices[r(n)] = s
     ;
-    for (const [n, s] of Object.entries(t.segments))
-      e.segments[r(n)] = { ...s, id: r(n), a: r(s.a), b: r(s.b), sequence: r(s.sequence) };
+    for (const [n, s] of Object.entries(t.segments)) {
+      const edge = e.segments[r(n)] = { ...s, id: r(n), a: r(s.a), b: r(s.b), sequence: r(s.sequence) };
+      // Inheritance only needs an explicit value across different cage defaults.
+      if (!s.approximation && t.approximation && t.approximation.angle !== e.approximation.angle)
+        edge.approximation = { angle: t.approximation.angle };
+    }
     for (const n of t.sequences)
       e.sequences.push({ ...n, id: r(n.id), first: r(n.first), segments: n.segments.map(r) })
   }
@@ -28086,8 +28090,10 @@ window.FrameSpline=(()=>{
           if(data.version!==4||!Array.isArray(cells)||(cells.length&&(!Array.isArray(cells[0]?.loops)||cells[0].id!=null))){
             delete data.sourceCells;data.version=2;
           }
-          data.approximation={angle};
-          for(const edge of Object.values(data.segments))if(changed||!edge.approximation)edge.approximation={angle};
+          if(changed){
+            data.approximation={angle};
+            for(const edge of Object.values(data.segments))edge.approximation={angle};
+          }
         }
         const editingNow = isEditing(), version = liveVersions.get(n) || 0, old = states.get(n.id);
         if (editingNow && old?.liveVersion === version && !dependencies.some(row => row.instances.length))
@@ -73474,7 +73480,7 @@ return splinePipelinePromise;
         frame: Array.from(cache.frame),
         cx: cache.cx,
         cy: cache.cy,
-        pixels: canvas.clientHeight * .5 * (cache.ortho ? zoom : cameraFocal()),
+        pixels: cache.pixels,
         ortho: cache.ortho,
         near: clip[0],
         far: clip[1]
@@ -73483,15 +73489,19 @@ return splinePipelinePromise;
         isPatchSurface = owner.type === 'spline_patch' || !!FrameSpline.patchOwner(n),
         cells = isPatchSurface && elementMode === 'polygon' ?
         [...chosen].filter(k => k.startsWith('cell:')).map(k => +k.slice(5)) : null;
-      const restricted = segments || (elementMode === 'edge' && chosen.size ||
-          cells?.length ? [...FrameSpline.componentEdges(data, chosen)] : undefined),
-        options = {
-        line, projection, ...!isPatchSurface ? { cells: [] }: {},
-        ...restricted ? { segments: restricted, cells: [] }: {}, ...cells?.length ? { cells }: {}
-      },
-        plan = await FrameSpline.cutPlan(data, { ...options, planOnly: true }),
-        visible = visibleOnly ? await visibleSplinePoints(n.nativeHash, plan.points) : null;
-      const result = await FrameSpline.cutPlan(data, { plan, visible });
+      const restricted = segments ?? (elementMode === 'edge' && chosen.size ?
+        [...FrameSpline.componentEdges(data, chosen)] : undefined);
+      const options = { line, projection, segments: restricted,
+        cells: !isPatchSurface || restricted ? [] : cells?.length ? cells : undefined };
+      let result;
+      if (visibleOnly && isSurfaceShading(shadingMode)) {
+        const plan = await FrameSpline.cutPlan(data, { ...options, planOnly: true });
+        const visible = await visibleSplinePoints(n.nativeHash, plan.points);
+        result = visible.some(Boolean) ? await FrameSpline.cutPlan(data, { plan, visible }) :
+          { changed: false, vertices: [], segments: [] };
+      } else {
+        result = await FrameSpline.cutPlan(data, options);
+      }
       if (!active()) return { id: n.nativeHash, changed: false };
       if (scene !== space || !nodes.includes(n) || splineProjectionKey() !== projectionKey ||
           frameValueKey(n.splineData) !== stamp)
@@ -76791,7 +76801,7 @@ return splinePipelinePromise;
         false,
         async a => {
           const { owner, n } = editableSplineOf(a.id, 'Choose an editable spline or one Spline Patch source');
-          if (a.segments?.some(id => !n.splineData.segments[id]))
+          if (a.segments?.some(id => !Object.hasOwn(n.splineData.segments, id)))
             fail('INVALID_ARGUMENT', 'Unknown spline segment');
           const result = await cutSpline(owner, a.line, a.visibleOnly ?? true, a.segments,
             a.useSelection ?? true

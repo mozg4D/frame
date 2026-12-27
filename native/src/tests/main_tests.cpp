@@ -5854,6 +5854,28 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         spline_line_cut::Result result;
         CHECK(spline_line_cut::execute(cage, opt, result) && result.changed && splitOk(result.data),
               "U4 Line Cut shares the same split and remap");
+        opt = {};
+        opt.unitsPerMm = 0.001;
+        opt.projection.pixels = 1000.0;
+        opt.line = {{-3,-3}, {3,-3}, {3,3}};
+        opt.planOnly = true;
+        CHECK(spline_line_cut::execute(cage, opt, result) && result.plan.hits.size() == 2 &&
+              result.plan.bridges.size() == 2 && result.data.vertices.empty(),
+              "Line Cut projects two hard spans and one bend without cloning a cage");
+        opt.planOnly = false;
+        opt.hasPlan = opt.hasVisible = true;
+        opt.plan = std::move(result.plan);
+        opt.visible.assign(opt.plan.points.size(), 0);
+        CHECK(spline_line_cut::execute(cage, opt, result) && !result.changed && result.data.vertices.empty(),
+              "Covered Line Cut keeps the authored cage");
+        opt.visible.assign(opt.plan.points.size(), 1);
+        CHECK(spline_line_cut::execute(cage, opt, result) && result.changed &&
+              result.data.sourceCells.size() == 2 && result.vertices.size() == 3 && result.segments.size() == 2 &&
+              result.data.freeHandles.size() == 1 && cage.nextId == 72 && cage.sourceCells.size() == 1,
+              "Line Cut partitions an oriented rim with one continuous bent path");
+        opt.visible.pop_back();
+        CHECK(!spline_line_cut::execute(cage, opt, result) && !result.changed && result.data.vertices.empty(),
+              "Reject incomplete visibility before applying a cut");
         SceneStore scene;
         const EntityId id = scene.createEntity(desc);
         scene.setSplineData(id, after, true);
@@ -6076,8 +6098,12 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         const auto outSegs = spline_edit::outlineSplineSelection(sq2, segs, 0.25, true);
         CHECK(outSegs.size() == 4 && sq2.sourceCells.size() == 4, "outlineSplineSelection with connectRings creates 4 quad cells");
 
-        const u32 cuts = spline_edit::splineLineCut(sq2, {-2.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
-        CHECK(cuts >= 2u, "splineLineCut intersects and subdivides spline segments");
+        spline_line_cut::Options opts{};
+        opts.line = {{-2, 0}, {2, 0}};
+        opts.unitsPerMm = 0.001;
+        spline_line_cut::Result cut{};
+        CHECK(spline_line_cut::execute(sq2, opts, cut) && cut.vertices.size() >= 2u,
+              "splineLineCut intersects and subdivides spline segments");
     }
 
     // 3. Extended Industry 3D & Vector I/O: PLY (binary + ASCII), VTK, 3MF (ZIP+XML), SVG (-> Spline), DXF (-> Spline+Mesh), glTF JSON!
@@ -14506,8 +14532,13 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         // OP-09.08: Spline Line Cut (standalone 0 bridge chords + multi-crossing S-curve in 1 pass!)
         {
             SplineCageData sq = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
-            const u32 cuts = spline_edit::splineLineCut(sq, {-0.8, -0.1, 0.0}, {0.8, 0.2, 0.0}, {0.0, 0.0, -1.0}, {}, false);
-            CHECK(cuts == 2u && sq.vertices.size() == 6u && sq.segments.size() == 6u,
+            spline_line_cut::Options opts{};
+            opts.line = {{-0.8, 0.1}, {0.8, -0.2}};
+            opts.unitsPerMm = 0.001;
+            opts.hasCellsFilter = true;
+            spline_line_cut::Result cut{};
+            CHECK(spline_line_cut::execute(sq, opts, cut) && cut.vertices.size() == 2u &&
+                  cut.data.vertices.size() == 6u && cut.data.segments.size() == 6u,
                   "W6.3 OP-09.08 Standalone Spline Line Cut splits 2 edges with ZERO phantom bridge chords");
 
             // Cubic S-curve crossed TWICE by a single straight cut line -> splits BOTH crossings on the same segment!
@@ -14519,8 +14550,8 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             SplineSequence seq{}; seq.id = "q0"; seq.first = 0u; seq.segments = {0u}; seq.closed = false;
             sCurve.sequences = {seq};
             // Cut line y = 0.25 crosses the upward bump TWICE (rising & falling)!
-            const u32 multiCuts = spline_edit::splineLineCut(sCurve, {-0.2, 0.25, 0.0}, {1.2, 0.25, 0.0}, {0.0, 0.0, -1.0}, {}, false);
-            CHECK(multiCuts == 2u && sCurve.segments.size() == 3u,
+            opts.line = {{-0.2, -0.25}, {1.2, -0.25}};
+            CHECK(spline_line_cut::execute(sCurve, opts, cut) && cut.vertices.size() == 2u && cut.data.segments.size() == 3u,
                   "W6.3 OP-09.08 Spline Line Cut splits multiple crossings on a single cubic segment");
         }
     }

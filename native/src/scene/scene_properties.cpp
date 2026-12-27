@@ -1528,10 +1528,10 @@ void SceneStore::restoreSplineDataNoUndo(EntityId id,
     ++structureRevision_; ++cadStructureRevision_;
 }
 
-void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo) {
+void SceneStore::setSplineData(EntityId id, SplineNodeData data, bool recordUndo,
+                               std::optional<HistoryCustomOp> selection) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
-    const SplineNodeData before = splineData_.contains(id.raw) ? splineData_[id.raw] : SplineNodeData{};
     const EntityKind beforeKind = kinds_[slot];
     std::optional<parametric::ParamSplineDesc> beforeParamDesc;
     if (beforeKind == EntityKind::ParamSpline) {
@@ -1541,7 +1541,9 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
         paramSplineDescs_.erase(id.raw);
     }
     if (kinds_[slot] != EntityKind::SplinePatch) kinds_[slot] = EntityKind::Spline;
-    splineData_[id.raw] = d;
+    // The previous authored cage moves directly to the inverse, or dies here on replay.
+    SplineNodeData& d = splineData_[id.raw];
+    std::swap(d, data);
     localSpheres_[slot] = spline_edit::computeCageSphere(d.cage);
     // Keep MorphTag synchronized with spline edits: adapt reference in Modelling mode, suspend auto-eval in Edit mode!
     bool adaptedMorph = false;
@@ -1568,7 +1570,7 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     ++structureRevision_; ++cadStructureRevision_;
     if (recordUndo) {
         const Guid128 ownerGuid = guids_[slot];
-        HistoryEntry h{"Edit Spline", {}};
+        HistoryEntry h{selection ? "Spline Line Cut" : "Edit Spline", {}};
         // Place ParamSpline kind/desc restoration BEFORE SplineData so Undo replays SplineData first,
         // then restores EntityKind::ParamSpline + ParamSplineDesc; Redo removes ParamSplineDesc first,
         // then replays SplineData as EntityKind::Spline (C44-01).
@@ -1599,7 +1601,7 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
             };
             h.ops.push_back(std::move(kop));
         }
-        h.ops.push_back(HistoryEntityMetaOp::make<SplineNodeData>(ownerGuid, EntityMetaField::SplineData, before, d));
+        h.ops.push_back(HistoryEntityMetaOp::make<SplineNodeData>(ownerGuid, EntityMetaField::SplineData, std::move(data), d));
         if (adaptedMorph && morphOwnerGuid.isValid()) {
             HistoryCustomOp mop{};
             mop.approxBytes = sizeof(MorphTag) * 2u + morphHeapBytes(beforeMorph) + morphHeapBytes(afterMorph) + 128u;
@@ -1619,6 +1621,7 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
             };
             h.ops.push_back(std::move(mop));
         }
+        if (selection && selection->sceneUndoFn) h.ops.push_back(std::move(*selection));
         commitHistory(std::move(h));
     }
 }

@@ -1558,15 +1558,6 @@ u32 bevelSplineCageEdges(SplineCageData& cage,
     return res.report.edges;
 }
 
-u32 splineLineCut(SplineCageData& cage,
-                  Vec3d cutA,
-                  Vec3d cutB,
-                  Vec3d viewDir,
-                  std::span<const u32> allowedSegments,
-                  bool allowCellBridges) {
-    return frame::spline_line_cut::executeWorldCut(cage, cutA, cutB, viewDir, allowedSegments, allowCellBridges);
-}
-
 bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices) {
     if (segIndices.empty()) return false;
     bool anyUnmarked = false;

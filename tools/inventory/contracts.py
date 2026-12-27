@@ -372,6 +372,36 @@ def public_rows(scan, sources, registry):
     spline = 'geometry/spline_authoring.cpp'
     edit = 'geometry/spline_edit.cpp'
     wire = 'native/wasm/wasm_web_accel_api.cpp'
+    cut = 'geometry/spline_line_cut.cpp'
+    commands = 'editor/frame_ai_editing.cpp'
+    pane = 'editor/selection_tools.cpp'
+    add('Spline Split', 'portable cubic subdivision',
+        locate(sources, spline, 'bool splitSpan(', 'u32 splitSegment(', 'if (!splitSpan(') +
+        locate(sources, edit, 'spline_authoring::splitSegment(cage, segIdx, t, 0.001)') +
+        locate(sources, APP, 'spline_authoring::splitSegment(next.cage, si, 0.5, 0.001)') +
+        locate(sources, wire, 'frame_wasm_spline_split(', 'frame::spline_authoring::splitSpan(') +
+        locate(sources, WEB, 'K().splitSplineSegment(n.splineData,', 'K().splitSplineSegment(d, id, .5)',
+               'requireSplineWasm().splineSplit(', 'ex.frame_wasm_spline_split('),
+        'Share de Casteljau, endpoint clamp and treatment of hard spans with and without animation.', 'U4', 'shared')
+    add('Spline Split', 'host split insertion and history',
+        locate(sources, WEB, 's.segments.splice(d + 1, 0, h)', 'cell.loops[i]=loop.flatMap(') +
+        locate(sources, spline, 'ids.insert(reversed ? at : at + 1, fIdx)'),
+        'A single span crosses WASM. Direct browser Split still edits JS sequences and boundaries.', 'U4')
+    add('spline.lineCut', 'portable projected spline cut',
+        locate(sources, cut, 'bool execute(', 'Proj4 projectPoint(', 'cubicBernsteinRoots(vals)',
+               'spline_authoring::splitSegment(result, current,', 'connectSplineCellPaths(result, firstBridge)') +
+        locate(sources, 'geometry/spline_patch.cpp', 'void connectSplineCellPaths(', 'if (insertSplineCellPath(') +
+        locate(sources, pane, 'bool cutSplineInView(', 'spline_line_cut::execute(sd->cage, std::move(options)') +
+        locate(sources, commands, 'if (!cutSplineInView(scene, id,') +
+        locate(sources, APP, 'if (!editor::cutSplineInView(') +
+        locate(sources, wire, 'frame_wasm_spline_line_cut(', 'frame::spline_line_cut::execute(') +
+        locate(sources, WEB, 'async function cutSpline(', 'await FrameSpline.cutPlan(data, options)',
+               'w.splineLineCut(data,options||{})', 'ex.frame_wasm_spline_line_cut('),
+        'Form homogeneous intersections, group repeated hits and edit cage topology and cell paths.', 'U4', 'shared')
+    add('spline.lineCut', 'host cut visibility and publication',
+        locate(sources, WEB, 'async function visibleSplinePoints(', 'FrameSpline.lineCut(n, result)') +
+        locate(sources, pane, 'auto occlude =', 'void commitSplineCut('),
+        'WebGPU reads depth. Windows tests evaluated geometry. Keep selection and history host-specific.', 'U4')
     add('spline.tangents', 'portable tangent edits',
         locate(sources, spline, 'bool editTangents(', 'bool TangentStar::add(', 'bool TangentStar::finish(') +
         locate(sources, edit, 'return spline_authoring::editTangents(cage, vertices, mode, 0.001)') +

@@ -221,10 +221,8 @@ bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes);
 // Returns cage.sourceCells when authored, or extracts manifold cells from closed sequences/cycles.
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage);
 
-// Incorporates an existing segment only when it joins boundary vertices through
-// a filled cell. Splits a loop, or joins an outer/hole pair, preserving oriented
-// references and holes. Returns false without changing cells for a loose span.
-bool insertSplineCellChord(const SplineCageData& cage, std::vector<SplineCell>& cells, u32 segment);
+// Join consecutive cut spans between authored rims, retaining loose ends and holes.
+void connectSplineCellPaths(SplineCageData& cage, size_t firstEdge);
 
 // Evaluates a SplineCageData (2..5-sided Gregory/Organic patches + flat caps + analytical normals + UVs + cage edge flags)
 // directly into CanonicalMesh.

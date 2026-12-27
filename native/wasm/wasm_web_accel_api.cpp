@@ -5626,7 +5626,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint
 
     frame::spline_line_cut::Result res{};
     std::string err;
-    if (!frame::spline_line_cut::execute(cage, opts, res, &err)) {
+    if (!frame::spline_line_cut::execute(cage, std::move(opts), res, &err)) {
         setLastError(err.empty() ? "Spline Line Cut failed" : err);
         return 0u;
     }

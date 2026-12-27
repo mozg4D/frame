@@ -14,6 +14,8 @@ DECISIONS = {
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
     'portable patch detail': 'patchDetail',
+    'portable cubic subdivision': 'splineSplit',
+    'portable projected spline cut': 'splineCut',
     'portable tangent edits': 'tangentEdit',
     'portable tangent transport': 'tangentCarry',
     'portable oriented boundary check': 'splineBoundary',
@@ -40,6 +42,8 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'Spline Split': 'host split insertion and history',
+    'spline.lineCut': 'host cut visibility and publication',
     'spline.tangents': 'host tangent selection and publication',
     'spline.delete': 'separate selection mapping, topology publication and history',
     'view.set': 'host camera installation, scheduling and renderer resource publication',
@@ -62,6 +66,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ad', WEB, 'return [[e[0], n, o, i], [i, a, s, e[3]]]', 'JS cubic split computation'),
+    ('U3ad', 'native/src/geometry/spline_edit.cpp', 'const Vec3d q0 = lerp3(p0, p1, t)', 'Standalone desktop de Casteljau'),
+    ('U3ad', 'native/src/geometry/spline_line_cut.cpp', 'bool splitSplineSegmentExact(', 'Private cut subdivision and loop rewrite'),
+    ('U3ad', 'native/src/geometry/spline_line_cut.cpp', 'u32 executeWorldCut(', 'Desktop world-plane cut adapter'),
+    ('U3ad', 'native/src/app_frame/main.cpp', 'unprojOnPlane(splineLineCutStartPx', 'Desktop reprojection onto the cage center plane'),
+    ('U3ad', 'native/src/editor/frame_ai_editing.cpp', 'spline_edit::splineLineCut(', 'Local XY cut from unprojected screen numbers'),
     ('U3ab', WEB, 'function tangentStar(', 'JS tangent gathering per selected vertex'),
     ('U3ab', WEB, 'function equalTangents(', 'JS tangent equalization'),
     ('U3ab', WEB, 'function carryTangent(', 'JS tangent rotation and length ratio'),

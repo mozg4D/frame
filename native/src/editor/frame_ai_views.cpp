@@ -74,27 +74,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (!id->isValid() || !scene.isAlive(*id)) {
                     return {false, "Entity not alive"};
                 }
-                if (scene.hasDirtyTransforms()) {
-                    if (state->viewport.evaluateHierarchy) {
-                        state->viewport.evaluateHierarchy();
-                    } else {
-                        JobSystem jobs(1);
-                        scene.evaluateHierarchy(jobs);
-                    }
-                }
+                refreshTransforms(scene, *state);
                 packedWorld = scene.worldFrames()[scene.toDense(*id)].packedMm();
                 world12 = packedWorld.data();
             }
-            ViewportCamera cam = state->activeViewCam;
-            u32 vw = state->activeViewW, vh = state->activeViewH;
-            if (state->viewport.getActive) {
-                state->viewport.getActive(cam, vw, vh);
-            } else {
-                vw = state->activeViewSingle ? state->activeViewW : std::max(state->activeViewW / 2u, 1u);
-                vh = state->activeViewSingle ? state->activeViewH : std::max(state->activeViewH / 2u, 1u);
-            }
-            vw = std::max(vw, 1u);
-            vh = std::max(vh, 1u);
+            const auto [cam, vw, vh] = activePane(*state);
             const ProjectedPoint proj = cam.projectWorldMmToScreen(world12, pMm, vw, vh, false);
             if (!std::isfinite(proj.worldMm.x) || !std::isfinite(proj.worldMm.y) || !std::isfinite(proj.worldMm.z)) {
                 return {false, "Projected point is not finite"};

@@ -5,7 +5,6 @@
 #include "geometry/spline_patch.hpp"
 
 #include <array>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -22,6 +21,7 @@ struct Projection {
     f64  cy     = 0.0;
     f64  pixels = 1.0;
     bool ortho  = true;
+    f64  eyeZ   = 3.2; // Web view frame. Native eye-relative frames use zero.
     f64  near   = 0.01;
     f64  far    = 100.0;
 };
@@ -77,18 +77,10 @@ std::string nextBase36Id(u32& nextCounter, char prefix);
 // Exact cubic Bernstein root solver on [0, 1] matching index.html `frameSplineLineCut::roots`.
 std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& v);
 
-// Plans and/or applies Spline Line Cut matching index.html `frameSplineLineCut` 1:1.
+// Homogeneous screen-space cut. A miss leaves data empty and changed false.
 bool execute(const SplineCageData& input,
-             const Options& options,
+             Options options,
              Result& outResult,
              std::string* outError = nullptr);
-
-// Convenience adapter for 3D world-space cut segment + view direction (used by Frame.exe).
-u32 executeWorldCut(SplineCageData& cage,
-                    Vec3d cutA,
-                    Vec3d cutB,
-                    Vec3d viewDir,
-                    std::span<const u32> allowedSegments = {},
-                    bool allowCellBridges = true);
 
 } // namespace frame::spline_line_cut

@@ -159,6 +159,7 @@ struct HostViewportAccessor {
     const ViewportCamera* mainPerspective = nullptr;
     // Optional host hierarchy evaluator reusing the desktop JobSystem without per-call thread allocation.
     std::function<void()> evaluateHierarchy{};
+    std::function<bool()> surfaceShaded{};
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

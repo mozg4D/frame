@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/spline_line_cut.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -11,6 +12,12 @@
 #include <vector>
 
 namespace frame::editor {
+
+// Screen coordinates use the same active pane and Float64 camera as view.project.
+bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const CanonicalMesh> meshes,
+                     const ViewportCamera& camera, u32 width, u32 height, bool testDepth,
+                     spline_line_cut::Options options, spline_line_cut::Result& result, std::string& error);
+void commitSplineCut(SceneStore& scene, EntityId id, spline_line_cut::Result& cut, HistoryCustomOp selection);
 
 struct RayPickHit {
     EntityId                 id;
