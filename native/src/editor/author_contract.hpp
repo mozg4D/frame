@@ -67,6 +67,8 @@ bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outErro
 bool validateAuthorReference(const hash::FrameValue& ref, std::string& outError);
 bool validateAuthorRecord(const hash::FrameValue& rec, std::string& outError);
 bool validateAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
+// Native HASH only. Earlier desktop writers also emitted non-GUID IDs and opaque refs.
+bool validateHashAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
 
 // Project known author fields in Web order. String table indices, and hence
 // the encoded byte budget, depend on the order of first occurrence.

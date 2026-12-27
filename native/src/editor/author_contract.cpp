@@ -354,7 +354,7 @@ bool validateReferenceCore(const FV& ref, std::string& outError) {
     return false;
 }
 
-bool validateRecordCore(const FV& rec, std::string& outError) {
+bool validateRecordCore(const FV& rec, std::string& outError, bool nativeHash = false) {
     if (!hasOnlyKeys(rec, {"id", "revision", "name", "kind", "refs", "payload"})) {
         outError = "Invalid author data shape";
         return false;
@@ -364,7 +364,7 @@ bool validateRecordCore(const FV& rec, std::string& outError) {
     const FV* name = rec.findKey("name");
     const FV* refs = rec.findKey("refs");
     u64 revNum = 0u;
-    if (!id || id->kind != K::String || !author_rules::isValidHex32(id->strVal) ||
+    if (!id || id->kind != K::String || !author_rules::isValidAuthorRecordId(id->strVal, !nativeHash) ||
         !rev || !asSafeNonNegInt(*rev, revNum, true) ||
         !name || name->kind != K::String ||
         fields::utf16LengthUtf8(name->strVal).value_or(kMaxAuthorNameUtf16 + 1u) > kMaxAuthorNameUtf16 ||
@@ -372,13 +372,21 @@ bool validateRecordCore(const FV& rec, std::string& outError) {
         outError = "Invalid author record";
         return false;
     }
+    const bool legacy = nativeHash && !author_rules::isValidHex32(id->strVal);
     for (const auto& rf : refs->arrayVal) {
+        // C-79/C-81 and BUG-P018: the native store preserves these raw values.
+        if (legacy) {
+            if (rf.kind == K::String && author_rules::isValidHex32(rf.strVal)) continue;
+            const FV* target = rf.findKey("id");
+            if (target && rf.objectVal.size() == 1u && target->kind == K::String &&
+                author_rules::isValidAuthorRecordId(target->strVal)) continue;
+        }
         if (!validateReferenceCore(rf, outError)) return false;
     }
     return validRecordPayload(rec, *refs, outError);
 }
 
-bool validateEnvelopeCore(const FV& env, std::string& outError) {
+bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash = false) {
     if (!hasOnlyKeys(env, {"version", "revision", "records", "retired"})) {
         outError = "Invalid author data shape";
         return false;
@@ -387,17 +395,34 @@ bool validateEnvelopeCore(const FV& env, std::string& outError) {
     const FV* rev = env.findKey("revision");
     const FV* recs = env.findKey("records");
     u64 verNum = 0u, revNum = 0u;
-    if (!ver || !asSafeNonNegInt(*ver, verNum) || verNum != 1u ||
-        !rev || !asSafeNonNegInt(*rev, revNum, true) ||
-        !recs || recs->kind != K::Array || recs->arrayVal.size() > kMaxAuthorRecords) {
+    const bool legacyMap = nativeHash && recs && recs->kind == K::Object;
+    if ((!ver ? !legacyMap : !asSafeNonNegInt(*ver, verNum) || verNum != 1u) ||
+        (!rev ? !legacyMap : !asSafeNonNegInt(*rev, revNum, true)) ||
+        !recs || (!legacyMap && recs->kind != K::Array)) {
+        outError = "Invalid author data envelope";
+        return false;
+    }
+    const size_t count = legacyMap ? recs->objectVal.size() : recs->arrayVal.size();
+    if (count > kMaxAuthorRecords) {
         outError = "Invalid author data envelope";
         return false;
     }
     std::vector<std::string_view> ids;
-    ids.reserve(recs->arrayVal.size());
-    for (const auto& r : recs->arrayVal) {
-        if (!validateRecordCore(r, outError)) return false;
-        const std::string_view rid = r.findKey("id")->strVal;
+    ids.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        std::string_view rid;
+        if (legacyMap) {
+            const auto& [key, value] = recs->objectVal[i];
+            if (!author_rules::isValidAuthorRecordId(key) || value.kind != K::Object) {
+                outError = "Invalid author record";
+                return false;
+            }
+            rid = key;
+        } else {
+            const FV& r = recs->arrayVal[i];
+            if (!validateRecordCore(r, outError, nativeHash)) return false;
+            rid = r.findKey("id")->strVal;
+        }
         const auto pos = std::lower_bound(ids.begin(), ids.end(), rid);
         if (pos != ids.end() && *pos == rid) {
             outError = "Duplicate author record ID";
@@ -413,7 +438,7 @@ bool validateEnvelopeCore(const FV& env, std::string& outError) {
         std::vector<std::string_view> seenRet;
         seenRet.reserve(retired->arrayVal.size());
         for (const auto& item : retired->arrayVal) {
-            if (item.kind != K::String || !author_rules::isValidHex32(item.strVal) ||
+            if (item.kind != K::String || !author_rules::isValidAuthorRecordId(item.strVal, !nativeHash) ||
                 std::binary_search(ids.begin(), ids.end(), std::string_view(item.strVal))) {
                 outError = "Invalid retired author IDs";
                 return false;
@@ -744,6 +769,10 @@ bool validateAuthorRecord(const FV& rec, std::string& outError) {
 bool validateAuthorEnvelope(const FV& env, std::string& outError) {
     if (!validateAuthorJsonValue(env, outError)) return false;
     return validateEnvelopeCore(env, outError);
+}
+
+bool validateHashAuthorEnvelope(const FV& env, std::string& outError) {
+    return validateAuthorJsonValue(env, outError) && validateEnvelopeCore(env, outError, true);
 }
 
 FV opaquePayloadFields(std::string format, f64 version, std::optional<FV> data) {

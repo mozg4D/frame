@@ -288,6 +288,16 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 // Binary HASH File Reader & Writer
 // ============================================================================
 
+static bool validateHashAuthorData(const std::optional<FrameValue>& parameters, std::string* outError) {
+    const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
+    // FrameAuthorData.envelope treats null and undefined as absent.
+    if (!data || data->kind == FrameValue::Kind::Null || data->kind == FrameValue::Kind::Undefined) return true;
+    std::string error;
+    if (editor::author::validateHashAuthorEnvelope(*data, error)) return true;
+    if (outError) *outError = std::move(error);
+    return false;
+}
+
 bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError) {
     outDoc = HashDocument{};
     if (bytes.size() < kHeaderBytes) {
@@ -557,6 +567,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             return false;
         }
         outDoc.globalParameters = std::move(gv);
+        if (!validateHashAuthorData(outDoc.globalParameters, outError)) return false;
     }
 
     // 3. Materials library & texture assets (K::materials, K::assets)
@@ -824,6 +835,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
                 }
             }
             obj.parameters = std::move(pv);
+            if (!validateHashAuthorData(obj.parameters, outError)) return false;
         }
 
         // Object tags (material references with optional K::faces masks, & imported UVs)
@@ -1553,6 +1565,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                            ViewportCamera* outCamera) {
     outResult = HashImportResult{};
 
+    // HashDocument is mutable. Direct import and merge must also reject edits
+    // made after decoding, before any scene, mesh or history changes.
+    if (!validateHashAuthorData(doc.globalParameters, nullptr)) return false;
     // Preflight document invariants BEFORE clearing or mutating live scene/meshes (C-31, C-14.5).
     for (f64 v : doc.camera) if (!std::isfinite(v)) return false;
     for (const HashMaterial& mat : doc.materials) {
@@ -1598,6 +1613,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
     for (const HashObject& obj : doc.objects) {
+        if (!validateHashAuthorData(obj.parameters, nullptr)) return false;
         if (!obj.positions.empty() && !obj.indices.empty()) {
             const size_t vc = obj.positions.size() / 3u;
             for (u32 vi : obj.indices) {
