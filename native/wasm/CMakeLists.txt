@@ -247,6 +247,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_poly_duplicate_faces
     _frame_wasm_poly_auto_weld
     _frame_wasm_poly_connect
+    _frame_wasm_poly_crease_cos
     _frame_wasm_poly_crease_normals
     _frame_wasm_surface_sample_areas
     _frame_wasm_surface_sample_points

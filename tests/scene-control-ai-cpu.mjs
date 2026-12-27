@@ -282,14 +282,13 @@ const {creationSanityCPUChecks} = await (async () => {
   });
   check('Imported mesh and generator pivots retain measured behavior',()=>{for(const type of ['mesh','extrude','sweep','spline_patch','group'])assert.equal(K.primitivePivot(type,{}),null);});
   check('Native crease uniforms preserve strict polygon thresholds and route Patch seams independently',()=>{
-   const count=(source,pattern)=>[...source.matchAll(pattern)].length;
    const creaseKernels=html.split('${PATCH_HARD_WGSL}').slice(1);
    assert.equal(creaseKernels.length,3);
    for(const kernel of creaseKernels)assert.match(kernel.split('`')[0],/\bclassifyEdgeCrease\(/);
    assert.match(html,/if\(creaseSettings\.y==2\.0\)\{return select\(0u,1u,patchHard\(u,v\)\);\}return select\(0u,1u,dot\(a\.xyz,b\.xyz\)<creaseSettings\.x\);/);
-   assert.equal(count(html,/0\.7193398/g),2);
-   assert.ok(!html.includes('0.6946584'));
-   const write=Function(extractFunction(html,'writeCreaseSettings')+';return writeCreaseSettings;')();
+   assert.ok(!html.includes('0.7193398')&&!html.includes('0.6946584'));
+   assert.ok(html.includes('writeCreaseSettings(gpu,proxy)'));
+   const write=Function('FrameWasmCore','frameDefaultCreaseAngle',extractFunction(html,'writeCreaseSettings')+';return writeCreaseSettings;')(globalThis.frameWasm,44);
    const payload=(policy,creaseAngle,patchHardEdges)=>{
     let words;
     const buffer={},gpu={device:{queue:{writeBuffer:(target,offset,values)=>{assert.equal(target,buffer);assert.equal(offset,0);words=values;}}}};
@@ -297,7 +296,11 @@ const {creationSanityCPUChecks} = await (async () => {
     assert.equal(words.length,4);assert.equal(words[1],policy);
     return {cos:words[0],edges:new Uint32Array(words.buffer)[2]};
    };
-   assert.equal(payload(0,44).cos,Math.fround(Math.cos(44*Math.PI/180)));
+   const defaultCos=Math.fround(Math.cos(44*Math.PI/180));
+   assert.equal(payload(0,90).cos,defaultCos);
+   assert.equal(payload(1,NaN).cos,defaultCos);
+   assert.equal(payload(1,-1).cos,1);
+   assert.equal(payload(1,181).cos,-1);
    for(const angle of [40,44,50,90]){
     const {cos,edges}=payload(1,angle);
     assert.equal(cos,angle===90?0:Math.fround(Math.cos(angle*Math.PI/180)));
@@ -315,10 +318,11 @@ const {creationSanityCPUChecks} = await (async () => {
      const hard = dot < payload(1, angle).cos;
      assert.equal(hard, fold > angle);
      const r = globalThis.frameWasm.polygonKernel({op: 'creaseNormals', vertices, indices, angle});
+     assert.equal(r.creaseCos, payload(1, angle).cos);
      assert.equal(r.vertexCount, hard ? 6 : 4, 'Crease Angle ' + angle + ' on ' + fold + ' degree fold');
     }
    }
-   assert.equal(payload(2,44,Uint32Array.of(0,1,2,3)).edges,2);
+   assert.deepEqual(payload(2,44,Uint32Array.of(0,1,2,3)),{cos:0,edges:2});
   });
   check('Boolean worker uses unified C++23 WASM kernel and strict 44-degree polygon crease threshold',()=>{
    const bw=extractScript(html,'frame-boolean-worker');
@@ -327,7 +331,7 @@ const {creationSanityCPUChecks} = await (async () => {
   });
   for(const degrees of [43,43.9,44.1,45,46,47])check('Actual WASM crease normal aliases at '+degrees+' degrees',()=>{
    const rad=degrees*Math.PI/180,r=globalThis.frameWasm.polygonKernel({op:'creaseNormals',vertices:new Float32Array([0,-30,0,0,30,0,-60,0,0,60*Math.cos(rad),0,60*Math.sin(rad)]),indices:new Uint32Array([0,1,2,1,0,3])});
-   assert.equal(r.positions.length/3,degrees>44?6:4);assert.equal(r.creaseCos,Math.cos(44*Math.PI/180));assert.equal(r.indices.length,6);
+   assert.equal(r.positions.length/3,degrees>44?6:4);assert.equal(r.creaseCos,Math.fround(Math.cos(44*Math.PI/180)));assert.equal(r.indices.length,6);
   });
   const at=performance.now();for(let i=0;i<100000;i++){K.primitivePivot('polyhedron',{});const n={};make(i%4).initialize(n);}const ms=performance.now()-at;timings.push({name:'100000 complete placement+origin calculations',ms,budget:2000});check('Placement calculation bounded latency',()=>assert.ok(ms<2000));
   return {pass:true,checks,timings};

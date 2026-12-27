@@ -256,6 +256,12 @@ void CanonicalMesh::computeSmoothNormals() {
     for (Vec3f& n : normals) n = normalize(n);
 }
 
+f32 polygonCreaseCos(f64 degrees) noexcept {
+    const f64 angle = std::isfinite(degrees) ? std::clamp(degrees, 0.0, 180.0) : kDefaultPolygonCreaseAngle;
+    // Avoid a residual positive cosine splitting a perfectly perpendicular pair.
+    return angle == 90.0 ? 0.0f : static_cast<f32>(std::cos(angle * kPiD / 180.0));
+}
+
 namespace {
 
 void computeShadingNormalsImpl(CanonicalMesh& mesh,
@@ -287,8 +293,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
     // Match writeCreaseSettings and classifyEdgeCrease. Authoring stays in double.
     // Round only the compared cosines to the shader's precision and keep ties smooth.
-    const f64 degrees = std::clamp(mesh.creaseAngleDeg, 0.0, 180.0);
-    const f32 threshold = degrees == 90.0 ? 0.0f : static_cast<f32>(std::cos(degrees * kPiD / 180.0));
+    const f32 threshold = polygonCreaseCos(mesh.creaseAngleDeg);
 
     // 1. Group exact coincident Float32 3D positions into logical vertex coordinates (exact index.html parity)
     //    so UV-seam / crease aliases share smooth groups across manifold edges without ever welding distinct

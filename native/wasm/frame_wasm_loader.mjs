@@ -656,6 +656,8 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        polygonCreaseCos(angle) { return ex.frame_wasm_poly_crease_cos(angle); },
+
         polygonKernel(d) {
             const parseEdgePair = (s) => {
                 if (typeof s === 'string') {
@@ -922,7 +924,7 @@ export async function loadFrameWasm(wasmSource) {
                         positions: new Float32Array(raw.buffer, pOff, ov * 3).slice(),
                         normals: new Float32Array(raw.buffer, nOff, ov * 3).slice(),
                         indices: new Uint32Array(raw.buffer, iOff, ot * 3).slice(),
-                        creaseCos: Math.cos(angle * Math.PI / 180)
+                        creaseCos: ex.frame_wasm_poly_crease_cos(angle)
                     };
                 }
                 throw new Error('Unknown polygon operation');

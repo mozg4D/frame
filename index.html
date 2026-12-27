@@ -38287,7 +38287,7 @@ const FrameWasmCore=(()=>{
           positions:new Float32Array(raw.buffer,po,ov*3).slice(),
           normals:new Float32Array(raw.buffer,no,ov*3).slice(),
           indices:new Uint32Array(raw.buffer,io,ot*3).slice(),
-          creaseCos:Math.cos(angle*Math.PI/180)
+          creaseCos:ex.frame_wasm_poly_crease_cos(angle)
         };
       }
       throw Error('Unknown polygon operation');
@@ -39449,7 +39449,6 @@ const FrameWasmCore=(()=>{
     clearanceSwept(movingSet,staticSet,opts={}){requireReady();stats.geometryOps++;return spHelpers.clearanceSwept(ex,mem,lastErr,allocCopy,takeBytes,movingSet,staticSet,opts);},
     beltRoute(input={},buildMode=0){requireReady();stats.geometryOps++;return spHelpers.beltRoute(ex,mem,lastErr,allocCopy,takeBytes,input,buildMode);},
     stockAudit(sheet={}){requireReady();stats.geometryOps++;return spHelpers.stockAudit(ex,mem,lastErr,allocCopy,takeBytes,sheet);},
-    polygonKernel(d){requireReady();stats.polygonOps++;return runWasmPolygonKernel({ex,mem,err:lastErr,alloc:allocCopy,takeBytes},d);},
     diagnostics:()=>({
       ready:!!ex,abiVersion:ex?ex.frame_wasm_abi_version():0,modulePath:MODULE_PATH,profile:'speed-O3-simd128',
       compileMs,memoryBytes:mem?mem.buffer.byteLength:0,error:loadError,stats:{...stats}
@@ -39750,6 +39749,7 @@ const FrameWasmCore=(()=>{
         ex.frame_wasm_free(pPos);ex.frame_wasm_free(pIdx);if(pUv)ex.frame_wasm_free(pUv);if(pRem)ex.frame_wasm_free(pRem);
       }
     },
+    polygonCreaseCos(angle){requireReady();return ex.frame_wasm_poly_crease_cos(angle);},
     polygonKernel(d){
       requireReady();stats.polygonOps++;
       return runWasmPolygonKernel({ex,mem,err:lastErr,alloc:allocCopy,takeBytes},d);
@@ -42335,8 +42335,9 @@ window.frameEngine=(()=>{
     }
     function inheritCreaseSettings(mesh){return mesh.creasePolicy===2?{patchHardEdges:mesh.patchHardEdges}:mesh.creasePolicy===1?{creaseAngle:mesh.creaseAngle}:{};}
     function writeCreaseSettings(gpu,mesh){
-      const cosine=mesh.creasePolicy===0?0.7193398:mesh.creaseAngle===90?0:Math.cos(mesh.creaseAngle*Math.PI/180);
-      const values=new Float32Array([cosine,mesh.creasePolicy,0,0]);new Uint32Array(values.buffer)[2]=(mesh.patchHardEdges?.length||0)/2;
+      const policy=mesh.creasePolicy??2;
+      const cosine=policy===2?0:FrameWasmCore.polygonCreaseCos(policy===0?frameDefaultCreaseAngle:mesh.creaseAngle);
+      const values=new Float32Array([cosine,policy,0,0]);new Uint32Array(values.buffer)[2]=(mesh.patchHardEdges?.length||0)/2;
       gpu.device.queue.writeBuffer(mesh.creaseSettings,0,values);
     }
     function setPolygonCreaseAngle(mesh,value){
@@ -69133,10 +69134,6 @@ state.pending = false; }
         const creaseBuf=makeGPUBuffer(d,{label:'lod crease settings',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
         const aliases=makeGPUBuffer(d,{label:'pending fast patch aliases',size:lod.renderIndices.size,usage:lod.renderIndices.usage});
         let packed=null;
-        const policy=mesh.creasePolicy??2,angle=mesh.creaseAngle??frameDefaultCreaseAngle;
-        const cosine=policy===0?0.7193398:angle===90?0:Math.cos(Math.max(0,Math.min(180,angle))*Math.PI/180);
-        const cs=new Float32Array([cosine,policy,0,0]);new Uint32Array(cs.buffer)[2]=hardArr.length>>>1;
-        d.queue.writeBuffer(creaseBuf,0,cs);
         const proxy = {
           ...mesh,
           positions: lod.positions,
@@ -69155,6 +69152,7 @@ state.pending = false; }
           patchHardEdgeBuffer: hardBuf,
           creaseSettings: creaseBuf
         };
+        writeCreaseSettings(gpu,proxy);
         proxy.computeGroups=meshComputeGroups(gpu,proxy);
         const enc=d.createCommandEncoder();
         const bSlot=acquireBounds(gpu,lod.vertexCount);

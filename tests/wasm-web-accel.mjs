@@ -3031,7 +3031,19 @@ async function main() {
             const e2x = cm.vertices[b2] - cm.vertices[b0], e2y = cm.vertices[b2 + 1] - cm.vertices[b0 + 1];
             assert.ok(e1x * e2y - e1y * e2x > 0, 'connect flips reflected triangle winding to preserve outward +Z normal');
 
-            // 6. creaseNormals strictly > 44 deg hard
+            // 6. Both loaders must report the FP32 threshold used by the alias kernel.
+            for (const engine of [core, loader]) {
+                for (const angle of [0, 44, 89.99999999999999, 90, 90.00000000000001, 180]) {
+                    const cn = engine.polygonKernel({
+                        op: 'creaseNormals', angle,
+                        vertices: new Float32Array([0,0,0, 1,0,0, 0,1,0, 0,0,1]),
+                        indices: new Uint32Array([0,1,2, 1,0,3])
+                    });
+                    assert.equal(cn.creaseCos, engine.polygonCreaseCos(angle));
+                    assert.equal(cn.creaseCos, angle === 90 ? 0 : Math.fround(Math.cos(angle * Math.PI / 180)));
+                    assert.equal(cn.vertexCount, angle < 90 ? 6 : 4);
+                }
+            }
             for (const deg of [43.9, 44.1]) {
                 const rad = deg * Math.PI / 180;
                 const cn = core.polygonKernel({

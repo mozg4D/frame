@@ -130,6 +130,10 @@ inline u64 nextCanonicalMeshProvenanceId() noexcept {
     return sNext.fetch_add(1u, std::memory_order_relaxed);
 }
 
+inline constexpr f64 kDefaultPolygonCreaseAngle = 44.0;
+// FP32 threshold for polygon edge classification on both CPU and GPU.
+f32 polygonCreaseCos(f64 degrees) noexcept;
+
 struct CanonicalMesh {
     std::string        name;
     std::vector<Vec3f> positions;
@@ -146,7 +150,7 @@ struct CanonicalMesh {
     bool               hasAuthoredUv = false; // True when UVs are authored/imported; false uses Frame Cubic Triplanar UV
     bool               hasCustomUvProjection = false; // True when local K::projection 1000mm Cubic UV frame is customized
     Mat4d              uvProjectionMatrix    = Mat4d::identity();
-    f64                creaseAngleDeg = 44.0; // Matches Frame default polygon crease angle
+    f64                creaseAngleDeg = kDefaultPolygonCreaseAngle;
 
     Aabb3f           bounds{};
     BoundingSphere4f sphere{};
