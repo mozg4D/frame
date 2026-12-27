@@ -874,23 +874,26 @@ bool remapAuthorRefsArray(FV& refsArr,
     return changed;
 }
 
-bool remapAuthorEnvelope(const FV& input,
-                         const StringMap& ownerMap,
-                         const StringMap& rootMap,
-                         bool hasRootMap,
-                         FV& out,
-                         std::string& outError) {
-    if (!validateAuthorEnvelope(input, outError)) return false;
+AuthorStatus remapAuthorEnvelope(const FV& input,
+                                 const StringMap& ownerMap,
+                                 const StringMap& rootMap,
+                                 bool hasRootMap,
+                                 FV& out,
+                                 std::string& outError,
+                                 bool standalone) {
+    if (!validateAuthorEnvelope(input, outError)) return AuthorStatus::InvalidArgument;
     out = input;
-    FV* recs = out.findKeyMut("records");
-    if (recs && recs->kind == K::Array) {
-        for (auto& rec : recs->arrayVal) {
-            if (FV* refs = rec.findKeyMut("refs")) {
-                remapAuthorRefsArray(*refs, ownerMap, rootMap, hasRootMap);
-            }
-        }
+    bool changed = false;
+    for (auto& rec : out.findKeyMut("records")->arrayVal) {
+        if (auto* refs = rec.findKeyMut("refs"))
+            changed |= remapAuthorRefsArray(*refs, ownerMap, rootMap, hasRootMap);
     }
-    return true;
+    // An unresolved flag adds a field. Even fixed-width IDs can change string interning.
+    if (standalone && changed) {
+        if (!validateAuthorJsonValue(out, outError)) return AuthorStatus::LimitExceeded;
+        if (!validateEnvelopeCore(out, outError)) return AuthorStatus::InvalidArgument;
+    }
+    return AuthorStatus::Ok;
 }
 
 bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
@@ -1116,7 +1119,7 @@ AuthorStatus mergeAuthorEnvelopes(const FV* current,
         return AuthorStatus::InvalidArgument;
     FV remapped{};
     if (incoming && incoming->kind != K::Null && incoming->kind != K::Undefined &&
-        !remapAuthorEnvelope(*incoming, ownerMap, rootMap, true, remapped, outError))
+        remapAuthorEnvelope(*incoming, ownerMap, rootMap, true, remapped, outError, false) != AuthorStatus::Ok)
         return AuthorStatus::InvalidArgument;
     auto* incRecs = remapped.findKeyMut("records");
     if (!incRecs || incRecs->arrayVal.empty()) {

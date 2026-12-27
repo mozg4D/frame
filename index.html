@@ -13831,7 +13831,7 @@ const FrameAuthorData=(()=>{
      hasRootMap: !!rootMapping
    };
    const res = decodeWasm(globalThis.frameWasm.authorTransform(0, FrameValue.encode(req)));
-   if (!res.ok) error(res.error);
+   if (!res.ok) error(res.error, res.code);
    return res.hasValue ? res.value : null;
  }
  // Revision lookup follows Undo/Redo. A new edit retains only its ancestors.

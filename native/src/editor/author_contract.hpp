@@ -82,12 +82,14 @@ bool remapAuthorRefsArray(hash::FrameValue& refsArr,
                           const StringMap& ownerMap,
                           const StringMap& rootMap,
                           bool hasRootMap);
-bool remapAuthorEnvelope(const hash::FrameValue& input,
-                         const StringMap& ownerMap,
-                         const StringMap& rootMap,
-                         bool hasRootMap,
-                         hash::FrameValue& out,
-                         std::string& outError);
+// Root merge validates the final destination after dropping the incoming namespace's tombstones.
+AuthorStatus remapAuthorEnvelope(const hash::FrameValue& input,
+                                 const StringMap& ownerMap,
+                                 const StringMap& rootMap,
+                                 bool hasRootMap,
+                                 hash::FrameValue& out,
+                                 std::string& outError,
+                                 bool standalone = true);
 bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,

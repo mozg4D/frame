@@ -134,6 +134,26 @@ export function authorHistoryCapacityChecks() {
       assert.equal(plan.code, spare === 2 ? '' : 'LIMIT_EXCEEDED');
     }
   });
+  check('G15-03 remap charges unresolved only in the destination envelope', () => {
+    const {data} = fixture(envelope(0));
+    // The envelope, one opaque record and its outbound reference use 18 values.
+    const incoming = envelope(0, [{...source(10000), kind: 'opaque',
+      refs: [{kind: 'record', owner: 'scene', id: id(10001)}],
+      payload: {format: 'test.data', version: 1, data: Array(100000 - 18).fill(null)}
+    }]);
+    const refs = value => value.records[0].refs;
+    assert.deepEqual(refs(data.remap(incoming, new Map())), refs(incoming));
+    assert.throws(() => data.remap(incoming, new Map(), new Map()), {code: 'LIMIT_EXCEEDED'});
+    incoming.records[0].payload.data.pop();
+    assert.equal(refs(data.remap(incoming, new Map(), new Map()))[0].unresolved, true);
+    incoming.records[0].payload.data.pop();
+    incoming.retired = [id(1)];
+    // Merge drops the foreign root tombstones before validating the final result.
+    const merged = data.merge(null, incoming, new Map(), new Map([[id(10000), id(10002)]]));
+    assert.equal(merged.retired, undefined);
+    assert.equal(refs(merged)[0].unresolved, true);
+    assert.equal(refs(incoming)[0].unresolved, undefined);
+  });
   check('Author writes stay outside atomic batches until cancellation is journaled', () => {
     assert.match(frameWasm.checkBatch([[0, 'authorData.replace']], true), /not allowed/i);
   });

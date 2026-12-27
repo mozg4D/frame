@@ -511,9 +511,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         const auto* hasRoot = req.findKey("hasRootMap");
         const bool hasRootMap = (hasRoot && hasRoot->kind == hash::FrameValue::Kind::Bool && hasRoot->boolVal);
         hash::FrameValue out{};
-        if (!editor::author::remapAuthorEnvelope(*inp, ownerMap, rootMap, hasRootMap, out, err)) {
-            return failObj(err);
-        }
+        const auto status = editor::author::remapAuthorEnvelope(*inp, ownerMap, rootMap, hasRootMap, out, err);
+        if (status != editor::author::AuthorStatus::Ok) return failObj(err, editor::author::statusErrorCode(status));
         return okObj(true, std::move(out));
     }
     if (mode == 1u) {
