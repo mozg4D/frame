@@ -8675,8 +8675,7 @@ int main(int argc, char** argv) {
                     }
                     syncOwnerCreaseMeta(targetDeg);
                     for (u32 mIdx : creaseMeshes) {
-                        assets.canonical[mIdx].creaseAngleDeg = targetDeg;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                        assets.canonical[mIdx].setPolygonCreaseAngle(targetDeg);
                         assets.rebuildMesh(mIdx);
                     }
                     compTopoDirty  = true;
@@ -8700,11 +8699,9 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (!foundCached && beforeDegHint >= 0.0f && before.creaseAngleDeg != beforeDegHint) {
-                            before.creaseAngleDeg = beforeDegHint;
-                            mesh_edit::recomputeCreaseNormalsPreservingUvs(before);
+                            before.setPolygonCreaseAngle(beforeDegHint);
                         }
-                        assets.canonical[mIdx].creaseAngleDeg = targetDeg;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                        assets.canonical[mIdx].setPolygonCreaseAngle(targetDeg);
                         assets.rebuildMesh(mIdx);
                         for (u32 s = 0; s < scene.count(); ++s) {
                             if (scene.meshIndices()[s] == mIdx) {

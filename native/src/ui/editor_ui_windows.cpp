@@ -125,16 +125,14 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                     const u32 slot = scene.toDense(scrubEntity_);
                     const u32 mi = scene.meshIndices()[slot];
                     if (mi < meshes.size()) {
-                        meshes[mi].creaseAngleDeg = restoreDeg;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs(meshes[mi]);
+                        meshes[mi].setPolygonCreaseAngle(restoreDeg);
                     }
                     if (scene.kinds()[slot] == EntityKind::StockAsset) {
                         for (EntityId subId : scene.subtreeOf(scrubEntity_)) {
                             if (!scene.isAlive(subId)) continue;
                             const u32 smi = scene.meshIndices()[scene.toDense(subId)];
                             if (smi < meshes.size()) {
-                                meshes[smi].creaseAngleDeg = restoreDeg;
-                                mesh_edit::recomputeCreaseNormalsPreservingUvs(meshes[smi]);
+                                meshes[smi].setPolygonCreaseAngle(restoreDeg);
                             }
                         }
                     }

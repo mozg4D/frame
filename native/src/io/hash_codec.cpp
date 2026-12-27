@@ -6359,8 +6359,7 @@ bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
     }
 
     if (outAsset.mesh.creaseAngleDeg != sap.creaseAngleDeg) {
-        outAsset.mesh.creaseAngleDeg = sap.creaseAngleDeg;
-        mesh_edit::recomputeCreaseNormalsPreservingUvs(outAsset.mesh);
+        outAsset.mesh.setPolygonCreaseAngle(sap.creaseAngleDeg);
     }
     outAsset.mesh.recomputeBounds();
     return !outAsset.mesh.indices.empty();

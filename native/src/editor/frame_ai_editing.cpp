@@ -2131,8 +2131,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 cm.indices.push_back(static_cast<u32>(v));
             }
-            cm.creaseAngleDeg = creaseDeg;
-            mesh_edit::recomputeCreaseNormalsPreservingUvs(cm);
+            cm.setPolygonCreaseAngle(creaseDeg);
             cm.recomputeBounds();
             const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
             if (!canonicalMeshMetricsFinite(cm) || !mat4dAllFinite(meshPivot)) {

@@ -1607,8 +1607,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             meshes->push_back((*meshes)[origMi]);
                             scene.setMeshIndex(ownerId, targetMi, (*meshes)[targetMi].sphere);
                         }
-                        (*meshes)[targetMi].creaseAngleDeg = angle;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[targetMi]);
+                        (*meshes)[targetMi].setPolygonCreaseAngle(angle);
                         changed = true;
                     }
                 }
@@ -2078,8 +2077,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             }
                         }
                         if ((*meshes)[mc.meshIndex].creaseAngleDeg != mc.creaseAngleDeg) {
-                            (*meshes)[mc.meshIndex].creaseAngleDeg = mc.creaseAngleDeg;
-                            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mc.meshIndex]);
+                            (*meshes)[mc.meshIndex].setPolygonCreaseAngle(mc.creaseAngleDeg);
                         }
                     }
                 }

@@ -23387,6 +23387,52 @@ static void testU3uSharedFieldsContract() {
         disconnected.computeCreaseNormals();
         CHECK(disconnected.positions.size() == 6,
               "G16-03 faces meeting at only one vertex do not share a smooth edge");
+
+        // Angle edits must not run a geometric weld. The short edge is inside
+        // the topology tool's proximity tolerance, yet its endpoints are distinct.
+        CanonicalMesh thin;
+        thin.positions = {{0,0,0}, {1,0,0}, {0,1e-6f,0}, {0,0,1}};
+        thin.indices = {0,1,2, 1,0,3};
+        thin.uvs = {{.1f,0},{.2f,0},{.3f,0},{.4f,0}};
+        thin.hasAuthoredUv = true;
+        thin.vertexEdgeFlags = {3,4,5,6};
+        thin.vertexSoftWeights = {.5f, .75f, .25f, 1.f};
+        thin.recomputeBounds();
+        for (u32 step = 0; step < 40; ++step) {
+            const bool hardFold = (step & 1u) == 0u;
+            thin.setPolygonCreaseAngle(hardFold ? 44. : 100.);
+            const auto at = thin.indices[2];
+            const auto coherence = dot(thin.normals[thin.indices[0]], thin.normals[thin.indices[4]]);
+            CHECK((hardFold ? coherence < .01f : coherence > .999f) &&
+                  thin.positions.size() == 6u && thin.positions[at].y == 1e-6f &&
+                  thin.hasAuthoredUv && thin.uvs.size() == thin.positions.size() && thin.uvs[at].x == .3f &&
+                  thin.vertexSoftWeights.size() == thin.positions.size() && thin.vertexSoftWeights[at] == .25f &&
+                  thin.vertexEdgeFlags.size() == thin.positions.size() && thin.vertexEdgeFlags[at] == 5u,
+                  "G16-03 crease replay preserves narrow triangles, authored UVs and vertex flags");
+        }
+        CanonicalMesh islands;
+        islands.positions = {{0,0,0},{1,0,0},{0,1,0}, {0,0,0},{-1,0,0},{0,0,1}, {8,9,10}};
+        islands.indices = {0,1,2, 3,4,5, 0,0,3};
+        for (const f64 angle : {0., 180., 44.}) {
+            islands.setPolygonCreaseAngle(angle);
+            CHECK(islands.positions.size() == 7 && islands.positions[6].y == 9.f &&
+                  islands.indices == std::vector<u32>({0,1,2, 3,4,5, 0,0,3}),
+                  "G16-03 separate fans, a degenerate triangle and an isolated vertex retain their rows");
+        }
+        // This independent pair has exactly the same rows as an already split
+        // fold. Without source provenance an angle edit must not join its IDs.
+        islands.positions = {{0,0,0},{1,0,0},{0,1,0},{0,0,1},{0,0,0},{1,0,0}};
+        islands.indices = {0,1,2, 5,4,3};
+        islands.setPolygonCreaseAngle(180.);
+        CHECK(islands.positions.size() == 6 && islands.indices == std::vector<u32>({0,1,2, 5,4,3}),
+              "G16-03 coincident island edges retain their source rows");
+        auto uvSeam = hinge(44., 1.f, 1.f);
+        uvSeam.uvs.resize(uvSeam.positions.size());
+        uvSeam.uvs[uvSeam.indices[4]].x = 1e-7f;
+        uvSeam.hasAuthoredUv = true;
+        uvSeam.setPolygonCreaseAngle(180.);
+        CHECK(uvSeam.indices[0] != uvSeam.indices[4] && uvSeam.uvs[uvSeam.indices[4]].x == 1e-7f,
+              "G16-03 smoothing retains a narrow authored UV seam");
     }
 
     CHECK(validateNativeNameUtf8(std::string(4095, 'a')), "UTF-16 name accepts 4095 ASCII");

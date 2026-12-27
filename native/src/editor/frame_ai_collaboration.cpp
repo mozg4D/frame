@@ -1741,8 +1741,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                             }
                                         }
                                         if ((*meshes)[targetMi].creaseAngleDeg != targetAng) {
-                                            (*meshes)[targetMi].creaseAngleDeg = targetAng;
-                                            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[targetMi]);
+                                            (*meshes)[targetMi].setPolygonCreaseAngle(targetAng);
                                         }
                                     }
                                 }

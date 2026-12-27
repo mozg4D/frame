@@ -267,7 +267,8 @@ namespace {
 void computeShadingNormalsImpl(CanonicalMesh& mesh,
                                std::span<const Vec2f> cornerUvs,
                                bool useHardEdgePairs,
-                               std::span<const u32> hardEdgePairs) {
+                               std::span<const u32> hardEdgePairs,
+                               bool angleEdit = false) {
     auto& positions       = mesh.positions;
     auto& normals         = mesh.normals;
     auto& uvs             = mesh.uvs;
@@ -291,6 +292,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     const bool   useCornerUvs = (cornerUvs.size() == cornerCount);
     const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
+    const bool   keepWeights  = angleEdit && mesh.vertexSoftWeights.size() == origVCount;
     // Match writeCreaseSettings and classifyEdgeCrease. Authoring stays in double.
     // Round only the compared cosines to the shader's precision and keep ties smooth.
     const f32 threshold = polygonCreaseCos(mesh.creaseAngleDeg);
@@ -432,6 +434,43 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
         }
     }
 
+    auto smoothNormal = [&](u32 comp, size_t face) {
+        const Vec3d& sum = compSum[comp];
+        const f64 len = length(sum);
+        return len > 1e-24 ? (sum * (1.0 / len)).toFloat()
+                          : (faceValid[face] ? faceUnitND[face].toFloat() : Vec3f{0.f, 1.f, 0.f});
+    };
+
+    if (angleEdit) {
+        // Equal positions need not have the same source ID. Share the smooth
+        // normal, retain all existing rows and split only a newly hard fan.
+        // Reuse the expired coordinate map for the first fan of each row.
+        std::fill(coords.begin(), coords.end(), kInvalidU32);
+        normals.resize(origVCount, Vec3f{0.f, 1.f, 0.f});
+        std::unordered_map<u64, u32> splits;
+        for (size_t c = 0; c < cornerCount; ++c) {
+            const size_t face = c / 3u;
+            if (!faceValid[face]) continue;
+            const u32 v = indices[c], comp = parent[c];
+            if (coords[v] == kInvalidU32) {
+                coords[v] = comp;
+                normals[v] = smoothNormal(comp, face);
+            } else if (coords[v] != comp) {
+                const u64 key = (static_cast<u64>(v) << 32u) | comp;
+                const auto [it, added] = splits.try_emplace(key, static_cast<u32>(positions.size()));
+                if (added) {
+                    positions.push_back(positions[v]);
+                    normals.push_back(smoothNormal(comp, face));
+                    if (keepOrigUvs) uvs.push_back(uvs[v]);
+                    if (keepEdgeFlg) vertexEdgeFlags.push_back(vertexEdgeFlags[v]);
+                    if (keepWeights) mesh.vertexSoftWeights.push_back(mesh.vertexSoftWeights[v]);
+                }
+                indices[c] = it->second;
+            }
+        }
+        return;
+    }
+
     // 4. Emit deduplicated shading aliases keyed by (smoothComponent, UV, edgeFlag)
     std::vector<Vec3f> newPos;
     std::vector<Vec3f> newNorm;
@@ -477,14 +516,9 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
             }
 
             if (matchedIdx == kInvalidU32) {
-                const Vec3d& sumN = compSum[comp];
-                const f64 sumLen = length(sumN);
-                const Vec3f cornerN = (sumLen > 1e-24)
-                                          ? (sumN * (1.0 / sumLen)).toFloat()
-                                          : (faceValid[f] ? faceUnitND[f].toFloat() : Vec3f{0.0f, 1.0f, 0.0f});
                 matchedIdx = static_cast<u32>(newPos.size());
                 newPos.push_back(positions[v]);
-                newNorm.push_back(cornerN);
+                newNorm.push_back(smoothNormal(comp, f));
                 aliasFirstOrig.push_back(v);
                 if (useCornerUvs || keepOrigUvs) newUv.push_back(cornerUv);
                 if (keepEdgeFlg) newEdgeFlags.push_back(cornerEdgeFlg);
@@ -555,6 +589,11 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
 }
 
 } // namespace
+
+void CanonicalMesh::setPolygonCreaseAngle(f64 degrees) {
+    creaseAngleDeg = degrees;
+    computeShadingNormalsImpl(*this, {}, false, {}, true);
+}
 
 void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     computeShadingNormalsImpl(*this, cornerUvs, false, {});
