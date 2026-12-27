@@ -34,12 +34,12 @@ struct PathTracePush {
 
     uint  renderW;
     uint  renderH;
-    uint  sampleIndex;   // Monotonic frame/sample counter for RNG & Halton
-    uint  flagsAndSpp;   // bits[0..7]=sppPerFrame, bit8=resetAccum, bit9=useAccum, bit10=enableGroundCatcher, bit11=hasAlphaOrGlass, bits[16..23]=maxBounces
+    uint  firstSample;   // Zero-based first RNG sample, independent of the current batch size
+    uint  flagsAndSpp;   // 0..7 spp, 8 reset, 9 accumulate, 10 ground, 11 alpha, 12..15 Halton, 16..23 bounces, 24 saturated
 };
 
 // Camera subpixel jitter is stored in gFrame.hizParams.xy during PT dispatch? No — keep gFrame intact!
-// Use Halton(2, 3) deterministically from sampleIndex (matching C++ Streamline jitterOffset 1:1!)
+// The Halton phase still matches the C++ Streamline frame index modulo 16.
 [[vk::push_constant]] ConstantBuffer<PathTracePush> gPt : register(b0);
 
 // --- Deterministic Halton(2, 3) subpixel jitter matching C++ host exactly ---
@@ -652,6 +652,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
     bool resetAccum = (gPt.flagsAndSpp & (1u << 8u)) != 0u;
     bool useAccum   = (gPt.flagsAndSpp & (1u << 9u)) != 0u;
     bool groundOn   = (gPt.flagsAndSpp & (1u << 10u)) != 0u;
+    uint jitterPhase = (gPt.flagsAndSpp >> 12u) & 15u;
     uint maxBounces = max((gPt.flagsAndSpp >> 16u) & 0xFFu, 2u);
 
     float2 invRender  = float2(1.0f / float(gPt.renderW), 1.0f / float(gPt.renderH));
@@ -668,13 +669,13 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
     float3 totalRadiance = float3(0.0f, 0.0f, 0.0f);
 
     for (uint sIdx = 0u; sIdx < spp; ++sIdx) {
-        uint sampleNum = gPt.sampleIndex * spp + sIdx;
+        uint sampleNum = gPt.firstSample + sIdx;
         uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (sampleNum * 26699u + 911u);
         pcgHash(rng);
 
         // Exact Halton jitter matching Streamline jitterOffset (for sIdx==0), blue-noise R2 stratified for extra spp
         float2 jitterPx = (sIdx == 0u)
-            ? getJitterOffsetPx(gPt.sampleIndex, true)
+            ? getJitterOffsetPx(jitterPhase, true)
             : (ptBlueR2(px, sampleNum, 0u) - 0.5f);
 
         float2 uv  = (float2(px) + 0.5f - jitterPx) * invRender;
@@ -1064,11 +1065,13 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
     // Progressive linear accumulation buffer (used when DLSS-RR is OFF / fallback)
     if (useAccum) {
         if (resetAccum) {
-            accumOut[px] = float4(curSample, 1.0f);
+            accumOut[px] = float4(curSample, float(spp));
         } else {
-            float4 prev = accumOut[px];
-            float  n    = prev.a + 1.0f;
-            float3 avg  = lerp(prev.rgb, curSample, 1.0f / n);
+            // Use the CPU sample ordinal. Adding one to a floating frame
+            // count would lose precision after 2^24 dispatches.
+            bool saturated = (gPt.flagsAndSpp & (1u << 24u)) != 0u;
+            float n = saturated ? float(0xffffffffu) : float(gPt.firstSample + spp);
+            float3 avg = lerp(accumOut[px].rgb, curSample, float(spp) / n);
             accumOut[px] = float4(avg, n);
         }
     }

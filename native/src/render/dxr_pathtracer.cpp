@@ -27,7 +27,7 @@ struct PathTracePush {
 
     u32 renderW;
     u32 renderH;
-    u32 sampleIndex;
+    u32 firstSample;
     u32 flagsAndSpp;
 };
 static_assert(sizeof(PathTracePush) == 64);
@@ -363,10 +363,11 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         st.accumulatedSpp = 0;
     }
 
-    const u32 spp = std::clamp(settings.sppPerFrame, 1u, 16u);
     const bool useAccum = (!wantDlssRR && !wantDlssSR);
-    const bool alreadyConverged = ptTargets.layoutsInitialized && !resetNow && useAccum &&
-                                  settings.maxAccumSamples > 0u && st.accumulatedSpp >= settings.maxAccumSamples;
+    const auto batch = pathSampleBatch(st.accumulatedSpp, settings.sppPerFrame, settings.maxAccumSamples,
+                                       st.sampleIndex, useAccum);
+    const u32 spp = batch.count;
+    const bool alreadyConverged = spp == 0u;
 
     u32 finalHdrSrv = useAccum ? ptTargets.accumHdr.srvIndex : ptTargets.noisyHdr.srvIndex;
     u32 finalHdrW   = renderW;
@@ -383,7 +384,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     if (useAccum) {
         st.accumulatedSpp = addSampleCount(st.accumulatedSpp, spp);
     } else {
-        st.accumulatedSpp = resetNow ? spp : std::min(st.accumulatedSpp + spp, 9999u);
+        st.accumulatedSpp = std::min(addSampleCount(st.accumulatedSpp, spp), 9999u);
     }
 
     const D3D12_BARRIER_LAYOUT prevLayout =
@@ -421,14 +422,16 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     ptPush.specHitDistUav    = ptTargets.specHitDist.uavIndex;
     ptPush.renderW           = renderW;
     ptPush.renderH           = renderH;
-    ptPush.sampleIndex       = st.sampleIndex;
+    ptPush.firstSample       = batch.first;
     const bool hasAlphaOrGlass = visBuf.hasActiveCutout() || visBuf.hasActiveTransparent();
     ptPush.flagsAndSpp       = (spp & 0xFFu) |
                                (resetNow ? (1u << 8u) : 0u) |
                                (useAccum ? (1u << 9u) : 0u) |
                                (settings.enableGround ? (1u << 10u) : 0u) |
                                (hasAlphaOrGlass ? (1u << 11u) : 0u) |
-                               ((std::clamp(settings.maxBounces, 2u, 12u) & 0xFFu) << 16u);
+                               ((st.sampleIndex & 15u) << 12u) |
+                               ((std::clamp(settings.maxBounces, 2u, 12u) & 0xFFu) << 16u) |
+                               (batch.saturated ? (1u << 24u) : 0u);
 
     cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
     cmd->SetPipelineState(psoPathTrace_.Get());
