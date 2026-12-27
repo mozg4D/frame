@@ -203,10 +203,12 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
-    // Keep the status of an inspection without pinning up to 256 complete
-    // scene descriptions in the command log.
+    // Do not pin large inspection results, exports in attributed requests,
+    // or a second copy of the coordination feed in the command log.
+    const bool statusOnly = operation == Operation::Inspect || operation == Operation::History ||
+        name == "collab.run" || name == "collab.request" || name == "collab.events";
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
-        res.ok && (operation == Operation::Inspect || operation == Operation::History) ? CommandResult{true, {}} : res});
+        res.ok && statusOnly ? CommandResult{true, {}} : res});
     if (reply == Reply::Api && res.ok && operation && projectReply) projectReply(*operation, res);
     if (direct) service.step(ticket, res.ok);
     return res;

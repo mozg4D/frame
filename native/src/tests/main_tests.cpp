@@ -8679,6 +8679,11 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                     if (s1 != std::string::npos) sessId = joined.message.substr(s0, s1 - s0);
                 }
             }
+            CHECK(!bus.dispatch("collab.claim", {{"session", sessId}, {"ids", false}}).ok &&
+                  !bus.dispatch("collab.claim", {{"session", sessId}, {"ids", std::string("[\"scene\",1]")}}).ok &&
+                  !bus.dispatch("collab.claims", {{"ids", std::string("[]")}}).ok &&
+                  bus.dispatch("collab.claims").message.find("\"total\":0") != std::string::npos,
+                  "C-42 malformed advisory scopes cannot claim the scene or widen the filter");
             CHECK(!sessId.empty() &&
                   bus.dispatch("collab.claim", {{"session", sessId}, {"ids", std::string("[\"scene\"]")}}).ok,
                   "C-42 join and claim ProjectA");
@@ -21234,6 +21239,13 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(bus.dispatch("scene.inspect").message.size() == 5000 && bus.log().size() == 1 &&
               bus.log().back().result.ok && bus.log().back().result.message.empty(),
               "Read during a gesture without retaining scene descriptions");
+        for (const auto* command : {"collab.run", "collab.request", "collab.events"}) {
+            bus.registerCommand({command, "Payload", {}}, [](const CommandArgs&) {
+                return CommandResult{true, std::string(300000, 'r')};
+            });
+            CHECK(bus.dispatch(command).message == std::string(300000, 'r') && bus.log().back().result.ok &&
+                  bus.log().back().result.message.empty(), "Return coordination payload without retaining a second copy");
+        }
         auto ticket = bus.service.open(Operation::Group, 1, false, false, false);
         CHECK(ticket && !bus.dispatch("scene.inspect").ok && bus.service.close(ticket),
               "Inspect cannot steal an active transaction");
@@ -23872,9 +23884,12 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         const std::string gSc = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}");
         const auto [epSc, scAdRev] = authorResponseVersion(gSc);
         const std::string adW = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + epSc + "\",\"revision\":" + scAdRev + "},\"records\":[{\"id\":\"99999999999999999999999999999904\",\"revision\":0,\"name\":\"CollabAd\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"c\"}}]}}");
+        const auto countBeforeAd = e.sc.count();
         const std::string runStaleAd = e.run("{\"op\":\"call\",\"tool\":\"collab.run\",\"args\":{\"session\":\"" + sess1 + "\",\"requestId\":\"req-g602-ad\",\"name\":\"scene.create\",\"args\":{\"type\":\"cube\"},\"expected\":{\"epoch\":\"" + dep1 + "\",\"revision\":" + std::to_string(revBeforeAd) + "}}}");
         CHECK(adW.find("\"ok\":true") != std::string::npos && !sess1.empty() &&
-              runStaleAd.find("\"ok\":false") != std::string::npos && runStaleAd.find("CONFLICT") != std::string::npos,
+              e.sc.count() == countBeforeAd &&
+              runStaleAd.find("\"ok\":true") != std::string::npos && runStaleAd.find("\\\"state\\\":\\\"failed\\\"") != std::string::npos &&
+              runStaleAd.find("\\\"code\\\":\\\"CONFLICT\\\"") != std::string::npos,
               "U3v G6-02 collab.run rejects stale documentRevision after authorData.replace");
 
         CanonicalMesh cmSolo = primitives::makeCube(0.2f);
@@ -23889,9 +23904,12 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         const std::string crEp = extractStrField(crRd, "epoch", true);
         const u64 crRv = extractU64Field(crRd, "revision", true);
         const std::string crWr = e.run("{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"writes\":[{\"owner\":\"" + smHex + "\",\"field\":\"param:crease angle\",\"epoch\":\"" + crEp + "\",\"revision\":" + std::to_string(crRv) + ",\"value\":60}]}}");
+        const auto countBeforeCr = e.sc.count();
         const std::string runStaleCr = e.run("{\"op\":\"call\",\"tool\":\"collab.run\",\"args\":{\"session\":\"" + sess2 + "\",\"requestId\":\"req-g602-cr\",\"name\":\"scene.create\",\"args\":{\"type\":\"cube\"},\"expected\":{\"epoch\":\"" + dep2 + "\",\"revision\":" + std::to_string(revBeforeCr) + "}}}");
         CHECK(crWr.find("\"ok\":true") != std::string::npos && !sess2.empty() &&
-              runStaleCr.find("\"ok\":false") != std::string::npos && runStaleCr.find("CONFLICT") != std::string::npos,
+              e.sc.count() == countBeforeCr &&
+              runStaleCr.find("\"ok\":true") != std::string::npos && runStaleCr.find("\\\"state\\\":\\\"failed\\\"") != std::string::npos &&
+              runStaleCr.find("\\\"code\\\":\\\"CONFLICT\\\"") != std::string::npos,
               "U3v G6-02 collab.run rejects stale documentRevision after sole-owner mesh crease write");
 
         // 7. C4 G9-01: render.param:samples rejects 4294967296 (no u32 wraparound UB to 0).

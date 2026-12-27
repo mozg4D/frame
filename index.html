@@ -73965,15 +73965,24 @@ return splinePipelinePromise;
       }
       function wrap(name,readOnly,handler){if(readOnly)return handler;return async(input,interruption,context)=>{
         sync();const actor=context?.sessionGuard?.collaboration;if(actor)actor.started=true;
-        const ids = [
-          input.id,
-          input.owner,
-          ...input.ids || [],
-          ...(input.writes || []).map(w => w.owner)
-        ].filter(v => typeof v === 'string');
+        // Bound target hints before allocating them. Large selections and
+        // field batches must not be duplicated for the coordination feed.
+        const ids = new Set();
+        const hint = id => {
+          if (typeof id === 'string' && id.length <= 4096 && ids.size < 32) ids.add(id);
+        };
+        hint(input.id);
+        hint(input.owner);
+        for (const id of input.ids || []) {
+          if (ids.size === 32) break;
+          hint(id);
+        }
+        for (const write of input.writes || []) {
+          if (ids.size === 32) break;
+          hint(write.owner);
+        }
         const detail = {
-          session: actor?.session || null, requestId: actor?.requestId || null, name,
-          targets: [...new Set(ids)].slice(0, 32)
+          session: actor?.session || null, requestId: actor?.requestId || null, name, targets: [...ids]
         };
         emit('command.started', detail);
         try {
@@ -74125,7 +74134,7 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"edit.history":["Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",{"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      const editorCommands={"collab.join":["Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.",{"type":"object","properties":{"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["name"]}],"collab.update":["Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["session"]}],"collab.leave":["Leave and remove this participant's advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.",{"type":"object","properties":{"session":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]}],"collab.participants":["List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.",{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false}],"collab.claims":["List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.",{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000},"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"descendants":{"type":"boolean"}},"additionalProperties":false}],"collab.claim":["Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"task":{"type":"string","maxLength":4096},"descendants":{"type":"boolean"}},"additionalProperties":false,"required":["session","ids"]}],"collab.release":["Release one of your work notes, or all when claim is omitted. No scene/history changes.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"claim":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]}],"collab.message":["Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"text":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["session","text"]}],"collab.events":["Poll bounded command/presence/message history using stream and after cursor. nextCursor advances over addressed messages too. truncated/reset requires a fresh participants/claims/scene read.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"stream":{"type":"string","maxLength":64},"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false}],"collab.run":["Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"document":{"type":"string","maxLength":64},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0}},"additionalProperties":false,"required":["epoch","revision"]}},"additionalProperties":false,"required":["session","requestId","name"]}],"collab.request":["Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.",{"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"includeResult":{"type":"boolean"}},"additionalProperties":false,"required":["session","requestId"]}],"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"edit.history":["Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",{"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
         // Retain only paths to substitutions. Neither a literal subtree nor
@@ -78996,9 +79005,6 @@ return splinePipelinePromise;
           invoke: (name, args, guard) => call(name, args, null, guard),
           key: frameValueKey
         });
-      const participantId = strMax(64), requestId = strMax(128), taskText = str, participantName = strMax(256),
-        ttlSeconds = intRange(1, 86400), claimIds = nonEmpty(str, 1000),
-        paging = { offset: integer, limit: intRange(1, 1000) };
       const coordination=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);tools.get(name).coordination=true;};
       coordination('scene.file.wait',
         'Wait for a saved project or linked-file change after a cursor from scene.file. Returns immediately on a missed update and releases the editor while waiting.',
@@ -79006,70 +79012,17 @@ return splinePipelinePromise;
         true,
         (a, _, context) => FrameProjectFile.wait(a.after, a.timeoutMs ?? 30000, context.signal)
       );
-      coordination('collab.join',
-        'Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.',
-        reqObj({ name: participantName, task: taskText, ttlSeconds }, 'name'),
-        false,
-        a => collaboration.join(a)
-      );
-      coordination('collab.update',
-        'Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.',
-        reqObj({ session: participantId, name: participantName, task: taskText, ttlSeconds }, 'session'),
-        false,
-        a => collaboration.update(a)
-      );
-      coordination('collab.leave',
-        'Leave and remove this participant\'s advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.',
-        reqObj({ session: participantId }, 'session'),
-        false,
-        a => collaboration.leave(a)
-      );
-      coordination('collab.participants','List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.',obj(paging),true,a=>collaboration.participants(a));
-      coordination('collab.claims',
-        'List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.',
-        obj({ ...paging, session: participantId, ids: claimIds, descendants: bool }),
-        true,
-        a => collaboration.listClaims(a)
-      );
-      coordination('collab.claim',
-        'Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.',
-        reqObj({ session: participantId, ids: claimIds, task: taskText, descendants: bool }, 'session', 'ids'),
-        false,
-        a => collaboration.claim(a)
-      );
-      coordination('collab.release',
-        'Release one of your work notes, or all when claim is omitted. No scene/history changes.',
-        reqObj({ session: participantId, claim: participantId }, 'session'),
-        false,
-        a => collaboration.release(a)
-      );
-      coordination('collab.message',
-        'Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.',
-        reqObj({ session: participantId, to: participantId, text: taskText }, 'session', 'text'),
-        false,
-        a => collaboration.message(a)
-      );
-      coordination('collab.events',
-        'Poll bounded command/presence/message history using stream and after cursor. nextCursor advances over addressed messages too. truncated/reset requires a fresh participants/claims/scene read.',
-        obj({ session: participantId, stream: participantId, after: integer, limit: paging.limit }),
-        true,
-        a => collaboration.readEvents(a)
-      );
-      coordination('collab.run',
-        'Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.',
-        reqObj({
-            session: participantId, requestId, name: str, args: anyParams, document: participantId,
-            expected: reqObj({ epoch: str, revision: integer }, 'epoch', 'revision')
-          }, 'session', 'requestId', 'name'),
-        false,
-        (a, _, context) => collaboration.run(a, context.sessionGuard)
-      );
-      coordination('collab.request',
-        'Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.',
-        reqObj({ session: participantId, requestId, includeResult: bool }, 'session', 'requestId'),
-        true,
-        a => collaboration.request(a)
-      );
+      coordination('collab.join', ...editorCommands['collab.join'], false, a => collaboration.join(a));
+      coordination('collab.update', ...editorCommands['collab.update'], false, a => collaboration.update(a));
+      coordination('collab.leave', ...editorCommands['collab.leave'], false, a => collaboration.leave(a));
+      coordination('collab.participants', ...editorCommands['collab.participants'], true, a => collaboration.participants(a));
+      coordination('collab.claims', ...editorCommands['collab.claims'], true, a => collaboration.listClaims(a));
+      coordination('collab.claim', ...editorCommands['collab.claim'], false, a => collaboration.claim(a));
+      coordination('collab.release', ...editorCommands['collab.release'], false, a => collaboration.release(a));
+      coordination('collab.message', ...editorCommands['collab.message'], false, a => collaboration.message(a));
+      coordination('collab.events', ...editorCommands['collab.events'], true, a => collaboration.readEvents(a));
+      coordination('collab.run', ...editorCommands['collab.run'], false, (a, _, context) => collaboration.run(a, context.sessionGuard));
+      coordination('collab.request', ...editorCommands['collab.request'], true, a => collaboration.request(a));
       for(const tool of tools.values())if(!tool.coordination)tool.run=collaboration.wrap(tool.name,tool.annotations.readOnlyHint,tool.run);
 
       const listTools=()=>Array.from(tools.values(),({run,...descriptor})=>copy(descriptor));

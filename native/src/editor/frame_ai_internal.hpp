@@ -170,19 +170,15 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
 
 struct CollabRequestRecord {
     std::string signature;
-    std::string sessionId;
-    std::string requestId;
     std::string name;
     std::string documentId;
-    std::string finalDocumentId;
-    std::string state = "complete"; // pending|complete|failed
+    std::string finalDocumentId; // Empty when unchanged.
     i64         startedAtMs  = 0;
     i64         finishedAtMs = 0;
-    bool        ok = true;
-    std::string errorCode;
-    std::string errorMessage;
+    std::string errorJson;
     std::string resultJson;
     bool        resultAvailable = true;
+    size_t      payloadBytes = 0;
 };
 
 struct CollabSession {
@@ -194,9 +190,6 @@ struct CollabSession {
     i64         expiresAtMs = 0;
     u32         pending     = 0u;
     std::unordered_map<std::string, CollabRequestRecord> requests;
-    std::deque<std::string> requestOrder;
-    std::deque<std::string> cachedResultOrder;
-    u64         cachedResultBytes = 0u;
 };
 
 struct CollabClaim {
@@ -309,17 +302,22 @@ struct FrameAiSessionState {
     std::string                                     collabDocEpoch;
     u64                                             collabObservedDocGen = 0u;
     u64                                             collabObservedRev = 0u;
-    u64                                             collabWriteBump   = 0u;
+    std::string                                     collabObservedEpoch;
     u64                                             collabEventCursor = 0u;
-    u64                                             collabNextSeq     = 1u;
+    struct Actor { const std::string& sessionId; const std::string& requestId; };
+    const Actor*                                    collabActor = nullptr;
+    // The maps own stable nodes until the participant leaves. The queue
+    // borrows at most 128 nodes and drops them before erasing their session.
+    std::deque<std::pair<const CollabSession*, CollabRequestRecord*>> collabResults;
+    size_t                                          collabResultBytes = 0;
     std::unordered_map<std::string, CollabSession>  collabSessions;
     std::vector<std::string>                        collabSessionOrder;
     std::unordered_map<std::string, CollabClaim>    collabClaims;
     std::vector<std::string>                        collabClaimOrder;
-    std::vector<CollabEvent>                        collabEvents;
+    std::deque<CollabEvent>                         collabEvents;
     u64                                             fieldCasGeneration = 0;
     u64                                             fieldObservedReplayRev = 0;
-    std::array<u64, 12>                             fieldObservedRevisions{};
+    std::array<u64, 13>                             fieldObservedRevisions{};
     // The legacy numeric-only CAS form has no epoch. Its global runtime token
     // therefore survives document replacement and never rewinds or wraps.
     u64                                             typedFieldCasGeneration = 0;

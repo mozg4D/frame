@@ -14,17 +14,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     state->collabStreamId = scene.allocateFreshGuid().toHex();
     state->collabDocId    = scene.allocateFreshGuid().toHex();
     state->collabDocEpoch = state->collabDocId;
+    state->collabObservedEpoch = state->collabDocEpoch;
+    state->collabObservedDocGen = scene.documentGeneration();
 
     auto nowMs = []() -> i64 {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch()).count();
-    };
-    auto liveDocRev = [&scene, state]() -> u64 {
-        return scene.structureRevision() + scene.transformRevision() + scene.materialRevision() +
-               scene.visibilityRevision() + scene.lightRevision() + scene.cadGeneratorRevision() +
-               scene.fields().revision() + scene.authorData().globalCasGeneration() +
-               scene.documentation().revision() + scene.programs().revision() +
-               scene.animation().revision() + state->fieldCasGeneration + state->collabWriteBump;
     };
     auto emitCollabEvent = [state, nowMs](const std::string& type, const std::string& sess,
                                           const std::string& toSess, const std::string& extraJson) {
@@ -37,9 +32,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         ev.toSessionId = toSess;
         ev.extraJson   = extraJson;
         state->collabEvents.push_back(std::move(ev));
-        if (state->collabEvents.size() > 2048u) state->collabEvents.erase(state->collabEvents.begin());
+        if (state->collabEvents.size() > 2048u) state->collabEvents.pop_front();
     };
     auto dropCollabSession = [state, emitCollabEvent](const std::string& sid, const std::string& reason) {
+        // Only the bounded payload queue borrows records. Drop its references
+        // before erasing the session and its lifetime request-ID reservations.
+        std::erase_if(state->collabResults, [&](const auto& item) {
+            if (item.first->id != sid) return false;
+            state->collabResultBytes -= item.second->payloadBytes;
+            return true;
+        });
         state->collabSessions.erase(sid);
         state->collabSessionOrder.erase(
             std::remove(state->collabSessionOrder.begin(), state->collabSessionOrder.end(), sid),
@@ -55,43 +57,52 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         emitCollabEvent("participant.left", sid, "", "\"reason\":" + jsonEscapeStr(reason));
     };
-    auto observeFieldRevisions = [&scene]() -> std::array<u64, 12> {
-        return {
+    // A single observation token backs both fields and collaboration. Multiple
+    // dirty counters can change in one edit. A successful no-op changes none.
+    // Published history also covers data-only edits such as mesh crease changes.
+    auto observeFieldRevisions = [&scene] {
+        return std::array<u64, 13>{
             scene.documentGeneration(), scene.structureRevision(), scene.transformRevision(), scene.materialRevision(),
             scene.visibilityRevision(), scene.lightRevision(), scene.cadGeneratorRevision(), scene.fields().revision(),
-            scene.authorData().globalCasGeneration(), scene.documentation().revision(), scene.programs().revision(), scene.animation().revision()
+            scene.authorData().globalCasGeneration(), scene.documentation().revision(), scene.programs().revision(),
+            scene.animation().revision(), scene.undoMark().seq
         };
     };
-    auto syncCollab = [&scene, state, nowMs, liveDocRev, emitCollabEvent, dropCollabSession, observeFieldRevisions]() {
-        const u64 docGen = scene.documentGeneration();
-        const u64 replayRev = scene.historyReplayRevision();
+    state->fieldObservedRevisions = observeFieldRevisions();
+    state->fieldObservedReplayRev = scene.historyReplayRevision();
+    auto fieldGeneration = [&scene, state, observeFieldRevisions]() -> u64 {
+        const auto observed = observeFieldRevisions();
+        const auto replay = scene.historyReplayRevision();
+        const bool replayed = replay != state->fieldObservedReplayRev;
+        if (!replayed && observed == state->fieldObservedRevisions) return state->fieldCasGeneration;
+        const bool replaced = observed[0] != state->fieldObservedRevisions[0];
+        state->fieldObservedRevisions = observed;
+        state->fieldObservedReplayRev = replay;
+        if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
+        else ++state->typedFieldCasGeneration;
+        if (replaced || replayed || state->fieldCasGeneration >= 9007199254740990ull) {
+            state->collabDocEpoch = scene.allocateFreshGuid().toHex();
+            state->fieldCasGeneration = 0;
+        } else ++state->fieldCasGeneration;
+        return state->fieldCasGeneration;
+    };
+    auto syncCollab = [state, nowMs, emitCollabEvent, dropCollabSession, fieldGeneration]() {
+        const auto rev = fieldGeneration();
+        const auto docGen = state->fieldObservedRevisions[0];
         if (docGen != state->collabObservedDocGen) {
             state->collabObservedDocGen = docGen;
-            state->fieldObservedReplayRev = replayRev;
-            state->fieldObservedRevisions = observeFieldRevisions();
-            state->fieldCasGeneration = 0;
-            state->collabDocId    = scene.allocateFreshGuid().toHex();
-            state->collabDocEpoch = state->collabDocId;
+            state->collabDocId = state->collabDocEpoch;
+            const auto released = state->collabClaims.size();
             state->collabClaims.clear();
             state->collabClaimOrder.clear();
             emitCollabEvent("document.changed", "", "",
-                            "\"epoch\":" + jsonEscapeStr(state->collabDocEpoch));
-        } else if (replayRev != state->fieldObservedReplayRev) {
-            state->fieldObservedReplayRev = replayRev;
-            state->fieldObservedRevisions = observeFieldRevisions();
-            if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
-            else ++state->typedFieldCasGeneration;
-            state->collabDocEpoch = scene.allocateFreshGuid().toHex();
-            state->fieldCasGeneration = 0;
-            emitCollabEvent("document.changed", "", "",
-                            "\"epoch\":" + jsonEscapeStr(state->collabDocEpoch));
-        }
-        const u64 rev = liveDocRev();
-        if (rev != state->collabObservedRev) {
-            state->collabObservedRev = rev;
+                            "\"releasedClaims\":" + std::to_string(released));
+        } else if (rev != state->collabObservedRev || state->collabObservedEpoch != state->collabDocEpoch) {
             emitCollabEvent("scene.observed", "", "",
                             "\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) + ",\"revision\":" + std::to_string(rev));
         }
+        state->collabObservedRev = rev;
+        state->collabObservedEpoch = state->collabDocEpoch;
         const i64 now = nowMs();
         std::vector<std::string> expired;
         for (const auto& [sid, s] : state->collabSessions) {
@@ -99,13 +110,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         for (const auto& sid : expired) dropCollabSession(sid, "expired");
     };
-    auto collabStatePrefix = [state, liveDocRev]() -> std::string {
+    bus.observeApiCommand = [state, syncCollab, emitCollabEvent](std::string_view name,
+            std::string_view targets, const CommandResult* result) {
+        syncCollab();
+        const auto* actor = state->collabActor;
+        std::string detail = "\"name\":" + jsonEscapeStr(name) + ",\"requestId\":" +
+            (actor ? jsonEscapeStr(actor->requestId) : "null") + ",\"targets\":";
+        detail.append(targets);
+        if (!actor) detail += ",\"session\":null";
+        if (result && !result->ok)
+            detail += ",\"code\":" + jsonEscapeStr(result->code ? result->code : "COMMAND_FAILED");
+        emitCollabEvent(!result ? "command.started" : result->ok ? "command.completed" : "command.failed",
+                        actor ? actor->sessionId : "", "", detail);
+    };
+    auto collabStatePrefix = [state]() -> std::string {
         std::ostringstream o;
         o << "\"stream\":" << jsonEscapeStr(state->collabStreamId)
           << ",\"cursor\":" << state->collabEventCursor
           << ",\"document\":{\"id\":" << jsonEscapeStr(state->collabDocId)
           << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-          << ",\"revision\":" << liveDocRev() << ",\"ready\":true}"
+          << ",\"revision\":" << state->fieldCasGeneration << ",\"ready\":true}"
           << ",\"policy\":{\"defaultTTLSeconds\":1800,\"eventHistory\":2048,\"resultHistory\":128,"
              "\"resultBytes\":4194304,\"singleResultBytes\":262144,\"advisory\":true}";
         return o.str();
@@ -147,8 +171,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         auto g = Guid128::fromHex(hash);
         if (!g) return false;
         EntityId cur = scene.findByGuid(*g);
-        u32 guard = 0;
-        while (cur.isValid() && scene.isAlive(cur) && ++guard < 256u) {
+        size_t remaining = scene.guids().size();
+        while (remaining && cur.isValid() && scene.isAlive(cur)) {
+            --remaining;
             cur = scene.parentOf(cur);
             if (!cur.isValid() || !scene.isAlive(cur)) break;
             const std::string ph = scene.guids()[scene.toDense(cur)].toHex();
@@ -185,54 +210,87 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         o << "]}";
         return o.str();
     };
-    auto formatReceipt = [](const CollabRequestRecord& r, bool includeResult) -> std::string {
+    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool includeResult) -> std::string {
         std::ostringstream o;
-        o << "{\"session\":" << jsonEscapeStr(r.sessionId)
-          << ",\"requestId\":" << jsonEscapeStr(r.requestId)
+        o << "{\"session\":" << jsonEscapeStr(sid)
+          << ",\"requestId\":" << jsonEscapeStr(reqId)
           << ",\"name\":" << jsonEscapeStr(r.name)
           << ",\"document\":" << jsonEscapeStr(r.documentId)
-          << ",\"finalDocument\":" << jsonEscapeStr(r.finalDocumentId)
-          << ",\"state\":" << jsonEscapeStr(r.state)
+          << ",\"finalDocument\":" << jsonEscapeStr(r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId)
+          << ",\"state\":" << (r.errorJson.empty() ? "\"complete\"" : "\"failed\"")
           << ",\"startedAt\":" << r.startedAtMs
           << ",\"finishedAt\":" << r.finishedAtMs
           << ",\"resultAvailable\":" << (r.resultAvailable ? "true" : "false");
-        if (!r.ok) {
-            o << ",\"error\":{\"code\":" << jsonEscapeStr(r.errorCode)
-              << ",\"message\":" << jsonEscapeStr(r.errorMessage) << "}";
+        if (!r.errorJson.empty()) {
+            o << ",\"error\":" << r.errorJson;
         } else if (includeResult && r.resultAvailable) {
-            o << ",\"result\":" << (r.resultJson.empty() ? "null" : r.resultJson);
+            o << ",\"result\":" << (r.resultJson.empty() ? "null" : std::string_view(r.resultJson));
         }
         o << "}";
-        return o.str();
+        return std::move(o).str();
     };
-    auto extractJsonStringField = [](std::string_view json, std::string_view key, std::string& outVal) -> bool {
-        const std::string pat = "\"" + std::string(key) + "\"";
-        size_t p = json.find(pat);
-        if (p == std::string_view::npos) return false;
-        p = json.find(':', p + pat.size());
-        if (p == std::string_view::npos) return false;
-        ++p;
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p >= json.size() || json[p] != '"') return false;
-        ++p;
-        outVal.clear();
-        while (p < json.size() && json[p] != '"') {
-            if (json[p] == '\\' && p + 1 < json.size()) { ++p; outVal.push_back(json[p++]); }
-            else outVal.push_back(json[p++]);
+    auto retainResult = [state](CollabSession& session, CollabRequestRecord& record) {
+        if (record.payloadBytes <= 262144u) {
+            state->collabResults.emplace_back(&session, &record);
+            state->collabResultBytes += record.payloadBytes;
+        } else {
+            record.resultAvailable = false;
+            std::string{}.swap(record.resultJson);
         }
-        return p < json.size() && json[p] == '"';
+        while (state->collabResults.size() > 128u || state->collabResultBytes > 4194304u) {
+            auto* old = state->collabResults.front().second;
+            state->collabResults.pop_front();
+            state->collabResultBytes -= old->payloadBytes;
+            old->resultAvailable = false;
+            std::string{}.swap(old->resultJson);
+        }
+    };
+
+    const auto validText = [](std::string_view value, size_t limit, bool allowBlank = false) {
+        const auto length = wellFormedUtf16Length(value);
+        return length && *length <= limit && (allowBlank || !SceneDocStore::isWhitespaceOnly(value));
+    };
+    // Direct bus clients supply a serialized JSON array for this Any parameter.
+    // Neither a malformed filter nor a non-string item may widen a claim.
+    const auto readRoots = [ownerHashExists, normalizeOwnerToken](const CommandArgs& args, CollabClaim& out,
+                                                                   bool distinct) -> CommandResult {
+        const auto* raw = CommandBus::getArg<std::string>(args, "ids");
+        SimpleJson list;
+        if (!raw || !parseSimpleJson(*raw, list) || list.k != SimpleJson::K::Arr ||
+            list.a.empty() || list.a.size() > 1000u)
+            return {false, "Provide 1..1000 native hashes or scene", {}, "INVALID_ARGUMENT"};
+        std::unordered_set<std::string> seen;
+        out.roots.reserve(list.a.size());
+        for (const auto& token : list.a) {
+            if (token.k != SimpleJson::K::Str)
+                return {false, "Claim IDs must be strings", {}, "INVALID_ARGUMENT"};
+            if (!ownerHashExists(token.s)) return {false, "Claim object not found: " + token.s, {}, "NOT_FOUND"};
+            auto root = normalizeOwnerToken(token.s);
+            if (distinct && !seen.insert(root).second) return {false, "Duplicate claim id", {}, "INVALID_ARGUMENT"};
+            out.roots.push_back(std::move(root));
+        }
+        return {true, ""};
+    };
+    const auto claimHint = [](const std::vector<std::string>& values) {
+        std::string json = "[";
+        for (size_t i = 0; i < std::min<size_t>(16, values.size()); ++i) {
+            if (i) json += ',';
+            json += jsonEscapeStr(values[i]);
+        }
+        return json + ']';
     };
 
     bus.registerCommand(
-        {"collab.join", "Join this Frame instance as a chat/agent participant (advisory presence & attributed requests).",
+        {"collab.join", std::string(coordinationSpec("collab.join")->description),
          {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [&scene, state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+        [&scene, state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& name = *CommandBus::getArg<std::string>(args, "name");
-            if (name.empty() || name.size() > 256u) return {false, "INVALID_ARGUMENT: name must be 1..256 chars"};
+            if (!validText(name, 256u)) return {false, "name must be 1..256 chars", {}, "INVALID_ARGUMENT"};
             const std::string task = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : "";
+            if (!validText(task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
             const i64 ttl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
-            if (ttl < 1 || ttl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds must be 1..86400"};
+            if (ttl < 1 || ttl > 86400) return {false, "ttlSeconds must be 1..86400", {}, "INVALID_ARGUMENT"};
             CollabSession s{};
             s.id          = scene.allocateFreshGuid().toHex();
             s.name        = name;
@@ -249,27 +307,29 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.update", "Heartbeat or update participant name, task, or TTL.",
+        {"collab.update", std::string(coordinationSpec("collab.update")->description),
          {{"session", ArgType::String, true}, {"name", ArgType::String, false},
           {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+        [state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto it = state->collabSessions.find(sid);
-            if (it == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (it == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             auto& s = it->second;
             // Validate all fields BEFORE mutating participant presence (P04)!
             const auto* nArg = CommandBus::getArg<std::string>(args, "name");
-            if (nArg && (nArg->empty() || nArg->size() > 256u)) {
-                return {false, "INVALID_ARGUMENT: invalid name"};
+            if (nArg && !validText(*nArg, 256u)) {
+                return {false, "invalid name", {}, "INVALID_ARGUMENT"};
             }
+            const auto* task = CommandBus::getArg<std::string>(args, "task");
+            if (task && !validText(*task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
             i64 newTtl = static_cast<i64>(s.ttlSeconds);
             if (args.contains("ttlSeconds")) {
                 newTtl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
-                if (newTtl < 1 || newTtl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds out of range"};
+                if (newTtl < 1 || newTtl > 86400) return {false, "ttlSeconds out of range", {}, "INVALID_ARGUMENT"};
             }
             if (nArg) s.name = *nArg;
-            if (const auto* t = CommandBus::getArg<std::string>(args, "task")) s.task = *t;
+            if (task) s.task = *task;
             if (args.contains("ttlSeconds")) s.ttlSeconds = static_cast<u32>(newTtl);
             s.lastSeenMs  = nowMs();
             s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
@@ -279,7 +339,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.leave", "Leave collaboration and remove this participant's advisory notes.",
+        {"collab.leave", std::string(coordinationSpec("collab.leave")->description),
          {{"session", ArgType::String, true}}},
         [state, syncCollab, dropCollabSession](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -290,7 +350,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.participants", "List active participants, current document token, and coordination policy.",
+        {"collab.participants", std::string(coordinationSpec("collab.participants")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
         [state, readDouble, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -315,10 +375,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.claims", "List advisory work notes, optionally filtered by session or hierarchy scope.",
+        {"collab.claims", std::string(coordinationSpec("collab.claims")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
           {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
-        [state, readDouble, syncCollab, collabStatePrefix, ownerHashExists, normalizeOwnerToken, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
+        [state, readDouble, syncCollab, collabStatePrefix, readRoots, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const size_t offset = static_cast<size_t>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
             const size_t limit  = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
@@ -326,13 +386,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
             CollabClaim scope{};
             scope.descendants = desc;
-            if (const auto* idsRaw = CommandBus::getArg<std::string>(args, "ids")) {
-                for (const auto& tok : parseJsonStringList(*idsRaw)) {
-                    if (!ownerHashExists(tok)) return {false, "NOT_FOUND: Claim filter object not found: " + tok};
-                    scope.roots.push_back(normalizeOwnerToken(tok));
-                }
-            }
-            if (scope.roots.empty()) scope.roots.push_back("scene");
+            if (args.contains("ids")) {
+                if (auto result = readRoots(args, scope, false); !result.ok) return result;
+            } else scope.roots.push_back("scene");
 
             std::vector<const CollabClaim*> matched;
             for (const auto& cid : state->collabClaimOrder) {
@@ -356,34 +412,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.claim", "Mark objects/groups (or scene) as advisory working scope.",
+        {"collab.claim", std::string(coordinationSpec("collab.claim")->description),
          {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
           {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
-        [&scene, state, nowMs, syncCollab, emitCollabEvent, ownerHashExists, normalizeOwnerToken, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
+        [&scene, state, nowMs, syncCollab, emitCollabEvent, readRoots, claimsIntersect, formatClaim, validText, claimHint](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             sit->second.lastSeenMs  = nowMs();
             sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
 
-            const std::string& idsRaw = *CommandBus::getArg<std::string>(args, "ids");
-            auto rawList = parseJsonStringList(idsRaw);
-            if (rawList.empty()) return {false, "INVALID_ARGUMENT: Provide distinct native hashes or scene"};
-            std::unordered_set<std::string> seen;
-            std::vector<std::string> normRoots;
-            for (const auto& tok : rawList) {
-                if (!ownerHashExists(tok)) return {false, "NOT_FOUND: Claim object not found: " + tok};
-                const std::string n = normalizeOwnerToken(tok);
-                if (!seen.insert(n).second) return {false, "INVALID_ARGUMENT: Duplicate claim id"};
-                normRoots.push_back(n);
-            }
+            const auto* task = CommandBus::getArg<std::string>(args, "task");
+            if (task && !validText(*task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
             CollabClaim c{};
+            if (auto result = readRoots(args, c, true); !result.ok) return result;
             c.id          = scene.allocateFreshGuid().toHex();
             c.sessionId   = sid;
-            c.roots       = std::move(normRoots);
             c.descendants = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
-            c.task        = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : sit->second.task;
+            c.task        = task && !task->empty() ? *task : sit->second.task;
             c.createdAtMs = nowMs();
 
             std::vector<const CollabClaim*> overlaps;
@@ -398,7 +445,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             state->collabClaimOrder.push_back(cid);
             emitCollabEvent("claim.created", sid, "",
                             "\"claim\":" + jsonEscapeStr(cid) + ",\"rootCount\":" + std::to_string(c.roots.size()) +
-                            ",\"task\":" + jsonEscapeStr(c.task));
+                            ",\"roots\":" + claimHint(c.roots) + ",\"task\":" + jsonEscapeStr(c.task));
             std::ostringstream oss;
             oss << "{\"claim\":" << formatClaim(c) << ",\"advisory\":true,\"overlaps\":[";
             const size_t ovLim = std::min<size_t>(overlaps.size(), 100u);
@@ -411,13 +458,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.release", "Release one advisory work note or all notes owned by this participant.",
+        {"collab.release", std::string(coordinationSpec("collab.release")->description),
          {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
-        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, emitCollabEvent, claimHint](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             sit->second.lastSeenMs  = nowMs();
             sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
 
@@ -425,7 +472,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!targetClaim.empty()) {
                 auto cit = state->collabClaims.find(targetClaim);
                 if (cit != state->collabClaims.end() && cit->second.sessionId != sid) {
-                    return {false, "NOT_OWNER: Only the participant that made this note can release it"};
+                    return {false, "Only the participant that made this note can release it", {}, "NOT_OWNER"};
                 }
             }
             std::vector<std::string> released;
@@ -441,7 +488,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
             }
             if (!released.empty()) {
-                emitCollabEvent("claim.released", sid, "", "\"count\":" + std::to_string(released.size()));
+                emitCollabEvent("claim.released", sid, "", "\"count\":" + std::to_string(released.size()) +
+                                ",\"claims\":" + claimHint(released));
             }
             std::ostringstream oss;
             oss << "{\"released\":[";
@@ -454,26 +502,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.message", "Publish an advisory coordination message, optionally addressed to another participant.",
+        {"collab.message", std::string(coordinationSpec("collab.message")->description),
          {{"session", ArgType::String, true}, {"to", ArgType::String, false}, {"text", ArgType::String, true}}},
-        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, emitCollabEvent, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             sit->second.lastSeenMs  = nowMs();
             sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
             const std::string& text = *CommandBus::getArg<std::string>(args, "text");
-            if (text.empty() || text.size() > 4096u) return {false, "INVALID_ARGUMENT: text must be 1..4096 chars"};
+            if (!validText(text, 4096u)) return {false, "text must be 1..4096 chars", {}, "INVALID_ARGUMENT"};
             const std::string to = CommandBus::getArg<std::string>(args, "to") ? *CommandBus::getArg<std::string>(args, "to") : "";
-            if (!to.empty() && !state->collabSessions.contains(to)) return {false, "SESSION_EXPIRED: Recipient session not found"};
+            if (!to.empty() && !state->collabSessions.contains(to)) return {false, "Recipient session not found", {}, "SESSION_EXPIRED"};
             emitCollabEvent("message", sid, to,
                             "\"to\":" + (to.empty() ? "null" : jsonEscapeStr(to)) + ",\"text\":" + jsonEscapeStr(text));
             return {true, "{\"cursor\":" + std::to_string(state->collabEventCursor) + ",\"delivered\":true}"};
         });
 
     bus.registerCommand(
-        {"collab.events", "Poll bounded collaboration command/presence/message history using stream and after cursor.",
+        {"collab.events", std::string(coordinationSpec("collab.events")->description),
          {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
           {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
         [state, readDouble, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
@@ -481,7 +529,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string sess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             if (!sess.empty()) {
                 auto sit = state->collabSessions.find(sess);
-                if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+                if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
                 sit->second.lastSeenMs  = nowMs();
                 sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
             }
@@ -527,165 +575,131 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.run", "Run one native command or api.batch with participant attribution, idempotent requestId, and document/revision CAS.",
+        {"collab.run", std::string(coordinationSpec("collab.run")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"name", ArgType::String, true},
           {"args", ArgType::Any, false}, {"document", ArgType::String, false}, {"expected", ArgType::Any, false}}},
-        [&bus, &scene, state, nowMs, liveDocRev, syncCollab, emitCollabEvent, formatReceipt, extractJsonStringField](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, state, nowMs, syncCollab, emitCollabEvent, formatReceipt, retainResult, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
             const std::string& name  = *CommandBus::getArg<std::string>(args, "name");
             auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             {
                 auto& sess = sit->second;
                 sess.lastSeenMs  = nowMs();
                 sess.expiresAtMs = sess.lastSeenMs + static_cast<i64>(sess.ttlSeconds) * 1000ll;
             }
 
-            if (reqId.empty() || reqId.size() > 128u) return {false, "INVALID_ARGUMENT: Invalid requestId"};
-            if (name.starts_with("collab.")) return {false, "INVALID_ARGUMENT: Coordination calls do not need collab.run"};
+            if (!validText(reqId, 128u))
+                return {false, "Expected bounded Unicode text", {}, "INVALID_ARGUMENT"};
+            if (name.starts_with("collab."))
+                return {false, "Coordination calls do not need collab.run", {}, "INVALID_ARGUMENT"};
 
-            const std::string argsJson = CommandBus::getArg<std::string>(args, "args") ? *CommandBus::getArg<std::string>(args, "args") : "{}";
-            const std::string docPin   = CommandBus::getArg<std::string>(args, "document") ? *CommandBus::getArg<std::string>(args, "document") : "";
-            const std::string expJson  = CommandBus::getArg<std::string>(args, "expected") ? *CommandBus::getArg<std::string>(args, "expected") : "";
-            const std::string sig = name + "|" + canonicalizeJsonText(argsJson) + "|" + docPin + "|" + canonicalizeJsonText(expJson);
-
-            // Idempotent receipt replay / reuse protection
-            auto rit = sit->second.requests.find(reqId);
+            const auto* payload = CommandBus::getArg<std::string>(args, "args");
+            const auto* pin = CommandBus::getArg<std::string>(args, "document");
+            const auto* expected = CommandBus::getArg<std::string>(args, "expected");
+            if (args.contains("args") && (!payload || payload->empty() || payload->front() != '{'))
+                return {false, "arguments.args must be object", {}, "INVALID_ARGUMENT"};
+            bool stale = false;
+            if (args.contains("expected")) {
+                SimpleJson obj{};
+                if (!expected || !parseSimpleJson(*expected, obj) || obj.o.size() != 2u)
+                    return {false, "expected requires only epoch and revision", {}, "INVALID_ARGUMENT"};
+                const auto* epoch = obj.find("epoch");
+                const auto* rev = obj.find("revision");
+                if (!epoch || epoch->k != SimpleJson::K::Str || !rev || rev->k != SimpleJson::K::Num ||
+                    !std::isfinite(rev->n) || rev->n < 0 || rev->n > 9007199254740991. || std::trunc(rev->n) != rev->n)
+                    return {false, "expected requires string epoch and non-negative safe integer revision", {}, "INVALID_ARGUMENT"};
+                stale = epoch->s != state->collabDocEpoch || static_cast<u64>(rev->n) != state->fieldCasGeneration;
+            }
+            // Use a framed, key-sorted identity. Neither large inline documents
+            // nor serialized commands belong in the participant's lifetime ledger.
+            const std::string_view argsJson = payload ? std::string_view(*payload) : "{}";
+            auto sig = [&] {
+                const std::string key = "[" + jsonEscapeStr(name) + "," + canonicalizeJsonText(argsJson) +
+                    "," + (pin ? jsonEscapeStr(*pin) : "null") + "," +
+                    (expected ? canonicalizeJsonText(*expected) : "null") + "]";
+                return sha256Hex(reinterpret_cast<const u8*>(key.data()), key.size());
+            }();
+            const auto rit = sit->second.requests.find(reqId);
             if (rit != sit->second.requests.end()) {
-                if (rit->second.signature != sig) {
-                    return {false, "REQUEST_ID_REUSED: Use the same request ID only for the same command and arguments"};
-                }
-                return {true, formatReceipt(rit->second, true)};
+                if (rit->second.signature != sig)
+                    return {false, "Use the same request ID only for the same command and arguments", {}, "REQUEST_ID_REUSED"};
+                return {true, formatReceipt(rit->second, sid, reqId, true)};
             }
-
-            // Document token & CAS expected {epoch, revision} preflight before any mutation!
-            if (!docPin.empty() && docPin != state->collabDocId) {
-                return {false, "CONFLICT: The document has been replaced; reread collaboration state"};
-            }
-            if (!expJson.empty()) {
-                SimpleJson expObj{};
-                if (!parseSimpleJson(expJson, expObj) || expObj.k != SimpleJson::K::Obj) {
-                    return {false, "INVALID_ARGUMENT: expected must specify epoch and revision"};
-                }
-                size_t epochCount = 0u, revCount = 0u;
-                for (const auto& kv : expObj.o) {
-                    if (kv.first == "epoch") ++epochCount;
-                    else if (kv.first == "revision") ++revCount;
-                }
-                const SimpleJson* epochV = expObj.find("epoch");
-                const SimpleJson* revV   = expObj.find("revision");
-                if (epochCount != 1u || revCount != 1u ||
-                    !epochV || epochV->k != SimpleJson::K::Str ||
-                    !revV || revV->k != SimpleJson::K::Num || !std::isfinite(revV->n) ||
-                    revV->n < 0.0 || revV->n > 9007199254740991.0 || std::trunc(revV->n) != revV->n) {
-                    return {false, "INVALID_ARGUMENT: expected must specify string epoch and non-negative integer revision"};
-                }
-                const u64 expRev = static_cast<u64>(revV->n);
-                const u64 curRev = liveDocRev();
-                if (epochV->s != state->collabDocEpoch || expRev != curRev) {
-                    return {false, "CONFLICT: Scene changed since observation; reread before editing"};
-                }
-            }
+            if (pin && !pin->empty() && *pin != state->collabDocId)
+                return {false, "The document has been replaced; reread collaboration state", {}, "CONFLICT"};
 
             CollabRequestRecord rec{};
-            rec.signature  = sig;
-            rec.sessionId  = sid;
-            rec.requestId  = reqId;
+            rec.signature  = std::move(sig);
             rec.name       = name;
             rec.documentId = state->collabDocId;
             rec.startedAtMs = nowMs();
             emitCollabEvent("request.queued", sid, "",
                             "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
 
-            const u64 docGenBefore = scene.documentGeneration();
-            const u64 revBefore = liveDocRev();
-            const std::string callPayload = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) +
-                                            ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
-            // Pin session across executeFrameAiJson and syncCollab so TTL expiry cannot UAF (C-271).
-            ++sit->second.pending;
+            // A stale scene stamp is a failed *admitted* request, unlike a
+            // malformed stamp or a pin pointing at the wrong document.
             LocalCallStatus status;
-            const std::string rawResp = executeFrameAiJson(callPayload, bus, scene, &status);
-            const bool callOk = status.completed;
-
-            // Sync collaboration document token/epoch BEFORE recording finalDocumentId so
-            // commands like scene.new/scene.open report the live post-command document ID (C-65 / C29-02).
-            syncCollab();
-
-            rec.finishedAtMs    = nowMs();
-            rec.finalDocumentId = state->collabDocId;
-            rec.ok              = callOk;
-            rec.state           = callOk ? "complete" : "failed";
-            if (callOk) {
-                if (scene.documentGeneration() == docGenBefore && liveDocRev() == revBefore &&
-                    !isReadOnlyToolName(name)) {
-                    ++state->collabWriteBump;
-                }
-                rec.resultJson = rawResp;
-                rec.resultAvailable = (rawResp.size() <= 262144u);
-                if (!rec.resultAvailable) rec.resultJson.clear();
+            ++sit->second.pending;
+            if (stale) {
+                status.errorCode = "CONFLICT";
+                status.errorMessage = "Scene changed since observation; reread before editing";
             } else {
-                rec.errorCode    = status.errorCode;
-                std::string msg;
-                if (extractJsonStringField(rawResp, "message", msg)) rec.errorMessage = msg;
-                else rec.errorMessage = rawResp;
+                std::string call = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) + ",\"args\":";
+                call.append(argsJson).push_back('}');
+                const FrameAiSessionState::Actor actor{sid, reqId};
+                struct RestoreActor {
+                    FrameAiSessionState& owner;
+                    const FrameAiSessionState::Actor* previous;
+                    ~RestoreActor() { owner.collabActor = previous; }
+                } restore{*state, state->collabActor};
+                state->collabActor = &actor;
+                rec.resultJson = executeFrameAiJson(call, bus, scene, &status);
             }
-            if (auto sitAfter = state->collabSessions.find(sid); sitAfter != state->collabSessions.end()) {
-                auto& sessAfter = sitAfter->second;
-                if (sessAfter.pending > 0u) --sessAfter.pending;
-                const i64 doneNow = nowMs();
-                sessAfter.lastSeenMs  = doneNow;
-                sessAfter.expiresAtMs = doneNow + static_cast<i64>(sessAfter.ttlSeconds) * 1000ll;
-                sessAfter.requests[reqId] = rec;
-                sessAfter.requestOrder.push_back(reqId);
-                if (rec.resultAvailable) {
-                    sessAfter.cachedResultOrder.push_back(reqId);
-                    sessAfter.cachedResultBytes += rec.resultJson.size();
-                }
-                // Enforce advertised policy bounds: resultHistory <= 128 cached payloads, resultBytes <= 4 MiB (C-29 / C29-03).
-                while ((sessAfter.cachedResultOrder.size() > 128u || sessAfter.cachedResultBytes > 4194304u) &&
-                       !sessAfter.cachedResultOrder.empty()) {
-                    const std::string oldId = std::move(sessAfter.cachedResultOrder.front());
-                    sessAfter.cachedResultOrder.pop_front();
-                    if (auto oit = sessAfter.requests.find(oldId); oit != sessAfter.requests.end() && oit->second.resultAvailable) {
-                        const size_t sz = oit->second.resultJson.size();
-                        sessAfter.cachedResultBytes = (sessAfter.cachedResultBytes >= sz) ? (sessAfter.cachedResultBytes - sz) : 0u;
-                        oit->second.resultJson.clear();
-                        oit->second.resultAvailable = false;
-                    }
-                }
-                // Bound total stored receipt metadata per session so repeated calls cannot grow RAM unboundedly.
-                while (sessAfter.requestOrder.size() > 512u) {
-                    const std::string dropId = std::move(sessAfter.requestOrder.front());
-                    sessAfter.requestOrder.pop_front();
-                    if (auto dit = sessAfter.requests.find(dropId); dit != sessAfter.requests.end()) {
-                        if (dit->second.resultAvailable) {
-                            const size_t sz = dit->second.resultJson.size();
-                            sessAfter.cachedResultBytes = (sessAfter.cachedResultBytes >= sz) ? (sessAfter.cachedResultBytes - sz) : 0u;
-                        }
-                        sessAfter.requests.erase(dit);
-                    }
-                }
+            syncCollab();
+            rec.finishedAtMs = nowMs();
+            if (state->collabDocId != rec.documentId) rec.finalDocumentId = state->collabDocId;
+            if (status.completed) {
+                rec.payloadBytes = sizeof("{\"result\":}") - 1 + rec.resultJson.size();
+            } else {
+                rec.errorJson = "{\"code\":" + jsonEscapeStr(status.errorCode) +
+                                ",\"message\":" + jsonEscapeStr(status.errorMessage) + "}";
+                rec.payloadBytes = sizeof("{\"error\":}") - 1 + rec.errorJson.size();
+                std::string{}.swap(rec.resultJson);
             }
-            emitCollabEvent(callOk ? "request.complete" : "request.failed", sid, "",
-                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
-            return {true, formatReceipt(rec, true)};
+            // The original caller gets the payload even when too large to cache.
+            auto response = formatReceipt(rec, sid, reqId, true);
+            emitCollabEvent(status.completed ? "request.complete" : "request.failed", sid, "",
+                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name) +
+                            ",\"error\":" + (status.completed ? "null" : rec.errorJson));
+            if (auto found = state->collabSessions.find(sid); found != state->collabSessions.end()) {
+                auto& session = found->second;
+                --session.pending;
+                session.lastSeenMs = rec.finishedAtMs;
+                session.expiresAtMs = rec.finishedAtMs + static_cast<i64>(session.ttlSeconds) * 1000ll;
+                auto& saved = session.requests.emplace(reqId, std::move(rec)).first->second;
+                retainResult(session, saved);
+            }
+            return {true, std::move(response)};
         });
 
     bus.registerCommand(
-        {"collab.request", "Inspect an attributed request receipt by session and requestId.",
+        {"collab.request", std::string(coordinationSpec("collab.request")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"includeResult", ArgType::Bool, false}}},
-        [state, syncCollab, formatReceipt](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, formatReceipt](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
             auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
+            sit->second.lastSeenMs = nowMs();
+            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
             auto rit = sit->second.requests.find(reqId);
-            if (rit == sit->second.requests.end()) return {false, "NOT_FOUND: Request ID has not been admitted in this session"};
+            if (rit == sit->second.requests.end()) return {false, "Request ID has not been admitted in this session", {}, "NOT_FOUND"};
             const bool inc = CommandBus::getArg<bool>(args, "includeResult") ? *CommandBus::getArg<bool>(args, "includeResult") : true;
-            return {true, formatReceipt(rit->second, inc)};
+            return {true, formatReceipt(rit->second, sid, reqId, inc)};
         });
 
     // =========================================================================
@@ -694,39 +708,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     // =========================================================================
     const auto parseMiniJson = parseMiniJsonValue;
 
-    auto fieldGeneration = [state, observeFieldRevisions, &scene]() -> u64 {
-        const u64 replayRev = scene.historyReplayRevision();
-        const std::array<u64, 12> observed = observeFieldRevisions();
-        const bool replayChanged = (replayRev != state->fieldObservedReplayRev);
-        const bool docChanged = (observed[0] != state->fieldObservedRevisions[0]);
-        if (replayChanged) {
-            state->fieldObservedReplayRev = replayRev;
-            state->fieldObservedRevisions = observed;
-            if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
-            else ++state->typedFieldCasGeneration;
-            if (!docChanged) {
-                state->collabDocEpoch = scene.allocateFreshGuid().toHex();
-                state->fieldCasGeneration = 0;
-            }
-            return state->fieldCasGeneration;
-        }
-        if (observed != state->fieldObservedRevisions) {
-            state->fieldObservedRevisions = observed;
-            if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
-            else ++state->typedFieldCasGeneration;
-            if (docChanged) {
-                state->fieldCasGeneration = 0;
-            } else if (state->fieldCasGeneration >= 9007199254740990ull) {
-                state->collabDocEpoch = scene.allocateFreshGuid().toHex();
-                state->fieldCasGeneration = 0;
-            } else ++state->fieldCasGeneration;
-        }
-        return state->fieldCasGeneration;
-    };
-
     auto typedFieldRevision = [state, fieldGeneration]() -> std::optional<u64> {
-        // fieldGeneration observes documentGeneration itself, including when
-        // scene.new resets the separate canonical epoch/revision pair.
         fieldGeneration();
         if (state->typedFieldCasExhausted) return std::nullopt;
         return state->typedFieldCasGeneration;

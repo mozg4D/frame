@@ -905,7 +905,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (promoted) result.message += "]}";
         result.projection = promoted ? ResultType::PromotedObjects : ResultType::BranchObject;
     };
-    state->collabObservedDocGen = scene.documentGeneration();
     if (meshes) scene.setSurfaceClonerMeshes(*meshes);
     if (plugins) {
         state->plugins = plugins;
@@ -3030,11 +3029,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->clearExportHandles();
             state->currentFilePath.clear();
             state->externalModified = false;
-            state->collabDocId    = scene.allocateFreshGuid().toHex();
-            state->collabDocEpoch = state->collabDocId;
-            state->collabObservedDocGen = scene.documentGeneration();
-            state->collabClaims.clear();
-            state->collabClaimOrder.clear();
             state->activeViewIndex  = 0u;
             state->activeViewSingle = true;
             state->viewCams[0].resetEmptyPerspective();
@@ -3054,8 +3048,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->selectionScope   = "objects";
             state->selectedComponents.clear();
             state->meshStorageHints.clear();
-            state->fieldCasGeneration = 0;
-            state->fieldObservedRevisions.fill(0);
             state->fileMgr.noteRootDocumentEvent({}, "reset", scene);
             return {true, "Created new empty scene"};
         });
@@ -3101,14 +3093,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 state->clearExportHandles();
                 state->currentFilePath       = pathStr;
                 state->externalModified      = false;
-                state->collabDocId           = scene.allocateFreshGuid().toHex();
-                state->collabDocEpoch        = state->collabDocId;
-                state->collabObservedDocGen  = scene.documentGeneration();
-                state->collabClaims.clear();
-                state->collabClaimOrder.clear();
-                state->fieldCasGeneration      = 0;
-                state->fieldObservedReplayRev  = scene.historyReplayRevision();
-                state->fieldObservedRevisions.fill(0);
                 state->fileMgr.setRootScenePath(boundPath);
                 state->fileMgr.noteRootDocumentEvent(boundPath, eventKind, scene);
             };

@@ -50,6 +50,40 @@ struct CommandSpec {
     std::string_view name, description, schema;
 };
 
+// Coordination bypasses the editor FIFO. Its public schema is shared
+// without allocating an operation number or opening a second ticket.
+struct CoordinationSpec { std::string_view name, description, schema; };
+inline constexpr CoordinationSpec coordinationRegistry[] = {
+    {"collab.join", "Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.",
+     R"json({"type":"object","properties":{"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["name"]})json"},
+    {"collab.update", "Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["session"]})json"},
+    {"collab.leave", "Leave and remove this participant's advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]})json"},
+    {"collab.participants", "List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.",
+     R"json({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false})json"},
+    {"collab.claims", "List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.",
+     R"json({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000},"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"descendants":{"type":"boolean"}},"additionalProperties":false})json"},
+    {"collab.claim", "Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"task":{"type":"string","maxLength":4096},"descendants":{"type":"boolean"}},"additionalProperties":false,"required":["session","ids"]})json"},
+    {"collab.release", "Release one of your work notes, or all when claim is omitted. No scene/history changes.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"claim":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]})json"},
+    {"collab.message", "Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"text":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["session","text"]})json"},
+    {"collab.events", "Poll bounded command/presence/message history using stream and after cursor. nextCursor advances over addressed messages too. truncated/reset requires a fresh participants/claims/scene read.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"stream":{"type":"string","maxLength":64},"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false})json"},
+    {"collab.run", "Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"document":{"type":"string","maxLength":64},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0}},"additionalProperties":false,"required":["epoch","revision"]}},"additionalProperties":false,"required":["session","requestId","name"]})json"},
+    {"collab.request", "Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.",
+     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"includeResult":{"type":"boolean"}},"additionalProperties":false,"required":["session","requestId"]})json"},
+};
+
+inline constexpr const CoordinationSpec* coordinationSpec(std::string_view name) {
+    if (name.starts_with("collab."))
+        for (const auto& spec : coordinationRegistry) if (spec.name == name) return &spec;
+    return nullptr;
+}
+
 // The deploy step also emits these descriptors into the synchronous JS registry.
 inline constexpr CommandSpec commandRegistry[] = {
     {Operation::Ungroup, HistoryPolicy::Reversible, ResultType::PromotedObjects,

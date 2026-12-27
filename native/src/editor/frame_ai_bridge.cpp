@@ -4,6 +4,7 @@
 #include "editor/command_service.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -245,6 +246,18 @@ private:
         return false;
     }
 };
+
+// Match browser schema lengths and target hint limits in UTF-16
+// code units, including supplementary characters.
+bool withinStringLimit(std::string_view text, size_t limit) {
+    if (text.size() <= limit) return true;
+    size_t units = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xc0) != 0x80) units += c >= 0xf0 ? 2 : 1;
+        if (units > limit) return false;
+    }
+    return true;
+}
 
 std::string jsonEscape(std::string_view s) {
     std::string out;
@@ -703,14 +716,9 @@ bool validateInput(const JsonVal& schema, const JsonVal& value, std::string& err
     }
     if (type == "string" && value.kind == Kind::String) {
         const auto max = static_cast<size_t>(schema.find("maxLength")->nVal);
-        if (value.sVal.size() <= max) return true;
-        size_t units = 0; // Browser schema length is measured in UTF-16 code units.
-        for (unsigned char c : value.sVal) {
-            if ((c & 0xc0) != 0x80) units += c >= 0xf0 ? 2 : 1;
-            if (units > max) {
-                error = path + " is too long";
-                return false;
-            }
+        if (!withinStringLimit(value.sVal, max)) {
+            error = path + " is too long";
+            return false;
         }
         return true;
     }
@@ -943,7 +951,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
     const std::string& toolName = toolV->sVal;
     const auto* foundSchema = bus.schema(toolName);
     if (!foundSchema) {
-        return {false, "Unknown tool: " + toolName};
+        return {false, "Unknown tool: " + toolName, {}, "UNKNOWN_TOOL"};
     }
 
     if (!refs.empty()) {
@@ -952,6 +960,61 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
     }
 
     const auto* spec = commandSpec(toolName);
+    if (const auto* coordination = coordinationSpec(toolName)) {
+        // Validate before ArgType::Any can erase the distinction between a
+        // JSON array/object and a string containing serialized JSON.
+        static const auto schemas = [] {
+            std::array<JsonVal, std::size(coordinationRegistry)> inputs;
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (!JsonParser(coordinationRegistry[i].schema).parse(inputs[i])) std::abort();
+            return inputs;
+        }();
+        const auto* args = callObj.find("args");
+        const auto& schema = schemas[coordination - coordinationRegistry];
+        std::string error;
+        static const JsonVal empty = [] { JsonVal v; v.kind = JsonVal::Kind::Object; return v; }();
+        if (!validateInput(schema, args ? *args : empty, error)) return {false, error, {}, "INVALID_ARGUMENT"};
+    }
+    const bool observe = bus.observeApiCommand && !toolName.starts_with("collab.") && !isReadOnlyToolName(toolName);
+    std::vector<std::string> targets;
+    const auto hint = [&](const JsonVal* value) {
+        if (value && value->kind == JsonVal::Kind::String && targets.size() < 32u && withinStringLimit(value->sVal, 4096u) &&
+            std::find(targets.begin(), targets.end(), value->sVal) == targets.end())
+            targets.push_back(value->sVal);
+    };
+    const auto collect = [&](std::string_view key, const JsonVal& value) {
+        if (key == "id" || key == "owner") hint(&value);
+        else if (key == "ids" || key == "writes") {
+            for (const auto& item : value.aVal) {
+                if (targets.size() == 32u) break;
+                hint(key == "ids" ? &item : item.find("owner"));
+            }
+        }
+    };
+    // Owner lookup belongs to an admitted command. Failed lookup publishes
+    // the same activity as a handler failure without dispatching a mutation.
+    const auto dispatchApi = [&](const CommandArgs& args, const std::string* missingOwner = nullptr) {
+        std::string targetJson;
+        if (observe) {
+            if (targets.empty()) {
+                if (const auto* input = callObj.find("args")) {
+                    for (std::string_view key : {"id", "owner", "ids", "writes"})
+                        if (const auto* value = input->find(key)) collect(key, *value);
+                }
+            }
+            targetJson = "[";
+            for (const auto& id : targets) {
+                if (targetJson.size() > 1) targetJson.push_back(',');
+                targetJson += jsonEscape(id);
+            }
+            targetJson.push_back(']');
+            bus.observeApiCommand(toolName, targetJson, nullptr);
+        }
+        auto result = missingOwner ? CommandResult{false, "Object not found: " + *missingOwner, {}, "NOT_FOUND"}
+                                   : bus.dispatch(toolName, args, ticket, CommandBus::Reply::Api);
+        if (observe) bus.observeApiCommand(toolName, targetJson, &result);
+        return result;
+    };
     // The low-level batch protocol can reference numeric native handles.
     const bool typed = spec && !(legacy && spec->operation == Operation::Select);
     const bool create = !legacy && toolName == "scene.create";
@@ -983,7 +1046,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 CommandArg owner{};
                 if (!coerceJsonToArg(*ref, ArgType::EntityId, scene, owner) ||
                     (key == "id" && !std::get<EntityId>(owner).isValid()))
-                    return {false, "Object not found: " + ref->sVal, {}, "NOT_FOUND"};
+                    return dispatchApi(cargs, &ref->sVal);
                 cargs.emplace(key, std::move(owner));
             }
         }
@@ -1003,14 +1066,14 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                     if (create || spec->operation == Operation::Select) {
                         CommandArg owner{};
                         if (!coerceJsonToArg(ref, ArgType::EntityId, scene, owner) || !std::get<EntityId>(owner).isValid())
-                            return {false, "Object not found: " + ref.sVal, {}, "NOT_FOUND"};
+                            return dispatchApi(cargs, &ref.sVal);
                         ids.push_back(std::get<EntityId>(owner));
                         continue;
                     }
                     const auto guid = Guid128::fromHex(ref.sVal);
                     const auto id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
                     if (!id.isValid() || ref.sVal.find_first_of("ABCDEF") != std::string::npos)
-                        return {false, "Object not found: " + ref.sVal, {}, "NOT_FOUND"};
+                        return dispatchApi(cargs, &ref.sVal);
                     ids.push_back(id);
                 }
                 cargs[k] = std::move(ids);
@@ -1045,7 +1108,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         if (create) cargs.try_emplace("inputs", std::vector<EntityId>{});
     }
     const auto replay = scene.historyReplayRevision();
-    auto result = bus.dispatch(toolName, cargs, ticket, CommandBus::Reply::Api);
+    auto result = dispatchApi(cargs);
     if (result.ok && spec && spec->result == ResultType::History && result.message.empty()) {
         result.message = formatLiveSelectionJson(scene, "object", "objects", {}, scene.historyReplayRevision() != replay);
     } else if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
@@ -1120,7 +1183,9 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 << ",\"description\":" << jsonEscape(s->description)
                 << ",\"annotations\":{\"readOnlyHint\":" << (isReadOnlyToolName(s->name) ? "true" : "false") << "}"
                 << ",\"inputSchema\":";
-            if (const auto* spec = commandSpec(s->name)) {
+            if (const auto* coordination = coordinationSpec(s->name)) {
+                oss << coordination->schema;
+            } else if (const auto* spec = commandSpec(s->name)) {
                 oss << spec->schema;
             } else if (const auto* input = sceneInputSchema(s->name)) {
                 oss << jsonSerialize(*input);
@@ -1168,7 +1233,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 std::ostringstream oss;
                 oss << "{\"ok\":true,\"name\":" << jsonEscape(s->name)
                     << ",\"description\":" << jsonEscape(s->description);
-                if (const auto* spec = commandSpec(s->name)) oss << ",\"inputSchema\":" << spec->schema;
+                if (const auto* coordination = coordinationSpec(s->name)) oss << ",\"inputSchema\":" << coordination->schema;
+                else if (const auto* spec = commandSpec(s->name)) oss << ",\"inputSchema\":" << spec->schema;
                 oss << ",\"params\":[";
                 for (size_t pi = 0; pi < s->params.size(); ++pi) {
                     if (pi > 0) oss << ",";
@@ -1216,8 +1282,10 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         return oss.str();
     }
 
-    const auto reject = [local](std::string_view error, const char* code = "INVALID_ARGUMENT") {
-        if (local) local->errorCode = code;
+    CommandResult batchStatus{false, {}, {}, "INVALID_ARGUMENT"};
+    const auto reject = [local, &batchStatus](std::string_view error, const char* code = "INVALID_ARGUMENT") {
+        batchStatus.code = code;
+        if (local) { local->errorCode = code; local->errorMessage = error; }
         return "{\"ok\":false,\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
     };
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
@@ -1296,17 +1364,10 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         const bool allOk = receipt.ok();
         const auto completedCount = receipt.completed;
         const auto failedIndex = receipt.failedIndex;
-        if (local) {
-            local->completed = atomic ? allOk : true;
-            if (atomic && !allOk) {
-                if (failedIndex >= 0 && static_cast<size_t>(failedIndex) < prevResults.size() &&
-                    prevResults[static_cast<size_t>(failedIndex)].code) {
-                    local->errorCode = prevResults[static_cast<size_t>(failedIndex)].code;
-                } else {
-                    local->errorCode = "BATCH_FAILED";
-                }
-            }
-        }
+        // A returned batch receipt is a completed invocation even when a
+        // step failed. Preserve the rollback and individual result details.
+        batchStatus.ok = true;
+        if (local) local->completed = true;
         oss << "],\"ok\":" << (allOk ? "true" : "false")
             << ",\"completed\":" << completedCount;
         if (atomic) {
@@ -1333,7 +1394,10 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const JsonVal* atomV = aV->find("atomic");
             const bool stopOnError = (!contV || !contV->bVal);
             const bool atomic = (atomV && atomV->bVal);
-            return executeValidatedBatch(*cmdsV, stopOnError, atomic);
+            if (bus.observeApiCommand) bus.observeApiCommand("api.batch", "[]", nullptr);
+            auto response = executeValidatedBatch(*cmdsV, stopOnError, atomic);
+            if (bus.observeApiCommand) bus.observeApiCommand("api.batch", "[]", &batchStatus);
+            return response;
         }
         auto result = invokeToolFromJson(root, bus, scene, nullptr);
         if (local) local->completed = result.ok;
@@ -1342,7 +1406,17 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
             if (!result.code) result.code = "INVALID_ARGUMENT";
         }
-        if (local && result.code) local->errorCode = result.code;
+        if (local) {
+            if (result.ok) {
+                JsonVal parsed;
+                if (!result.message.empty() && (result.message.front() == '{' || result.message.front() == '[')
+                    && JsonParser(result.message).parse(parsed)) return std::move(result.message);
+                return "{\"message\":" + jsonEscape(result.message) + "}";
+            }
+            if (result.code) local->errorCode = result.code;
+            local->errorMessage = std::move(result.message);
+            return {};
+        }
         return serializeResult(result, scene);
     }
 

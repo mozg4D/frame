@@ -54,6 +54,7 @@ bool writeBytesToFile(const std::filesystem::path& outPath,
 struct LocalCallStatus {
     bool completed = false;
     const char* errorCode = "COMMAND_FAILED";
+    std::string errorMessage;
 };
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
                                LocalCallStatus* local = nullptr);

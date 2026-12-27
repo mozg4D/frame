@@ -1,4 +1,5 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {checkCollaborationClaims,checkOwnerActivity,checkUnknownCommand} from './collaboration-inputs.mjs';
 import assert from "node:assert/strict";
 import {webcrypto, createHash} from "node:crypto";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
@@ -58,7 +59,7 @@ function environment(){
  ${replaceCode(extractFunction(html,'createFrameCollaboration'),'clock=Date.now','clock=()=>hooks.time')}
  ${extractFunction(aiSource,'call')}
  ${fragment('const collaboration=createFrameCollaboration(', 'const listTools=')}
- return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v};
+ return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v,descriptor:tools.get('collab.run'),hints:collaboration.wrap('scene.hints',false,()=>{})};
  `;
  return {...new Function('input','hooks','crypto','FrameWasmCore',code)({A,B,C},hooks,webcrypto,commandCore),hooks};
 }
@@ -70,6 +71,52 @@ async function collaborationChecks(){
  const join=async(e,name='Chat',ttlSeconds=1800)=>(await e.call('collab.join',{name,ttlSeconds})).participant.id;
  const run=(e,session,id,name='scene.update',args={id:A,name:id},extra={})=>e.call('collab.run',{session,requestId:id,name,args,...extra});
 
+ await check('G18 shared collab.run schema preserves coordination and strict optional preconditions',async()=>{
+  const e=environment(),a=await join(e),d=e.descriptor;
+  const text=maxLength=>({type:'string',maxLength});
+  assert.equal(d.coordination,true);
+  assert.deepEqual(d.inputSchema,{type:'object',additionalProperties:false,required:['session','requestId','name'],
+   properties:{session:text(64),requestId:text(128),name:text(4096),document:text(64),
+    args:{type:'object',properties:{},additionalProperties:true},
+    expected:{type:'object',properties:{epoch:text(4096),revision:{type:'integer',minimum:0}},
+     required:['epoch','revision'],additionalProperties:false}}});
+  const good={session:a,requestId:'x',name:'scene.update',args:{id:A,name:'Changed'}};
+  for(const bad of [{args:'{}'},{args:null},{args:[]},{expected:'{}'},{expected:{}},{document:null},{extra:1},{requestId:'\u3000'},
+   {requestId:'\u{1F4A1}'.repeat(65)},{expected:{epoch:'x',revision:-1}},{expected:{epoch:'x',revision:2**53}}])
+   await assert.rejects(e.call('collab.run',{...good,...bad}),{code:'INVALID_ARGUMENT'});
+  assert.equal(e.hooks.effects,0);
+  const pin={...good,requestId:'\u{1F4A1}'.repeat(64)};
+  assert.equal((await e.call('collab.run',{...pin,document:''})).state,'complete');
+  await assert.rejects(e.call('collab.run',pin),{code:'REQUEST_ID_REUSED'});
+  assert.equal(e.hooks.effects,1);
+ });
+ await check('Command activity keeps the first 32 distinct bounded owner hints',async()=>{
+  const e=environment(),a=await join(e);
+  function* ids(){
+   yield A; yield 'x'.repeat(4097);
+   for(let i=0;i<30;i++)yield 'owner-'+i;
+   yield 'unused';
+   throw Error('Traversed the unused selection tail');
+  }
+  await e.hints({id:A,owner:B,ids:ids()});
+  const activity=(await e.call('collab.events',{session:a})).events.filter(x=>x.name==='scene.hints');
+  assert.deepEqual(activity.map(x=>x.type),['command.started','command.completed']);
+  for(const event of activity)assert.deepEqual(event.targets,[A,B,...Array.from({length:30},(_,i)=>'owner-'+i)]);
+ });
+ await check('Unknown commands and batch steps preserve distinct replayable failure codes',async()=>{
+  const e=environment();
+  await checkUnknownCommand(e.call,await join(e));
+ });
+ await check('Owner resolution is observable after schema and reference validation',async()=>{
+  const e=environment();
+  await checkOwnerActivity(e.call,await join(e),A);
+  assert.equal(e.hooks.effects,3);
+  assert.equal(e.nodes[0].name,'Last');
+ });
+ await check('Typed collaboration inputs reject malformed scopes and preserve Unicode limits',async()=>{
+  const e=environment();
+  await checkCollaborationClaims(e.call,await join(e));
+ });
  await check('Advisory scopes overlap through ancestors and live reparenting; native writes stay unrestricted',async()=>{
   const e=environment(),a=await join(e,'A'),b=await join(e,'B');const first=await e.call('collab.claim',{session:a,ids:[A],task:'Assembly'}),second=await e.call('collab.claim',{session:b,ids:[B]});assert.equal(second.advisory,true);assert.equal(second.overlapCount,1);
   await run(e,b,'free-write');assert.equal(e.nodes[0].name,'free-write');assert.equal((await e.call('collab.claims',{ids:[B]})).total,2);
@@ -100,6 +147,39 @@ async function collaborationChecks(){
  await check('Optional scene CAS rejects stale edits while independent unguarded work remains allowed',async()=>{
   const e=environment(),a=await join(e),observed=(await e.call('collab.participants')).document;await e.call('scene.update',{id:C,name:'Other edit'});const stale=await run(e,a,'cas','scene.update',{id:A,name:'Stale'},{document:observed.id,expected:{epoch:observed.epoch,revision:observed.revision}});assert.equal(stale.error.code,'CONFLICT');assert.equal(e.nodes[0].name,undefined);assert.equal((await run(e,a,'allowed')).state,'complete');
  });
+ await check('G18/G23 malformed CAS, failed receipt, replacement and ID retention across 513 newer requests',async()=>{
+  const e=environment(),a=await join(e,'A'),b=await join(e,'B');
+  const state=()=>e.call('collab.participants');
+  const events=async({stream,cursor})=>{
+   const page=await e.call('collab.events',{stream,after:cursor,session:b});
+   assert.ok(!page.reset&&!page.truncated&&!page.hasMore);
+   assert.equal(page.nextCursor,cursor+page.events.length);
+   return page.events;
+  };
+  const first=await state(),{epoch,revision}=first.document;
+  const edit={session:a,requestId:'write',name:'scene.update',args:{id:A,name:'Saved'},expected:{epoch,revision}};
+  await assert.rejects(e.call('collab.run',{...edit,expected:{epoch,revision,extra:true}}),{code:'INVALID_ARGUMENT'});
+  assert.deepEqual(await events(first),[]);
+  const done=await e.call('collab.run',edit);
+  assert.equal(done.state,'complete');
+  assert.deepEqual((await events(first)).map(x=>x.type),
+   ['request.queued','command.started','scene.observed','command.completed','request.complete']);
+  const before=await state(),stale={...edit,session:b};
+  const failed=await e.call('collab.run',stale);
+  assert.equal(failed.state,'failed');assert.equal(failed.error.code,'CONFLICT');
+  assert.deepEqual(await e.call('collab.run',stale),failed);
+  assert.deepEqual((await events(before)).map(x=>x.type),['request.queued','request.failed']);
+  assert.equal(e.hooks.effects,1);
+  await e.call('collab.claim',{session:b,ids:['scene']});
+  const marker=await state(),opened=await run(e,b,'new','scene.new',{});
+  const log=await events(marker);
+  assert.deepEqual(log.map(x=>x.type),['request.queued','command.started','document.changed','command.completed','request.complete']);
+  assert.equal(log[2].releasedClaims,1);assert.equal(log[2].document,opened.finalDocument);
+  for(let i=0;i<513;i++)await run(e,a,'fill-'+i);
+  const replay=await e.call('collab.run',edit);
+  assert.equal(replay.resultAvailable,false);assert.equal(replay.document,first.document.id);
+  assert.equal(e.hooks.effects,514);
+ },4000);
  await check('Attributed batches keep native FIFO and partial receipts; coordination nesting rejects before mutation',async()=>{
   const e=environment(),a=await join(e),commands=[{name:'scene.update',args:{id:A,name:'one'}},{name:'scene.fail'},{name:'scene.update',args:{id:A,name:'skipped'}}];const receipt=await run(e,a,'batch','api.batch',{commands});assert.equal(receipt.state,'complete');assert.equal(receipt.result.ok,false);assert.equal(receipt.result.completed,1);assert.equal(e.nodes[0].name,'one');await run(e,a,'batch','api.batch',{commands});assert.equal(e.hooks.effects,1);
   const bad=await run(e,a,'nest','api.batch',{commands:[{name:'scene.update',args:{id:A,name:'bad'}},{name:'collab.participants'}]});assert.equal(bad.state,'failed');assert.equal(e.hooks.effects,1);const log=await e.call('collab.events');assert.ok(log.events.some(x=>x.type==='command.completed'&&x.name==='scene.update'&&x.session===a&&x.requestId==='batch'));

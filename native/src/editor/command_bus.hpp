@@ -96,6 +96,9 @@ public:
     // API adapters may project committed objects while this ticket still owns
     // the scene. Menu commands and the log keep only the handler's status.
     std::function<void(Operation, CommandResult&)> projectReply;
+    // API-only activity observer. A null result marks entry. Target hints
+    // are bounded JSON from the resolved public arguments, never geometry.
+    std::function<void(std::string_view, std::string_view, const CommandResult*)> observeApiCommand;
     CommandService service;
     std::function<bool()> gestureActive;
     bool busy() const { return gestureActive && gestureActive(); }
