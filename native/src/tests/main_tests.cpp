@@ -3079,6 +3079,46 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                       std::abs(scCow.morphTag(ca)->poses[0].weight - 60.0) < 1e-6,
                       "C-97 morph.edit keeps editSession exited and applies requested weight");
 
+                // A Redo lease must cover the newly allocated slot after a shared mesh forks.
+                {
+                    SceneStore history;
+                    std::vector<CanonicalMesh> planes{primitives::makePlane(1.f, 1.f, 10, 10)};
+                    history.setCanonicalMeshesRef(&planes);
+                    EntityCreateDesc desc{};
+                    desc.kind = EntityKind::Mesh;
+                    desc.meshIndex = 0;
+                    desc.localSphere = planes[0].sphere;
+                    const auto owner = history.createEntity(desc);
+                    const auto sibling = history.createEntity(desc);
+                    auto& tag = history.ensureMorphTag(owner);
+                    tag.capturePolygonRest(planes[0]);
+                    tag.mode = MorphMode::Solve;
+                    auto& pose = tag.poses.emplace_back();
+                    pose.id = pose.name = "Raise";
+                    for (u32 v = 0; v < planes[0].positions.size(); ++v) pose.deltas.emplace_back(v, Vec3f{0,1,0});
+                    const u64 minBytes = 2 * (planes[0].positions.size() * sizeof(Vec3f) +
+                                               planes[0].indices.size() * sizeof(u32) + tag.restPositions.size() * sizeof(Vec3f));
+                    editor::CommandBus morphBus;
+                    editor::registerCoreSceneCommands(morphBus, history, nullptr, &planes);
+                    const auto result = editor::executeFrameAiJson(
+                        R"({"op":"call","tool":"morph.edit","args":{"id":")" + history.guids()[history.toDense(owner)].toHex() +
+                        R"(","action":"set","values":{"Raise":100}}})", morphBus, history);
+                    const auto slot = [&](EntityId id) { return history.meshIndices()[history.toDense(id)]; };
+                    const auto fork = slot(owner);
+                    bool replay = result.find("\"ok\":true") != std::string::npos && history.historyBytes() >= minBytes &&
+                                  fork != 0 && fork < planes.size();
+                    for (int n = 0; replay && n < 2; ++n) {
+                        replay = history.undo() && slot(owner) == 0 && history.reclaimUnreferencedMeshes(planes) == 0 &&
+                                 history.redo() && slot(owner) == fork && fork < planes.size() &&
+                                 !planes[fork].positions.empty() && planes[fork].positions[0].y == 1.f &&
+                                 slot(sibling) == 0 && planes[0].positions[0].y == 0.f;
+                    }
+                    CHECK(replay && history.undo(), "C-94 Morph Redo keeps its COW mesh after slot reclamation");
+                    history.clearHistory();
+                    CHECK(history.reclaimUnreferencedMeshes(planes) == 1 && planes.size() == 1,
+                          "C-94 clearing Morph Redo releases only its unused copy");
+                }
+
                 // C-98: morph_math::capturePoseKey multi-component exact reconstruction at q=100 (Linear/Arc/Spline)
                 morph_math::ReferenceData mref{};
                 mref.vertices = {

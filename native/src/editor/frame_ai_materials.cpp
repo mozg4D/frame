@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "scene/scene_store_internal.hpp"
 
 namespace frame::editor::ai_detail {
 
@@ -1212,6 +1213,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 Guid128                       splineOwnerGuid{};
                 std::vector<AnimationTrack>   ownerAnimTracks;
                 TimelineState                 timeline{};
+
+                u64 retainedBytes() const {
+                    u64 bytes = sizeof(*this) + store_detail::vectorHeapBytes(ownerAnimTracks);
+                    if (mesh) bytes += canonicalMeshHeapBytes(*mesh);
+                    if (tag) bytes += morphTagHeapBytes(*tag);
+                    if (spline) bytes += store_detail::splineCageHeapBytes(spline->cage);
+                    for (const auto& track : ownerAnimTracks) {
+                        bytes += store_detail::vectorHeapBytes(track.keys) + store_detail::stringHeapBytes(track.propertyPath);
+                    }
+                    return bytes;
+                }
             };
             auto captureMorphSnap = [&]() -> MorphSnap {
                 MorphSnap s{};
@@ -1256,7 +1268,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 self.markCadDirty();
             };
-            auto commitMorphUndo = [&](const MorphSnap& before, const std::string& label) {
+            MorphSnap before = captureMorphSnap();
+            auto commitMorphUndo = [&](const std::string& label) {
                 MorphSnap after = captureMorphSnap();
                 const bool animChanged = [&]() {
                     if (before.ownerAnimTracks.size() != after.ownerAnimTracks.size()) return true;
@@ -1274,9 +1287,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 HistoryEntry he{};
                 he.label = label;
                 HistoryCustomOp op{};
-                op.approxBytes = 1024u + (before.ownerAnimTracks.size() + after.ownerAnimTracks.size()) * 256u;
+                op.approxBytes = before.retainedBytes() + after.retainedBytes();
                 if (before.meshIdx != kInvalidU32) op.meshLeases.push_back(before.meshIdx);
-                op.sceneUndoFn = [restoreMorphSnap, b = before, animChanged, tlChanged](SceneStore& self) {
+                if (after.meshIdx != kInvalidU32 && after.meshIdx != before.meshIdx) op.meshLeases.push_back(after.meshIdx);
+                op.sceneUndoFn = [restoreMorphSnap, b = std::move(before), animChanged, tlChanged](SceneStore& self) {
                     restoreMorphSnap(self, b, animChanged, tlChanged);
                 };
                 op.sceneRedoFn = [restoreMorphSnap, a = std::move(after), animChanged, tlChanged](SceneStore& self) {
@@ -1293,8 +1307,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
             };
 
-            const MorphSnap beforeSnap = captureMorphSnap();
-
             if (act == "addtag" || act == "create") {
                 const EntityKind ek = scene.kinds()[scene.toDense(id)];
                 const EntityId splineSrc = scene.resolveSplineSource(id);
@@ -1309,7 +1321,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const u32 mi = scene.meshIndices()[scene.toDense(id)];
                     if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
                 }
-                commitMorphUndo(beforeSnap, "Attach Morph Tag");
+                commitMorphUndo("Attach Morph Tag");
                 return {true, "{\"tag\":" + formatTagJson(mt) + "}", id};
             }
 
@@ -1370,7 +1382,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 mt->activePoseIndex = static_cast<u32>(mt->poses.size() - 1u);
                 mt->activePoseId = mt->poses.back().id;
                 ++mt->evalRevision;
-                commitMorphUndo(beforeSnap, "Add Morph Pose");
+                commitMorphUndo("Add Morph Pose");
                 return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
 
@@ -1431,7 +1443,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     pose.deltas.clear();
                     pose.handleDeltas.clear();
                     ++mt->evalRevision;
-                    commitMorphUndo(beforeSnap, "Capture Morph Pose");
+                    commitMorphUndo("Capture Morph Pose");
                     return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
                 }
                 const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("Pose " + std::to_string(mt->poses.size() + 1));
@@ -1444,7 +1456,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 mt->activePoseIndex = static_cast<u32>(mt->poses.size() - 1u);
                 mt->activePoseId = mt->poses.back().id;
-                commitMorphUndo(beforeSnap, "Add Morph Pose");
+                commitMorphUndo("Add Morph Pose");
                 return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
 
@@ -1473,7 +1485,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     return {false, "Unknown Morph mode: " + *modeArg + " (expected Solve|Edit|Modelling)"};
                 }
                 evalNow();
-                commitMorphUndo(beforeSnap, "Set Morph Mode");
+                commitMorphUndo("Set Morph Mode");
                 return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
 
@@ -1555,7 +1567,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 ++mt->evalRevision;
                 evalNow();
-                commitMorphUndo(beforeSnap, "Solve Morph");
+                commitMorphUndo("Solve Morph");
                 std::ostringstream oss;
                 oss.precision(15);
                 oss << "{\"tag\":" << formatTagJson(*mt)
@@ -1577,14 +1589,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const std::string oldName = (idx < mt->poses.size()) ? mt->poses[idx].name : std::string{};
                 if (idx >= mt->poses.size() || !nm || !mt->renamePose(idx, *nm)) return {false, "Rename pose failed"};
                 scene.animation().renameMorphPoseTracks(scene.guids()[scene.toDense(id)], mt->uid, oldName, *nm);
-                commitMorphUndo(beforeSnap, "Rename Morph Pose");
+                commitMorphUndo("Rename Morph Pose");
                 return {true, "Renamed pose", id};
             }
             if (act == "remove" && (!poseTok || poseTok->empty())) {
                 if (mt->editSession.active) scene.exitMorphEditSession(id);
                 scene.removeMorphTag(id);
                 evalNow();
-                commitMorphUndo(beforeSnap, "Remove Morph Tag");
+                commitMorphUndo("Remove Morph Tag");
                 return {true, "Removed MorphTag", id};
             }
             if (act == "deletepose" || act == "delete" || act == "remove") {
@@ -1593,7 +1605,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 scene.animation().removeMorphPoseTracks(scene.guids()[scene.toDense(id)], mt->uid, removedName, idx);
                 mt->removePose(idx);
                 evalNow();
-                commitMorphUndo(beforeSnap, "Delete Morph Pose");
+                commitMorphUndo("Delete Morph Pose");
                 return {true, "Deleted pose", id};
             }
 
@@ -1895,7 +1907,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 *mt = std::move(working);
                 ++mt->evalRevision;
                 evalNow();
-                commitMorphUndo(beforeSnap, "Edit Morph");
+                commitMorphUndo("Edit Morph");
                 return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
 
@@ -1906,7 +1918,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const MorphInterp mi = (s == "arc") ? MorphInterp::Arc : (s == "spline" ? MorphInterp::Spline : MorphInterp::Linear);
                 if (idx >= mt->poses.size() || !mt->setPoseInterp(idx, mi)) return {false, "Pose not found"};
                 evalNow();
-                commitMorphUndo(beforeSnap, "Set Morph Interpolation");
+                commitMorphUndo("Set Morph Interpolation");
                 return {true, "Updated Morph interp", id};
             }
             return {false, "Unknown morph.edit action: " + act};

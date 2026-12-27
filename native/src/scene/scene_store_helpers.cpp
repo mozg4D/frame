@@ -222,6 +222,7 @@ u64 fieldHeapBytes(const FrameFieldEntry& field) {
 u64 morphHeapBytes(const MorphTag& morph) {
     u64 bytes = stringHeapBytes(morph.uid) + stringHeapBytes(morph.activePoseId) +
                 vectorHeapBytes(morph.restPositions) + vectorHeapBytes(morph.restIndices) +
+                vectorHeapBytes(morph.polygonVertexIds) + vectorHeapBytes(morph.polygonLogicalAliases) +
                 splineCageHeapBytes(morph.restCage) +
                 vectorHeapBytes(morph.poses) + vectorHeapBytes(morph.editSession.origWeights);
     for (const auto& vid : morph.polygonVertexIds) bytes += stringHeapBytes(vid);
