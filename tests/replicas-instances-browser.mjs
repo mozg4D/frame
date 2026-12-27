@@ -699,7 +699,8 @@ async function navigationLodChecks(page){
           bound:rows.every(({m})=>m.positions===source.positions&&m.indices===source.indices&&m.normals===source.normals&&
             m.triangleCount===source.triangleCount&&m.connected.flags===source.replicaFlags&&m.connected.flags!==source.connected.flags)});
       }
-      return {count:rows.length,nested:rows.filter(({m})=>m.replicaSource?.replicaSource===source).length,phases,transforms};
+      return {count:rows.length,nested:rows.filter(({m})=>m.replicaSource?.replicaSource===source).length,
+        traversalRanges:rows.filter(({m})=>m.connected.range).length,phases,transforms};
     }finally{window.removeEventListener('frame-engine-transform',onTransform);}
   });
   const {count,nested,phases,transforms}=result;
@@ -709,6 +710,7 @@ async function navigationLodChecks(page){
   check('Camera LOD keeps occurrence identity, pose, ranges and shared geometry',
     phases.every(p=>p.stable&&p.ranges&&p.bound),phases);
   check('Camera LOD does not publish transform edits',transforms===0,result);
+  check('Camera-only occurrences do not allocate connected selection ranges',result.traversalRanges===0,result);
   const ms=Math.max(...phases.slice(1).map(p=>p.ms));
   timings.push({name:'Cached assembly LOD transition',ms,budgetMs:500});
   check('Cached camera LOD settles within budget',ms<500,phases);

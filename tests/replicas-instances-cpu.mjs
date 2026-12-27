@@ -188,20 +188,23 @@ export async function clonerCopyRollbackCPUChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
-const scope=extractFunction(html,'retainBorrowed')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(')+'\n'+extractFunction(html,'syncReplicas');
+const scope=['retainBorrowed','meshRenderGroups','connectedSeedGroup','syncReplicas'].map(name=>extractFunction(html,name)).join('\n')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const harness=new Function('env','FrameWasmCore',`
- const {scene,nodes,track,FM}=env, noop=()=>{},renderer={device:{queue:{writeBuffer:noop}}},gpuLeases=new WeakMap(),
+ const {scene,nodes,track,FM}=env, noop=()=>{},pipeline={getBindGroupLayout:noop},
+  renderer={pipeline,edgePipeline:pipeline,dummyTexture:{view:{}},connected:{},device:{
+   createBindGroup:desc=>desc,queue:{writeBuffer:(buffer,_,data)=>track.writes.push([buffer,...data])}}},
+  gpuLeases=new WeakMap(),computeGroup=(gpu,pipe,resources)=>resources,poseUniform=noop,
   splineDisplays=new Map(),replicaPlacements=new Map(),surfaceSamplers=new Map(),splineLoadBatch=false,selectionScope='objects',objectSelection=[],
   GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,COPY_SRC:8},
   FrameSpline={generators:new Set(),states:new Map(),generatorSources:()=>[],consumesInput:()=>true},
   window={FrameSpline},FramePlugins={owner:()=>null},polygonGenerator=()=>false,
   frameSoloContains=()=>true,acknowledgeReplicaPublication=noop,
   byId=new Map(nodes.map(n=>[n.id,n])),node=id=>byId.get(id),
-  objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,meshRenderGroups=noop,
+  objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,
   classifiedSurfaceWire=()=>false,replicaResources=()=>[],syncPoseWorld=()=>false,deferHoverMaps=noop,draw=noop,
   meshAllocator=(r,m)=>(label)=>{
-   if(label==='instance face range'&&m.hashId===env.failOwner){
+   if(label==='triangle ID base'&&m.hashId===env.failOwner){
     if(++track.attempts===env.failAt)throw new RangeError('Injected out of memory allocating native occurrence');
    }
    const resource={label};m.buffers.push(resource);return resource;
@@ -213,7 +216,7 @@ const harness=new Function('env','FrameWasmCore',`
    for(const n of nodes)if(n.parent){const group=sourceChildren.get(n.parent)||[];group.push(n);sourceChildren.set(n.parent,group);}return {owners,ownerSet,sourceChildren,nodeByHash};};
  let replicaBuilding=false,selectedMeshes=[],selectedMesh=null,appearanceSignature='';
  ${scope}
- return {syncReplicas};
+ return {syncReplicas,seed:mesh=>connectedSeedGroup(renderer,mesh,{closest:{}})};
 `);
 const I=()=>Array.from({length:16},(_,i)=>i%5===0?1:0);
 const FM={I,inv:()=>I(),mul:(a,b)=>{const r=I();for(let k=12;k<15;k++)r[k]=a[k]+b[k];return r;},equal:(a,b)=>a.every((v,i)=>v===b[i])};
@@ -221,12 +224,19 @@ const root=(name,type,parent=null,params={})=>({id:name,nativeHash:name,type,par
 const matrix=(count,spacing=12)=>({type:'matrix','count x':count,'count y':1,'count z':1,'spacing x':spacing,'spacing y':0,'spacing z':0});
 const A=root('A','cloner',null,matrix(2)),B=root('B','cloner',null,matrix(2)),a=root('a','mesh','A'),b=root('b','mesh','B');
 const source=hash=>({hashId:hash,triangleCount:4,count:12,vertexCount:4,normalCount:4,buffers:[],connected:{},boundsMin:[0,0,0],boundsMax:[1,1,1],version:0,indices:{},positions:{},normals:{},renderIndices:{},edgeCounts:[6]});
-const scene={meshes:[source('a'),source('b')]},track={attempts:0,disposed:[],released:[]},
+const scene={meshes:[source('a'),source('b')]},track={attempts:0,disposed:[],released:[],writes:[]},
  env={scene,nodes:[A,B,a,b],track,FM,failOwner:null,failAt:Infinity},api=harness(env,await loadActualBrowserFrameWasmCore());
 const outputs=name=>scene.meshes.filter(m=>m.hashId===name);
 api.syncReplicas();
 const oldA=outputs('A'),oldB=outputs('B'),oldPose=oldA.map(m=>m.replicaMatrix.slice()),oldFace=oldA.map(m=>m.faceBase);
 assert.equal(oldA.length,2);assert.equal(oldB.length,2);
+assert.ok([...oldA,...oldB].every(m=>m.connected.range===null),'Display does not allocate per-occurrence traversal ranges');
+const last=oldB[1], group=api.seed(last), range=last.connected.range;
+assert.equal(range.label,'instance face range');
+assert.equal(group[5],range);
+assert.deepEqual(track.writes.at(-1),[range,last.faceBase,last.triangleCount,0,0]);
+assert.equal(api.seed(last)[5],range);
+assert.ok([...oldA,oldB[0]].every(m=>m.connected.range===null));
 A.params=matrix(4,24);env.failOwner='A';env.failAt=2;api.syncReplicas(new Set(['A']));
 assert.match(A.splineError,/Injected out of memory/);assert.equal(track.attempts,2);
 assert.deepEqual(outputs('A'),oldA);assert.equal(outputs('A')[0],oldA[0]);

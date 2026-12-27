@@ -64258,8 +64258,8 @@ state.pending = false; }
               localBoundsMin:[...(source.localBoundsMin||source.boundsMin)],localBoundsMax:[...(source.localBoundsMax||source.boundsMax)]};
             retainBorrowed(m.borrowed);
             built.push(m);
-            const range=lazyBindings?null:meshAllocator(renderer,m)('instance face range',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-            m.connected={...source.connected,flags:canonical.replicaFlags,range};
+            // Only connectedSeedGroup consumes this range. Allocate it on the first traversal.
+            m.connected={...source.connected,flags:canonical.replicaFlags,range:null};
             if(source.parts)m.parts=source.parts.map(p=>({...p,owner:m}));
             if(!lazyBindings)meshRenderGroups(renderer,m);
             changed=true;
