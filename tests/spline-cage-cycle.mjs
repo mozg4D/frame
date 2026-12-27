@@ -1,0 +1,113 @@
+// One authored spline. Inspect/replace and unedited save/reopen are independent.
+// Use --fixture for a codec-only control, --headless for PWA or --desktop --binary=... for EXE.
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {H} from './hash-codec-fixture.mjs';
+import {extractBetween} from './source-extract.mjs';
+import {connectNativeBridge, option} from './native-test-harness.mjs';
+
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+const codec=Function('defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
+  +';return createFrameSplineCodec(["spline"]);')(fields=>({...fields}),{spline:['Spline','',{'angle approximation':10}]});
+const id='123456789abcdef0123456789abcdef0';
+const expected={
+  version:2,next:73,approximation:{angle:13},vertices:{v1:[1.123456789012345,0,0],v2:[8,0,0]},
+  segments:{s1:{id:'s1',a:'v1',b:'v2',ha:[4,0,0],hb:[-1,0,0],soft:false,boundary:true,sequence:'q1',approximation:{angle:7}}},
+  sequences:[{id:'q1',first:'v1',closed:false,segments:['s1']}],
+  freeHandles:{v1:{in:[-2,0,0],out:[90,0,0]}}
+};
+async function seed() {
+  const {K,T,address}=H;
+  const rows=[
+    [K.version,T.uint32,Uint32Array.of(1)],[K.all,T.ids,[id]],
+    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}],
+    [address(id,'type'),T.bytes,Uint8Array.of(0)],[address(id,'name'),T.text,'Spline cycle'],
+    [address(id,'spline'),T.bytes,codec.encode({type:'spline',params:{},data:expected})]
+  ];
+  const blobs=await Promise.all(rows.map(async([id,type,value])=>(await H.pack({id,type,value})).blob));
+  return Buffer.from(await new Blob(blobs).arrayBuffer()).toString('base64');
+}
+async function decode(base64) {
+  const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
+  const bytes=await H.read(blob,index.get(H.address(id,'spline')));
+  return codec.decode(bytes).data;
+}
+const errors=[];
+let checks=0;
+function verify(stage,d) {
+  const check=(key,got,want)=>{
+    checks++;
+    if (typeof want==='number'&&typeof got==='number'&&Math.abs(want-got)<1e-14) return;
+    try {assert.deepEqual(got,want);} catch {errors.push({stage,key,got:got??null,want});}
+  };
+  check('freeHandles',d?.freeHandles?.v1,expected.freeHandles.v1);
+  check('vertex precision',d?.vertices?.v1?.[0],expected.vertices.v1[0]);
+  check('angle',d?.approximation?.angle,13);
+  check('next',d?.next,73);
+  check('version',d?.version,2);
+  const edge=d?.segments?.s1;
+  for(const key of ['id','a','b','ha','hb','soft','boundary','sequence','approximation'])
+    check('segment.'+key,edge?.[key],expected.segments.s1[key]);
+  check('sequences',d?.sequences,expected.sequences);
+}
+const fixture=await seed();
+verify('fixture',await decode(fixture));
+assert.deepEqual(errors,[]);
+async function exercise(call) {
+  const open=async base64=>{
+    await call('scene.new');
+    await call('scene.open',{name:'spline-cycle.hash',base64});
+  };
+  const inspect=async()=>(await call('spline.inspect',{id})).data;
+  const save=async stage=>{
+    const {base64}=await call('scene.export',{format:'hash',includeData:true});
+    try {verify(stage,await decode(base64));} catch(e) {errors.push({stage,error:e.message});}
+    return base64;
+  };
+  try {
+    await open(fixture);
+    const untouched=await save('untouched bytes');
+    await open(untouched);
+    verify('untouched reopen',await inspect());
+  } catch(e) {errors.push({stage:'untouched',error:e.message});}
+  await open(fixture);
+  const original=await inspect();
+  verify('inspect',original);
+  await call('spline.replace',{id,data:original});
+  verify('replace',await inspect());
+  const replaced=await save('replaced bytes');
+  await open(replaced);
+  verify('replaced reopen',await inspect());
+}
+let session;
+try {
+  if (option('binary')) {
+    session=await connectNativeBridge({executable:option('binary'),mode:process.argv.includes('--desktop')?'desktop':'cpu-core'});
+    await exercise((name,args={})=>session.call(name,args));
+  } else if (process.argv.includes('--headless')) {
+    const {launch,ready}=await import('../tools/browser.mjs');
+    session=await launch({headless:true});
+    await ready(session.page);
+    const adapter=await session.page.evaluate(()=>{
+      const a=frameEngine.renderer.device.adapterInfo;
+      return [a.vendor,a.architecture,a.device,a.description,a.isFallbackAdapter];
+    });
+    assert.ok(adapter.slice(0,4).some(Boolean)&&!adapter[4]&&!/swiftshader|software|llvmpipe|lavapipe|basic render/i.test(adapter.join(' ')));
+    console.log({adapter});
+    await exercise((name,args={})=>session.page.evaluate(async([name,args])=>{
+      const start=performance.now();
+      while(!frameEngine.idle||frameFiles.busy) {
+        if(performance.now()-start>15000) throw Error('Editor busy before '+name);
+        await new Promise(requestAnimationFrame);
+      }
+      return frameAI.call(name,args);
+    },[name,args]));
+  } else assert.ok(process.argv.includes('--fixture'),'Pass --headless, --binary or --fixture');
+} catch(e) {
+  errors.push({error:e.stack});
+} finally {
+  const exit=await session?.close();
+  if(exit) assert.equal(exit.code,0);
+}
+console.log(JSON.stringify({checks,errors},null,2));
+if(errors.length)process.exitCode=1;
