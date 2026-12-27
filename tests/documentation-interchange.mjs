@@ -100,7 +100,27 @@ async function replay(host,call,dir){
     assert.equal(await textOf(bytes),text);
     fixtures[host]={id,text,bytes};
   });
+  await test('G19-02 inspect CRLF and mixed case',async()=>{
+    const id=await group('References');
+    await set('  α 😀\n\tObject: '+id+'\t\r\nobject: '+id+'\nObject: prose');
+    assert.deepEqual((await call('docs.inspect')).references,[
+      {line:2,hash:id,status:'present'},{line:3,hash:id,status:'present'},{line:4,hash:'prose',status:'invalid'}
+    ]);
+  });
   const path=join(dir,host+'.hash');
+  await test('G19-02 preserve a newer independent edit',async()=>{
+    await group('Imported');
+    await set('Incoming');
+    await writeFile(path,await save(call));
+    await reset();
+    await set('Before');
+    await merge(path);
+    await set('Independent new note');
+    for(const action of ['undo','redo']){
+      assert.equal((await history(action)).changed,true);
+      await equalText('Independent new note');
+    }
+  });
   for(const mode of ['prose','history']){
     await test('G19-02 collision '+mode,async()=>{
       const id=await group('Collision');
@@ -153,23 +173,23 @@ async function replay(host,call,dir){
       }
     });
   }
-  await test('G19-05 invalid open preserves scene',async()=>{
-    const keep=await group('Keep');
-    await set('  retained  ');
-    const bytes=await save(call);
-    await group('Redo');
-    await history('undo');
-    const before=await get();
-    for(const invalid of [42,'z'.repeat(limit-1)+'😀']){
+  for(const invalid of [42,'z'.repeat(limit-1)+'😀']){
+    await test('G19-05 invalid open '+(typeof invalid==='number'?'type':'length'),async()=>{
+      const keep=await group('Keep');
+      await set('  retained  ');
+      const bytes=await save(call);
+      await group('Redo');
+      await history('undo');
+      const before=await get();
       const malformed=await rewrite(bytes,invalid);
       await assert.rejects(()=>open(call,malformed));
       assert.deepEqual(await ids(),[keep]);
       assert.deepEqual(await get(),before);
-    }
-    assert.equal((await history('redo')).changed,true);
-    await open(call,bytes);
-    await equalText(before.text);
-  });
+      assert.equal((await history('redo')).changed,true);
+      await open(call,bytes);
+      await equalText(before.text);
+    });
+  }
 }
 
 await mkdir(output,{recursive:true});
