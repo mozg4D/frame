@@ -22531,6 +22531,21 @@ static void testU3sDistantSplineGenerators(JobSystem& jobs) {
           "U3s bake distant SplinePatch folds localOrigin and Undo restores");
 }
 
+// Records have their own revision and can precede the envelope revision.
+static std::pair<std::string, std::string> authorResponseVersion(std::string_view response) {
+    using namespace editor::ai_detail;
+    MiniJson reply, body;
+    const auto* message = parseMiniJsonValue(response, reply) ? reply.get("message") : nullptr;
+    const bool parsed = message && message->kind == MiniJson::Kind::String && parseMiniJsonValue(message->sVal, body);
+    const auto* data = parsed ? body.get("data") : nullptr;
+    const auto* epoch = body.get("epoch");
+    const auto* revision = data ? data->get("revision") : nullptr;
+    const bool valid = epoch && epoch->kind == MiniJson::Kind::String && revision && revision->kind == MiniJson::Kind::Number;
+    CHECK(valid, "Author response contains epoch and data.revision");
+    if (!valid) return {};
+    return {epoch->sVal, revision->raw};
+}
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #else
@@ -22764,13 +22779,7 @@ static void testU3uSharedFieldsContract() {
     // Verify C4-DELTA AD-01, AD-02, AD-04, AD-05, AD-06 and HS-01
     auto getAdEpochRev = [&](const std::string& owner) -> std::pair<std::string, std::string> {
         const auto resp = run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"" + owner + "\"}}");
-        const std::string epK = "\\\"epoch\\\":\\\"";
-        const size_t epP = resp.find(epK);
-        std::string ep = (epP != std::string::npos) ? resp.substr(epP + epK.size(), resp.find("\\\"", epP + epK.size()) - (epP + epK.size())) : "";
-        const std::string rvK = "\\\"revision\\\":";
-        const size_t rvP = resp.find(rvK);
-        std::string rv = (rvP != std::string::npos) ? resp.substr(rvP + rvK.size(), resp.find_first_of(",}", rvP + rvK.size()) - (rvP + rvK.size())) : "0";
-        return {ep, rv};
+        return authorResponseVersion(resp);
     };
     const auto [adEp0, adRv0] = getAdEpochRev("scene");
     const std::string rSrc = "a0000000000000000000000000000001";
@@ -23044,8 +23053,7 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         const std::string dupResp = e.run("{\"op\":\"call\",\"tool\":\"scene.duplicate\",\"args\":{\"ids\":[\"" + a + "\"]}}");
         const std::string dup = extractStrField(dupResp, "guid", false);
         const std::string dupInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + dup + "\"}}");
-        const std::string dupEp = extractStrField(dupInsp, "epoch", true);
-        const u64 dupRv = extractU64Field(dupInsp, "revision", true);
+        const auto [dupEp, dupRv] = authorResponseVersion(dupInsp);
         CHECK(!dup.empty() && dup != a &&
               dupInsp.find("\\\"runtime\\\":\\\"managed\\\"") != std::string::npos &&
               dupInsp.find("\\\"status\\\":\\\"available\\\"") != std::string::npos &&
@@ -23054,11 +23062,11 @@ static void testU3vUnifiedAuthorContractAndMerge() {
               "U3v scene.duplicate preserves rawRefsValue/inspect and leaves owner:scene refs untouched (Web rootMapping=null parity)");
         const std::string dupRecs = "{\"id\":\"" + r1 + "\",\"revision\":0,\"name\":\"BndA\",\"kind\":\"binding\",\"refs\":[{\"kind\":\"field\",\"owner\":\"" + dup + "\",\"field\":\"param:size x\"}],\"payload\":{\"target\":0}},"
                                     "{\"id\":\"" + r2 + "\",\"revision\":0,\"name\":\"Dng\",\"kind\":\"source\",\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + missSc + "\"}],\"payload\":{\"language\":\"text\",\"text\":\"d\"}}";
-        const std::string dupNoop = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + std::to_string(dupRv) + "},\"records\":[" + dupRecs + "]}}");
+        const std::string dupNoop = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + dupRv + "},\"records\":[" + dupRecs + "]}}");
         const std::string r3 = "11111111111111111111111111111103";
-        const std::string dupAdd = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + std::to_string(dupRv) + "},\"records\":[" + dupRecs + ",{\"id\":\"" + r3 + "\",\"revision\":0,\"name\":\"Sib\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"ok\"}}]}}");
+        const std::string dupAdd = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"" + dup + "\",\"expected\":{\"epoch\":\"" + dupEp + "\",\"revision\":" + dupRv + "},\"records\":[" + dupRecs + ",{\"id\":\"" + r3 + "\",\"revision\":0,\"name\":\"Sib\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"ok\"}}]}}");
         CHECK(dupNoop.find("\"ok\":true") != std::string::npos &&
-              extractU64Field(dupNoop, "revision", true) == dupRv &&
+              authorResponseVersion(dupNoop) == std::make_pair(dupEp, dupRv) &&
               dupAdd.find("\"ok\":true") != std::string::npos,
               "U3v scene.duplicate allows authorData.replace no-op and add-sibling without phantom CONFLICT");
 
@@ -23295,9 +23303,8 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         const std::string j0 = e.run("{\"op\":\"call\",\"tool\":\"collab.join\",\"args\":{\"name\":\"Peer1\"}}");
         const auto [sess1, dep1, revBeforeAd] = parseCollabState(j0);
         const std::string gSc = e.run("{\"op\":\"call\",\"tool\":\"authorData.get\",\"args\":{\"owner\":\"scene\"}}");
-        const std::string epSc = extractStrField(gSc, "epoch", true);
-        const u64 scAdRev = extractU64Field(gSc, "revision", true);
-        const std::string adW = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + epSc + "\",\"revision\":" + std::to_string(scAdRev) + "},\"records\":[{\"id\":\"99999999999999999999999999999904\",\"revision\":0,\"name\":\"CollabAd\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"c\"}}]}}");
+        const auto [epSc, scAdRev] = authorResponseVersion(gSc);
+        const std::string adW = e.run("{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{\"owner\":\"scene\",\"expected\":{\"epoch\":\"" + epSc + "\",\"revision\":" + scAdRev + "},\"records\":[{\"id\":\"99999999999999999999999999999904\",\"revision\":0,\"name\":\"CollabAd\",\"kind\":\"source\",\"refs\":[],\"payload\":{\"language\":\"text\",\"text\":\"c\"}}]}}");
         const std::string runStaleAd = e.run("{\"op\":\"call\",\"tool\":\"collab.run\",\"args\":{\"session\":\"" + sess1 + "\",\"requestId\":\"req-g602-ad\",\"name\":\"scene.create\",\"args\":{\"type\":\"cube\"},\"expected\":{\"epoch\":\"" + dep1 + "\",\"revision\":" + std::to_string(revBeforeAd) + "}}}");
         CHECK(adW.find("\"ok\":true") != std::string::npos && !sess1.empty() &&
               runStaleAd.find("\"ok\":false") != std::string::npos && runStaleAd.find("CONFLICT") != std::string::npos,
