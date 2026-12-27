@@ -50,16 +50,19 @@ export async function checkCollaborationClaims(call,session) {
 }
 
 export async function checkUnknownCommand(call,session) {
-  // A removed command has a different failure scope from an unknown batch
-  // step. Neither path may dispatch a command or repeat an admitted request.
+  // Bad options fail before the batch starts. An unknown step fails inside
+  // preflight. Replaying either receipt must leave the event cursor alone.
   const name='scene.createGroup',state=()=>call('collab.participants');
   const start=await state();
   await assert.rejects(call(name,{}),{code:'UNKNOWN_TOOL'});
   assert.equal((await state()).cursor,start.cursor);
-  for(const batch of [false,true]){
-    const requestId=batch?'unknown-step':'unknown-command';
-    const input=batch?{name:'api.batch',args:{commands:[{name:'scene.new'},{name}]}}:{name};
-    const code=batch?'INVALID_ARGUMENT':'UNKNOWN_TOOL',before=await state();
+  for(const [requestId,input,code,started] of [
+    ['unknown-command',{name},'UNKNOWN_TOOL',false],
+    ['empty-command',{name:''},'UNKNOWN_TOOL',false],
+    ['bad-flags',{name:'api.batch',args:{atomic:true,continueOnError:true,commands:[{name:'scene.inspect'}]}},'INVALID_ARGUMENT',false],
+    ['unknown-step',{name:'api.batch',args:{commands:[{name:'scene.new'},{name}]}},'INVALID_ARGUMENT',true]
+  ]){
+    const before=await state();
     const run=()=>call('collab.run',{session,requestId,...input});
     const failed=await run();
     assert.equal(failed.state,'failed');
@@ -69,10 +72,10 @@ export async function checkUnknownCommand(call,session) {
     const page=await call('collab.events',{session,after:before.cursor,stream:before.stream});
     assert.equal(page.truncated,false);
     assert.equal(page.reset,false);
-    assert.deepEqual(page.events.map(e=>e.type),batch?
+    assert.deepEqual(page.events.map(e=>e.type),started?
       ['request.queued','command.started','command.failed','request.failed']:
       ['request.queued','request.failed']);
-    if(batch){
+    if(started){
       assert.equal(page.events[1].name,'api.batch');
       assert.equal(page.events[2].code,code);
     }

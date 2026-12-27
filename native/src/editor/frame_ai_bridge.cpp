@@ -934,18 +934,12 @@ bool preflightBatchCall(JsonVal& callObj,
     return true;
 }
 
-CommandResult invokeToolFromJson(const JsonVal& callObj,
+CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& toolName,
                                  CommandBus& bus,
                                  SceneStore& scene,
                                  const std::vector<CommandResult>* prevResults = nullptr,
                                  uint32_t ticket = 0, bool legacy = false,
                                  std::span<const BatchLeaf> refs = {}) {
-    const JsonVal* toolV = callObj.find("tool");
-    if (!toolV) toolV = callObj.find("name");
-    if (!toolV || toolV->kind != JsonVal::Kind::String || toolV->sVal.empty()) {
-        return {false, "Missing string field 'tool'"};
-    }
-    const std::string& toolName = toolV->sVal;
     const auto* foundSchema = bus.schema(toolName);
     if (!foundSchema) {
         return {false, "Unknown tool: " + toolName, {}, "UNKNOWN_TOOL"};
@@ -1286,8 +1280,6 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         return "{\"ok\":false,\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
     };
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
-        if (listArr.aVal.empty() || listArr.aVal.size() > 1000) return reject("arguments.commands has invalid length");
-        if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
         std::vector<BatchRefs> refs(listArr.aVal.size());
         {
             BatchChecks checks;
@@ -1318,15 +1310,15 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& c = listArr.aVal[i];
-            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, ticket, op != "call", refs[i]);
+            const auto* command = c.find("name");
+            if (!command) command = c.find("tool");
+            CommandResult r = invokeToolFromJson(c, command->sVal, bus, scene, &prevResults, ticket, op != "call", refs[i]);
             // A large result can be consumed repeatedly. Release expanded
             // arguments now, including on a partially bound, failed step.
             for (const auto& leaf : refs[i]) *leaf.value = JsonVal{};
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
             decision = bus.service.step(ticket, r.ok);
-            const auto* command = c.find("name");
-            if (!command) command = c.find("tool");
             if (op == "call") {
                 oss << "{\"index\":" << i << ",\"name\":" << jsonEscape(command->sVal)
                     << ",\"ok\":" << (r.ok ? "true" : "false");
@@ -1379,11 +1371,26 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         oss << "}";
         return oss.str();
     };
+    const auto dispatchBatch = [&](JsonVal& commands, bool stopOnError, bool atomic) {
+        if (commands.aVal.empty() || commands.aVal.size() > 1000) return reject("arguments.commands has invalid length");
+        if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
+        // Invalid options never enter the public batch handler. Step preflight
+        // runs inside it and can fail with an attributed command event.
+        if (op != "call" || !bus.observeApiCommand) return executeValidatedBatch(commands, stopOnError, atomic);
+        bus.observeApiCommand("api.batch", "[]", nullptr);
+        auto response = executeValidatedBatch(commands, stopOnError, atomic);
+        bus.observeApiCommand("api.batch", "[]", &batchStatus);
+        return response;
+    };
 
     if (op == "call") {
         const JsonVal* callTool = root.find("tool");
         if (!callTool) callTool = root.find("name");
-        if (callTool && callTool->kind == JsonVal::Kind::String && callTool->sVal == "api.batch") {
+        // collab.run has already admitted a string name, even if empty.
+        // Only the transport treats an empty selector as a missing field.
+        if (!callTool || callTool->kind != JsonVal::Kind::String || (!local && callTool->sVal.empty()))
+            return serializeResult({false, "Missing string field 'tool'"}, scene);
+        if (callTool->sVal == "api.batch") {
             JsonVal* aV = root.find("args");
             if (!aV) return reject("arguments.commands is required");
             std::string error;
@@ -1393,14 +1400,11 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const JsonVal* atomV = aV->find("atomic");
             const bool stopOnError = (!contV || !contV->bVal);
             const bool atomic = (atomV && atomV->bVal);
-            if (bus.observeApiCommand) bus.observeApiCommand("api.batch", "[]", nullptr);
-            auto response = executeValidatedBatch(*cmdsV, stopOnError, atomic);
-            if (bus.observeApiCommand) bus.observeApiCommand("api.batch", "[]", &batchStatus);
-            return response;
+            return dispatchBatch(*cmdsV, stopOnError, atomic);
         }
-        auto result = invokeToolFromJson(root, bus, scene, nullptr);
+        auto result = invokeToolFromJson(root, callTool->sVal, bus, scene);
         if (local) local->completed = result.ok;
-        if (result.projection || (callTool && commandSpec(callTool->sVal))) {
+        if (result.projection || commandSpec(callTool->sVal)) {
             if (local && result.ok) return result.message;
             if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
             if (!result.code) result.code = "INVALID_ARGUMENT";
@@ -1439,7 +1443,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             stopOnError = stopV->bVal;
         }
         const bool atomic = (atomV && atomV->bVal);
-        return executeValidatedBatch(*callsV, stopOnError, atomic);
+        return dispatchBatch(*callsV, stopOnError, atomic);
     }
 
     return "{\"ok\":false,\"message\":" + jsonEscape("Unsupported op: " + op) + "}";
