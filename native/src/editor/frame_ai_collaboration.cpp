@@ -1899,30 +1899,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, "FrameField saved"};
         });
 
-    auto authorEnvelopeBytes = [](const AuthorEnvelope& envelope) -> u64 {
-        u64 size = sizeof(AuthorEnvelope);
-        for (const auto& [id, record] : envelope.records) {
-            size += sizeof(AuthorRecord) + id.size() + record.id.size() + record.name.size() + record.kind.size() +
-                    record.format.size() + record.payload.size() + record.rawDataValue.size() + record.rawRefsValue.size();
-            for (const auto& ref : record.refsJson) size += sizeof(std::string) + ref.size();
-        }
-        for (const auto& id : envelope.retired) size += sizeof(std::string) + id.size();
-        return size;
-    };
-    auto commitAuthorEnvelope = [&scene, authorEnvelopeBytes](Guid128 owner, const AuthorEnvelope& before,
-                                                              AuthorEnvelope after) {
-        // Keep history independent of a particular API session. syncCollab observes
-        // historyReplayRevision on both Undo and Redo to rotate the CAS epoch.
-        HistoryCustomOp operation{};
-        operation.approxBytes = authorEnvelopeBytes(before) + authorEnvelopeBytes(after) + 256u;
-        operation.sceneUndoFn = [owner, before](SceneStore& self) {
-            author::restoreAuthorHistory(self.authorData(), owner, before);
-        };
-        operation.sceneRedoFn = [owner, after](SceneStore& self) {
-            author::restoreAuthorHistory(self.authorData(), owner, after);
-        };
-        scene.authorData().restoreEnvelope(owner, std::move(after));
-        scene.commitHistory(HistoryEntry{"Replace AuthorData", {std::move(operation)}});
+    auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after) {
+        HistoryEntry history{};
+        history.label = "Replace AuthorData";
+        scene.publishAuthorChange(&history, owner, std::move(after));
+        scene.commitHistory(std::move(history));
     };
     auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
         const AuthorEnvelope* env = scene.authorData().find(ownerGuid);
@@ -2207,7 +2188,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::string validationError;
                 if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
                     status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
-                commitAuthorEnvelope(guid, beforeEnv, std::move(afterEnv));
+                commitAuthorEnvelope(guid, std::move(afterEnv));
                 return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             }
 
@@ -2258,7 +2239,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
             if (const auto status = author::preflightAuthorLedger(scene.authorData(), ownerG, &afterEnv, {}, err);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            commitAuthorEnvelope(ownerG, beforeEnv, std::move(afterEnv));
+            commitAuthorEnvelope(ownerG, std::move(afterEnv));
             return {true, "AuthorData saved"};
         });
 }

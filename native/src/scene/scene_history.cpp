@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/selection.hpp"
 
@@ -9,6 +10,15 @@ using namespace store_detail;
 // =============================================================================
 // Unified Chronological Undo / Redo Engine
 // =============================================================================
+
+void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next) {
+    if (!history) {
+        authorData_.restoreEnvelope(owner, std::move(next));
+        return;
+    }
+    auto& op = std::get<HistoryAuthorOp>(history->ops.emplace_back(HistoryAuthorOp{owner, std::move(next)}));
+    op.hadEnvelope = authorData_.exchangeEnvelope(owner, op.alternate);
+}
 
 void SceneStore::clearHistory() {
     if (atomic_.active) { atomic_.failed = true; return; }
@@ -753,6 +763,8 @@ public:
                     ++materialCount;
                 }
                 return true;
+            } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
+                return !item.owner.isValid() || link(item.owner).has_value();
             } else {
                 static_assert(std::is_same_v<T, HistoryCustomOp>);
                 // Some selection callbacks are intentionally Undo-only.
@@ -1027,6 +1039,11 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                     updateMaterial(idx, isUndo ? item.beforeMat : item.afterMat);
                 } else ok = false;
             }
+        } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
+            // Only committed actions retire the newly allocated identities.
+            if (!atomic_.active) editor::author::exchangeAuthorHistory(authorData_, item.owner, item.alternate);
+            else if (item.hadEnvelope) authorData_.exchangeEnvelope(item.owner, item.alternate);
+            else authorData_.discardOwner(item.owner);
         } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
             if (isUndo) {
                 if (item.sceneUndoFn) item.sceneUndoFn(*this);

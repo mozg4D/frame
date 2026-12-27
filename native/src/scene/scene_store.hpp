@@ -611,6 +611,12 @@ struct HistoryMaterialOp {
 
 class SceneStore;
 
+struct HistoryAuthorOp {
+    Guid128 owner{};
+    AuthorEnvelope alternate;
+    bool hadEnvelope = false; // Atomic rollback distinguishes absence from an empty owner.
+};
+
 struct HistoryCustomOp {
     // Heap payload owned by the callbacks. The producer must include ALL nested
     // buffers: std::function does not expose the memory owned by its captures.
@@ -657,7 +663,8 @@ using HistoryOp = std::variant<
     HistoryPositionOp,
     HistoryEntityMetaOp,
     HistoryMaterialOp,
-    HistoryCustomOp>;
+    HistoryCustomOp,
+    HistoryAuthorOp>;
 
 struct HistoryEntry {
     std::string            label;
@@ -857,6 +864,8 @@ public:
     // Scene Documentation (Doc) & AuthorData stores
     SceneDocStore&                  documentation() { return doc_; }
     const SceneDocStore&            documentation() const { return doc_; }
+    // Call after the common transition and ledger preflight, before committing history.
+    void publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next);
     AuthorDataStore&                authorData() { return authorData_; }
     const AuthorDataStore&          authorData() const { return authorData_; }
     FrameFieldsStore&               fields() { return fields_; }

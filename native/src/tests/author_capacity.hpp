@@ -89,7 +89,72 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
           "Cancelling an unpublished owner releases only that provisional allocation");
 }
 
+inline void authorHistoryExchange(void (*check)(bool, const char*)) {
+    using namespace editor::author;
+    SceneStore scene;
+    EntityCreateDesc row{};
+    row.kind = EntityKind::Group;
+    row.name = "Initial";
+    const auto id = scene.createEntity(row);
+    const auto owner = scene.guids()[scene.toDense(id)];
+    auto& store = scene.authorData();
+    const auto publish = [&](Guid128 target, AuthorEnvelope next) {
+        const auto* current = store.find(target);
+        const AuthorEnvelope empty{};
+        std::string error;
+        if (preflightAuthorTransition(current ? *current : empty, next, error) != AuthorStatus::Ok ||
+            preflightAuthorLedger(store, target, &next, {}, error) != AuthorStatus::Ok) return false;
+        HistoryEntry entry{};
+        scene.publishAuthorChange(&entry, target, std::move(next));
+        scene.commitHistory(std::move(entry));
+        return true;
+    };
+    AuthorRecord record{};
+    record.id = Guid128{1, 8}.toHex();
+    record.name = "Live";
+    record.kind = "source";
+    record.format = "text";
+    record.payload = "inert";
+    AuthorEnvelope first;
+    first.revision = 1;
+    first.records.emplace(record.id, record);
+    if (!publish(owner, first) || !scene.setNameWithUndo(id, "Renamed"))
+        return check(false, "Stage author and UI steps");
+    SceneStore independent = scene;
+    const auto revision = scene.historyReplayRevision();
+    check(scene.undo() && scene.names()[scene.toDense(id)] == "Initial" && store.get(owner, record.id) &&
+          scene.undo() && store.find(owner) && store.find(owner)->retired.contains(record.id) &&
+          !store.get(owner, record.id) && scene.historyReplayRevision() == revision + 2,
+          "UI and author Undo advance the replay revision and retain the inactive ID");
+    check(independent.authorData().get(owner, record.id) && independent.undoDepth() == 2 &&
+          independent.undo() && independent.authorData().get(owner, record.id),
+          "A copied scene owns an independent author history");
+    independent.destroyEntity(id);
+    check(!independent.undo() && independent.undoDepth() == 1 && independent.redoDepth() == 1 &&
+          independent.authorData().hasReservations(owner) && !independent.authorData().find(owner),
+          "Missing owner blocks replay before publishing an orphan envelope");
+    if (!scene.redo() || !scene.beginAtomicBatch(2)) return check(false, "Begin provisional author changes");
+    const auto beforeRollback = scene.historyReplayRevision();
+    auto next = first;
+    ++next.revision;
+    auto fresh = record;
+    fresh.id = Guid128{2, 8}.toHex();
+    next.records.emplace(fresh.id, fresh);
+    const bool staged = publish(owner, next) && publish({}, first);
+    check(scene.rollbackAtomicBatch() && staged && scene.historyReplayRevision() == beforeRollback &&
+          store.get(owner, record.id) && !store.get(owner, fresh.id) && !store.find({}) &&
+          store.reservedIds() == 1 && scene.redoDepth() == 1 && scene.redo() &&
+          scene.names()[scene.toDense(id)] == "Renamed",
+          "Rollback restores prior and absent namespaces exactly, preserving pending Redo");
+    const EntityId removed[] = {id};
+    check(scene.deleteEntitiesWithUndo(removed, true) && !store.find(owner) && scene.undo() &&
+          scene.undo() && scene.undo() && !store.get(owner, record.id) && scene.redo() &&
+          store.get(owner, record.id) && scene.redo() && store.reservedIds() == 1,
+          "A restored owner supports a second complete author and UI replay");
+}
+
 inline void authorCopyCapacity(void (*check)(bool, const char*)) {
+    authorHistoryExchange(check);
     SceneStore scene;
     EntityCreateDesc d{};
     d.kind = EntityKind::Group;

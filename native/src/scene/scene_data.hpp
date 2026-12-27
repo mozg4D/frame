@@ -472,16 +472,23 @@ public:
     // Live envelopes own their reservations. Only absent owners need a separate
     // set. Restoring an older snapshot must retain every later, inactive ID.
     void restoreEnvelope(Guid128 ownerGuid, AuthorEnvelope env) {
+        exchangeEnvelope(ownerGuid, env);
+    }
+
+    // Exchange a fully admitted replacement with the live envelope. History
+    // retains the displaced value and never needs a second copy for Redo.
+    bool exchangeEnvelope(Guid128 ownerGuid, AuthorEnvelope& env) {
         const size_t prior = reservedIds(ownerGuid);
         if (auto past = absent_.find(ownerGuid); past != absent_.end()) {
             for (const auto& [id, _] : env.records) past->second.erase(id);
             env.retired.merge(past->second);
             absent_.erase(past);
         }
-        const size_t count = env.identityCount();
-        envelopes_[ownerGuid] = std::move(env);
-        updateCounts(prior, count);
+        auto [it, inserted] = envelopes_.try_emplace(ownerGuid);
+        std::swap(it->second, env);
+        updateCounts(prior, it->second.identityCount());
         ++globalCasGeneration_;
+        return !inserted;
     }
 
     bool eraseOwner(Guid128 ownerGuid) {

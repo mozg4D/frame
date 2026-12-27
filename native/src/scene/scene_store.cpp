@@ -105,6 +105,8 @@ u64 HistoryEntry::approxBytes() const {
                 }, item.payload);
             } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
                 total += stringHeapBytes(item.beforeMat.name) + stringHeapBytes(item.afterMat.name);
+            } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
+                total += authorEnvelopeHeapBytes(item.alternate);
             } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
                 total += item.approxBytes + vectorHeapBytes(item.textureLeases) + vectorHeapBytes(item.meshLeases);
             }

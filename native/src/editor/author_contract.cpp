@@ -1093,14 +1093,18 @@ AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, 
     return AuthorStatus::Ok;
 }
 
-void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope restored) {
+void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& restored) {
     if (const auto* current = store.find(owner)) {
         for (const auto& id : current->retired)
             if (!restored.records.contains(id)) restored.retired.insert(id);
         for (const auto& [id, _] : current->records)
             if (!restored.records.contains(id)) restored.retired.insert(id);
     }
-    store.restoreEnvelope(owner, std::move(restored));
+    store.exchangeEnvelope(owner, restored);
+}
+
+void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope restored) {
+    exchangeAuthorHistory(store, owner, restored);
 }
 
 AuthorStatus mergeAuthorEnvelopes(const FV* current,
