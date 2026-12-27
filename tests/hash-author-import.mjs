@@ -201,6 +201,14 @@ export async function checkLocalized({base64,expected}) {
   const content = structuredClone(active);
   content.records[0].refs = [{kind:'record',owner:live,id:source},
     {kind:'record',owner:scoped,id:refs[1].id},{kind:'object',owner:tomb}];
+  if (Object.hasOwn(expected,'edited')) {
+    // C1 persistEdit appends one record after reopening. Derive the whole
+    // envelope independently so the edited snapshot cannot mask a bad remap.
+    ++content.revision;
+    content.records.push({id:'f'.repeat(32),revision:0,name:'after reopen',kind:'source',refs:[],
+      payload:{language:'text',text:'after reopen'}});
+    assert.deepEqual(expected.edited,content,'Unexpected change in the post-Redo snapshot');
+  }
   assert.deepEqual(owner,content);
   assert.deepEqual(data.get(scoped).retired,active.retired);
   const dependency = data.get(scoped).records.find(row=>row.id===refs[1].id);
