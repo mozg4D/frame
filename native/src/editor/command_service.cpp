@@ -79,7 +79,7 @@ bool reversible(std::string_view name) {
 }
 } // namespace
 
-const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t index, bool atomic) {
+const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t index, bool atomic, BatchBinding* binding) {
     if (type == Token::Command) {
         if (text.empty()) return "Missing batch command name";
         if (text == "api.batch" || text.starts_with("collab.") || text == "scene.file.wait")
@@ -100,17 +100,21 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
     constexpr auto badRef = "Invalid or forward batch reference";
     if (type != Token::Reference || text.empty() || text.back() == '.' || text.find("..") != text.npos) return badRef;
     const auto key = text.substr(0, text.find('.'));
-    return resolve(key, index) ? nullptr : badRef;
-}
-
-std::optional<uint32_t> BatchSymbols::resolve(std::string_view key, uint32_t index) const {
-    if (auto it = aliases.find(key); it != aliases.end() && it->second < index) return it->second;
-    if (key.empty() || (key.size() > 1 && key.front() == '0')) return {};
-    uint32_t n = 0;
-    const auto end = key.data() + key.size();
-    const auto parsed = std::from_chars(key.data(), end, n);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || n >= index) return {};
-    return n;
+    if (key.empty() || key.size() > UINT16_MAX) return badRef;
+    uint32_t source = 0;
+    if (key.front() >= '0' && key.front() <= '9') {
+        if (key.size() > 1 && key.front() == '0') return badRef;
+        const auto end = key.data() + key.size();
+        const auto parsed = std::from_chars(key.data(), end, source);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return badRef;
+    } else {
+        const auto it = aliases.find(key);
+        if (it == aliases.end()) return badRef;
+        source = it->second;
+    }
+    if (source >= index || source > UINT16_MAX) return badRef;
+    if (binding) *binding = {static_cast<uint16_t>(source), static_cast<uint16_t>(key.size())};
+    return nullptr;
 }
 
 uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy) {

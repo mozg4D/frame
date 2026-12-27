@@ -558,7 +558,8 @@ bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool legacy) {
 
 // The parsed request is private to this invocation. Record disjoint leaves
 // once, then bind just those leaves without copying whole argument trees.
-using BatchRefs = std::vector<JsonVal*>;
+struct BatchLeaf { JsonVal* value; BatchBinding binding{}; };
+using BatchRefs = std::vector<BatchLeaf>;
 
 // The public API checks argument shapes and malformed placeholders before
 // the shared command/alias/path checks. Remember the first protocol error
@@ -566,8 +567,9 @@ using BatchRefs = std::vector<JsonVal*>;
 struct BatchChecks {
     BatchSymbols symbols;
     const char* firstError = nullptr;
-    const char* check(Token type, std::string_view value, uint32_t index, bool atomic, bool legacy) {
-        if (!firstError) firstError = symbols.validate(type, value, index, atomic);
+    const char* check(Token type, std::string_view value, uint32_t index, bool atomic, bool legacy,
+                      BatchBinding* binding = nullptr) {
+        if (!firstError) firstError = symbols.validate(type, value, index, atomic, binding);
         return legacy ? firstError : nullptr;
     }
 };
@@ -581,11 +583,12 @@ bool validateRefsRecursive(JsonVal& v, size_t callIdx, BatchChecks& checks,
     if (depth == std::size(batchLiteralPath)) return true;
     std::string_view spec;
     if (extractRefSpec(v, spec, legacy)) {
-        if (const auto* error = checks.check(Token::Reference, spec, static_cast<uint32_t>(callIdx), false, legacy)) {
+        refs.push_back({&v});
+        if (const auto* error = checks.check(Token::Reference, spec, static_cast<uint32_t>(callIdx), false, legacy,
+                                             &refs.back().binding)) {
             outErr = error;
             return false;
         }
-        refs.push_back(&v);
         return true;
     }
     if (v.kind == JsonVal::Kind::Object && v.find("$ref")) {
@@ -761,19 +764,11 @@ const JsonVal* sceneInputSchema(std::string_view name) {
     return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
 }
 
-CommandResult bindBatchRefs(std::span<JsonVal* const> refs, std::span<const CommandResult> prevResults,
-                            const BatchSymbols& symbols, const SceneStore& scene, bool legacy) {
+CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const CommandResult> prevResults,
+                            const SceneStore& scene, bool legacy) {
     const CommandResult* source = nullptr;
     JsonVal decoded;
-    auto resolveSingleRef = [&](std::string_view spec, JsonVal& outResolved) -> bool {
-        const size_t dot = spec.find('.');
-        const std::string_view target = (dot == std::string_view::npos) ? spec : spec.substr(0, dot);
-        std::string_view field = (dot == std::string_view::npos) ? std::string_view{} : spec.substr(dot + 1);
-        const auto idx = symbols.resolve(target, static_cast<uint32_t>(prevResults.size()));
-        if (!idx) return false;
-        const CommandResult& prev = prevResults[*idx];
-        if (!prev.ok) return false;
-
+    auto resolveSingleRef = [&](const CommandResult& prev, std::string_view field, JsonVal& outResolved) -> bool {
         if (legacy && field.starts_with("value.")) field.remove_prefix(6);
         if (legacy && field == "message") {
             outResolved.kind = JsonVal::Kind::String;
@@ -837,18 +832,16 @@ CommandResult bindBatchRefs(std::span<JsonVal* const> refs, std::span<const Comm
         return false;
     };
 
-    for (auto* leaf : refs) {
+    for (const auto& [leaf, binding] : refs) {
         std::string_view ref;
-        JsonVal resolved;
         if (!extractRefSpec(*leaf, ref, legacy)) return {false, "Malformed batch reference", {}, "INVALID_ARGUMENT"};
-        if (!resolveSingleRef(ref, resolved)) {
-            const auto key = ref.substr(0, ref.find('.'));
-            const auto idx = symbols.resolve(key, static_cast<uint32_t>(prevResults.size()));
-            const bool missing = !idx || !prevResults[*idx].ok;
-            return {false, missing ? "Unknown batch result: " + std::string(key)
-                                   : "Unknown batch result path: " + std::string(ref),
-                    {}, "INVALID_ARGUMENT"};
-        }
+        const auto [index, length] = binding;
+        if (index >= prevResults.size() || !prevResults[index].ok)
+            return {false, "Unknown batch result: " + std::string(ref.substr(0, length)), {}, "INVALID_ARGUMENT"};
+        const auto field = length < ref.size() ? ref.substr(length + 1) : std::string_view{};
+        JsonVal resolved;
+        if (!resolveSingleRef(prevResults[index], field, resolved))
+            return {false, "Unknown batch result path: " + std::string(ref), {}, "INVALID_ARGUMENT"};
         *leaf = std::move(resolved);
     }
     return {true, {}};
@@ -941,8 +934,8 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                                  CommandBus& bus,
                                  SceneStore& scene,
                                  const std::vector<CommandResult>* prevResults = nullptr,
-                                 const BatchSymbols* symbols = nullptr, uint32_t ticket = 0, bool legacy = false,
-                                 std::span<JsonVal* const> refs = {}) {
+                                 uint32_t ticket = 0, bool legacy = false,
+                                 std::span<const BatchLeaf> refs = {}) {
     const JsonVal* toolV = callObj.find("tool");
     if (!toolV) toolV = callObj.find("name");
     if (!toolV || toolV->kind != JsonVal::Kind::String || toolV->sVal.empty()) {
@@ -955,7 +948,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
     }
 
     if (!refs.empty()) {
-        auto bound = bindBatchRefs(refs, *prevResults, *symbols, scene, legacy);
+        auto bound = bindBatchRefs(refs, *prevResults, scene, legacy);
         if (!bound.ok) return bound;
     }
 
@@ -1291,14 +1284,16 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
         if (listArr.aVal.empty() || listArr.aVal.size() > 1000) return reject("arguments.commands has invalid length");
         if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
-        BatchChecks checks;
         std::vector<BatchRefs> refs(listArr.aVal.size());
-        for (size_t i = 0; i < listArr.aVal.size(); ++i) {
-            std::string err;
-            if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, checks, refs[i], atomic, op != "call", err))
-                return reject(err);
+        {
+            BatchChecks checks;
+            for (size_t i = 0; i < listArr.aVal.size(); ++i) {
+                std::string err;
+                if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, checks, refs[i], atomic, op != "call", err))
+                    return reject(err);
+            }
+            if (checks.firstError) return reject(checks.firstError);
         }
-        if (checks.firstError) return reject(checks.firstError);
         const auto ticket = bus.service.open(Operation::Batch, static_cast<uint32_t>(listArr.aVal.size()),
                                              atomic, !stopOnError, bus.busy());
         if (!ticket) return reject("Finish the active editor gesture first", "BUSY");
@@ -1319,10 +1314,10 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& c = listArr.aVal[i];
-            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, &checks.symbols, ticket, op != "call", refs[i]);
+            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, ticket, op != "call", refs[i]);
             // A large result can be consumed repeatedly. Release expanded
             // arguments now, including on a partially bound, failed step.
-            for (auto* leaf : refs[i]) *leaf = JsonVal{};
+            for (const auto& leaf : refs[i]) *leaf.value = JsonVal{};
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
             decision = bus.service.step(ticket, r.ok);

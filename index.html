@@ -38795,14 +38795,23 @@ const FrameWasmCore=(()=>{
       try{
         const data=new Uint8Array(mem.buffer,ptr,size),view=new DataView(mem.buffer,ptr,size);
         let pos=0;
-        for(const [kind,text] of tokens){
+        for(const token of tokens){
+          const [kind,text]=token;
+          // Negative offsets distinguish pending tokens from unsigned
+          // bindings when a caller reuses the same reference token.
+          if(kind===2)token[2]=-pos-1;
           data[pos]=kind;
           const {written}=te.encodeInto(text,data.subarray(pos+5));
           view.setUint32(pos+1,written,true);
           pos+=5+written;
         }
-        const error=ex.frame_wasm_batch_check_v1(ptr,pos,atomic?1:0)>>>0;
-        if(!error)return null;
+        const error=ex.frame_wasm_batch_plan_v2(ptr,pos,atomic?1:0)>>>0;
+        if(!error){
+          // Building the symbol table may grow WASM memory.
+          const reply=new DataView(mem.buffer,ptr,pos);
+          for(const token of tokens)if(token[0]===2 && token[2]<0)token[2]=reply.getUint32(-token[2],true);
+          return null;
+        }
         const bytes=new Uint8Array(mem.buffer,error);
         return td.decode(bytes.subarray(0,bytes.indexOf(0)));
       }finally{ex.frame_wasm_free(ptr);}
@@ -74144,8 +74153,10 @@ return splinePipelinePromise;
           if(Object.hasOwn(value,'$ref')){
             if(typeof value.$ref!=='string' || Object.keys(value).length!==1)
               fail('INVALID_ARGUMENT','Malformed batch reference');
-            tokens.push([2,value.$ref]);
-            return value.$ref;
+            // Keep the packed binding on the same leaf passed to preflight.
+            const leaf=[2,value.$ref,0];
+            tokens.push(leaf);
+            return leaf;
           }
           let plan;
           if(Array.isArray(value)){
@@ -74178,15 +74189,19 @@ return splinePipelinePromise;
       }
       function batchReference(value,plan,results){
         if(plan===undefined)return value;
-        if(typeof plan==='string'){
-          const [key,...path]=plan.split('.');
-          if(!results.has(key))fail('INVALID_ARGUMENT','Unknown batch result: '+key);
-          let result=results.get(key);
-          for(const field of path){
+        if(plan[0]===2){
+          const [,ref,binding]=plan, entry=results[binding&65535];
+          let pos=binding>>>16;
+          if(!entry?.ok)fail('INVALID_ARGUMENT','Unknown batch result: '+ref.slice(0,pos));
+          let result=entry.result;
+          while(pos<ref.length){
+            const end=ref.indexOf('.',pos+1), field=ref.slice(pos+1,end<0?ref.length:end);
             if(!result || typeof result!=='object' || !Object.hasOwn(result,field) ||
                (Array.isArray(result) && field==='length'))
-              fail('INVALID_ARGUMENT','Unknown batch result path: '+plan);
+              fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
             result=result[field];
+            if(end<0)break;
+            pos=end;
           }
           return result;
         }
@@ -74226,7 +74241,7 @@ return splinePipelinePromise;
             }
           }
         };
-        const results = [], named = new Map();
+        const results = [];
         const receipt = (rolledBack=false) => {
           const {completed,failedIndex}=context.finishBatch(rolledBack);
           const ok=failedIndex<0;
@@ -74237,7 +74252,7 @@ return splinePipelinePromise;
           const command = a.commands[index];
           try {
             context.sessionGuard?.();
-            const value = await call(command.name, batchReference(command.args || {}, plans[index], named),
+            const value = await call(command.name, batchReference(command.args || {}, plans[index], results),
               context.bridgeGuard,
               context.sessionGuard,
               true
@@ -74247,8 +74262,6 @@ return splinePipelinePromise;
               if (frameAtomicHistory.over) fail('HISTORY_BUDGET', 'Atomic history budget exceeded');
             }
             results.push({ index, name: command.name, ok: true, result: value });
-            named.set(String(index), value);
-            if (command.as) named.set(command.as, value);
           } catch (error) {
             results.push({
                 index,

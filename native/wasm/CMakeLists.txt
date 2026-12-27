@@ -174,7 +174,7 @@ frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
 # Target B: Full Geometry + Scene + 11-Format I/O + Web Engine Accelerators WASM
 set(CORE_IO_EXPORTS
     ${GEOM_EXPORTS}
-    _frame_wasm_batch_check_v1
+    _frame_wasm_batch_plan_v2
     _frame_wasm_command_open_v1
     _frame_wasm_command_step_v1
     _frame_wasm_command_close_v1

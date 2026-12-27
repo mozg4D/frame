@@ -234,7 +234,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_history_order_v1(editor::HistoryKey* keys,
 
 // One UTF-8 span of (kind, byte length, text) tokens per batch. Only the
 // command names, aliases and references cross this boundary, never a scene.
-FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32_t size, uint32_t atomic) {
+// On success each reference length holds its source and ASCII root length.
+// Discard the span on error as earlier references may already be bound.
+FRAME_WASM_EXPORT const char* frame_wasm_batch_plan_v2(char* data, uint32_t size, uint32_t atomic) {
     constexpr auto bad = "Invalid batch token stream";
     if (atomic > 1 || !data || !size || !validInputBytes(data, size)) return bad;
     editor::BatchSymbols symbols;
@@ -250,7 +252,12 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32
         aliasAllowed = kind == editor::Token::Command;
         if (aliasAllowed && ++index > 1000) return bad;
         if (!index) return bad;
-        if (const auto* err = symbols.validate(kind, {data + 5, length}, index - 1, atomic != 0)) return err;
+        editor::BatchBinding binding{};
+        if (const auto* err = symbols.validate(kind, {data + 5, length}, index - 1, atomic != 0, &binding)) return err;
+        if (kind == editor::Token::Reference) {
+            static_assert(sizeof(binding) == sizeof(length));
+            std::memcpy(data + 1, &binding, sizeof(binding));
+        }
         size -= 5 + length;
         data += 5 + length;
     }

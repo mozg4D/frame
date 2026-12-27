@@ -269,8 +269,11 @@ export async function batchReferences(host,call,raw) {
   await edit('redo');
   assert.deepEqual(await snapshot(),created);
   await edit('undo');
-  const partial=await batch([make,invalid,child],{continueOnError:true});
-  assert.deepEqual(partial.results.map(r=>r.ok),[true,false,true]);
+  const skip=alias=>({name:'scene.update',args:{id:ref(alias+'.hash'),name:'Never'}});
+  const partial=await batch([make,{...invalid,as:'failed'},skip('failed'),skip('1'),child],{continueOnError:true});
+  assert.deepEqual(partial.results.map(r=>r.ok),[true,false,false,false,true]);
+  assert.deepEqual(partial.results.slice(2,4).map(r=>r.error.message),
+    ['Unknown batch result: failed','Unknown batch result: 1']);
   assert.equal(partial.completed,2);
   assert.equal((await snapshot()).undoDepth,after.undoDepth+2);
   await edit('undo');

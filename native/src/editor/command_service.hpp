@@ -131,11 +131,15 @@ inline constexpr std::string_view commandInputs = R"inputs({
 inline constexpr std::string_view batchLiteralPath[] = {"authorData.replace","records","","payload","definition"};
 
 enum class Token : uint32_t { Command = 0, Alias = 1, Reference = 2 };
+// A result index and the ASCII root length fit in the consumed WASM token
+// header. The remaining path is resolved against each host's actual result.
+struct BatchBinding { uint16_t source, keyLength; };
 struct BatchSymbols {
+    const char* validate(Token type, std::string_view text, uint32_t index, bool atomic,
+                         BatchBinding* binding = nullptr);
+private:
+    // Names borrow the request during preflight only.
     std::unordered_map<std::string_view, uint32_t> aliases;
-    std::optional<uint32_t> resolve(std::string_view key, uint32_t index) const;
-    // Names borrow the parsed request or a single caller-owned WASM span.
-    const char* validate(Token type, std::string_view text, uint32_t index, bool atomic);
 };
 
 enum class Decision : uint32_t { Invalid = 0, Next = 1, Return = 2, Commit = 3, Rollback = 4 };

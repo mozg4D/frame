@@ -464,7 +464,18 @@ export async function wasmContractMatrix() {
       [[0,'api.batch']],[[0,'scene.file.wait']],[[0,'scene.new']]])
       assert.ok(core.checkBatch(tokens,true));
     assert.equal(core.checkBatch([[0,'scene.new']],false),null);
-    const check=api.exports.frame_wasm_batch_check_v1, end=api.memory.buffer.byteLength;
+    const key='K'.repeat(4096), name=[2,key+'.\u03bb'], number=[2,'998'], early=[2,'0.name'];
+    const edge=[...Array(999).fill(create),[1,key],lift,name,early,number];
+    assert.equal(core.checkBatch(edge,true),null);
+    assert.deepEqual([name,number,early].map(t=>[t[2]&65535,t[2]>>>16]),[[998,4096],[998,3],[0,1]]);
+    assert.ok(core.checkBatch([...edge,lift],true));
+    const repeated=[2,'0'];
+    assert.equal(core.checkBatch([create,lift,repeated,repeated],true),null);
+    assert.equal(repeated[2],65536);
+    for(const ref of ['.name','0x0','+0','-0','00','4294967296','0.','nope.hash'])
+      assert.ok(core.checkBatch([create,lift,[2,ref]],true));
+    assert.ok(core.checkBatch([create,[1,key+'x']],true));
+    const check=api.exports.frame_wasm_batch_plan_v2, end=api.memory.buffer.byteLength;
     for (const [ptr,size] of [[0,0],[0,5],[end-1,5],[end-8,0xffffffff]]) assert.ok(check(ptr,size,0));
     const p=api.exports.frame_wasm_alloc(8);
     try {
