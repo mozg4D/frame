@@ -1153,7 +1153,10 @@ int main(int argc, char** argv) {
                 statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(imp.importedEntities) + " objs)";
             } else {
                 std::vector<CanonicalMesh> hashMeshes;
-                hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam);
+                if (!hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
+                    statusBanner = "Invalid HASH document";
+                    return false;
+                }
                 materials.clearTextures();
                 materials.setEnvironmentMode(0u);
                 lastSyncedEnvCam = EntityId::invalid();
@@ -6094,7 +6097,11 @@ int main(int argc, char** argv) {
         }
         hash::HashImportResult imp{};
         std::vector<CanonicalMesh> hashMeshes;
-        hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam);
+        if (!hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
+            std::fprintf(stderr, "[FramePlayer] Invalid packed scene HASH\n");
+            showStartupErrorDialog("Invalid packed scene HASH");
+            return 1;
+        }
         materials.clearTextures();
         materials.setEnvironmentMode(0u);
         lastSyncedEnvCam = EntityId::invalid();

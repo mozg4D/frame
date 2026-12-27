@@ -184,6 +184,7 @@ static void printJsonStrings(const std::vector<std::string>& values, size_t star
     } while (0)
 
 #include "tests/author_transfer_tests.hpp"
+#include "tests/hash_author_import_tests.hpp"
 
 static void testCoreMath() {
     std::printf("[Test] Core Math & Floating Origin ...\n");
@@ -22975,6 +22976,10 @@ __attribute__((noinline))
 #endif
 static void testU3vUnifiedAuthorContractAndMerge() {
     std::printf("[Test] U3v Unified AuthorData Contract, Closure, Merge & Error Codes ...\n");
+    {
+        JobSystem jobs(1);
+        testHashAuthorAdmission(jobs);
+    }
     const auto check = [](bool ok, const char* message) { CHECK(ok, message); };
     frame::tests::frameValueRoundTrip(check);
     frame::tests::authorJsonNumbers(check);
