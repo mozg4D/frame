@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "scene/scene_store.hpp"
 #include "editor/selection.hpp"
 #include "editor/parent_edit.hpp"
 #include "editor/inspection.hpp"
@@ -825,6 +826,10 @@ static std::span<editor::MoveRow> browserRows(editor::MoveRow* rows, uint32_t co
 FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,
                                                    uint32_t target, int32_t zone) {
     return editor::moveRows(browserRows(rows, count), target, zone);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_instance_source_v1(int32_t object, int32_t file) {
+    return InstanceParams::sourceWrites(object, file);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_copy_rows_v1(editor::MoveRow* rows, uint32_t count,

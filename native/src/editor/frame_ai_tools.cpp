@@ -809,20 +809,11 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
 
 // Resolve once, before changing parent, name, selection or history. A live
 // HASH wins over a display name. Repeated names follow authored row order.
-bool readTargetReference(const SceneStore& scene, const SimpleJson& params, std::optional<Guid128>& result) {
-    if (params.k != SimpleJson::K::Obj) return false;
-    if (params.o.empty()) return true;
-    const auto* field = params.find("object");
-    if (params.o.size() != 1 || !field || field->k != SimpleJson::K::Str) return false;
-    const auto& ref = field->s;
-    if (ref.empty() || ref == "Drop object") {
-        result = Guid128{};
-        return true;
-    }
-    if (auto guid = Guid128::fromHex(ref); guid && guid->isValid() && scene.isAlive(scene.findByGuid(*guid))) {
-        result = *guid;
-        return true;
-    }
+std::optional<Guid128> resolveObjectReference(const SceneStore& scene, std::string_view ref) {
+    if (ref.empty() || ref == "Drop object") return Guid128{};
+    if (auto guid = Guid128::fromHex(ref); guid && guid->isValid() && scene.isAlive(scene.findByGuid(*guid)))
+        return *guid;
+    std::optional<Guid128> result;
     i32 first{};
     for (u32 slot = 0; slot < scene.count(); ++slot) {
         if (scene.names()[slot] != ref) continue;
@@ -832,7 +823,33 @@ bool readTargetReference(const SceneStore& scene, const SimpleJson& params, std:
             first = order;
         }
     }
+    return result;
+}
+
+bool readTargetReference(const SceneStore& scene, const SimpleJson& params, std::optional<Guid128>& result) {
+    if (params.k != SimpleJson::K::Obj) return false;
+    if (params.o.empty()) return true;
+    const auto* field = params.find("object");
+    if (params.o.size() != 1 || !field || field->k != SimpleJson::K::Str) return false;
+    result = resolveObjectReference(scene, field->s);
     return result.has_value();
+}
+
+// Resolve before metadata writes, file access or selection changes.
+bool readInstanceSource(const SceneStore& scene, const SimpleJson& params, InstanceParams& proposed, bool creating = false) {
+    const auto* object = params.find("object");
+    const auto* file = params.find("file");
+    const auto* path = params.find("path");
+    if (file && path) return false;
+    if (!file) file = path;
+    std::optional<Guid128> guid;
+    if (object) {
+        if (object->k != SimpleJson::K::Str) return false;
+        guid = resolveObjectReference(scene, object->s);
+        if (!guid || (!creating && !object->s.empty() && !guid->isValid())) return false;
+    }
+    if (file && (file->k != SimpleJson::K::Str || file->s.find('\0') != std::string::npos)) return false;
+    return proposed.applySource(guid ? &*guid : nullptr, file ? &file->s : nullptr);
 }
 
 } // namespace
@@ -1335,20 +1352,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (changed) scene.setClonerParams(id, cp, false);
             }
-        } else if (kind == EntityKind::Instance) {
-            if (const auto* cur = scene.instanceParams(id)) {
-                auto ip = *cur;
-                if (extractJsonStringField(pj, "object", sv)) {
-                    const Guid128 nextG = resolveGuidRef(sv);
-                    if (ip.sourceGuid != nextG) { ip.sourceGuid = nextG; changed = true; }
-                    if (ip.sourceGuid.isValid() && !ip.externalFile.empty()) { ip.externalFile.clear(); changed = true; }
-                }
-                if (extractJsonStringField(pj, "file", sv) || extractJsonStringField(pj, "path", sv)) {
-                    if (ip.externalFile != sv) { ip.externalFile = sv; changed = true; }
-                    if (!ip.externalFile.empty() && ip.sourceGuid.isValid()) { ip.sourceGuid = Guid128{}; changed = true; }
-                }
-                if (changed) scene.setInstanceParams(id, ip, false);
-            }
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
@@ -1613,6 +1616,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
             const bool hasExplicitInputs = (inputs != nullptr);
+            const bool instance = t == "instance" || t == "fileinstance" || t == "file_instance";
             const EntityId explicitParent = (parentArg && parentArg->isValid()) ? *parentArg : EntityId::invalid();
 
             CommandResult res{};
@@ -1656,31 +1660,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!id.isValid()) return {false, "Invalid group parent"};
                     res = {true, "Created Group", id};
                 } else res = createTarget(scene, parent, label, reference.value_or(Guid128{}));
-            } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {
-                std::string file, object;
-                if (t == "instance" || !extractJsonStringField(pView, "path", file))
-                    extractJsonStringField(pView, "file", file);
+            } else if (instance) {
+                SimpleJson params;
+                InstanceParams ip;
+                if (!sources.empty() || (!pView.empty() &&
+                    (!parseSimpleJson(pView, params) || !readInstanceSource(scene, params, ip, true))))
+                    return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
+                const auto& file = ip.externalFile;
                 if (t == "instance" && file.empty()) {
-                    const bool explicitSource = !sources.empty() || (extractJsonStringField(pView, "object", object) && !object.empty());
-                    EntityId source = sources.empty() ? scene.selectedEntity() : sources.front();
-                    if (!object.empty()) {
-                        EntityId found = EntityId::invalid();
-                        if (auto guid = Guid128::fromHex(object)) found = scene.findByGuid(*guid);
-                        if (!found.isValid()) {
-                            for (u32 k = 0; k < scene.count(); ++k) {
-                                if (scene.names()[k] == object) { found = scene.entityIds()[k]; break; }
-                            }
-                        }
-                        if (found.isValid()) source = found;
-                    }
-                    if (parentArg && parentArg->isValid() && source.isValid() &&
-                        !scene.isInstanceLinkValid(EntityId::invalid(), source, *parentArg)) {
-                        if (explicitSource) {
-                            return {false, "Instance parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
-                        }
-                        // Auto-inferred selection would cycle with explicit parent: create unbound Instance instead (C-11 / C10-06)
-                        source = EntityId::invalid();
-                    }
+                    const auto source = ip.sourceGuid.isValid() ? scene.findByGuid(ip.sourceGuid) : EntityId::invalid();
+                    if (source.isValid() && explicitParent.isValid() &&
+                        !scene.isInstanceLinkValid(EntityId::invalid(), source, explicitParent))
+                        return {false, "Instance parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
                     res = createInstance(scene, source);
                 } else {
                     const auto* name = CommandBus::getArg<std::string>(args, "name");
@@ -1794,7 +1785,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         scene.setName(res.affectedEntity, *nm);
                     if (!solid && parentArg && parentArg->isValid() && scene.parentOf(res.affectedEntity) != *parentArg)
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
-                    if (!pView.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
+                    if (!instance && !pView.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
                 {
@@ -2038,6 +2029,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             };
 
             std::optional<Guid128> reference;
+            std::optional<InstanceParams> instanceSource;
             const bool editsParams = kind != EntityKind::Target && args.contains("params");
             const ParamStateBag beforeBag = editsParams ? captureParams(id) : ParamStateBag{};
 
@@ -2104,24 +2096,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     }
                 } else if (kind == EntityKind::Instance) {
-                    if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
-                        Guid128 refG{};
-                        if (auto parsedG = Guid128::fromHex(objV->s)) {
-                            refG = *parsedG;
-                        } else {
-                            for (u32 k = 0; k < scene.count(); ++k) {
-                                if (scene.names()[k] == objV->s) { refG = scene.guids()[k]; break; }
-                            }
-                        }
-                        if (refG == g) return {false, "Instance cannot reference itself (cycle rejected)"};
-                        const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
-                        if (!targetE.isValid() || !scene.isAlive(targetE)) {
-                            return {false, "Instance source object not found", {}, "NOT_FOUND"};
-                        }
-                        if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
-                            return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
-                        }
-                    }
+                    const auto* current = scene.instanceParams(id);
+                    if (!current) return {false, "Missing instance parameters", {}, "INVALID_ARGUMENT"};
+                    auto proposed = *current;
+                    if (!readInstanceSource(scene, pobj, proposed))
+                        return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
+                    if (proposed.sourceGuid.isValid() &&
+                        !scene.isInstanceLinkValid(id, scene.findByGuid(proposed.sourceGuid), afterPar))
+                        return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
+                    if (current->sourceGuid != proposed.sourceGuid || current->externalFile != proposed.externalFile)
+                        instanceSource = std::move(proposed);
                 } else if (kind == EntityKind::Cloner) {
                     if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
                         Guid128 refG{};
@@ -2169,7 +2153,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             bool paramsChanged = false;
             const size_t matsBeforeParams = scene.materials().size();
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); editsParams && pj && !pj->empty()) {
-                paramsChanged = applyCanonicalParamsJson(id, *pj);
+                if (instanceSource) {
+                    scene.setInstanceParams(id, *instanceSource, false);
+                    paramsChanged = true;
+                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, *pj);
                 // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
                 afterName = scene.names()[scene.toDense(id)];
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {

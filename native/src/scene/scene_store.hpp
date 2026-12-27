@@ -207,6 +207,11 @@ struct BooleanEvalReport {
 struct InstanceParams {
     Guid128     sourceGuid{};
     std::string externalFile; // Mutually exclusive with sourceGuid when external file link
+
+    // Source fields are independently optional. A nonempty assignment writes both.
+    enum Write : u32 { Object = 1, File = 2, Conflict = 4 };
+    static u32 sourceWrites(i32 object, i32 file);
+    bool applySource(const Guid128* object, const std::string* file);
 };
 
 struct SymmetryParams {

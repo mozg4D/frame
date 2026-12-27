@@ -755,8 +755,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             } else if (ok == EntityKind::Instance) {
                 if (const auto* ip = scene.instanceParams(tgt); ip && (ip->sourceGuid.isValid() || !ip->externalFile.empty())) {
-                    InstanceParams next = *ip; next.sourceGuid = Guid128{}; next.externalFile.clear();
-                    scene.setInstanceParams(tgt, next, false);
+                    scene.setInstanceParams(tgt, {}, false);
                     anyCleared = true;
                 }
             } else if (ok == EntityKind::Target) {
@@ -6473,24 +6472,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 }
                             }
                         } else if (ok == EntityKind::Instance) {
-                            bool hasCycle = scene.isAncestorOf(owner, browserDragEntity_) ||
-                                            scene.isAncestorOf(browserDragEntity_, owner);
-                            if (!hasCycle) {
-                                std::unordered_set<u32> seen{owner.raw};
-                                EntityId curE = browserDragEntity_;
-                                for (int hop = 0; hop < 32 && curE.isValid() && scene.isAlive(curE); ++hop) {
-                                    if (!seen.insert(curE.raw).second) { hasCycle = true; break; }
-                                    if (const auto* cip = scene.instanceParams(curE); cip && cip->sourceGuid.isValid()) {
-                                        curE = scene.findByGuid(cip->sourceGuid);
-                                    } else break;
-                                }
-                            }
-                            if (!hasCycle) {
-                                if (const auto* ip = scene.instanceParams(owner)) {
-                                    InstanceParams next = *ip; next.sourceGuid = srcGuid; next.externalFile.clear();
-                                    scene.setInstanceParams(owner, next, false);
-                                    anyChanged = true;
-                                }
+                            const auto* ip = scene.instanceParams(owner);
+                            if (ip && ip->sourceGuid != srcGuid && scene.isInstanceLinkValid(owner, browserDragEntity_)) {
+                                auto next = *ip;
+                                next.applySource(&srcGuid, nullptr);
+                                scene.setInstanceParams(owner, next, false);
+                                anyChanged = true;
                             }
                         } else if (ok == EntityKind::Target) {
                             if (scene.isTargetLinkValid(owner, browserDragEntity_)) {

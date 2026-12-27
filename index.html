@@ -15394,12 +15394,8 @@ return entry.pending;
     if (n.type === 'tree') return FramePlants.presetPatch(n.params, changes);
     const patch = { ...changes, ...owner(n)?.editor?.parameters?.(n, changes) };
     if (n.type === 'instance') {
-      if (patch.file && patch.object)
-        throw Error('Choose either Object or File');
-      if (patch.file) {
-        FrameFileSources.validate(patch.file, n);
-        patch.object = '';
-      } else if (patch.object) patch.file = '';
+      globalThis.frameWasm.instanceSource(patch);
+      if (patch.file) FrameFileSources.validate(patch.file, n);
     }
     const rules = owner(n)?.manifest.objects.find(o => o.type === n.type)?.parameterResets;
     for (const [key, value] of Object.entries(changes))
@@ -18643,7 +18639,10 @@ function frameSetObjectReference(field, source = null) {
     }
     const patches = targets.map(t => [t, FramePlugins.parameterPatch(t, { [key]: value })]);
     commit(() => {
-        for (const [t, patch] of patches) Object.assign(t.params, patch);
+        for (const [t, patch] of patches) {
+          Object.assign(t.params, patch);
+          if (t.type === 'instance' && patch.file === '') delete t.fileMount;
+        }
       });
     return true;
   } catch (error) {
@@ -23067,7 +23066,8 @@ const FrameFileSources=(()=>{
   };
  }
  function assignFile(n,file,mount){
-  commit(()=>{n.params.file=file;n.params.object='';if(mount)n.fileMount=mount;else delete n.fileMount;});request();
+  const source=globalThis.frameWasm.instanceSource({file});
+  commit(()=>{Object.assign(n.params,source);if(mount)n.fileMount=mount;else delete n.fileMount;});request();
  }
  function relativePath(prefix,path){
   const from=prefix.split('/').filter(Boolean),to=path.split('/');
@@ -39103,6 +39103,15 @@ const FrameWasmCore=(()=>{
         const order=new Uint32Array(mem.buffer,ptr,count*2);
         return {objects:Array.from({length:count},(_,i)=>list[order[2*i]]),primary:list[order[1]]};
       }finally{if(ptr)ex.frame_wasm_free(ptr);}
+    },
+    instanceSource(patch){
+      requireReady();
+      const {object,file}=patch,write=ex.frame_wasm_instance_source_v1(
+        object===undefined?-1:+!!object,file===undefined?-1:+!!file);
+      if(write===4)throw Error('Choose either Object or File');
+      if(write&1)patch.object=object??'';
+      if(write&2)patch.file=file??'';
+      return patch;
     },
     moveRows(list,ids,target,mode,lookup,copy=false){
       requireReady();
@@ -74354,21 +74363,11 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT','Target link would create a transform cycle');
         return {...params,object:ref?.nativeHash??''};
       }
-      function parameters(type,params,base={}){if(type==='render'){
+      function parameters(type,params,base={},owner){if(type==='render'){
         for(const key of ['rays per pixel'])if(Object.hasOwn(params,key)){
           if(!Number.isFinite(params[key]))fail('INVALID_ARGUMENT','Invalid Camera parameter '+key);
           delete params[key];
         }
-    }
-    if (type === 'instance') {
-      const merged = { ...base, ...params };
-      if (merged.file && merged.object)
-        fail('INVALID_ARGUMENT', 'Choose either Object or File');
-      if (params.file)
-        try {
-        FrameFileSources.validate(params.file); } catch (error) {
-        fail('INVALID_ARGUMENT', error.message);
-      }
     }
     const fields = definitions[type]?.[2];
     if (!fields) fail('UNSUPPORTED', 'Unsupported object type: ' + type);
@@ -74381,6 +74380,10 @@ return splinePipelinePromise;
         fail('INVALID_ARGUMENT', 'Invalid parameter ' + k);
       if (Array.isArray(fields[k]) && !(hardware && k === 'size') && !fields[k].includes(v))
         fail('INVALID_ARGUMENT', 'Invalid choice for ' + k);
+    }
+    if (type === 'instance') {
+      try { return FramePlugins.parameterPatch(owner || {type,params:values}, params); }
+      catch (error) { fail('INVALID_ARGUMENT', error.message); }
     }
     FrameParameters.validate(type, params);
     FramePlugins.owner({ type })?.editor?.parameters?.({ type, params: values }, params);
@@ -74715,7 +74718,7 @@ return splinePipelinePromise;
             'instance', 'cloner', 'symmetry'
           ].includes(a.type))
           fail('UNSUPPORTED', 'Unsupported object type: ' + a.type);
-        parameters(a.type, a.params || {});
+        const checked = parameters(a.type, a.params || {});
         const parent = a.parent ? resolve(a.parent) : null, inputs = refs(a.inputs || []);
         if (new Set(inputs).size !== inputs.length)
           fail('INVALID_ARGUMENT', 'Duplicate generator input');
@@ -74731,14 +74734,14 @@ return splinePipelinePromise;
         if (parent && inputs.some(n => n.id === parent.id || descendants(n.id).includes(parent.id)))
           fail('INVALID_ARGUMENT', 'Generator parent would create a hierarchy cycle');
         const pending = {
-          id: Symbol('new object'), type: a.type, parent: parent?.id || null, params: a.params || {}
+          id: Symbol('new object'), type: a.type, parent: parent?.id || null, params: checked
         },
           parents = new Map(inputs.map(n => [n.id, pending.id]));
         if (!FrameSpline.dependencyValid(parents, new Map(), [pending]))
           fail('INVALID_ARGUMENT', 'Instance/generator dependency cycle');
         const placement = a.type === 'infinite' ? infinitePlacement() : null;
         const params=a.type==='target'&&a.params?.object!==undefined
-          ?targetParameters(pending,pending.parent,a.params):a.params||{};
+          ?targetParameters(pending,pending.parent,a.params):checked;
         if (a.type!=='target' && a.params?.object && a.params.object !== 'Drop object' && !nodes.some(
             n => n.nativeHash === a.params.object || n.id === a.params.object ||
               n.name === a.params.object
@@ -74755,7 +74758,7 @@ return splinePipelinePromise;
         let n;
         commit(() => {
             n = createOwner(a.type, parent?.id || null, a.name,journal);
-            n.params = { ...n.params, ...FramePlugins.parameterPatch(n, params) };
+            n.params = { ...n.params, ...(a.type === 'instance' ? params : FramePlugins.parameterPatch(n, params)) };
             if(a.type!=='group'&&a.type!=='target')n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
@@ -75361,7 +75364,7 @@ return splinePipelinePromise;
           const n = resolve(a.id);
           for (const k of ['name', 'visible'])
             if (a[k] !== undefined) FrameFields.validate(k, a[k]);
-          parameters(n.type, a.params || {}, n.params);
+          const checked = parameters(n.type, a.params || {}, n.params, n);
           let instanceRef = null;
           if (n.type === 'instance' && a.params?.object) {
             const ref = objectReference(a.params.object, a);
@@ -75372,7 +75375,7 @@ return splinePipelinePromise;
           const parent = a.parent ? resolve(a.parent) : null;
           const nextParent=a.parent===undefined?n.parent:parent?.id??null;
           const bind=n.type==='target'&&a.params?.object!==undefined;
-          const params=bind?targetParameters(n,nextParent,a.params):(instanceRef?{...a.params,object:instanceRef.nativeHash}:a.params);
+          const params=bind?targetParameters(n,nextParent,a.params):(instanceRef?{...checked,object:instanceRef.nativeHash}:a.params&&checked);
           let change = a.parent !== undefined ? prepareParentChange(n, parent) : null;
           if (a.parent !== undefined && (!change || !bind&&!frameConstraintHierarchyValid(n,nextParent)))
             fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
@@ -75422,7 +75425,8 @@ return splinePipelinePromise;
                 for (const k of ['name', 'visible', 'enabled'])
                   if (a[k] !== undefined) n[k] = a[k];
                 const prior = hardwareName(n), auto = n.name === prior;
-                Object.assign(n.params, FramePlugins.parameterPatch(n, params));
+                Object.assign(n.params, n.type === 'instance' ? params : FramePlugins.parameterPatch(n, params));
+                if (n.type === 'instance' && params?.file === '') delete n.fileMount;
                 if (a.name === undefined && auto) n.name = hardwareName(n);
               },{compact});
             committed = true;

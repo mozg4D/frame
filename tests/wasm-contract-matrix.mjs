@@ -682,6 +682,18 @@ export async function wasmContractMatrix() {
     assert.equal(place(end-264,7,1,0),0);
     assert.equal(place(end-264,0,1,2),0);
     assert.equal(replay(end-144,2),0);
+    // Omitting a source leaves it alone. An explicit clear never clears its peer.
+    for(const patch of [{},{object:''},{file:''},{object:'',file:''}])
+      assert.deepEqual({...core.instanceSource({...patch})},patch);
+    for(const patch of [{object:'owner'},{object:'owner',file:''}])
+      assert.deepEqual({...core.instanceSource(patch)},{object:'owner',file:''});
+    for(const patch of [{file:'part.hash'},{object:'',file:'part.hash'}])
+      assert.deepEqual({...core.instanceSource(patch)},{object:'',file:'part.hash'});
+    assert.throws(()=>core.instanceSource({object:'owner',file:'part.hash'}),/Object or File/);
+    for(const bad of [-2,2,0x7fffffff]){
+      assert.equal(api.exports.frame_wasm_instance_source_v1(bad,-1),4);
+      assert.equal(api.exports.frame_wasm_instance_source_v1(0,bad),4);
+    }
     const rescale=api.exports.frame_wasm_plan_rescale_v1;
     for(const [p,n,f] of [[0,1,10],[end-129,1,10],[end-124,1,10],[end-128,0,10],[end-128,0xffffffff,10],
       [end-128,1,0],[end-128,1,-10],[end-128,1,1],[end-128,1,NaN],[end-128,1,Infinity]])

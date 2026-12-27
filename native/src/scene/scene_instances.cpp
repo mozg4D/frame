@@ -6,6 +6,26 @@ namespace frame {
 
 using namespace store_detail;
 
+// Each input is omitted (-1), explicitly cleared (0) or supplied (1).
+// The ABI carries only presence and intent. Names and paths stay host-owned.
+u32 InstanceParams::sourceWrites(i32 object, i32 file) {
+    if (object < -1 || object > 1 || file < -1 || file > 1 || (object == 1 && file == 1))
+        return Conflict;
+    if (object == 1 || file == 1) return Object | File;
+    return (object == 0 ? Object : 0u) | (file == 0 ? File : 0u);
+}
+
+bool InstanceParams::applySource(const Guid128* object, const std::string* file) {
+    const u32 write = sourceWrites(object ? int(object->isValid()) : -1, file ? int(!file->empty()) : -1);
+    if (write == Conflict) return false;
+    if (write & Object) sourceGuid = object ? *object : Guid128{};
+    if (write & File) {
+        if (file) externalFile = *file;
+        else externalFile.clear();
+    }
+    return true;
+}
+
 // =============================================================================
 // LCA-Cancelling Relative Frames (PWA `objectRelativeFrame` parity)
 // =============================================================================
