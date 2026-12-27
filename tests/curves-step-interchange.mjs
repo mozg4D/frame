@@ -1,0 +1,137 @@
+// Launch from the checkout under test. The runner can live in another checkout.
+// Node alone checks the real binary codec and browser sampling adapter.
+// --hosts opens isolated hardware editors in sequence. --binary=<exe> is optional.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const root=process.cwd(),load=name=>import(pathToFileURL(join(root,'tests',name+'.mjs')).href);
+const {H}=await load('hash-codec-fixture');
+const owner='1'.repeat(32),hard=['hard','hard','hard'],mixed=['step','hard','hard'];
+
+async function pack(track) {
+  const {K,T,address}=H;
+  const rows=[
+    [K.version,T.uint32,new Uint32Array([1])],[K.all,T.ids,[owner]],
+    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}],
+    [address(owner,'type'),T.bytes,new Uint8Array([0])],[address(owner,'name'),T.text,'Step'],
+    [address(owner,'parameters'),T.value,{version:1,tags:[],animation:[['position',track]]}]
+  ];
+  const blob=new Blob(await Promise.all(rows.map(async ([id,type,value])=>(await H.pack({id,type,value})).blob)));
+  return Buffer.from(await blob.arrayBuffer()).toString('base64');
+}
+
+export async function stepFixture(modes=mixed) {
+  const key=(v,mode)=>({v:[v,v,v],axes:[0,1,2],modes:mode,interp:mode[0],auto:[false,false,false]});
+  return pack({kind:'number',dimensions:3,base:[0,0,0],keys:[[0,key(0,modes)],[3,key(6,hard)]]});
+}
+
+async function wire(base64) {
+  const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
+  const read=key=>H.read(blob,index.get(key));
+  const [id]=await read(H.K.all);
+  const data=await read(H.address(id,'parameters'));
+  const track=data.animation.find(([path])=>path==='position')?.[1];
+  assert.equal(track?.kind,'number');
+  assert.deepEqual(track.keys.map(([f])=>f),[0,3]);
+  assert.deepEqual(track.keys.map(([,k])=>k.v),[[0,0,0],[6,6,6]]);
+  return {id,track,modes:track.keys.map(([,k])=>k.modes)};
+}
+
+function expected(modes) {
+  return [0,1,2,3].map(f=>modes.map(mode=>mode==='step'&&f<3?0:2*f));
+}
+
+function verify(reports) {
+  // Finish save and reopen before reporting any evaluation disagreement.
+  const failures=[];
+  for(const {label,initial,saved,samples,reopened,wanted} of reports){
+    if(JSON.stringify(initial)!==JSON.stringify(wanted)||JSON.stringify(saved)!==JSON.stringify(wanted))
+      failures.push(label+' wire');
+    for (const [name,points] of Object.entries({samples,reopened})) {
+      const target=expected(wanted[0]);
+      if(points.length!==4||points.some((p,i)=>p.length!==3||p.some((v,j)=>!Number.isFinite(v)||Math.abs(v-target[i][j])>1e-8)))
+        failures.push(label+' '+name);
+    }
+  }
+  console.log(JSON.stringify(reports));
+  assert.deepEqual(failures,[],'Step interchange failures: '+failures.join(', '));
+}
+
+async function cpu() {
+  const {extractFunction}=await load('source-extract');
+  const {loadActualBrowserFrameWasmCore}=await load('wasm-browser-core');
+  const core=await loadActualBrowserFrameWasmCore(),html=readFileSync(join(root,'index.html'),'utf8');
+  const names=['framePackTrack','frameUnpackTrack','frameHasAxis','frameSortedFrames','frameCurveDimensions',
+    'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSampleCurveComponent'];
+  const src=names.map(n=>extractFunction(html,n)).join('\n');
+  const browser=new Function('globalThis',src+'\nreturn {framePackTrack,frameUnpackTrack,frameSampleRaw};')({frameWasm:core});
+  const sample=t=>[0,1,2,3].map(f=>browser.frameSampleRaw(t,f));
+  const reports=[];
+  for(const modes of [hard,mixed]) {
+    const first=await wire(await stepFixture(modes)),t=browser.frameUnpackTrack(first.track);
+    const samples=sample(t),second=await wire(await pack(browser.framePackTrack(t,false)));
+    reports.push({label:'CPU '+modes[0],wanted:[modes,hard],initial:first.modes,saved:second.modes,
+      samples,reopened:sample(browser.frameUnpackTrack(second.track))});
+  }
+  verify(reports);
+}
+
+const save=async api=>(await api.call('scene.export',{includeData:true})).base64;
+export async function stepRoundTrip(api,base64,modes,label) {
+  const open=data=>api.call('scene.open',{name:'curves-step.hash',base64:data});
+  const sample=async id=>{
+    const result=[];
+    for(const frame of [0,1,2,3]) result.push((await api.call('animation.trajectory',{id,frame})).sample.world);
+    return result;
+  };
+  const first=await wire(base64);
+  await open(base64);
+  const samples=await sample(first.id),output=await save(api),second=await wire(output);
+  await open(output);
+  const reopened=await sample(second.id);
+  return {output,report:{label,wanted:[modes,hard],initial:first.modes,saved:second.modes,samples,reopened}};
+}
+
+async function hosts() {
+  const {webHost}=await load('ungroup-baseline-hosts');
+  const {connectNativeBridge,option}=await load('native-test-harness');
+  const reports=[],files=[];
+  const desktop=async run=>{
+    let adapter;
+    const api=await connectNativeBridge({executable:option('binary',join(root,'Frame.exe')),repoRoot:root,
+      mode:'desktop',onDiagnostic:s=>{if(s.includes('[DX12] Adapter:'))adapter=s;}});
+    try {
+      assert.ok(adapter&&!/warp|software/i.test(adapter),'Hardware DX12 required');
+      await run(api);
+    } finally {
+      const result=await api.close();
+      assert.ok(result.quitAcknowledged&&result.code===0);
+    }
+  };
+  await desktop(async exe=>{
+    for(const modes of [hard,mixed]) {
+      const {output,report}=await stepRoundTrip(exe,await stepFixture(modes),modes,'EXE '+modes[0]);
+      reports.push(report);
+      files.push({native:output,modes});
+    }
+  });
+  const web=await webHost(root);
+  try {
+    for(const row of files){
+      const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.modes[0]);
+      reports.push(report);
+      row.web=output;
+    }
+  } finally {await web.close();}
+  await desktop(async exe=>{
+    for(const row of files)reports.push((await stepRoundTrip(exe,row.web,row.modes,'PWA to EXE '+row.modes[0])).report);
+  });
+  verify(reports);
+}
+
+if (process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--hosts')) await hosts();
+  else await cpu();
+}
