@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import {isMainModule, printSuiteResult} from './test-policy.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+
+// Exercise the shipped editor bridge, including the serialized worker factory.
+export async function wasmGeometryBridgeCPU() {
+  const core = await loadActualBrowserFrameWasmCore(), checks = [];
+  const check = name => checks.push({name, pass: true});
+  const a = {
+    id: 'AΩ', occurrenceId: 'AΩ#2',
+    positions: Float32Array.of(999, -100,0,-5, 100,0,-5, 100,0,5, -100,0,5, 999).subarray(1, 13),
+    indices: Uint32Array.of(999, 0,1,2, 0,2,3, 999).subarray(1, 7)
+  };
+  const b = {
+    id: 'β', positions: [-5,0,-100, 5,0,-100, 5,0,100, -5,0,100], indices: [0,1,2, 0,2,3],
+    worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,2.25,0,1], coordScale: 2
+  };
+  const options = {direction: [0,1,0], travelMin: 1, travelMax: 10, clearanceMargin: 1, tolerance: 1e-5};
+  const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-5, String(value));
+  const gap = core.clearanceClosest([a], [b], {shiftA: [0,1,0]});
+  assert.ok(gap.valid && !gap.intersecting && gap.pairsChecked === 1);
+  near(gap.distance, 3.5);
+  near(gap.pointA[1], 1);
+  near(gap.pointB[1], 4.5);
+  assert.deepEqual([gap.idA, gap.idB, gap.occurrenceA, gap.occurrenceB], [a.id, b.id, a.occurrenceId, b.id]);
+  check('Closest points preserve shifted subarrays, scale, Unicode and occurrence identity');
+  const sweep = core.clearanceSwept([a], [b], options);
+  assert.ok(sweep.valid && !sweep.clear && sweep.firstContact.hit && sweep.minClearance.hit);
+  assert.deepEqual([sweep.travelMin, sweep.travelMax, sweep.clearanceMargin], [1, 10, 1]);
+  near(sweep.firstContact.travel, 3.5);
+  near(sweep.minClearance.travel, 4.5);
+  assert.deepEqual([sweep.firstContact.fromOccurrence, sweep.firstContact.toOccurrence], [a.occurrenceId, b.id]);
+  check('Swept contact uses the requested direction, range, margin and tolerance');
+  for (const result of [
+    core.clearanceClosest([a], [b], {excludedIds: [b.id]}),
+    core.clearanceSwept([a], [b], {...options, excludedPairs: [b.id + '|' + a.id]})
+  ]) assert.deepEqual([result.valid, result.pairsChecked, result.excludedPairs], [false, 0, 1]);
+  near(core.clearanceClosest([a], [b]).distance, 4.5);
+  check('Excluded owner and reversed pair skip the only candidate without leaking into the next call');
+
+  for (const BufferType of [ArrayBuffer, SharedArrayBuffer]) {
+    const bytes = new Uint8Array(new BufferType(96)).fill(0xff);
+    const positions = new Float32Array(bytes.buffer, 8, 12), indices = new Uint32Array(bytes.buffer, 64, 6);
+    positions.set(a.positions);
+    indices.set(a.indices);
+    const original = bytes.slice();
+    const source = {...a, positions, indices};
+    const copy = {...source, id: 'C', occurrenceId: 'C#2', worldMatrix: [...b.worldMatrix]};
+    copy.worldMatrix[13] = 2;
+    const move = () => core.clearanceSwept([source, copy], [b], {...options, excludedIds: [a.id]});
+    const first = move();
+    assert.equal(first.firstContact.fromOccurrence, copy.occurrenceId);
+    near(first.firstContact.travel, 1.5);
+    assert.deepEqual(bytes, original);
+    for (let k = 1; k < positions.length; k += 3) positions[k] -= 1;
+    near(move().firstContact.travel, 2.5);
+    check(BufferType.name + ' preserves aliased position and index ranges and reads the latest edit');
+  }
+
+  const model = {reference: {vertices: {a: [0,0,0], b: [2,0,0], c: [0,2,0]}}, morphs: []};
+  const before = core.diagnostics().stats.morphOps;
+  assert.deepEqual(core.morphEvaluate(model, []), model.reference.vertices);
+  const split = core.morphAdaptPolygon(model, ['a','b','c'],
+    Float32Array.of(0,0,0, 2,0,0, 0,2,0, 1,0,0), Uint32Array.of(0,3,2, 3,1,2));
+  assert.deepEqual(split.vertexIds.slice(0, 3), ['a','b','c']);
+  assert.deepEqual(split.nextReference.vertices[split.vertexIds[3]], [1,0,0]);
+  assert.equal(core.diagnostics().stats.morphOps, before + 2);
+  check('Morph replays point maps, accepts separate polygon buffers and counts each call once');
+
+  const source = core.splineWorkerRuntimeSource();
+  const worker = Function(source + ';return mod=>createWorkerSplineBridge(createWorkerWasmRuntime(mod));')()(core.compiledModule());
+  assert.equal(worker.earcut2D([0,0, 1,0, 1,1, 0,1]).length, 6);
+  assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
+  check('Spline worker triangulates independently of the editor-only clearance adapters');
+  return {pass: true, checks};
+}
+
+if (isMainModule(import.meta.url)) {
+  const start = performance.now();
+  printSuiteResult('wasm-geometry-bridge-cpu', await wasmGeometryBridgeCPU(), performance.now() - start);
+}
