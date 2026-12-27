@@ -13,7 +13,7 @@ const pair=(web,desktop)=>[['Web',web],['EXE',desktop]];
 const duplicate={name:'scene.duplicate',args:{ids:[source]}};
 
 export function ledgerSeed(free){
-  assert.ok(free===0||free===1);
+  assert.ok(free===0||free===1||free===2);
   const groups=Array.from({length:16},(_,i)=>({hash:guid(12000+i),name:'Holder '+i,
     authorData:envelope(1,[],retiredIds(i===15?4095-free:4096))}));
   groups.push({hash:source,name:'Source',authorData:data(source)});
@@ -142,5 +142,140 @@ export async function authorLedgerInterchange(web,desktop){
     }
   }
   for(const [,call] of hosts)await call('scene.new');
+  return results;
+}
+
+// Group rollback restores prior Redo and releases only provisional copies.
+// Avoid relying on a particular shape for a successful Duplicate reply.
+// Both hosts expose the resulting owners through scene.inspect.
+const missing={name:'scene.update',args:{id:'f'.repeat(32),name:'Missing'}};
+const renameSource=name=>({name:'scene.update',args:{id:source,name}});
+const grouped={
+  double:[2,[duplicate,duplicate,duplicate],'LIMIT_EXCEEDED'],
+  remove:[1,[duplicate,{name:'scene.delete',args:{ids:[source]}},missing],'NOT_FOUND'],
+  later:[1,[renameSource('Transient'),duplicate,duplicate],'LIMIT_EXCEEDED']
+};
+async function rejectedGroup(call,commands,code,label){
+  const reply=await call('api.batch',{atomic:true,commands});
+  assert.deepEqual([reply.ok,reply.completed,reply.failedIndex,reply.rolledBack],
+    [false,0,commands.length-1,true],label+' rollback');
+  assert.deepEqual(reply.results.map(r=>[r.index,r.name,r.ok]),
+    commands.map((c,i)=>[i,c.name,i!==commands.length-1]),label+' actual steps');
+  assert.equal(reply.results.at(-1).error.code,code,label+' failing step');
+}
+const claims=count=>count===1?full.records:[...full.records,sourceRecord(8503)];
+
+async function fillSlots(call,seed,count,renamed,label){
+  const base=renamed?1:0,records=claims(count);
+  const prior=await inspect(call,seed,renamed?[1,0]:[0,1],label,{renamed});
+  const live={renamed,root:envelope(1,records)};
+  const inactive={renamed,root:envelope(0,[],records.map(r=>r.id))};
+  await replace(call,'scene',records,prior);
+  await inspect(call,seed,[base+1,0],label+' admitted',live);
+  await history(call,'undo');
+  const pending=await inspect(call,seed,[base,1],label+' retired',inactive);
+  await conflict(()=>replace(call,'scene',records,pending));
+  assert.deepEqual(await inspect(call,seed,[base,1],label+' cannot reuse',inactive),pending);
+  await history(call,'redo');
+  await inspect(call,seed,[base+1,0],label+' replay',live);
+}
+
+async function copied(call,seed,count,label){
+  const {objects,selection}=await call('scene.inspect');
+  const rows=objects.map(o=>[o.hash,o.name,o.parent]);
+  const original=new Set(seed.groups.map(o=>o.hash));
+  assert.deepEqual(rows.filter(([id])=>original.has(id)),seed.groups.map(o=>[o.hash,o.name,null]));
+  const copies=rows.filter(([id])=>!original.has(id));
+  assert.equal(copies.length,count,label+' copy count');
+  const owners=new Set(copies.map(([id])=>id));
+  assert.equal(owners.size,count);
+  assert.ok(owners.has(selection.primary),label+' copy focused');
+  const expected={rows,selected:[selection.primary],depth:[1,0]};
+  await checkDocument(call,expected,label);
+  for(const [id,name,parent] of copies){
+    assert.deepEqual([name,parent],['Source',null]);
+    await checkAuthor(call,id,data(id),label+' copied reference');
+  }
+  await checkAuthor(call,source,data(source),label+' source');
+  await checkAuthor(call,'scene',empty,label+' root');
+  return expected;
+}
+
+async function retained(call,seed,both,label){
+  if(both){
+    const reply=await call('api.batch',{atomic:true,commands:[duplicate,duplicate]});
+    assert.deepEqual([reply.ok,reply.completed,reply.rolledBack],[true,2,false]);
+  }else await call(duplicate.name,duplicate.args);
+  const count=both?2:1,prior=await copied(call,seed,count,label);
+  await history(call,'undo');
+  await inspect(call,seed,[0,1],label+' dormant');
+  // The first provisional copy fits alongside the dormant owner. The
+  // second cannot fit. The failed transaction must not remove either the
+  // old owner or its reservation, even while it is absent from the scene.
+  if(!both)await rejectedGroup(call,[duplicate,duplicate],'LIMIT_EXCEEDED',label);
+  const pending=await inspect(call,seed,[0,1],label+' before replay');
+  await limit(()=>replace(call,'scene',claims(both?1:2),pending));
+  assert.deepEqual(await inspect(call,seed,[0,1],label+' still held'),pending);
+  await history(call,'redo');
+  assert.deepEqual(await copied(call,seed,count,label),prior,label+' same owners');
+  await history(call,'undo');
+  if(!both)return fillSlots(call,seed,1,false,label);
+  await inspect(call,seed,[0,1],label+' second Undo');
+  await history(call,'redo');
+  assert.deepEqual(await copied(call,seed,count,label),prior,label+' second replay');
+}
+
+export async function authorDuplicateGroups(web,desktop,modes=[...Object.keys(grouped),'dormant','commit']){
+  const results=[];
+  for(const mode of modes)for(const [host,call] of pair(web,desktop)){
+    const label='G21-01-group-'+mode+' '+host;
+    const [free,commands,code]=grouped[mode]??[2],seed=ledgerSeed(free);
+    console.log('START',label);
+    const token=await start(call,seed,source,label);
+    if(commands){
+      await rejectedGroup(call,commands,code,label);
+      const restored=await inspect(call,seed,[0,1],label+' restored',{holders:true});
+      console.log(label,'epoch changed on rollback',token.epoch!==restored.epoch);
+      await history(call,'redo');
+      await fillSlots(call,seed,free,true,label);
+    }else{
+      assert.ok(mode==='dormant'||mode==='commit');
+      await retained(call,seed,mode==='commit',label);
+    }
+    results.push({host,mode});
+    await call('scene.new');
+    console.log('PASS',label);
+  }
+  return results;
+}
+
+// Keep 500 small edits separate from the ledger fixtures. The Web history
+// tier can be 150, 300 or 500 steps. EXE supports 500 steps.
+export async function authorFullHistoryRollback(web,desktop){
+  const results=[];
+  for(const [host,call] of pair(web,desktop)){
+    const label='G21-01-full-history '+host;
+    await call('scene.open',await authorFile({groups:[{hash:source,name:'Source',authorData:data(source)}]}));
+    await call('scene.select',{ids:[source]});
+    const commands=Array.from({length:500},(_,i)=>renameSource('Step '+(i+1)));
+    const fill=await call('api.batch',{commands});
+    assert.equal(fill.completed,500,label);
+    const {undoDepth:n}=await history(call,'status');
+    assert.ok((host==='Web'?[150,300,500]:[500]).includes(n),label+' retained steps');
+    const check=async(step,depth)=>{
+      await checkDocument(call,{rows:[[source,'Step '+step,null]],selected:[source],depth},label);
+      await checkAuthor(call,source,data(source),label);
+    };
+    await check(500,[n,0]);
+    await rejectedGroup(call,[renameSource('Transient'),duplicate,missing],'NOT_FOUND',label);
+    await check(500,[n,0]);
+    await history(call,'undo');
+    await check(499,[n-1,1]);
+    await history(call,'redo');
+    await check(500,[n,0]);
+    results.push({host,n});
+    await call('scene.new');
+    console.log('PASS',label,n);
+  }
   return results;
 }
