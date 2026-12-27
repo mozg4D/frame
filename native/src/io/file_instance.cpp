@@ -401,6 +401,8 @@ bool localizeEnvelope(AuthorEnvelope& env, const editor::author::StringMap& owne
     return true;
 }
 
+using PendingAuthorData = std::vector<std::pair<Guid128, AuthorEnvelope>>;
+
 bool localizeExternalFileRecursive(const std::filesystem::path& path,
                                    const std::filesystem::path& containmentRoot,
                                    SceneStore& dstScene,
@@ -409,8 +411,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
                                    EntityId dstParent,
                                    std::unordered_set<std::string>& visitedChain,
                                    std::vector<EntityId>& outCreated,
-                                   HistoryEntry& hist,
-                                   bool recordUndo,
+                                   PendingAuthorData& pending,
                                    std::string* outError) {
     const std::string key = pathToUtf8(resolvedFilePath(path));
     if (!visitedChain.insert(key).second) {
@@ -476,8 +477,13 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
     std::unordered_map<Guid128, Guid128, Guid128Hash> guidMap;
     guidMap.reserve(tn);
+    const auto freshOwner = [&] {
+        Guid128 guid;
+        do { guid = dstScene.allocateFreshGuid(); } while (dstScene.authorData().hasReservations(guid));
+        return guid;
+    };
     for (u32 i = 0; i < tn; ++i) {
-        guidMap[tmpScene.guids()[i]] = dstScene.allocateFreshGuid();
+        guidMap[tmpScene.guids()[i]] = freshOwner();
     }
     auto remapGuid = [&](Guid128 g) -> Guid128 {
         if (!g.isValid()) return g;
@@ -487,7 +493,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
     editor::author::StringMap owners, rootIds;
     std::string fileRoot;
-    const auto installEnvelope = [&](Guid128 guid, AuthorEnvelope env) {
+    const auto stageEnvelope = [&](Guid128 guid, AuthorEnvelope env) {
         if (!localizeEnvelope(env, owners, rootIds, fileRoot)) {
             if (outError) *outError = "Invalid author references in linked file";
             visitedChain.erase(key);
@@ -501,7 +507,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
             visitedChain.erase(key);
             return false;
         }
-        dstScene.authorData().restoreEnvelope(guid, std::move(env));
+        pending.emplace_back(guid, std::move(env));
         return true;
     };
     if (!tmpScene.authorData().empty()) {
@@ -514,7 +520,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         root.kind = EntityKind::Group;
         root.name = pathToUtf8(path.stem());
         root.parent = dstParent;
-        root.guid = dstScene.allocateFreshGuid();
+        root.guid = freshOwner();
         fileRoot = root.guid.toHex();
         dstParent = dstScene.createEntity(root);
         outCreated.push_back(dstParent);
@@ -522,9 +528,8 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
             rootIds.reserve(env->records.size());
             for (const auto& [id, record] : env->records) rootIds.emplace_back(id, id);
             editor::author::sortStringMap(rootIds);
-            if (!installEnvelope(root.guid, *env)) return false;
+            if (!stageEnvelope(root.guid, *env)) return false;
         }
-        if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{dstScene.snapshotEntity(dstParent)});
     }
 
     // 5. Recreate every entity locally in dstScene, recursively localizing nested FileInstances!
@@ -643,10 +648,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
             }
             dstScene.setMaterialTags(newEid, std::move(mtags));
         }
-        if (snap.hasAuthorData && !installEnvelope(d.guid, std::move(snap.authorEnvelope))) return false;
-        if (recordUndo) {
-            hist.ops.push_back(HistoryEntityCreateOp{dstScene.snapshotEntity(newEid)});
-        }
+        if (snap.hasAuthorData && !stageEnvelope(d.guid, std::move(snap.authorEnvelope))) return false;
 
         if (isNestedExtFile) {
             std::filesystem::path childP;
@@ -656,7 +658,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
                 return false;
             }
             if (!localizeExternalFileRecursive(childP, containmentRoot, dstScene, dstMeshes, jobs, newEid,
-                                               visitedChain, outCreated, hist, recordUndo, outError)) {
+                                               visitedChain, outCreated, pending, outError)) {
                 visitedChain.erase(key);
                 return false;
             }
@@ -745,8 +747,21 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
     }
 
     const auto containmentRoot = computeContainmentRoot(sceneBaseDir, resolved);
-    if (!localizeExternalFileRecursive(resolved, containmentRoot, scene, meshes, jobs, instanceId,
-                                       visitedChain, outCreated, hist, recordUndo, outError)) {
+    PendingAuthorData pending;
+    bool ready = localizeExternalFileRecursive(resolved, containmentRoot, scene, meshes, jobs, instanceId,
+                                              visitedChain, outCreated, pending, outError);
+    if (ready && !pending.empty()) {
+        // All linked files share the document budget. Publishing even a single
+        // owner early would leave a reservation after a later read fails.
+        std::vector<const AuthorEnvelope*> added;
+        added.reserve(pending.size());
+        for (const auto& entry : pending) added.push_back(&entry.second);
+        std::string error;
+        ready = editor::author::preflightAuthorLedger(scene.authorData(), {}, nullptr, added, error)
+             == editor::author::AuthorStatus::Ok;
+        if (!ready && outError) *outError = std::move(error);
+    }
+    if (!ready) {
         // Atomically roll back created entities, meshes, imported materials, and added textures on failure (C-17 / C-61).
         for (auto it = outCreated.rbegin(); it != outCreated.rend(); ++it) {
             if (scene.isAlive(*it)) scene.destroyEntity(*it);
@@ -764,6 +779,12 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
             scene.removeTextureAssetByGuid(*it);
         }
         return false;
+    }
+
+    for (auto& [guid, envelope] : pending)
+        scene.authorData().restoreEnvelope(guid, std::move(envelope));
+    if (recordUndo) {
+        for (EntityId id : outCreated) hist.ops.emplace_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
     }
 
     // Record newly-imported materials BEFORE entity creation ops so Undo removes entities
