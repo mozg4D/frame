@@ -29,7 +29,7 @@ const invalid = {
   'active-retired': x => {x.retired = [id];},
   'duplicate-retired': x => {x.retired = [retired,retired];},
 };
-async function fixture(sceneData, objectData, owners = [object]) {
+export async function fixture(sceneData, objectData, owners = [object]) {
   const {K,T,address} = H;
   const rows = [
     [K.version,T.uint32,new Uint32Array([1])], [K.all,T.ids,owners],
@@ -160,10 +160,11 @@ export async function readAuthorData(base64) {
 
 export async function checkLocalized({base64,expected}) {
   const data = await readAuthorData(base64);
-  const {occurrence,source,live,tomb,other,own,local,active,empty} = expected;
+  const {occurrence,source,live,tomb,other,own,local,active,empty,witness} = expected;
   assert.deepEqual(data.get('scene'),local);
   assert.deepEqual(data.get(occurrence),own);
   assert.deepEqual(data.get(tomb),empty);
+  assert.deepEqual(data.get(witness).records[0].refs,[{kind:'object',owner:occurrence}]);
   const owner = data.get(live), refs = owner.records[0].refs;
   const scoped = refs[1].owner;
   assert.notEqual(scoped,'scene');
@@ -176,6 +177,25 @@ export async function checkLocalized({base64,expected}) {
   const dependency = data.get(scoped).records.find(row=>row.id===refs[1].id);
   assert.equal(dependency.payload.text,'part root');
   assert.deepEqual(dependency.refs,[{kind:'object',owner:live}]);
+  const owners = [...data].filter(([,env])=>env).map(([owner])=>owner);
+  assert.deepEqual(owners.sort(),['scene',occurrence,live,tomb,other,scoped,witness].sort());
+  const blob = new Blob([Buffer.from(base64,'base64')]), index = await H.index(blob);
+  const field = async (owner,key) => {
+    const row = index.get(H.address(owner,key));
+    return row && H.read(blob,row);
+  };
+  for (const [child,parent] of [[scoped,occurrence],[live,scoped],[tomb,live],[other,live]]) {
+    assert.deepEqual(await field(child,'parent'),[parent]);
+  }
+  // This standalone fixture contains only groups and a cube. A surviving
+  // SPL1 Instance (SplineShapeType 22) would still require a source.
+  for (const owner of data.keys()) {
+    if (owner === 'scene') continue;
+    const params = await field(owner,'parameters');
+    assert.equal(params?.fileMount,undefined);
+    assert.equal(params?.fileSource,undefined);
+    assert.notEqual((await field(owner,'spline'))?.[4],22);
+  }
 }
 
 export async function checkSubset(api) {
