@@ -66506,7 +66506,12 @@ state.pending = false; }
           const reused=matchHashMaterials(plan.records,mapping,newTracks);
           importedAuthorData = (plan.records.get(K.parameters)?.value || {}).authorData || null;
           authorMapping = new Map(plan.objects.map(o => [o.hash, mapping.get(o.hash)]));
-          rootMapping = new Map((importedAuthorData?.records || []).map(r => [r.id, FrameHash.newId()]));
+          // A file has its own root owner. Preserve the record IDs inside
+          // that namespace. Only a scene merge needs fresh scene IDs.
+          const fileRoot = options.fileSource?.root;
+          if (fileRoot) authorMapping.set('scene', fileRoot);
+          rootMapping = new Map((importedAuthorData?.records || []).map(r =>
+            [r.id, fileRoot ? r.id : FrameHash.newId()]));
           const proposedRoot = options.fileSource ? FrameAuthorData.root() :
             FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData, authorMapping, rootMapping);
           if (!options.clipboard) {
@@ -66629,24 +66634,12 @@ state.pending = false; }
             putAppearance(uid, 'uv', FrameHash.T.float32, uploadImportedUV(gpu, mesh, raw.uv));
         }
         if (options.fileSource) {
-          const f = options.fileSource, rootData = FrameAuthorData.remap(importedAuthorData, authorMapping,
-            rootMapping
-          );
-          if (rootData) {
-            for (const r of rootData.records) {
-              r.id = rootMapping.get(r.id) || r.id;
-              for (const ref of r.refs) if (ref.owner === 'scene') ref.owner = f.root;
-            }
-            if (rootData.retired)
-              rootData.retired = rootData.retired.map(id => rootMapping.get(id) || id);
-          }
+          const f = options.fileSource;
+          const rootData = FrameAuthorData.remap(importedAuthorData, authorMapping, rootMapping);
           for (const o of specs) {
             o.authoring = {
               version: 1, tags: [], animation: [], ...o.authoring, fileSource: f.token
             };
-            for (const record of o.authoring.authorData?.records || [])
-              for (const ref of record.refs)
-              if (ref.owner === 'scene') ref.owner = f.root;
             if (!o.parent) o.parent = f.root;
             if (o.spline?.type === 'render' || o.type === 2)
               o.flags &= ~2;

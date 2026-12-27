@@ -79,7 +79,6 @@ bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> all
 
 bool validAuthorJson(const MiniJson& value, std::string& error);
 
-bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error);
 
 std::string toLowerCopy(std::string_view s);
 

@@ -1,5 +1,29 @@
 #pragma once
 
+// Build binary fixtures through the existing API adapter. Expectations below
+// are checked on the saved, typed references, including legacy string links.
+static void setFixtureRefs(AuthorRecord& record, const std::vector<std::string>& refs) {
+    using namespace editor::ai_detail;
+    hash::FrameValue values;
+    values.kind = hash::FrameValue::Kind::Array;
+    for (const auto& ref : refs) {
+        MiniJson item;
+        if (!parseMiniJsonValue(ref, item)) {
+            CHECK(false, "Malformed reference fixture");
+            return;
+        }
+        values.arrayVal.push_back(jsonFrameValue(item, JsonNumbers::Author));
+    }
+    if (!hash::encodeFrameValue(values, record.rawRefsValue)) CHECK(false, "Encode reference fixture");
+}
+
+static bool singleLegacyRef(const AuthorRecord& record, const std::string& expected) {
+    hash::FrameValue refs;
+    return hash::decodeFrameValue(record.rawRefsValue, refs) && refs.kind == hash::FrameValue::Kind::Array &&
+           refs.arrayVal.size() == 1 && refs.arrayVal[0].kind == hash::FrameValue::Kind::String &&
+           refs.arrayVal[0].strVal == expected;
+}
+
 // Included after the native test harness defines CHECK.
 #if defined(_MSC_VER)
 __declspec(noinline)
@@ -28,7 +52,7 @@ static void testAuthorTransfer() {
         r.format = "text";
         r.payload = r.name;
         r.revision = 3;
-        r.refsJson = std::move(refs);
+        if (!refs.empty()) setFixtureRefs(r, refs);
         return r;
     };
     const auto link = [](const std::string& key) {
@@ -62,7 +86,7 @@ static void testAuthorTransfer() {
             "{\"kind\":\"object\",\"owner\":\"" + child.toHex() + "\"}",
             "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + unused + "\",\"unresolved\":true}"}));
         src.authorData().restoreEnvelope(parent, local);
-        local.records.at(first).refsJson = {link(retired), "{\"kind\":\"object\",\"owner\":\"" + parent.toHex() + "\"}"};
+        setFixtureRefs(local.records.at(first), {link(retired), "{\"kind\":\"object\",\"owner\":\"" + parent.toHex() + "\"}"});
         src.authorData().restoreEnvelope(nested, local);
         std::string reason;
         CHECK(editor::buildSubsetSceneForIds(src, {picked}, part, reason) && part.count() == 3 &&
@@ -184,8 +208,7 @@ static void testAuthorTransfer() {
                 for (const auto guid : dst.orderedGuids()) if (guid != parent) fresh = guid;
                 const auto* owner = dst.authorData().get(fresh, "link8");
                 const auto* root = dst.authorData().find({});
-                CHECK(ok && fresh.isValid() && owner && !owner->refsJson.empty() &&
-                      owner->refsJson.front() == "\"" + fresh.toHex() + "\"" &&
+                CHECK(ok && fresh.isValid() && owner && singleLegacyRef(*owner, fresh.toHex()) &&
                       root && root->records.contains("ctrl-1") && snapshot(dst, doc),
                       "C-79/C-81 object-local legacy links remap and remain readable");
                 if (legacy.empty()) {

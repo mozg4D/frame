@@ -376,31 +376,6 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     return true;
 }
 
-// Each file is a separate authoring namespace. Its scene references belong to
-// the local file root, even if the host has a record with exactly the same ID.
-bool localizeEnvelope(AuthorEnvelope& env, const editor::author::StringMap& owners,
-                      const editor::author::StringMap& rootIds, const std::string& fileRoot) {
-    for (auto& [id, record] : env.records) {
-        if (record.refsJson.empty() && record.rawRefsValue.empty()) continue;
-        editor::author::remapAuthorRecordRefsInPlace(record, owners, rootIds, true);
-        hash::FrameValue refs;
-        if (!hash::decodeFrameValue(record.rawRefsValue, refs) || refs.kind != hash::FrameValue::Kind::Array ||
-            refs.arrayVal.size() != record.refsJson.size()) return false;
-        bool scoped = false;
-        for (size_t i = 0; i < refs.arrayVal.size(); ++i) {
-            auto& ref = refs.arrayVal[i];
-            auto* owner = ref.findKeyMut("owner");
-            if (!owner || owner->kind != hash::FrameValue::Kind::String || owner->strVal != "scene") continue;
-            owner->strVal = fileRoot;
-            record.refsJson[i].clear();
-            if (!editor::author::appendFrameValueJson(ref, record.refsJson[i])) return false;
-            scoped = true;
-        }
-        if (scoped && !hash::encodeFrameValue(refs, record.rawRefsValue)) return false;
-    }
-    return true;
-}
-
 using PendingAuthorData = std::vector<std::pair<Guid128, AuthorEnvelope>>;
 
 bool localizeExternalFileRecursive(const std::filesystem::path& path,
@@ -492,17 +467,11 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
     };
 
     editor::author::StringMap owners, rootIds;
-    std::string fileRoot;
     const auto stageEnvelope = [&](Guid128 guid, AuthorEnvelope env) {
-        if (!localizeEnvelope(env, owners, rootIds, fileRoot)) {
-            if (outError) *outError = "Invalid author references in linked file";
-            visitedChain.erase(key);
-            return false;
-        }
-        // A scoped owner GUID is longer than "scene". Check the value that
-        // would actually be saved. Undo removes this fresh owner as a unit.
+        // Check the localized owner string and final dictionary before publication.
         std::string error;
-        if (editor::author::validateAuthorCapacity(env, error) != editor::author::AuthorStatus::Ok) {
+        if (editor::author::remapStoredAuthorEnvelope(env, owners, rootIds, true, error)
+                != editor::author::AuthorStatus::Ok) {
             if (outError) *outError = std::move(error);
             visitedChain.erase(key);
             return false;
@@ -511,9 +480,8 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         return true;
     };
     if (!tmpScene.authorData().empty()) {
-        owners.reserve(guidMap.size());
+        owners.reserve(guidMap.size() + 1);
         for (const auto& [from, to] : guidMap) owners.emplace_back(from.toHex(), to.toHex());
-        editor::author::sortStringMap(owners);
         // Match the web file definition. Keep source records inert under their
         // own group instead of merging them into the host's scene or placement.
         EntityCreateDesc root{};
@@ -521,7 +489,8 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         root.name = pathToUtf8(path.stem());
         root.parent = dstParent;
         root.guid = freshOwner();
-        fileRoot = root.guid.toHex();
+        owners.emplace_back("scene", root.guid.toHex());
+        editor::author::sortStringMap(owners);
         dstParent = dstScene.createEntity(root);
         outCreated.push_back(dstParent);
         if (const auto* env = tmpScene.authorData().find(Guid128{})) {

@@ -1945,18 +1945,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 else oss << jsonEscapeStr(r.payload);
                 oss << ",\"refs\":";
                 hash::FrameValue refs{};
-                if (!r.rawRefsValue.empty()) {
-                    if (!hash::decodeFrameValue(r.rawRefsValue, refs) || refs.kind != hash::FrameValue::Kind::Array) {
-                        return {false, "Author references contain an invalid binary value"};
-                    }
-                    const auto refsJson = frameValueJson(refs);
-                    if (!refsJson) return {false, "Author references contain a non-JSON binary value"};
-                    oss << *refsJson;
-                } else {
-                    oss << '[';
-                    for (size_t ri = 0; ri < r.refsJson.size(); ++ri) { if (ri) oss << ','; oss << r.refsJson[ri]; }
-                    oss << ']';
-                }
+                if (!author::readAuthorRefs(r, refs)) return {false, "Author references contain an invalid binary value"};
+                const auto refsJson = frameValueJson(refs);
+                if (!refsJson) return {false, "Author references contain a non-JSON binary value"};
+                oss << *refsJson;
                 oss << ",\"revision\":" << r.revision << '}';
             }
         }
@@ -2019,20 +2011,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (env) {
                 for (const AuthorRecord* r : author::orderedAuthorRecords(*env)) {
                     hash::FrameValue refsVal{};
-                    bool okRefs = false;
-                    if (!r->rawRefsValue.empty()) {
-                        okRefs = hash::decodeFrameValue(r->rawRefsValue, refsVal) && refsVal.kind == hash::FrameValue::Kind::Array;
-                    }
-                    if (!okRefs && !r->refsJson.empty()) {
-                        refsVal = hash::FrameValue{};
-                        refsVal.kind = hash::FrameValue::Kind::Array;
-                        for (const auto& rj : r->refsJson) {
-                            hash::FrameValue el{};
-                            if (author::parseJsonToFrameValue(rj, el)) refsVal.arrayVal.push_back(std::move(el));
-                        }
-                        okRefs = true;
-                    }
-                    if (!okRefs) continue;
+                    if (!author::readAuthorRefs(*r, refsVal)) return {false, "Author references contain an invalid binary value"};
                     for (size_t ri = 0u; ri < refsVal.arrayVal.size(); ++ri) {
                         const auto& rv = refsVal.arrayVal[ri];
                         if (rv.kind != hash::FrameValue::Kind::Object) continue;

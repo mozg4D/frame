@@ -335,7 +335,7 @@ def require_author_links(pc, web, objects, functions, exports, refs):
     return dict(desktop=consumer,
                 wasmExports=list(abis),
                 planStandalone='frame::editor::author::planAuthorReplace' in pc,
-                remapStandalone='frame::editor::author::remapAuthorRecordRefsInPlace' in pc,
+                remapStandalone='frame::editor::author::remapStoredAuthorEnvelope' in pc,
                 validateStandalone='frame::editor::author::validateAuthorEnvelope' in pc,
                 wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web)
 

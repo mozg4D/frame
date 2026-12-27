@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <initializer_list>
 #include <utility>
 
@@ -78,172 +77,6 @@ FV makeStrFv(std::string s) {
     out.kind = K::String;
     out.strVal = std::move(s);
     return out;
-}
-
-void appendUtf8Cp(std::string& out, u32 cp) {
-    if (cp < 0x80u) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800u) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp < 0x10000u) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-bool parseHex4(std::string_view src, size_t pos, u32& out) {
-    if (pos + 4u > src.size()) return false;
-    u32 val = 0u;
-    for (size_t i = 0u; i < 4u; ++i) {
-        const char c = src[pos + i];
-        val <<= 4;
-        if (c >= '0' && c <= '9') val |= static_cast<u32>(c - '0');
-        else if (c >= 'a' && c <= 'f') val |= static_cast<u32>(10 + c - 'a');
-        else if (c >= 'A' && c <= 'F') val |= static_cast<u32>(10 + c - 'A');
-        else return false;
-    }
-    out = val;
-    return true;
-}
-
-bool parseFvNode(std::string_view src, size_t& pos, int depth, FV& out) {
-    if (depth > 64) return false;
-    auto skipWs = [&]() {
-        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
-    };
-    auto parseStr = [&](std::string& dst) -> bool {
-        skipWs();
-        if (pos >= src.size() || src[pos] != '"') return false;
-        ++pos;
-        dst.clear();
-        while (pos < src.size()) {
-            const char c = src[pos++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos >= src.size()) return false;
-                const char e = src[pos++];
-                switch (e) {
-                case '"':  dst.push_back('"'); break;
-                case '\\': dst.push_back('\\'); break;
-                case '/':  dst.push_back('/'); break;
-                case 'b':  dst.push_back('\b'); break;
-                case 'f':  dst.push_back('\f'); break;
-                case 'n':  dst.push_back('\n'); break;
-                case 'r':  dst.push_back('\r'); break;
-                case 't':  dst.push_back('\t'); break;
-                case 'u': {
-                    u32 u = 0u;
-                    if (!parseHex4(src, pos, u)) return false;
-                    pos += 4u;
-                    if (u >= 0xD800u && u <= 0xDBFFu) {
-                        if (pos + 2u <= src.size() && src[pos] == '\\' && src[pos + 1u] == 'u') {
-                            u32 lo = 0u;
-                            if (parseHex4(src, pos + 2u, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                                pos += 6u;
-                                const u32 cp = 0x10000u + (((u - 0xD800u) << 10) | (lo - 0xDC00u));
-                                appendUtf8Cp(dst, cp);
-                                break;
-                            }
-                        }
-                        return false;
-                    }
-                    if (u >= 0xDC00u && u <= 0xDFFFu) return false;
-                    appendUtf8Cp(dst, u);
-                    break;
-                }
-                default: return false;
-                }
-            } else {
-                dst.push_back(c);
-            }
-        }
-        return false;
-    };
-
-    skipWs();
-    if (pos >= src.size()) return false;
-    out = FV{};
-    const char c = src[pos];
-    if (c == '"') {
-        out.kind = K::String;
-        return parseStr(out.strVal);
-    }
-    if (c == '[') {
-        ++pos;
-        out.kind = K::Array;
-        skipWs();
-        if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-        while (pos < src.size()) {
-            FV elem{};
-            if (!parseFvNode(src, pos, depth + 1, elem)) return false;
-            out.arrayVal.push_back(std::move(elem));
-            skipWs();
-            if (pos >= src.size()) return false;
-            if (src[pos] == ']') { ++pos; return true; }
-            if (src[pos] != ',') return false;
-            ++pos;
-        }
-        return false;
-    }
-    if (c == '{') {
-        ++pos;
-        out.kind = K::Object;
-        skipWs();
-        if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-        while (pos < src.size()) {
-            std::string key;
-            if (!parseStr(key)) return false;
-            skipWs();
-            if (pos >= src.size() || src[pos] != ':') return false;
-            ++pos;
-            FV val{};
-            if (!parseFvNode(src, pos, depth + 1, val)) return false;
-            out.objectVal.emplace_back(std::move(key), std::move(val));
-            skipWs();
-            if (pos >= src.size()) return false;
-            if (src[pos] == '}') { ++pos; return true; }
-            if (src[pos] != ',') return false;
-            ++pos;
-        }
-        return false;
-    }
-    if (src.substr(pos).starts_with("true"))  { pos += 4u; out.kind = K::Bool; out.boolVal = true; return true; }
-    if (src.substr(pos).starts_with("false")) { pos += 5u; out.kind = K::Bool; out.boolVal = false; return true; }
-    if (src.substr(pos).starts_with("null"))  { pos += 4u; out.kind = K::Null; return true; }
-    const std::string_view tail = src.substr(pos);
-    size_t len = 0u;
-    if (len < tail.size() && tail[len] == '-') ++len;
-    const size_t dStart = len;
-    while (len < tail.size() && tail[len] >= '0' && tail[len] <= '9') ++len;
-    if (len == dStart) return false;
-    if (len < tail.size() && tail[len] == '.') {
-        ++len;
-        const size_t fStart = len;
-        while (len < tail.size() && tail[len] >= '0' && tail[len] <= '9') ++len;
-        if (len == fStart) return false;
-    }
-    if (len < tail.size() && (tail[len] == 'e' || tail[len] == 'E')) {
-        ++len;
-        if (len < tail.size() && (tail[len] == '+' || tail[len] == '-')) ++len;
-        const size_t eStart = len;
-        while (len < tail.size() && tail[len] >= '0' && tail[len] <= '9') ++len;
-        if (len == eStart) return false;
-    }
-    const std::string numBuf(tail.substr(0u, len));
-    char* endPtr = nullptr;
-    const f64 n = std::strtod(numBuf.c_str(), &endPtr);
-    if (!endPtr || endPtr != numBuf.c_str() + numBuf.size() || !std::isfinite(n)) return false;
-    pos += len;
-    out.kind = K::Double;
-    out.dblVal = (n == 0.0) ? 0.0 : n;
-    return true;
 }
 
 bool validRecordPayload(const FV& rec, const FV& refsArr, std::string& outError) {
@@ -609,13 +442,6 @@ bool appendFrameValueJson(const FV& value, std::string& out) {
     }
 }
 
-bool parseJsonToFrameValue(std::string_view src, FV& out) {
-    size_t pos = 0u;
-    if (!parseFvNode(src, pos, 0, out)) return false;
-    while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
-    return pos == src.size();
-}
-
 bool sameFrameValue(const FV& a, const FV& b) {
     auto isNum = [](K k) { return k == K::Int || k == K::Double; };
     if (isNum(a.kind) && isNum(b.kind)) {
@@ -822,9 +648,9 @@ static FV envelopeFields(u32 version, u64 revision, FV records, FV retired) {
     return out;
 }
 
-template<class Envelope>
-static auto orderedRecords(Envelope& envelope) {
-    std::vector<decltype(&envelope.records.begin()->second)> order;
+std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope) {
+    static_assert(kMaxAuthorRecords < AuthorRecord::kUnordered);
+    std::vector<const AuthorRecord*> order;
     order.reserve(envelope.records.size());
     for (auto& [_, record] : envelope.records) order.push_back(&record);
     heapSort(order, [](const auto* a, const auto* b) {
@@ -832,17 +658,6 @@ static auto orderedRecords(Envelope& envelope) {
         return a->id < b->id;
     });
     return order;
-}
-
-std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope) {
-    return orderedRecords(envelope);
-}
-
-bool reindexAuthorRecords(AuthorEnvelope& envelope, size_t first) {
-    static_assert(kMaxAuthorRecords < AuthorRecord::kUnordered);
-    if (first > kMaxAuthorRecords || envelope.records.size() > kMaxAuthorRecords - first) return false;
-    for (auto* record : orderedRecords(envelope)) record->ordinal = static_cast<u16>(first++);
-    return true;
 }
 
 FV authorEnvelopeFields(const AuthorEnvelope& envelope, FV records) {
@@ -883,10 +698,24 @@ bool remapAuthorRefsArray(FV& refsArr,
     if (refsArr.kind != K::Array) return false;
     bool changed = false;
     for (auto& ref : refsArr.arrayVal) {
+        // Legacy native records can contain plain object GUIDs.
+        if (ref.kind == K::String) {
+            if (const auto* mapped = findStringMap(ownerMap, ref.strVal); mapped && ref.strVal != *mapped) {
+                ref.strVal = *mapped;
+                changed = true;
+            }
+            continue;
+        }
         if (ref.kind != K::Object) continue;
         FV* owner = ref.findKeyMut("owner");
         if (!owner || owner->kind != K::String) continue;
         if (owner->strVal == "scene") {
+            // In a linked file the scene itself becomes an object namespace.
+            // Resolve IDs in the original scope before leaving this branch.
+            if (const auto* scoped = findStringMap(ownerMap, "scene")) {
+                owner->strVal = *scoped;
+                changed = true;
+            }
             const FV* kind = ref.findKey("kind");
             if (kind && kind->kind == K::String && kind->strVal == "record" && hasRootMap) {
                 FV* rid = ref.findKeyMut("id");
@@ -936,17 +765,11 @@ AuthorStatus remapAuthorEnvelope(FV& input,
 }
 
 bool readAuthorRefs(const AuthorRecord& rec, FV& refs) {
-    if (!rec.rawRefsValue.empty() && hash::decodeFrameValue(rec.rawRefsValue, refs) &&
-        refs.kind == K::Array) return true;
+    if (!rec.rawRefsValue.empty())
+        return hash::decodeFrameValue(rec.rawRefsValue, refs) && refs.kind == K::Array;
     refs = FV{};
     refs.kind = K::Array;
-    refs.arrayVal.reserve(rec.refsJson.size());
-    for (const auto& text : rec.refsJson) {
-        FV value{};
-        if (author_rules::isValidHex32(text) || !parseJsonToFrameValue(text, value)) value = makeStrFv(text);
-        refs.arrayVal.push_back(std::move(value));
-    }
-    return !refs.arrayVal.empty();
+    return true;
 }
 
 AuthorRefTarget authorRefTarget(const FV& ref) {
@@ -963,34 +786,22 @@ AuthorRefTarget authorRefTarget(const FV& ref) {
     return {owner->strVal, &rid->strVal};
 }
 
-bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
-                                  const StringMap& ownerMap,
-                                  const StringMap& rootMap,
-                                  bool hasRootMap) {
-    FV refsArr{};
-    if (!readAuthorRefs(rec, refsArr)) return false;
-    bool changed = remapAuthorRefsArray(refsArr, ownerMap, rootMap, hasRootMap);
-    // Preserve legacy native bare-hex string entries (e.g. C-79/C-81) without
-    // weakening canonical remapAuthorRefsArray / validateAuthorReference rules.
-    for (auto& elem : refsArr.arrayVal) {
-        if (elem.kind == K::String) {
-            if (const std::string* mapped = findStringMap(ownerMap, elem.strVal); mapped && elem.strVal != *mapped) {
-                elem.strVal = *mapped;
-                changed = true;
-            }
+AuthorStatus remapStoredAuthorEnvelope(AuthorEnvelope& env, const StringMap& ownerMap,
+                                        const StringMap& rootMap, bool hasRootMap, std::string& error) {
+    for (auto& [_, rec] : env.records) {
+        if (rec.rawRefsValue.empty()) continue;
+        FV refs;
+        if (!readAuthorRefs(rec, refs)) {
+            error = "Invalid stored author references";
+            return AuthorStatus::InvalidArgument;
+        }
+        const bool changed = remapAuthorRefsArray(refs, ownerMap, rootMap, hasRootMap);
+        if (changed && !hash::encodeFrameValue(refs, rec.rawRefsValue)) {
+            error = "Cannot encode stored author references";
+            return AuthorStatus::InvalidArgument;
         }
     }
-    if (!changed && !rec.rawRefsValue.empty()) return false;
-    std::vector<u8> reencoded;
-    if (!hash::encodeFrameValue(refsArr, reencoded)) return false;
-    rec.rawRefsValue = std::move(reencoded);
-    rec.refsJson.clear();
-    rec.refsJson.reserve(refsArr.arrayVal.size());
-    for (const auto& elem : refsArr.arrayVal) {
-        std::string s;
-        if (appendFrameValueJson(elem, s)) rec.refsJson.push_back(std::move(s));
-    }
-    return changed;
+    return validateAuthorCapacity(env, error);
 }
 
 namespace {
@@ -1072,12 +883,7 @@ AuthorEnvelope authorEnvelopeFromValue(const FV& value) {
         r.name = row.findKey("name")->strVal;
         r.kind = row.findKey("kind")->strVal;
         const auto& refs = *row.findKey("refs");
-        hash::encodeFrameValue(refs, r.rawRefsValue);
-        r.refsJson.reserve(refs.arrayVal.size());
-        for (const auto& ref : refs.arrayVal) {
-            std::string text;
-            if (appendFrameValueJson(ref, text)) r.refsJson.push_back(std::move(text));
-        }
+        if (!refs.arrayVal.empty()) hash::encodeFrameValue(refs, r.rawRefsValue);
         const auto& payload = *row.findKey("payload");
         if (r.kind == "source") {
             r.format = payload.findKey("language")->strVal;

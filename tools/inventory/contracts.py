@@ -230,7 +230,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'applyBags(scene,', 'applyBags(self,'),
         'Compare field availability, observed revisions, no-op detection, publication and replay. Preserve pending Redo on refusal.')
     add('authorData.replace', 'portable authorData contract',
-        locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapAuthorRecordRefsInPlace(', 'planAuthorReplace(') +
+        locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapStoredAuthorEnvelope(', 'planAuthorReplace(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(',
                'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +

@@ -30,17 +30,33 @@ void authorRecordOrder(Check check, const hash::FrameValue& sample) {
     check(plan.status == AuthorStatus::Ok && !plan.changed && ordered.size() == kMaxAuthorRecords &&
           ordered.front()->id == id(kMaxAuthorRecords) && ordered.back()->id == id(1),
           "G11-06 reordering alone keeps all 512 records and their original order");
-    check(!reindexAuthorRecords(stored, 1) && ordered.front()->ordinal == 0 &&
-          ordered.back()->ordinal == kMaxAuthorRecords - 1, "G11-06 refuse ordinal overflow before changes");
-    stored.records.erase(id(2));
-    check(stored.ordinalForWrite(id(1)) == kMaxAuthorRecords - 1 && reindexAuthorRecords(stored, 1) &&
-          stored.records.at(id(kMaxAuthorRecords)).ordinal == 1 &&
-          stored.records.at(id(1)).ordinal == kMaxAuthorRecords - 1, "G11-06 compact a sparse incoming subset");
+    auto incoming = previous;
+    auto resident = previous;
+    auto& first = resident.findKeyMut("records")->arrayVal;
+    first.resize(1);
+    first.front().findKeyMut("id")->strVal = id(kMaxAuthorRecords + 1);
+    hash::FrameValue merged;
+    bool has = false;
+    std::string error;
+    u32 limit = kMaxAuthorRecords;
+    auto append = [&] { return mergeAuthorEnvelopes(&resident, &incoming, {}, {}, has, merged, error, limit); };
+    check(append() == AuthorStatus::LimitExceeded && !has && first.size() == 1 &&
+          incoming.findKey("records")->arrayVal.size() == kMaxAuthorRecords,
+          "G11-06 refuse ordinal overflow before consuming either side");
+    auto sparse = authorEnvelopeFromValue(incoming);
+    sparse.records.erase(id(2));
+    incoming = authorEnvelopeValue(sparse);
+    check(sparse.ordinalForWrite(id(1)) == kMaxAuthorRecords - 1 && append() == AuthorStatus::Ok && has,
+          "G11-06 append a sparse subset at exactly 512 records");
+    const auto compact = authorEnvelopeFromValue(merged);
+    check(compact.records.size() == kMaxAuthorRecords && compact.records.at(id(kMaxAuthorRecords)).ordinal == 1 &&
+          compact.records.at(id(1)).ordinal == kMaxAuthorRecords - 1, "G11-06 compact sparse ordinals in saved order");
     AuthorEnvelope legacy;
     legacy.records[id(2)].id = id(2);
     legacy.records[id(1)].id = id(1);
-    check(reindexAuthorRecords(legacy) && legacy.records.at(id(1)).ordinal == 0 &&
-          legacy.records.at(id(2)).ordinal == 1, "G11-06 map-only records retain deterministic ID order");
+    const auto sorted = orderedAuthorRecords(legacy);
+    check(sorted.size() == 2 && sorted[0]->id == id(1) && sorted[1]->id == id(2),
+          "G11-06 map-only records retain deterministic ID order");
 }
 
 template<class Check>

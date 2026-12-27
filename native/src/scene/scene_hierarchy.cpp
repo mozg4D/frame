@@ -1548,10 +1548,8 @@ static bool prepareAuthorCopies(const AuthorDataStore& store, std::span<EntitySn
     sortStringMap(owners);
     for (auto& copy : copies) {
         if (!copy.hasAuthorData) continue;
-        auto& envelope = copy.authorEnvelope;
-        for (auto& [_, rec] : envelope.records)
-            remapAuthorRecordRefsInPlace(rec, owners, {}, false);
-        if (validateAuthorCapacity(envelope, error) != AuthorStatus::Ok) return false;
+        if (remapStoredAuthorEnvelope(copy.authorEnvelope, owners, {}, false, error) != AuthorStatus::Ok)
+            return false;
     }
     return true;
 }

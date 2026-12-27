@@ -182,9 +182,8 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue 
     for (auto& [owner, envelope] : objects) {
         // New object ownership starts a new replay branch. The incoming
         // revisions, owner-local IDs and retired set remain authored data.
-        for (auto& [_, record] : envelope.records)
-            remapAuthorRecordRefsInPlace(record, ownerMap, rootMap, true);
-        if (auto status = validateAuthorCapacity(envelope, error); status != AuthorStatus::Ok)
+        if (auto status = remapStoredAuthorEnvelope(envelope, ownerMap, rootMap, true, error);
+            status != AuthorStatus::Ok)
             return {statusErrorCode(status), std::move(error)};
         added.push_back(&envelope);
     }

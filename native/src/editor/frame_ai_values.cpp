@@ -326,40 +326,6 @@ bool validAuthorJson(const MiniJson& value, std::string& error) {
     return author::validateAuthorJsonValue(jsonFrameValue(value, JsonNumbers::Author), error);
 }
 
-bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error) {
-    const hash::FrameValue fv = jsonFrameValue(item, JsonNumbers::Author);
-    if (!author::validateAuthorRecord(fv, error)) return false;
-    record = AuthorRecord{};
-    record.id = fv.findKey("id")->strVal;
-    record.revision = static_cast<u64>(fv.findKey("revision")->asNumber(0.0));
-    record.name = fv.findKey("name")->strVal;
-    record.kind = fv.findKey("kind")->strVal;
-    const auto* refs = fv.findKey("refs");
-    for (const auto& rf : refs->arrayVal) {
-        std::string rj;
-        if (!author::appendFrameValueJson(rf, rj)) { error = "Author reference contains a non-JSON value"; return false; }
-        record.refsJson.push_back(std::move(rj));
-    }
-    hash::encodeFrameValue(*refs, record.rawRefsValue);
-    const auto* payload = fv.findKey("payload");
-    if (record.kind == "source") {
-        record.format = payload->findKey("language")->strVal;
-        record.payload = payload->findKey("text")->strVal;
-    } else if (record.kind == "opaque") {
-        record.format = payload->findKey("format")->strVal;
-        record.payloadVersion = payload->findKey("version")->asNumber(1.0);
-        const auto* data = payload->findKey("data");
-        hash::encodeFrameValue(*data, record.rawDataValue);
-        if (data->kind == hash::FrameValue::Kind::String) record.payload = data->strVal;
-    } else if (record.kind == "schema") {
-        record.format = "json-schema";
-        hash::encodeFrameValue(*payload, record.rawDataValue);
-    } else if (record.kind == "binding") {
-        hash::encodeFrameValue(*payload, record.rawDataValue);
-    }
-    return true;
-}
-
 std::string toLowerCopy(std::string_view s) {
     std::string out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));

@@ -52,7 +52,6 @@ const char* statusErrorCode(AuthorStatus status);
 
 void appendJsonEscaped(std::string& out, std::string_view s);
 bool appendFrameValueJson(const hash::FrameValue& value, std::string& out);
-bool parseJsonToFrameValue(std::string_view src, hash::FrameValue& out);
 
 // Semantic FrameValue equality: treats Int and Double safe-integer representations
 // as equal (e.g. Web wire Int(0) vs JSON Double(0.0), -0.0 == 0.0) and compares
@@ -78,9 +77,8 @@ hash::FrameValue authorRecordFields(const AuthorRecord& record, std::string id, 
                                     hash::FrameValue payload, hash::FrameValue refs);
 hash::FrameValue authorEnvelopeFields(const AuthorEnvelope& envelope, hash::FrameValue records);
 std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope);
-bool reindexAuthorRecords(AuthorEnvelope& envelope, size_t first = 0);
 
-// The wire value is authoritative when both native representations exist.
+// Stored references are binary FrameValue arrays. Empty storage means no references.
 bool readAuthorRefs(const AuthorRecord& rec, hash::FrameValue& refs);
 struct AuthorRefTarget { std::string_view owner; const std::string* rootRecord = nullptr; };
 AuthorRefTarget authorRefTarget(const hash::FrameValue& ref);
@@ -96,10 +94,8 @@ AuthorStatus remapAuthorEnvelope(hash::FrameValue& input,
                                  const StringMap& rootMap,
                                  bool hasRootMap,
                                  std::string& outError);
-bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
-                                  const StringMap& ownerMap,
-                                  const StringMap& rootMap,
-                                  bool hasRootMap);
+AuthorStatus remapStoredAuthorEnvelope(AuthorEnvelope& env, const StringMap& ownerMap,
+                                        const StringMap& rootMap, bool hasRootMap, std::string& error);
 // Consume staged record arrays in authored order. Only a legacy desktop
 // document can contain native IDs. New mapped IDs always use canonical refs.
 AuthorStatus mergeAuthorEnvelopes(hash::FrameValue* current,

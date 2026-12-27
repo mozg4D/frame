@@ -51,10 +51,15 @@ async function admissionOracle() {
   const {FrameAuthorData:author} = authorRuntime();
   for (const kind of ['text','encoded','below']) {
     const original = author.envelope(boundary(kind));
-    const scoped = author.remap(original,new Map(),new Map([[rootId,rootId]]));
-    scoped.records[0].refs[0].owner = 'e'.repeat(32);
-    if (kind === 'below') author.envelope(scoped);
-    else assert.throws(() => author.envelope(scoped),new RegExp(kind + ' limit'));
+    const fileRoot = 'e'.repeat(32), ids = new Map([[rootId,rootId]]);
+    const expected = structuredClone(original);
+    expected.records[0].refs[0].owner = fileRoot;
+    const scope = () => author.remap(original,new Map([['scene',fileRoot]]),ids);
+    if (kind === 'below') assert.deepEqual(structuredClone(author.envelope(scope())),expected);
+    else {
+      assert.throws(() => author.envelope(expected),new RegExp(kind + ' limit'));
+      assert.throws(scope,{code:'LIMIT_EXCEEDED'});
+    }
     checks += 2;
   }
 }

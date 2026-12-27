@@ -251,11 +251,9 @@ u64 morphHeapBytes(const MorphTag& morph) {
 }
 
 u64 authorRecordHeapBytes(const AuthorRecord& rec) {
-    u64 bytes = stringHeapBytes(rec.id) + stringHeapBytes(rec.kind) + stringHeapBytes(rec.format) +
-                stringHeapBytes(rec.payload) + stringHeapBytes(rec.name) +
-                vectorHeapBytes(rec.refsJson) + vectorHeapBytes(rec.rawDataValue) + vectorHeapBytes(rec.rawRefsValue);
-    for (const auto& r : rec.refsJson) bytes += stringHeapBytes(r);
-    return bytes;
+    return stringHeapBytes(rec.id) + stringHeapBytes(rec.kind) + stringHeapBytes(rec.format) +
+           stringHeapBytes(rec.payload) + stringHeapBytes(rec.name) +
+           vectorHeapBytes(rec.rawDataValue) + vectorHeapBytes(rec.rawRefsValue);
 }
 
 u64 authorEnvelopeHeapBytes(const AuthorEnvelope& env) {

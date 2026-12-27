@@ -2707,7 +2707,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
               s8.materialTags(mb8) && s8.materialTags(mb8)->front().faceIndices.size() == 12u,
               "C-80 mesh.replace without sourceFaces clears OOB face tags and restores on Undo");
 
-        // C-79, C-81 & C-68 (bake Camera mutex + MorphTag uid + AuthorData refsJson across merge & bake)
+        // C-79, C-81 & C-68 (bake Camera mutex + MorphTag uid + AuthorData references across merge & bake)
         SceneStore ms8; std::vector<CanonicalMesh> mm8; ms8.setCanonicalMeshesRef(&mm8);
         mm8.push_back(primitives::makeCube(0.2f));
         EntityCreateDesc c8d{}; c8d.name = "Col8"; c8d.kind = EntityKind::Mesh; c8d.meshIndex = 0u; c8d.localSphere = mm8[0].sphere;
@@ -2715,7 +2715,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         MorphTag mt8{}; mt8.uid = ms8.allocateFreshGuid().toHex(); mt8.capturePolygonRest(mm8[0]);
         ms8.ensureMorphTag(col8) = mt8;
         AuthorRecord ar8{}; ar8.id = "link8"; ar8.payload = "{}";
-        ar8.refsJson.push_back("\"" + ms8.guids()[ms8.toDense(col8)].toHex() + "\"");
+        setFixtureRefs(ar8, {"\"" + ms8.guids()[ms8.toDense(col8)].toHex() + "\""});
         ms8.authorData().replace(ms8.guids()[ms8.toDense(col8)], ar8, std::nullopt);
         ms8.evaluateHierarchy(jobs);
         std::vector<u8> h8;
@@ -2729,9 +2729,8 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         const std::string col8bHex = ms8.guids()[ms8.toDense(col8b)].toHex();
         const AuthorEnvelope* env8b = ms8.authorData().find(ms8.guids()[ms8.toDense(col8b)]);
         CHECK(ms8.morphTag(col8b) && ms8.morphTag(col8b)->uid != mt8.uid &&
-              env8b && env8b->records.contains("link8") && !env8b->records.at("link8").refsJson.empty() &&
-              env8b->records.at("link8").refsJson[0].find(col8bHex) != std::string::npos,
-              "C-79/C-81 self-merge allocates unique MorphTag::uid and remaps AuthorData refsJson");
+              env8b && env8b->records.contains("link8") && singleLegacyRef(env8b->records.at("link8"), col8bHex),
+              "C-79/C-81 self-merge allocates unique MorphTag::uid and remaps the AuthorData reference");
 
         // C-82: scene.connect unique spline IDs + Cloner child world pose
         EntityCreateDesc sp1d{}; sp1d.name = "Sp1"; sp1d.kind = EntityKind::Spline; sp1d.parent = cl8;
@@ -3509,7 +3508,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     const EntityId hQ = scQ.createEntity(hd);
                     const Guid128 hQG = scQ.guids()[scQ.toDense(hQ)];
                     AuthorRecord arQ{}; arQ.id = "refq1"; arQ.name = "Q"; arQ.kind = "source"; arQ.format = "text"; arQ.payload = "ok";
-                    arQ.refsJson.push_back("{\"kind\":\"field\",\"owner\":\"" + hQG.toHex() + "\",\"field\":\"param:\\\"a\\\\b\\\"\"}");
+                    setFixtureRefs(arQ, {"{\"kind\":\"field\",\"owner\":\"" + hQG.toHex() + "\",\"field\":\"param:\\\"a\\\\b\\\"\"}"});
                     scQ.authorData().replace(hQG, arQ);
                     std::vector<u8> bQ1;
                     hash::exportSceneToHash(scQ, msQ, bQ1);
@@ -24214,14 +24213,14 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                 const Guid128 heroG = sc.guids()[sc.toDense(hero)];
                 AuthorRecord rB{}; rB.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; rB.name = "B"; rB.kind = "source"; rB.payload = "b";
                 AuthorRecord rA{}; rA.id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; rA.name = "A"; rA.kind = "source"; rA.payload = "a";
-                rA.refsJson = {
+                setFixtureRefs(rA, {
                     "{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}",
                     "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rB.id + "\"}"
-                };
+                });
                 AuthorRecord rIn{}; rIn.id = "cccccccccccccccccccccccccccccccc"; rIn.name = "IncomingOnly"; rIn.kind = "source"; rIn.payload = "in";
-                rIn.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}"};
+                setFixtureRefs(rIn, {"{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}"});
                 AuthorRecord rObj{}; rObj.id = "dddddddddddddddddddddddddddddddd"; rObj.name = "HeroOut"; rObj.kind = "source"; rObj.payload = "out";
-                rObj.refsJson = {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rA.id + "\"}"};
+                setFixtureRefs(rObj, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rA.id + "\"}"});
                 sc.authorData().replace(Guid128{}, rB);
                 sc.authorData().replace(Guid128{}, rA);
                 sc.authorData().replace(Guid128{}, rIn);
@@ -24241,13 +24240,14 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                     }
                     for (const auto& nid : newIds) {
                         if (env->records.at(nid).name == "IncomingOnly") idsOk = false;
-                        for (const auto& rj : env->records.at(nid).refsJson) {
-                            if (rj.find("\"owner\":\"scene\"") != std::string::npos) {
-                                for (const auto& other : newIds) {
-                                    if (other != nid && rj.find(other) != std::string::npos) refRemapped = true;
-                                }
+                        hash::FrameValue refs;
+                        if (editor::author::readAuthorRefs(env->records.at(nid), refs))
+                            for (const auto& rf : refs.arrayVal) {
+                                const auto* owner = rf.findKey("owner");
+                                const auto* id = rf.findKey("id");
+                                if (owner && owner->strVal == "scene" && id && id->strVal != nid &&
+                                    newIds.contains(id->strVal)) refRemapped = true;
                             }
-                        }
                     }
                 }
                 CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex outgoing-only root AuthorData IDs and remaps inter-record refs");
@@ -24402,7 +24402,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                 const EntityId eB = sc.createEntity(dB);
                 const Guid128 gA = sc.guids()[sc.toDense(eA)], gB = sc.guids()[sc.toDense(eB)];
                 AuthorRecord rec{}; rec.id = "33333333333333333333333333333333"; rec.name = "RefB"; rec.kind = "source"; rec.payload = "1";
-                rec.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + gB.toHex() + "\"}"};
+                setFixtureRefs(rec, {"{\"kind\":\"object\",\"owner\":\"" + gB.toHex() + "\"}"});
                 sc.authorData().replace(gA, rec);
                 const auto subPath = std::filesystem::temp_directory_path() / "frame_u3m_sub.hash";
                 const std::string rSave = callU3m(bus, sc, "scene.saveAs",
@@ -24790,9 +24790,9 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         const EntityId hero = clSc.createEntity(hd);
                         AuthorRecord bigR{}; bigR.id = "44444444444444444444444444444444"; bigR.name = "Big"; bigR.kind = "source";
                         bigR.payload.assign(256u * 1024u, 'Z');
-                        bigR.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"};
+                        setFixtureRefs(bigR, {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"});
                         AuthorRecord heroOut{}; heroOut.id = "44444444444444444444444444444445"; heroOut.name = "Out"; heroOut.kind = "source";
-                        heroOut.refsJson = {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + bigR.id + "\"}"};
+                        setFixtureRefs(heroOut, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + bigR.id + "\"}"});
                         clSc.authorData().replace(Guid128{}, bigR);
                         clSc.authorData().replace(clSc.guids()[clSc.toDense(hero)], heroOut);
                         clSc.setSelection(std::array<EntityId, 1>{hero});
