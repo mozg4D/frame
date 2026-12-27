@@ -50391,34 +50391,37 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       return null;
     }
     function nativeSurfaceLineRow(r,state,mesh,part){const edges=mesh.paged?part.edgeCount:mesh.edgeCounts[0];let row=part.nativeSurfaceLines;if(!mesh.objectFrame)poseUniform(r,mesh);
-      const resources = [
-        mesh.positions, part.lines, mesh.objectFrame, part.splineWireEdges, part.renderIndices,
-        part.normals, mesh.indices, edges, part.count, mesh.vertexCount, mesh.rep
-      ];
-      if (!row || row.owner !== mesh || resources.some((value, i) => row.resources[i] !== value)) {
-        if (row?.owner === mesh) {
-          for (const resource of [row.counts])
-            if (resource) {
-            releaseGPU(resource);
-            mesh.buffers = mesh.buffers.filter(b => b !== resource);
-          }
-        }
-        const counts = meshAllocator(r, mesh)('native line draw', 32,
+      const positions = mesh.paged ? r.dummyBuffer : mesh.positions,
+        view = (mesh.paged ? mesh.positions : r.dummyTexture).view,
+        wire = part.splineWireEdges || r.dummyReadBuffer,
+        resources = [positions, part.lines, mesh.objectFrame, view, wire, part.renderIndices, part.normals, state.pipeline];
+      if (row?.owner !== mesh || row.device !== r.device || resources.some((v, i) => row.resources[i] !== v)) {
+        // LOD changes the geometry bindings, but the line parameters belong to the occurrence.
+        const slot = row?.owner === mesh ? mesh.buffers.indexOf(row.counts) : -1;
+        const reuse = slot >= 0 && row.device === r.device;
+        const counts = reuse ? row.counts : meshAllocator(r, mesh)('native line draw', 32,
           GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         ),
           entries = [
-          { binding: 0, resource: { buffer: mesh.paged ? r.dummyBuffer : mesh.positions } },
+          { binding: 0, resource: { buffer: positions } },
           { binding: 1, resource: { buffer: part.lines } },
           { binding: 2, resource: { buffer: mesh.objectFrame } },
           { binding: 3, resource: { buffer: counts } },
-          { binding: 4, resource: (mesh.paged ? mesh.positions : r.dummyTexture).view },
-          { binding: 5, resource: { buffer: part.splineWireEdges || r.dummyReadBuffer } },
+          { binding: 4, resource: view },
+          { binding: 5, resource: { buffer: wire } },
           { binding: 6, resource: { buffer: part.renderIndices } },
           { binding: 7, resource: { buffer: part.normals } }
         ];
+        let group;
+        try {
+          group = r.device.createBindGroup({ layout: state.pipeline.getBindGroupLayout(1), entries });
+        } catch (error) {
+          if (!reuse) releaseGPU(mesh.buffers.pop());
+          throw error;
+        }
+        if (slot >= 0 && !reuse) releaseGPU(mesh.buffers.splice(slot, 1)[0]);
         row = part.nativeSurfaceLines = {
-          owner: mesh, resources, counts,
-          group: r.device.createBindGroup({ layout: state.pipeline.getBindGroupLayout(1), entries })
+          owner: mesh, resources, counts, device: r.device, key: reuse ? row.key : null, group
         };
       }
       const values = [
