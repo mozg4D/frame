@@ -7899,6 +7899,78 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         }
     }
 
+    // G21-01. Drive the actual Browser gesture without an OS window. Undo
+    // retains the copied namespace, so a second Ctrl-drop must be refused.
+    {
+        SceneStore scene;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, scene);
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        d.name = "Witness";
+        const auto target = scene.createEntity(d);
+        d.name = "Source";
+        const auto source = scene.createEntity(d);
+        scene.selectSingle(target);
+        AuthorEnvelope one;
+        one.retired.insert(Guid128{1, 3}.toHex());
+        auto& ledger = scene.authorData();
+        ledger.restoreEnvelope(scene.guids()[scene.toDense(source)], one);
+        for (u64 i = 1; i <= 4094; ++i) {
+            const Guid128 gone{i, 2};
+            ledger.restoreEnvelope(gone, one);
+            ledger.eraseOwner(gone);
+        }
+        ui::YogaUiContext yoga;
+        ui::EditorUi browser;
+        editor::TransformGizmo gizmo;
+        editor::GizmoDrawList empty{};
+        constexpr u32 w = 1440, h = 860;
+        constexpr f32 x = w - 134.0f;
+        const auto frame = [&](gpu::WindowInputState in) {
+            in.mouseInside = in.mouseY > 0; // Idle layout must not open a file menu.
+            in.mouseX = x;
+            browser.updateAndEmit(uiRenderer, yoga, in, w, h, scene, bus, gizmo, materials,
+                                  renderer.lastCullStats(), dx12.profiler(), "TestGPU", {}, empty, empty, false, {});
+        };
+        const auto rowY = [&](EntityId id) {
+            for (f32 y = 0; y < h; ++y)
+                if (browser.browserRowEntityAtPx(scene, x, y) == id) return y + 8.0f;
+            return -1.0f;
+        };
+        const auto drop = [&](bool lateCtrl) {
+            frame({});
+            gpu::WindowInputState in{};
+            in.mouseY = rowY(source);
+            const auto to = rowY(target);
+            CHECK(in.mouseY > 0 && to > 0, "Both Browser rows visible");
+            in.ctrlDown = !lateCtrl;
+            in.leftDown = in.leftJustPressed = true;
+            frame(in);
+            CHECK(browser.hasDocumentGesture(), "Pointer press started a Browser gesture");
+            in.leftJustPressed = false;
+            in.mouseY = to;
+            frame(in);
+            CHECK(scene.selectedEntity() == target, "Source drag leaves the unrelated focus intact");
+            in.ctrlDown = lateCtrl;
+            in.leftDown = false;
+            in.leftJustReleased = true;
+            frame(in);
+        };
+        drop(false);
+        const auto copy = scene.selectedEntity();
+        CHECK(scene.count() == 3 && scene.parentOf(copy) == target && scene.undoDepth() == 1,
+              "Ctrl-drop selects the newly placed child");
+        CHECK(scene.undo() && scene.selectedEntity() == target && ledger.reservedOwners() == 4096,
+              "Undo returns to the pre-drag focus and keeps the copy reservation");
+        scene.selectSingle(target);
+        drop(true);
+        CHECK(scene.count() == 2 && scene.selectedEntity() == target && !scene.undoDepth() && scene.redoDepth() == 1,
+              "Refused late Ctrl-drop keeps focus and pending Redo");
+        CHECK(scene.redo() && scene.count() == 3 && scene.parentOf(scene.selectedEntity()) == target,
+              "Redo still restores the accepted copy");
+    }
+
     // 2b. Static-camera multi-frame Hi-Z determinism (0 differing pixels!) + intact Hero_TorusKnot + pickPixelSync
     {
         std::vector<MeshletizedMesh> meshes;

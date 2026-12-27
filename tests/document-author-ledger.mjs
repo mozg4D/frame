@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {address,checkAuthor,checkDocument,conflict,guid,history,replace,save} from './document-author-checks.mjs';
 import {authorFile,envelope,retiredIds,sourceRecord} from './document-author-fixtures.mjs';
 import {budgetCases,budgetInput} from './document-author-budget.mjs';
+import {browserInput} from './document-input.mjs';
 
 const source=guid(12016),witness=guid(12000);
 const data=owner=>envelope(2,[sourceRecord(8501,[address(owner,guid(8501))])]);
@@ -296,31 +297,57 @@ export async function authorFullHistoryRollback(web,desktop){
   return results;
 }
 
-// Drive the same copy entry the Browser uses. The source need not be the
-// current selection. A refusal must leave the independent focus untouched.
+async function dragCopy(page,lateCtrl){
+  const input=browserInput(page);
+  const [from,to]=await page.evaluate(hashes=>{
+    delete document.getElementById('frame-engine-canvas').dataset.operationError;
+    return hashes.map(hash=>({id:frameNodeByHash(hash).id}));
+  },[source,witness]);
+  try{
+    if(!lateCtrl)await page.keyboard.down('Control');
+    await input.drag(from,to);
+    assert.equal(await page.evaluate(()=>treeGesture?.drop?.mode),'child');
+    if(lateCtrl)await page.keyboard.down('Control');
+    else await page.keyboard.up('Control');
+  }finally{
+    await input.release();
+    await page.keyboard.up('Control');
+  }
+  const result=await page.waitForFunction(async()=>{
+    const error=document.getElementById('frame-engine-canvas').dataset.operationError;
+    if(error)return error;
+    const status=await frameAI.call('edit.history',{action:'status'}).catch(()=>null);
+    return status?.undoDepth===1 && 'ok';
+  });
+  try{return await result.jsonValue();}finally{await result.dispose();}
+}
+
+// Exercise the engine entry and the complete gesture. The pointer must
+// not select an unselected source before the copy captures its inverse.
 export async function authorBrowserCopy(web,page){
   const results=[];
-  for(const full of [false,true]){
+  for(const pointer of [false,true])for(const full of [false,true]){
     const seed=full?ledgerSeed(0):{groups:[
       {hash:witness,name:'Witness'},{hash:source,name:'Source',authorData:data(source)},
       {hash:guid(12017),name:'Child',parent:source}
     ]};
+    if(pointer&&full)seed.groups.splice(1,0,seed.groups.pop()); // Both rows in view.
     await web('scene.open',await authorFile(seed));
     await web('scene.select',{ids:[witness]});
     await web('scene.update',{id:witness,name:'Pending'});
     await history(web,'undo');
     const rows=seed.groups.map(o=>[o.hash,o.name,o.parent??null]);
     const original={rows,selected:[witness],depth:[0,1]};
-    const label='G21-01-Browser-'+(full?'refuse':'copy');
+    const label='G21-01-Browser-'+(pointer?'drag-':'')+(full?'refuse':'copy');
     await checkDocument(web,original,label);
-    const status=await page.evaluate(async ([source,target])=>{
+    const status=pointer?await dragCopy(page,full):await page.evaluate(async ([source,target])=>{
       try{
         await frameEngine.duplicateRows([frameNodeByHash(source).id],frameNodeByHash(target).id,'child');
         return 'ok';
       }catch(e){return e.code||e.message;}
     },[source,witness]);
     if(full){
-      assert.equal(status,'LIMIT_EXCEEDED');
+      assert.equal(status,pointer?'Author identity reservation document limit':'LIMIT_EXCEEDED');
       await checkDocument(web,original,label+' unchanged');
       await history(web,'redo');
       rows[0][1]='Pending';
