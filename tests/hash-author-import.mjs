@@ -141,16 +141,114 @@ export async function runAuthorImport(api,{incoming,native=false}={}) {
   return {saved,accepted,refused};
 }
 
+// Inspect records on the wire independently of authorData.get and the importer's defaults.
+export async function readAuthorData(base64) {
+  const blob = new Blob([Buffer.from(base64,'base64')]), index = await H.index(blob);
+  const read = async key => index.has(key) ? H.read(blob,index.get(key)) : null;
+  const data = new Map([['scene',(await read(H.K.parameters))?.authorData]]);
+  for (const owner of await read(H.K.all)) {
+    data.set(owner,(await read(H.address(owner,'parameters')))?.authorData);
+  }
+  return data;
+}
+
+export async function checkLocalized({base64,expected}) {
+  const data = await readAuthorData(base64);
+  const {occurrence,source,live,tomb,other,own,local,active,empty} = expected;
+  assert.deepEqual(data.get('scene'),local);
+  assert.deepEqual(data.get(occurrence),own);
+  assert.deepEqual(data.get(tomb),empty);
+  const owner = data.get(live), refs = owner.records[0].refs;
+  const scoped = refs[1].owner;
+  assert.notEqual(scoped,'scene');
+  assert.deepEqual(data.get(other).records[0].refs,[refs[1]]);
+  const content = structuredClone(active);
+  content.records[0].refs = [{kind:'record',owner:live,id:source},
+    {kind:'record',owner:scoped,id:refs[1].id},{kind:'object',owner:tomb}];
+  assert.deepEqual(owner,content);
+  assert.deepEqual(data.get(scoped).retired,active.retired);
+  const dependency = data.get(scoped).records.find(row=>row.id===refs[1].id);
+  assert.equal(dependency.payload.text,'part root');
+  assert.deepEqual(dependency.refs,[{kind:'object',owner:live}]);
+}
+
+export async function checkSubset(api) {
+  await api.call('scene.new',{});
+  await api.call('scene.open',{name:'part.hash',base64:await base64(await fixture(root,local))});
+  const save = async args => (await api.call('scene.export',{includeData:true,...args})).base64;
+  const all = await readAuthorData(await save({}));
+  assert.deepEqual(all.get('scene'),root);
+  assert.deepEqual(all.get(object),local);
+  const bytes = await save({ids:[object]}), part = await readAuthorData(bytes);
+  const expected = {...root,records:[root.records[0]]};
+  assert.deepEqual(part.get(object),local);
+  assert.deepEqual(part.get('scene'),expected,'Subset keeps the reached root ID and its reservation set');
+  await api.call('scene.open',{name:'part.hash',base64:bytes});
+  assert.deepEqual((await api.call('authorData.get',{owner:'scene'})).data,expected);
+  assert.deepEqual((await api.call('authorData.get',{owner:object})).data,local);
+}
+
+export async function checkLegacy(api) {
+  // This native map is the output shape of f39a200d. No version/revision was written.
+  const value = {kind:'opaque',format:'text',data:'  kept α\n'};
+  const map = {records:{'old-id':value}};
+  const source = {records:{'old-id':{kind:'source',format:'text',source:' source\n'}}};
+  const open = async (s,o) => api.call('scene.open',{name:'legacy.hash',base64:await base64(await fixture(s,o))});
+  const get = owner => api.call('authorData.get',{owner});
+  await api.call('scene.new',{});
+  await open(map,source);
+  const saved = (await api.call('scene.export',{includeData:true})).base64;
+  const data = await readAuthorData(saved);
+  const expected = {id:'old-id',name:'',refs:[],revision:0,kind:'opaque',
+    payload:{format:'text',version:1,data:value.data}};
+  assert.deepEqual(data.get('scene').records,[expected]);
+  assert.deepEqual(data.get(object).records,[{...expected,kind:'source',payload:{language:'text',text:' source\n'}}]);
+  await api.call('scene.open',{name:'legacy.hash',base64:saved});
+  assert.deepEqual((await get('scene')).data,data.get('scene'));
+  assert.deepEqual((await get(object)).data,data.get(object));
+  const invalidMaps = {
+    version:{...map,version:2}, overlap:{...map,retired:['old-id']},
+    empty:{records:{'':value}}, reserved:{records:{constructor:value}},
+    mixed:{records:{'old-id':value,[id]:root.records[0]}},
+    structured:{records:{'old-id':{...value,data:{nested:1}}}},
+    missing:{records:{'old-id':{kind:'opaque'}}}
+  };
+  const accepted = [];
+  for (const [label,bad] of Object.entries(invalidMaps)) {
+    const before = await get('scene');
+    try { await open(bad,source); } catch (error) {
+      assert.ok(error.message);
+      assert.deepEqual(await get('scene'),before);
+      continue;
+    }
+    accepted.push(label);
+    await api.call('scene.open',{name:'legacy.hash',base64:saved});
+  }
+  assert.deepEqual(accepted,[],'Legacy map must not silently discard data');
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (!process.argv.includes('--headless')) await cpuReader();
+  const localized = process.argv.find(a=>a.startsWith('--localized='));
+  if (localized) {
+    const {readFile} = await import('node:fs/promises');
+    await checkLocalized(JSON.parse(await readFile(localized.slice(12),'utf8')));
+    console.log('Localized author data verified in HASH records');
+  } else if (!process.argv.includes('--headless')) await cpuReader();
   else {
     const {webHost,desktopHost} = await import('./ungroup-baseline-hosts.mjs');
     const dir = resolve(process.argv.find(a=>a.startsWith('--dir='))?.slice(6) || '.');
     const failures = [];
     let incoming;
-    for (const host of [webHost,desktopHost,webHost]) {
+    const legacy = process.argv.includes('--legacy'), subset = process.argv.includes('--subset');
+    const hosts = legacy ? [desktopHost] : subset ? [webHost,desktopHost] : [webHost,desktopHost,webHost];
+    for (const host of hosts) {
       const api = await host(dir);
       try {
+        if (legacy || subset) {
+          await (legacy ? checkLegacy : checkSubset)(api);
+          console.log(legacy ? 'Legacy map passed' : 'Subset passed',api.adapter);
+          continue;
+        }
         const {saved,accepted,refused} = await runAuthorImport(api,{incoming,native:host===desktopHost});
         console.log({adapter:api.adapter,accepted,refused});
         if (accepted.length) failures.push({host:host.name,accepted});
