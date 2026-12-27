@@ -554,6 +554,12 @@ int main(int argc, char** argv) {
     hostViewport.evaluateHierarchy = [&]() {
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
+    scene.hostPatchPublisher = [&](std::span<const u32> rebuilt) {
+        for (u32 mi : rebuilt) assets.rebuildMesh(mi);
+        gpuMeshesDirty = true;
+        scene.setSurfaceClonerMeshes(assets.canonical);
+        scene.evaluateHierarchy(jobs);
+    };
     hostViewport.stockSearchRoots = stockExtraSearchRoots();
     hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
         gpuMeshesDirty = true;
@@ -1343,6 +1349,10 @@ int main(int argc, char** argv) {
             updateWindowTitle();
             statusBanner = "Saved " + fileUtf8 + " (" + std::to_string(bytes.size() / 1024) + " KB)";
             return true;
+        }
+        if (!scene.ensureFullPatchMeshes(assets.canonical)) {
+            statusBanner = "Cannot resolve full patch detail";
+            return false;
         }
         if (ext == ".glb") {
             if (!io::saveGlbFile(path, scene, assets.canonical, &err)) { statusBanner = "GLB export failed: " + err; return false; }
@@ -4382,6 +4392,7 @@ int main(int argc, char** argv) {
         });
     performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
         if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
+        if (!scene.ensureFullPatchMeshes(assets.canonical)) return {false, "Cannot resolve full patch detail"};
         const u32 slot = scene.toDense(target);
         if (auto* qt = scene.quadPatchTag(target)) {
             const u32 mIdx = scene.meshIndices()[slot];
@@ -5675,7 +5686,7 @@ int main(int argc, char** argv) {
     auto renderAiOffscreenSync = [&](u32 reqW, u32 reqH, u32 reqSpp, bool preferDxr) -> bool {
         // Ensure all CAD generators, meshes, materials and GPU instance buffers are fresh!
         if (scene.hasCadGenerators()) {
-            if (preferDxr) scene.restoreSplinePatchFullLod();
+            scene.restoreSplinePatchFullLod();
             std::vector<u32> reb;
             if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
@@ -13327,7 +13338,7 @@ int main(int argc, char** argv) {
         // Keep full tessellation locked while DXR realtime render is active so settling never causes BLAS rebuilds or resets.
         if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
             !gizmo.isSplineDragging() && !gizmo.isComponentDragging()) {
-            if (anyPaneWantsDxr) {
+            if (anyPaneWantsDxr || editMode != mesh_edit::EditMode::Object) {
                 scene.restoreSplinePatchFullLod();
             } else if (navSettledForLod) {
                 std::vector<SceneStore::AutoLodView> lodViews;

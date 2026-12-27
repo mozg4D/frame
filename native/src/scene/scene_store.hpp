@@ -191,7 +191,8 @@ struct ResolvedSplineSummary {
     u32 cells    = 0;
     u32 activeLod = 0; // Zero means full detail.
     patch_lod::Profile lod{};
-    f32 lodScale() const { return activeLod ? static_cast<f32>(activeLod) / static_cast<f32>(lod.full) : 1.0f; }
+    u32 requestedLod = activeLod; // The displayed tier changes only after successful evaluation.
+    f32 lodScale() const { return requestedLod ? static_cast<f32>(requestedLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
 
 struct BooleanEvalReport {
@@ -1011,6 +1012,7 @@ public:
     // Synchronous editor commands may evaluate the scene before the render loop.
     // Use the same host evaluator for both paths, including after scene.clear().
     GpuSplinePatchFn      hostPatchEvaluator;
+    std::function<void(std::span<const u32>)> hostPatchPublisher;
     cad::UniteGpuBackend* hostUniteEvaluator = nullptr;
     using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
     using AppendMeshFn     = std::function<u32(CanonicalMesh&& mesh)>;
@@ -1107,6 +1109,7 @@ public:
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
     bool restoreSplinePatchFullLod();
+    bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only = EntityId::invalid());
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid());
 

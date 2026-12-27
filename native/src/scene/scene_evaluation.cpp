@@ -302,6 +302,7 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
         const EntityId id{raw};
         if (surface.lod.full <= 1 || !isAlive(id)) continue;
         const auto slot = handles_.toDense(id);
+        if (!(flags_[slot] & kEntityEnabled)) continue;
         const auto found = visible.find(raw);
         auto level = found != visible.end() ? found->second
             : measure(surface.lod, placedEntityWorld(id, worldTransforms_[slot].metres()), localSpheres_[slot]);
@@ -313,8 +314,8 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
             }
         }
         if (level == surface.lod.full) level = 0;
-        if (surface.activeLod == level) continue;
-        surface.activeLod = level;
+        if (surface.requestedLod == level) continue;
+        surface.requestedLod = level;
         pendingAutoLodEntities_.insert(raw);
         changed = true;
     }
@@ -324,13 +325,41 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
 bool SceneStore::restoreSplinePatchFullLod() {
     bool changed = false;
     for (auto& [raw, surface] : resolvedSplineSummaries_) {
-        if (!surface.activeLod || !isAlive(EntityId{raw})) continue;
-        surface.activeLod = 0;
+        if (!surface.requestedLod || !isAlive(EntityId{raw})) continue;
+        surface.requestedLod = 0;
         pendingAutoLodEntities_.insert(raw);
         changed = true;
     }
     if (changed) lastLodViews_.clear();
     return changed;
+}
+
+// Geometry consumers must resolve detail before borrowing any mesh references.
+// A history lease may cause the evaluator to allocate a different slot.
+bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only) {
+    if (only.isValid()) {
+        auto it = resolvedSplineSummaries_.find(only.raw);
+        if (it == resolvedSplineSummaries_.end()) return true;
+        auto& surface = it->second;
+        if (!surface.activeLod && !surface.requestedLod) return true;
+        surface.requestedLod = 0;
+        pendingAutoLodEntities_.insert(only.raw);
+        lastLodViews_.clear();
+    } else if (!restoreSplinePatchFullLod() && pendingAutoLodEntities_.empty()) {
+        return true;
+    }
+    std::vector<u32> rebuilt;
+    evaluateCadGenerators(meshes, rebuilt);
+    if (!rebuilt.empty() && hostPatchPublisher) hostPatchPublisher(rebuilt);
+    if (only.isValid()) {
+        const auto* surface = resolvedSplineSummary(only);
+        return surface && !surface->activeLod;
+    }
+    for (const auto& [raw, surface] : resolvedSplineSummaries_) {
+        if (surface.activeLod && isAlive(EntityId{raw}) &&
+            (flags_[handles_.toDense(EntityId{raw})] & kEntityEnabled)) return false;
+    }
+    return true;
 }
 
 // FrameSpline.generatorSources accepts direct profiles and instances.
@@ -516,7 +545,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     auto clearGeneratedMesh = [&](EntityId id) {
         if (auto it = resolvedSplineSummaries_.find(id.raw); it != resolvedSplineSummaries_.end()) {
             it->second.lod = {};
-            it->second.activeLod = 0;
+            it->second.activeLod = it->second.requestedLod = 0;
         }
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
@@ -593,7 +622,12 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         const EntityKind k = kinds_[i];
         auto opts = splinePatchOptions(id);
         const auto* prior = resolvedSplineSummary(id);
-        const u32 detail = genOrStructDirty || !prior ? 0 : prior->activeLod;
+        const u32 detail = genOrStructDirty || !prior ? 0 : prior->requestedLod;
+        const auto keepPublishedTier = [&]() {
+            if (genOrStructDirty || !prior) return false;
+            resolvedSplineSummaries_.at(id.raw).requestedLod = prior->activeLod;
+            return true;
+        };
         patch_lod::Profile lod = detail ? prior->lod : patch_lod::Profile{};
         if (!detail) opts.lodScale = 1.0f;
         if (opts.autoLod && !detail) opts.outLodProfile = &lod;
@@ -620,7 +654,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         cm.hasAuthoredUv = false;
                     }
                     assignGeneratedMesh(id, std::move(cm));
-                } else {
+                } else if (!keepPublishedTier()) {
                     clearGeneratedMesh(id);
                 }
             } else if (sd && sd->isSurfacePatch) {
@@ -696,7 +730,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         result.hasCustomUvProjection = true;
                     }
                     assignGeneratedMesh(id, std::move(result));
-                } else {
+                } else if (!keepPublishedTier()) {
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(evalCage.vertices.size()),
                         static_cast<u32>(evalCage.segments.size()),

@@ -2565,6 +2565,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (list.empty()) return {false, "No entities provided to connect"};
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
             if (std::all_of(list.begin(), list.end(), [&](EntityId id) {
                 return scene.isAlive(id) && scene.instanceParams(id);
             })) {
@@ -2945,6 +2946,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
             const u32 slot = scene.toDense(id);
             if (const QuadPatchTag* qt = scene.quadPatchTag(id); qt != nullptr && meshes) {
                 const u32 mIdx = scene.meshIndices()[slot];
@@ -3392,6 +3394,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     scene.evaluateHierarchy(jobs);
                     if (!wasDirty) state->fileMgr.refreshLocalSavedRev(scene);
                 }
+                if (!scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
             }
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::vector<u8> bytes;

@@ -203,6 +203,18 @@ async function navigationInput(page) {
   assert.deepEqual(await picture(false), close, 'Reopened scene has fresh bindings and the same full raster');
   checks.push({name: 'Exact reads, exports, hits and reopen', pass: true});
 
+  const mid = near.slice();
+  for (let i = 8; i < 11; i++) mid[i] *= 35;
+  await set(mid);
+  const middle = await picture(true);
+  const level = await page.evaluate(id => frameEngine.scene.meshes.find(
+    m => m.hashId === id && !m.replicaMatrix).fastPatch.activeLod, src);
+  check('Intermediate camera selects tier 3 between full and distant geometry',
+    level === 3 && middle.total > distant.total && middle.total < close.total,
+    {level, triangles: middle.total});
+  await set(near);
+  assert.deepEqual(await picture(false), close, 'Revisiting full detail after a third tier restores every sample');
+
   // Use a full-detail orthographic view beside the distant perspective view.
   await set(far);
   await settle(true);

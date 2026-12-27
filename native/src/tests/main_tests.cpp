@@ -1933,6 +1933,103 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
         CHECK(allFinite && vol6 / 6.0 > 7.0, "GPU RMF-Ribbon curved cube is finite with positive outward volume");
         std::printf("  GPU RMF-Ribbon curved cube (ComputeQueue): %u verts, %u tris, vol=%.3f, gpuTime=%.3f ms\n",
                     gpuRef.vertexCount, gpuRef.triangleCount, vol6 / 6.0, gpuRef.lastGpuMs);
+
+        // Measure the full plan once. A 4x Instance must choose a finer tier for its source.
+        SceneStore scene;
+        u32 dispatches = 0;
+        scene.hostPatchEvaluator = [&](const SplineCageData& cage, const SplinePatchOptions& options, CanonicalMesh& mesh) {
+            const bool ok = gpuSpline.evaluateCageOnGpu(cage, options, 1.0f, mesh);
+            if (ok) ++dispatches;
+            return ok;
+        };
+        EntityCreateDesc patch{};
+        patch.kind = EntityKind::Spline;
+        patch.splineData.cage = *blob.data;
+        patch.splineData.isSurfacePatch = true;
+        patch.splineData.patchMode = SplinePatchMode::Organic;
+        patch.splineData.subdiv = 8;
+        const EntityId source = scene.createEntity(patch);
+        EntityCreateDesc copy{};
+        copy.kind = EntityKind::Instance;
+        copy.instanceParams.sourceGuid = scene.guids()[scene.toDense(source)];
+        copy.local = Mat4d::scale({4, 4, 4});
+        const EntityId replica = scene.createEntity(copy);
+        scene.evaluateHierarchy(jobs);
+        std::vector<CanonicalMesh> meshes;
+        std::vector<GpuInstanceData> instances;
+        std::vector<u32> rebuilt, dirty;
+        CHECK(scene.evaluateCadGenerators(meshes, rebuilt) && dispatches == 1, "DX12 evaluates the initial full patch");
+        const auto* info = scene.resolvedSplineSummary(source);
+        CHECK(info && info->lod.full == 8 && info->lod.averageMm > 0, "DX12 publishes full cell dimensions");
+        if (info && info->lod.averageMm > 0) {
+            const f64 spacing = info->lod.averageMm;
+            const auto undo = scene.undoDepth(), redo = scene.redoDepth();
+            auto step = [&](f64 pixels, u32 level) {
+                scene.syncGpuInstances({}, jobs, instances, dirty);
+                const SceneStore::AutoLodView view{{}, 0, pixels / spacing};
+                const auto before = dispatches;
+                CHECK(scene.updateSplinePatchAutoLodViews({&view, 1}), "Visible copy changes its source tier");
+                CHECK(scene.evaluateCadGenerators(meshes, rebuilt) && dispatches == before + 1 &&
+                      rebuilt.size() == 1 && meshes[rebuilt.front()].indices.size() == 36u * level * level,
+                      "Only the requested DX12 tier is dispatched");
+                scene.syncGpuInstances({}, jobs, instances, dirty);
+                CHECK(!scene.updateSplinePatchAutoLodViews({&view, 1}) && !scene.evaluateCadGenerators(meshes, rebuilt),
+                      "Settling and re-publishing the same camera does no more geometry work");
+                CHECK(scene.undoDepth() == undo && scene.redoDepth() == redo &&
+                      scene.splineData(source)->subdiv == 8, "Navigation leaves authored subdivision and history alone");
+            };
+            scene.setCanonicalMeshesRef(&meshes);
+            u32 published = 0;
+            scene.hostPatchPublisher = [&](std::span<const u32> slots) {
+                CHECK(slots.size() == 1 && slots.front() == scene.meshIndices()[scene.toDense(source)],
+                      "The host receives the current mesh slot before a read or bake");
+                ++published;
+                scene.evaluateHierarchy(jobs);
+            };
+            editor::CommandBus bus;
+            editor::registerCanonicalFrameAiCommands(bus, scene, &meshes);
+            auto exportStl = [&]() {
+                auto reply = bus.dispatch("scene.export", {{"format", std::string("stl")}});
+                CHECK(reply.ok, "Export the evaluated patch and its Instance");
+                const auto pos = reply.message.find("\"bytes\":");
+                return pos == std::string::npos ? std::string{} : reply.message.substr(pos);
+            };
+            const auto full = exportStl();
+            CHECK(full.starts_with("\"bytes\":76884,"), "Full binary STL contains 1536 triangles");
+            step(1, 1);
+            step(5, 3);
+            step(7, 8);
+            step(1, 1);
+            const auto distant = exportStl();
+            std::printf("  DX12 STL full=%s distant=%s\n", full.c_str(), distant.c_str());
+            CHECK(full == distant, "Native STL bytes are independent of the last displayed patch tier");
+            CHECK(published == 1 && exportStl() == full && published == 1, "Repeat export needs no new dispatch");
+            for (const auto* cmd : {"mesh.inspect", "diagnostics.mesh", "diagnostics.normals"}) {
+                step(1, 1);
+                auto reply = bus.dispatch(cmd, {{"id", source}});
+                CHECK(reply.ok && reply.message.find("\"triangles\":768") != std::string::npos,
+                      "Mesh and diagnostic reads use the full source tessellation");
+            }
+            step(1, 1);
+            auto part = bus.dispatch("scene.export", {{"format", std::string("stl")}, {"ids", std::vector<EntityId>{source}}});
+            CHECK(part.ok && part.message.find("\"bytes\":38484,") != std::string::npos,
+                  "Filtered exports borrow the resolved source before building the subset");
+            step(1, 1);
+            MaterialFaceTag tag{};
+            tag.tagUid = scene.allocateFreshGuid();
+            tag.faceIndices = {0u};
+            scene.setMaterialTags(replica, {tag});
+            step(1, 8);
+            scene.setMaterialTags(replica, {});
+            step(1, 1);
+            const auto converted = bus.dispatch("scene.convert", {{"id", source}});
+            const auto baked = converted.affectedEntity;
+            CHECK(converted.ok && scene.isAlive(baked) && scene.kinds()[scene.toDense(baked)] == EntityKind::Mesh &&
+                  scene.meshIndices()[scene.toDense(baked)] < meshes.size() &&
+                  meshes[scene.meshIndices()[scene.toDense(baked)]].indices.size() == 3u * 768u,
+                  "Make Editable never freezes the distant display tier");
+            CHECK(scene.undoDepth() == undo + 1 && scene.undo(), "Only Make Editable contributes an Undo step");
+        }
     }
 
     // 2b. Real heavy SplinePatch fixture (unique-patches.hash: 2,304 curved cells!) on DX12 Compute Queue

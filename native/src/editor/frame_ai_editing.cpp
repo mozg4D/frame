@@ -2172,6 +2172,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            if (!scene.ensureFullPatchMeshes(*meshes, id)) return {false, "Cannot resolve full patch detail"};
             const u32 sl = scene.toDense(id);
             const u32 mi = scene.meshIndices()[sl];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
