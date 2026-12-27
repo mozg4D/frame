@@ -69,12 +69,28 @@ async function checkNumbers(frameWasm, authorRuntime, FrameParameters) {
       assert.equal(core.validateFieldNumber(3,...args),1);
   }
 
-  const obj = {type:'plugin',fieldOptions:{gain:{minimum:-1,maximum:1,integer:true}}};
+  const obj = {type:'plugin',fieldOptions:{
+    gain:{minimum:-1,maximum:1,integer:true,unit:'mm'},plain:{},mode:{}
+  }};
+  const fields = {gain:0,plain:0,mode:['auto',1],other:false};
+  let catalogs = 0;
   const {FrameParameters:custom} = authorRuntime({
-    definitions:{plugin:[null,null,{gain:0,plain:0}]},
-    FramePlugins:{owner:()=>({manifest:{objects:[obj]}})}
+    definitions:{plugin:[null,null,fields]},
+    FramePlugins:{owner:()=>{catalogs++;return {manifest:{objects:[obj]}};}}
   });
-  custom.validate('plugin',{gain:-1,plain:2.5});
+  custom.validateOptions(fields,obj.fieldOptions);
+  custom.validate('plugin',{gain:-1,plain:2.5,mode:'auto'});
+  assert.deepEqual(custom.schema('plugin'),{
+    gain:{type:'integer',minimum:-1,maximum:1},plain:{type:'number'},
+    mode:{type:['string','number'],enum:['auto',1]}
+  });
+  assert.deepEqual(custom.attributes('plugin'),{
+    units:{gain:'mm'},ranges:{gain:{min:-1,max:1,int:true}}
+  });
+  assert.equal(catalogs,3,'one manifest lookup per patch, schema or attributes request');
+  obj.fieldOptions = {...obj.fieldOptions,gain:{maximum:0}};
+  assert.throws(()=>custom.validate('plugin',{gain:1}),{code:'INVALID_ARGUMENT'});
+  obj.fieldOptions.gain = {minimum:-1,maximum:1,integer:true};
   for (const changes of [{gain:1.5},{gain:0.5},{gain:Infinity},{plain:NaN},{gain:'0'}])
     assert.throws(()=>custom.validate('plugin',changes),{code:'INVALID_ARGUMENT'});
   try {

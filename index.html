@@ -14195,7 +14195,10 @@ const FrameAuthorData=(()=>{
 })();
 const FrameParameters=(()=>{
  const own=(o,k)=>{const d=o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):null;return d&&Object.hasOwn(d,'value')&&d.enumerable?d.value:undefined;};
- function options(type,key){const source=FramePlugins.owner({type})?.manifest.objects.find(o=>o.type===type)?.fieldOptions||own(definitions[type],'3');return own(source,key)||null;}
+ function catalog(type, plugin = FramePlugins.owner({type})) {
+   return plugin?.manifest.objects.find(o => o.type === type)?.fieldOptions || own(definitions[type], '3');
+ }
+ function options(type, key) { return own(catalog(type), key) || null; }
  function validateOptions(fields, options) {
    if (options === undefined) return;
    if (!options || typeof options !== 'object' || Array.isArray(options))
@@ -14215,8 +14218,9 @@ const FrameParameters=(()=>{
  }
  function validate(type, changes) {
    const fields = definitions[type]?.[2], hardware = ['nut', 'washer', 'bolt'].includes(type);
+   let source;
    for (const [key, value] of Object.entries(changes)) {
-     const spec = own(fields, key), o = options(type, key), dynamicHardwareSize = hardware && key === 'size';
+     const spec = own(fields, key), dynamicHardwareSize = hardware && key === 'size';
      if (spec !== undefined &&
          (Array.isArray(spec) ? (dynamicHardwareSize ? typeof value !== 'string' : !spec.includes(value)) :
            typeof value !== typeof spec) || typeof value === 'string' &&
@@ -14226,6 +14230,8 @@ const FrameParameters=(()=>{
        const core = globalThis.frameWasm;
        if (!core?.isReady?.() || typeof core.validateFieldNumber !== 'function')
          FrameAuthorData.error('Parameter validation is not ready', 'NOT_READY');
+       if (source === undefined) source = catalog(type) || null;
+       const o = own(source, key);
        const flags = (o?.minimum !== undefined ? 1 : 0) | (o?.maximum !== undefined ? 2 : 0) | (o?.integer ? 4 : 0);
        const status = core.validateFieldNumber(flags, value, o?.minimum ?? 0, o?.maximum ?? 0);
        if (status !== 0) FrameAuthorData.error((status === 12 ? 'Invalid parameter ' :
@@ -14235,29 +14241,32 @@ const FrameParameters=(()=>{
    return changes;
  }
  function schema(type) {
-   return Object.fromEntries(Object.entries(definitions[type]?.[2] || {}).filter(
-       ([key]) => options(type, key)
-     ).map(([key, v]) => {
-         const o = options(type, key);
-         return [
-           key,
-           {
-             type: Array.isArray(v) ? ([...new Set(v.map(x => typeof x))].length === 1 ?
-                 typeof v[0] : [...new Set(v.map(x => typeof x))]) : o.integer ? 'integer' : typeof v,
-             ...Array.isArray(v) ? { enum: [...v] }: {},
-             ...o.minimum !== undefined ? { minimum: o.minimum }: {},
-             ...o.maximum !== undefined ? { maximum: o.maximum }: {}
-           }
-         ];
-       }));
+   const fields = definitions[type]?.[2], source = fields && catalog(type), rows = [];
+   if (!source) return {};
+   for (const [key, value] of Object.entries(fields)) {
+     const o = own(source, key);
+     if (!o) continue;
+     const spec = {type: o.integer ? 'integer' : typeof value};
+     if (Array.isArray(value)) {
+       const types = [...new Set(value.map(v => typeof v))];
+       spec.type = types.length === 1 ? types[0] : types;
+       spec.enum = [...value];
+     }
+     if (o.minimum !== undefined) spec.minimum = o.minimum;
+     if (o.maximum !== undefined) spec.maximum = o.maximum;
+     rows.push([key, spec]);
+   }
+   return Object.fromEntries(rows);
  }
  function attributes(type) {
-   const units = {}, ranges = {};
-   for (const key of Object.keys(definitions[type]?.[2] || {})) {
-     const o = options(type, key);
+   const fields = definitions[type]?.[2], units = {}, ranges = {};
+   const plugin = (fields && FramePlugins.owner({type})) || null;
+   const source = fields && catalog(type, plugin);
+   if (!source) return {units, ranges};
+   for (const key of Object.keys(fields)) {
+     const o = own(source, key);
      if (!o) continue;
-     if (o.unit !== undefined && FramePlugins.owner({ type }))
-       units[key] = o.unit;
+     if (o.unit !== undefined && plugin) units[key] = o.unit;
      const range = {
        ...o.minimum !== undefined ? { min: o.minimum }: {},
        ...o.maximum !== undefined ? { max: o.maximum }: {}, ...o.integer ? { int: true }: {}
