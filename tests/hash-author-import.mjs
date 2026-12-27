@@ -39,11 +39,21 @@ export async function fixture(sceneData, objectData, owners = [object]) {
   const {K,T,address} = H;
   const rows = [
     [K.version,T.uint32,new Uint32Array([1])], [K.all,T.ids,owners],
-    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[],authorData:sceneData}],
-    [address(object,'type'),T.bytes,new Uint8Array([0])], [address(object,'name'),T.text,'Fixture'],
-    [address(object,'parameters'),T.value,{version:1,tags:[],animation:[],authorData:objectData}]
+    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[],authorData:sceneData}]
   ];
+  for (const owner of new Set(owners)) rows.push(
+    [address(owner,'type'),T.bytes,new Uint8Array([0])], [address(owner,'name'),T.text,'Fixture'],
+    [address(owner,'parameters'),T.value,{version:1,tags:[],animation:[],authorData:objectData}]
+  );
   return new Blob(await Promise.all(rows.map(async ([id,type,value]) => (await H.pack({id,type,value})).blob)));
+}
+
+const ownerSet = count => Array.from({length:count},(_,i)=>(i+1).toString(16).padStart(32,'0'));
+const oneRetired = {version:1,revision:1,records:[],retired:[retired]};
+async function ledgerFixture(extra) {
+  // IDs are unique within an owner and intentionally reused between owners.
+  const full = {...oneRetired,retired:ownerSet(4096)};
+  return fixture(extra ? oneRetired : null,full,ownerSet(16));
 }
 async function* negativeCases() {
   for (const [label,mutate] of Object.entries(invalid)) {
@@ -80,6 +90,11 @@ async function cpuReader() {
   assert.match(validateExpanded(),/text limit/i);
   expanded.records[1].payload.data = expanded.records[1].payload.data.slice(16);
   assert.ok(!validateExpanded());
+  const owners = ownerSet(4096).map(hash=>({hash,authoring:{authorData:oneRetired}}));
+  FrameAuthorData.preflightDocument(owners,null);
+  assert.throws(()=>FrameAuthorData.preflightDocument(owners,oneRetired),/reservation document limit/i);
+  assert.equal((await decode(await ledgerFixture(false))).objects.length,16);
+  await assert.rejects(decode(await ledgerFixture(true)),/reservation document limit/i);
   const refused = {};
   for await (const [label,blob] of negativeCases()) {
     await assert.rejects(decode(blob),e=>{
@@ -345,6 +360,21 @@ export async function checkLegacyRoundtrip(api) {
   assert.deepEqual(accepted,{},'Do not admit a native map that cannot produce a valid canonical envelope');
 }
 
+export async function checkLedger(api) {
+  const open = async blob => api.call('scene.open',{name:'ledger.hash',base64:await base64(blob)});
+  const get = owner => api.call('authorData.get',{owner});
+  const exact = await ledgerFixture(false), over = await ledgerFixture(true), original = await fixture(root,local);
+  await api.call('scene.new',{});
+  await open(exact);
+  for (const owner of ownerSet(16)) assert.equal((await get(owner)).data.retired.length,4096);
+  await open(original);
+  const before = [await get('scene'),await get(object)];
+  await assert.rejects(open(over),/author|invalid|limit|hash/i);
+  assert.deepEqual([await get('scene'),await get(object)],before);
+  await open(exact);
+  assert.equal((await get(ownerSet(1)[0])).data.retired.length,4096);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const localized = process.argv.find(a=>a.startsWith('--localized='));
   if (localized) {
@@ -357,7 +387,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const dir = resolve(process.argv.find(a=>a.startsWith('--dir='))?.slice(6) || '.');
     const failures = [];
     let incoming;
-    const probe = process.argv.includes('--legacy-roundtrip') ? checkLegacyRoundtrip :
+    const probe = process.argv.includes('--ledger') ? checkLedger :
+      process.argv.includes('--legacy-roundtrip') ? checkLegacyRoundtrip :
       process.argv.includes('--legacy') ? checkLegacy :
       process.argv.includes('--subset') ? checkSubset : process.argv.includes('--identity') ? checkAuthorIdentity : null;
     const hosts = [checkLegacy,checkLegacyRoundtrip].includes(probe) ? [desktopHost] :
