@@ -14,6 +14,7 @@ import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {explicitUngroup} from './ungroup-replay.mjs';
 import {historyBoundary} from './document-hierarchy.mjs';
 import {documentHash} from './document-hash.mjs';
+import {authorValueInterchange} from './document-author-values.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -1244,9 +1245,10 @@ try {
   assert.equal((await native('diagnostics.frame')).coreSourceId,id,'Stale EXE source identity');
   console.log('PASS EXE, WASM, sources and embedded exporter',id,adapter);
   const inventory=process.argv.includes('--inventory-only') || process.argv.includes('--ungroup-only');
+  const authorOnly=process.argv.includes('--author-only');
+  assert.equal(adapter.dpr,1);
+  assert.ok(dx12 && !/warp|software/i.test(dx12), 'Expected a hardware DX12 adapter');
   if(inventory) {
-    assert.equal(adapter.dpr,1);
-    assert.ok(dx12 && !/warp|software/i.test(dx12), 'Expected a hardware DX12 adapter');
     const registries = {
       coreSourceId:id, adapter, dx12,
       binary:digest(await readFile(executable)), wasm:digest(wasm), shell:digest(html),
@@ -1260,7 +1262,7 @@ try {
     console.log('Captured live registries',registries.web.length,'WebGPU,',registries.native.length,'DX12');
     console.log('Explicit ungroup with unrelated selection',registries.ungroup);
     assert.deepEqual(registries.ungroup.native,registries.ungroup.web);
-  } else {
+  } else if(!authorOnly) {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
     const interchange=await documentHash(web,(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args),session.page);
@@ -1268,6 +1270,12 @@ try {
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
   if(!inventory && !process.argv.includes('--history-only')) {
+    const values=await authorValueInterchange(web,native);
+    const dir=join(repoRoot,'tests/results/unified-core');
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values},null,2));
+  }
+  if(!inventory && !authorOnly && !process.argv.includes('--history-only')) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
   console.log('PASS explicit and implicit ungroup, nested targets, selection, Undo and Redo');
   await native('scene.new');
