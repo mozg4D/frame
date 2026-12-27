@@ -214,7 +214,16 @@ async function exercise(call, install) {
     await create('instance','Unavailable',{params:{file:'g22-absent.hash'}});
     const invalid = await install(await save(),broken);
     await call('scene.new');
-    const link = await create('instance','Outer',{params:{file:invalid}});
+    // Prepare local authoring on a settled source. An invalid assembly can
+    // rebuild temporary children on every flush and invalidate a CAS epoch.
+    const link = await create('instance','Outer',{params:{file:valid}});
+    const sourceStatus = async status => {
+      if (!folder) await session.page.waitForFunction(([hash,status]) => {
+        const owner = frameNodeByHash(hash);
+        return owner && frameEngine.idle && !frameFiles.busy && frameFiles.state(owner).status === status;
+      },[link,status],{timeout:15000});
+    };
+    await sourceStatus('ready');
     const dependent = await create('group','Local child',{parent:link});
     await call('transform.apply',{ids:[dependent],position:[1.25,2.5,3.75]});
     const owner = await create('group','Local witness');
@@ -229,6 +238,8 @@ async function exercise(call, install) {
       compare(label + ' child frame', (await row(dependent))?.matrix, childMatrix);
       compare(label + ' witness', (await call('authorData.inspect',{owner})).references[0]?.status, 'available');
     };
+    await call('scene.update',{id:link,params:{file:invalid}});
+    await sourceStatus('error');
     await call('scene.update',{id:owner,name:'Redo probe'});
     await history('undo');
     const before = await depths();
@@ -238,6 +249,7 @@ async function exercise(call, install) {
     await history('redo');
     compare('Redo still works', (await row(owner)).name, 'Redo probe');
     await call('scene.update',{id:link,params:{file:valid}});
+    await sourceStatus('ready');
     await call('scene.update',{id:owner,name:'Rollback probe'});
     await history('undo');
     const ready = await depths();
@@ -335,7 +347,7 @@ try {
       // A linked file may start a nested read just after the previous call.
       // Wait for admission before dispatching. Never replay a mutation.
       const start = performance.now();
-      while (!frameEngine.idle) {
+      while (!frameEngine.idle || frameFiles.busy) {
         if (performance.now() - start > 15000) throw Error('Editor still busy before ' + t);
         await new Promise(requestAnimationFrame);
       }
