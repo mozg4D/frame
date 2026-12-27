@@ -769,8 +769,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const std::string_view key = spec.key;
         outVal = MiniJson{};
         outHwType.clear();
+        // A stored but invalid scalar is distinct from a missing parameter.
+        // The descriptor checks finiteness and kind before serializing any value.
         auto setNum = [&](f64 v) -> bool {
-            if (!std::isfinite(v)) return false;
             outVal.kind = MiniJson::Kind::Number;
             outVal.nVal = (v == 0.0) ? 0.0 : v;
             return true;
@@ -781,7 +782,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return true;
         };
         auto setStr = [&](std::string_view s) -> bool {
-            if (!fields::validateParamStringUtf8(s)) return false;
+            if (!fields::validateParamStringUtf8(s)) return true; // Present, leave the invalid scalar null.
             outVal.kind = MiniJson::Kind::String;
             outVal.sVal.assign(s);
             return true;
@@ -954,7 +955,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         if (typeName == "mesh" && key == "crease angle") {
             const u32 mi = scene.meshIndices()[scene.toDense(eid)];
             if (meshes && mi < meshes->size()) return setNum((*meshes)[mi].creaseAngleDeg);
-            return setNum(44.0);
+            return false;
         }
         return false;
     };
@@ -1153,7 +1154,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             std::string out;
             if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
                 if (!author_rules::isValidHex32(*owner)) {
-                    return {false, "Invalid canonical owner hash", {}, "INVALID_ARGUMENT"};
+                    return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
                 }
                 const auto guid = Guid128::fromHex(*owner);
                 const EntityId id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
@@ -1229,11 +1230,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (owner || field) {
                 if (!owner || !field) return {false, "Provide both owner and field", {}, "INVALID_ARGUMENT"};
                 if (!author_rules::isValidHex32(*owner)) {
-                    return {false, "Invalid canonical owner hash", {}, "INVALID_ARGUMENT"};
+                    return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
                 }
-                if (!fields::validateFieldIdUtf8(*field)) {
-                    return {false, "Unsupported native field", {}, "UNSUPPORTED"};
-                }
+                // Single reads resolve the owner before field classification.
+                // Batch reads validate item shape first as a separate contract.
                 const auto guid = Guid128::fromHex(*owner);
                 const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
                 if (!eid.isValid() || !scene.isAlive(eid)) {

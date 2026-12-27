@@ -9,6 +9,18 @@ const smoothing = 'param:smoothing', next03 = 0.030000000000000002;
 const unite = 'b'.repeat(32);
 const row = ({owner, field, epoch, revision}, value) => ({owner, field, epoch, revision, value});
 
+function readErrors(id) {
+  return [
+    ['bad', '', 'INVALID_ARGUMENT', 'Canonical native owner hash required'],
+    [missing, '', 'NOT_FOUND', 'Native owner is missing'],
+    [missing, 'constructor', 'NOT_FOUND', 'Native owner is missing'],
+    [missing, 'param:absent', 'NOT_FOUND', 'Native owner is missing'],
+    [id, '', 'UNSUPPORTED', 'Unsupported native field'],
+    [id, 'constructor', 'UNSUPPORTED', 'Unsupported native field'],
+    [id, 'param:absent', 'UNSUPPORTED', 'Unsupported native field']
+  ];
+}
+
 async function cpuFields() {
   const {authorRuntime, fragment} = await import('./scene-data-runtime.mjs');
   const definitions = new Function(fragment('const boltLabels =') +
@@ -52,8 +64,23 @@ async function cpuFields() {
     assert.deepEqual(fields.read(unite, smoothing), after);
     assert.deepEqual(fields.write([row(res, 8)]), [res]);
   }
+  for (const [hash, field, code, message] of readErrors(owner)) {
+    assert.throws(() => fields.read(hash, field), {code, message});
+  }
+  const badRow = {owner: missing, field: ''};
+  assert.throws(() => fields.readBatch([badRow]), {code: 'INVALID_ARGUMENT', message: 'Invalid field batch item'});
+  assert.throws(() => fields.write([{...row(fields.read(owner, angle), 45), ...badRow}]),
+    {code: 'INVALID_ARGUMENT', message: 'Invalid field write item'});
+  for (const [value, availability] of [[undefined, 'missing-value'], [NaN, 'invalid-value'], ['44', 'invalid-value']]) {
+    if (value === undefined) delete nodes[0].params['crease angle'];
+    else nodes[0].params['crease angle'] = value;
+    const field = fields.read(owner, angle);
+    assert.equal(field.availability, availability);
+    assert.ok(!Object.hasOwn(field, 'value'));
+    assert.throws(() => fields.write([row(field, 44)]), {code: 'NOT_READY'});
+  }
   assert.equal(commits, 8);
-  console.log('PASS G16-02/03 and G12-03, PWA field adapter, shipped WASM, exact repeats and CAS');
+  console.log('PASS G16-01/02/03 and G12-03, PWA field adapter, shipped WASM, exact repeats and CAS');
 }
 
 async function checkHistory(call, undo, redo) {
@@ -92,6 +119,14 @@ async function angleCases(call) {
   await history('undo');
   const fresh = await checkAngle(call, id, 44);
   await assert.rejects(write(row(initial, 30)), {code: 'CONFLICT'});
+  for (const [owner, field, code, message] of readErrors(id)) {
+    await assert.rejects(call('fields.read', {owner, field}), {code, message});
+  }
+  const badRow = {owner: missing, field: ''};
+  await assert.rejects(call('fields.readBatch', {reads: [badRow]}),
+    {code: 'INVALID_ARGUMENT', message: 'Invalid field batch item'});
+  await assert.rejects(write({...row(fresh, 45), ...badRow}),
+    {code: 'INVALID_ARGUMENT', message: 'Invalid field write item'});
   for (const bad of [-1, 181, '44', null]) {
     await assert.rejects(write(row({...fresh, field: 'name'}, 'Rejected'), row(fresh, bad)),
       {code: 'INVALID_ARGUMENT'});

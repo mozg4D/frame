@@ -23532,7 +23532,19 @@ static void testU3uSharedFieldsContract() {
         md.localSphere = xhMeshes[rawMi].sphere;
         const EntityId rawEid = scXh.createEntity(md);
         const std::string rawGuid = scXh.guids()[scXh.toDense(rawEid)].toHex();
-        const auto rdMesh = runXh("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + rawGuid + "\",\"field\":\"param:crease angle\"}}");
+        const auto readCrease = [&](const std::string& owner) {
+            return runXh("{\"op\":\"call\",\"tool\":\"fields.read\",\"args\":{\"owner\":\"" + owner + "\",\"field\":\"param:crease angle\"}}");
+        };
+        const EntityId emptyMesh = scXh.createEntity(EntityCreateDesc{});
+        const auto missingCrease = readCrease(scXh.guids()[scXh.toDense(emptyMesh)].toHex());
+        CHECK(missingCrease.find("missing-value") != std::string::npos &&
+              missingCrease.find("\\\"value\\\":") == std::string::npos, "G12-03 absent mesh storage has no default field value");
+        xhMeshes[rawMi].creaseAngleDeg = std::numeric_limits<f64>::quiet_NaN();
+        const auto badCrease = readCrease(rawGuid);
+        CHECK(badCrease.find("invalid-value") != std::string::npos &&
+              badCrease.find("\\\"value\\\":") == std::string::npos, "G12-03 invalid stored angle is not missing or serialized");
+        xhMeshes[rawMi].creaseAngleDeg = 44.0;
+        const auto rdMesh = readCrease(rawGuid);
         const size_t mepP = rdMesh.find(epK);
         const std::string mEp = (mepP != std::string::npos) ? rdMesh.substr(mepP + epK.size(), rdMesh.find("\\\"", mepP + epK.size()) - (mepP + epK.size())) : "";
         const std::string rvK = "\\\"revision\\\":";
