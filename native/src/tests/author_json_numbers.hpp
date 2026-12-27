@@ -38,6 +38,35 @@ void authorJsonNumbers(Check check) {
     check(parseMiniJsonValue(R"({"v":[1,2,3]})", plugin) && hash::encodeFrameValue(jsonFrameValue(plugin), bytes) &&
           bytes.size() == 31 && bytes[5] == 13, "Plugin defaults retain Double elements");
 
+    // Input, an API reply and a HASH record must use the same first-seen
+    // string indices. Keep the caller's opaque keys and signed zero verbatim.
+    MiniJson raw;
+    if (!parseMiniJsonValue(R"([{"refs":[],"revision":0,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
+                            R"("name":"Test","kind":"opaque","payload":{"format":"x","version":1,)"
+                            R"("data":{"z":-0,"a":1}}}])", raw)) {
+        check(false, "G11-06 parse unordered record");
+        return;
+    }
+    auto rows = jsonFrameValue(raw, JsonNumbers::Author);
+    editor::author::orderAuthorRecordFields(rows);
+    const auto expected = wire(R"({"records":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"opaque",)"
+                               R"("name":"Test","payload":{"data":{"z":-0,"a":1},"format":"x","version":1},)"
+                               R"("refs":[],"revision":0}],"revision":1,"version":1})");
+    const auto plan = editor::author::planAuthorReplace({}, {}, "e", "e", 0, rows);
+    check(plan.changed && hash::encodeFrameValue(plan.nextEnvelope, bytes) && bytes == expected,
+          "G11-06 native request matches Web schema order");
+    AuthorEnvelope stored;
+    stored.revision = 1;
+    AuthorRecord item;
+    item.id.assign(32, 'a');
+    item.name = "Test";
+    auto& row = rows.arrayVal.front();
+    const auto* opaque = row.findKey("payload")->findKey("data");
+    auto payload = editor::author::opaquePayloadFields("x", 1, *opaque);
+    row = editor::author::authorRecordFields(item, item.id, item.kind, std::move(payload), *row.findKey("refs"));
+    check(hash::encodeFrameValue(editor::author::authorEnvelopeFields(stored, std::move(rows)), bytes) &&
+          bytes == expected, "G11-06 stored author fields match Web request bytes");
+
     // Production Web codec size is exactly 4 MiB. Populate the text after
     // parsing so the test does not retain large raw JSON substrings at every level.
     std::string json = R"({"version":1,"revision":1,"records":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"

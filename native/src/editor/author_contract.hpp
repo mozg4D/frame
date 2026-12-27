@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -62,6 +63,14 @@ bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outErro
 bool validateAuthorReference(const hash::FrameValue& ref, std::string& outError);
 bool validateAuthorRecord(const hash::FrameValue& rec, std::string& outError);
 bool validateAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
+
+// Project known author fields in Web order. String table indices, and hence
+// the encoded byte budget, depend on the order of first occurrence.
+hash::FrameValue opaquePayloadFields(std::string format, f64 version, std::optional<hash::FrameValue> data);
+hash::FrameValue authorRecordFields(const AuthorRecord& record, std::string id, std::string kind,
+                                    hash::FrameValue payload, hash::FrameValue refs);
+hash::FrameValue authorEnvelopeFields(const AuthorEnvelope& envelope, hash::FrameValue records);
+void orderAuthorRecordFields(hash::FrameValue& records);
 
 // Canonical reference remapping, envelope merge, and transitive closure.
 bool remapAuthorRefsArray(hash::FrameValue& refsArr,

@@ -745,6 +745,70 @@ bool validateAuthorEnvelope(const FV& env, std::string& outError) {
     return validateEnvelopeCore(env, outError);
 }
 
+FV opaquePayloadFields(std::string format, f64 version, std::optional<FV> data) {
+    FV out;
+    out.kind = K::Object;
+    out.objectVal.reserve(3);
+    if (data) out.objectVal.emplace_back("data", std::move(*data));
+    out.objectVal.emplace_back("format", makeStrFv(std::move(format)));
+    out.objectVal.emplace_back("version", hash::frameJsonNumber(version));
+    return out;
+}
+
+FV authorRecordFields(const AuthorRecord& record, std::string id, std::string kind, FV payload, FV refs) {
+    FV out;
+    out.kind = K::Object;
+    out.objectVal.reserve(6);
+    out.objectVal.emplace_back("id", makeStrFv(std::move(id)));
+    out.objectVal.emplace_back("kind", makeStrFv(std::move(kind)));
+    out.objectVal.emplace_back("name", makeStrFv(record.name));
+    out.objectVal.emplace_back("payload", std::move(payload));
+    out.objectVal.emplace_back("refs", std::move(refs));
+    out.objectVal.emplace_back("revision", makeIntFv(record.revision));
+    return out;
+}
+
+static FV envelopeFields(u32 version, u64 revision, FV records, FV retired) {
+    FV out;
+    out.kind = K::Object;
+    out.objectVal.reserve(retired.kind == K::Array ? 4 : 3);
+    out.objectVal.emplace_back("records", std::move(records));
+    if (retired.kind == K::Array) out.objectVal.emplace_back("retired", std::move(retired));
+    out.objectVal.emplace_back("revision", makeIntFv(revision));
+    out.objectVal.emplace_back("version", makeIntFv(std::max(1u, version)));
+    return out;
+}
+
+FV authorEnvelopeFields(const AuthorEnvelope& envelope, FV records) {
+    FV retired;
+    if (!envelope.retired.empty()) {
+        std::vector<std::string_view> ids(envelope.retired.begin(), envelope.retired.end());
+        heapSort(ids, [](auto a, auto b) { return a < b; });
+        retired.kind = K::Array;
+        retired.arrayVal.reserve(ids.size());
+        for (auto id : ids) retired.arrayVal.push_back(makeStrFv(std::string(id)));
+    }
+    return envelopeFields(envelope.version, envelope.revision, std::move(records), std::move(retired));
+}
+
+void orderAuthorRecordFields(FV& records) {
+    // Only the fixed schema crosses this boundary. Never sort opaque data
+    // or change an array's order. Field names here are ASCII.
+    auto order = [](FV& value) {
+        auto less = [](const auto& a, const auto& b) { return a.first < b.first; };
+        if (!std::is_sorted(value.objectVal.begin(), value.objectVal.end(), less))
+            heapSort(value.objectVal, less);
+    };
+    for (auto& record : records.arrayVal) {
+        if (record.objectVal.size() != 6) continue;
+        order(record);
+        const auto* kind = record.findKey("kind");
+        auto* payload = record.findKeyMut("payload");
+        if (kind && kind->strVal == "opaque" && payload && payload->objectVal.size() == 3)
+            order(*payload);
+    }
+}
+
 bool remapAuthorRefsArray(FV& refsArr,
                           const StringMap& ownerMap,
                           const StringMap& rootMap,
@@ -883,8 +947,6 @@ bool mergeAuthorEnvelopes(const FV* current,
         }
         return true;
     }
-    FV merged{};
-    merged.kind = K::Object;
     u64 curRev = 0u;
     FV combinedRecs{};
     combinedRecs.kind = K::Array;
@@ -902,14 +964,9 @@ bool mergeAuthorEnvelopes(const FV* current,
         }
         combinedRecs.arrayVal.push_back(std::move(rec));
     }
-    merged.objectVal.emplace_back("version", makeIntFv(1u));
-    merged.objectVal.emplace_back("revision", makeIntFv(curRev + 1u));
-    merged.objectVal.emplace_back("records", std::move(combinedRecs));
-    if (hasCur) {
-        if (const FV* ret = curValidated.findKey("retired"); ret && ret->kind == K::Array) {
-            merged.objectVal.emplace_back("retired", *ret);
-        }
-    }
+    orderAuthorRecordFields(combinedRecs);
+    const FV* retired = curValidated.findKey("retired");
+    FV merged = envelopeFields(1u, curRev + 1u, std::move(combinedRecs), retired ? *retired : FV{});
     if (!validateAuthorEnvelope(merged, outError)) return false;
     outHasEnvelope = true;
     out = std::move(merged);
@@ -1180,18 +1237,13 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         return plan;
     }
 
-    FV nextEnv{};
-    nextEnv.kind = K::Object;
-    nextEnv.objectVal.emplace_back("version", makeIntFv(1u));
-    nextEnv.objectVal.emplace_back("revision", makeIntFv(prevRev + 1u));
-    nextEnv.objectVal.emplace_back("records", incomingRecords);
+    FV retArr{};
     if (!retiredAfter.empty()) {
-        FV retArr{};
         retArr.kind = K::Array;
         retArr.arrayVal.reserve(retiredAfter.size());
         for (std::string_view id : retiredAfter) retArr.arrayVal.push_back(makeStrFv(std::string(id)));
-        nextEnv.objectVal.emplace_back("retired", std::move(retArr));
     }
+    FV nextEnv = envelopeFields(1u, prevRev + 1u, incomingRecords, std::move(retArr));
     if (!validateAuthorEnvelope(nextEnv, plan.error)) {
         plan.status = AuthorStatus::InvalidArgument;
         return plan;

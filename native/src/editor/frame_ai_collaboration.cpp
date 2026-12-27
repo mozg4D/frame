@@ -1972,9 +1972,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         oss.precision(std::numeric_limits<f64>::max_digits10);
         oss << "{\"owner\":" << jsonEscapeStr(ownerTok)
             << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-            << ",\"data\":{\"version\":" << (env ? env->version : 1u)
-            << ",\"revision\":" << rev
-            << ",\"records\":[";
+            << ",\"data\":{\"records\":[";
         if (env) {
             std::vector<const AuthorRecord*> ordered;
             ordered.reserve(env->records.size());
@@ -1984,10 +1982,31 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (i > 0) oss << ",";
                 const AuthorRecord& r = *ordered[i];
                 oss << "{\"id\":" << jsonEscapeStr(r.id)
-                    << ",\"revision\":" << r.revision
-                    << ",\"name\":" << jsonEscapeStr(r.name)
                     << ",\"kind\":" << jsonEscapeStr(r.kind)
-                    << ",\"refs\":";
+                    << ",\"name\":" << jsonEscapeStr(r.name)
+                    << ",\"payload\":";
+                hash::FrameValue data{};
+                const bool hasData = !r.rawDataValue.empty();
+                if (hasData && !hash::decodeFrameValue(r.rawDataValue, data)) {
+                    return {false, "Author payload contains an invalid binary value"};
+                }
+                const auto dataJson = hasData ? frameValueJson(data) : std::optional<std::string>{};
+                if (hasData && !dataJson) return {false, "Author payload contains a non-JSON binary value"};
+                if (r.kind == "source") {
+                    oss << "{\"language\":" << jsonEscapeStr(r.format) << ",\"text\":" << jsonEscapeStr(r.payload) << '}';
+                } else if (r.kind == "opaque" && hasData) {
+                    oss << "{\"data\":" << *dataJson << ",\"format\":" << jsonEscapeStr(r.format)
+                        << ",\"version\":" << r.payloadVersion << '}';
+                } else if (hasData) oss << *dataJson;
+                else if (r.format == "application/json") {
+                    MiniJson legacyPayload{};
+                    std::string error;
+                    if (!parseMiniJsonValue(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
+                    if (!validAuthorJson(legacyPayload, error)) return {false, error};
+                    oss << r.payload;
+                }
+                else oss << jsonEscapeStr(r.payload);
+                oss << ",\"refs\":";
                 hash::FrameValue refs{};
                 if (!r.rawRefsValue.empty()) {
                     if (!hash::decodeFrameValue(r.rawRefsValue, refs) || refs.kind != hash::FrameValue::Kind::Array) {
@@ -2001,29 +2020,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     for (size_t ri = 0; ri < r.refsJson.size(); ++ri) { if (ri) oss << ','; oss << r.refsJson[ri]; }
                     oss << ']';
                 }
-                oss << ",\"payload\":";
-                hash::FrameValue data{};
-                const bool hasData = !r.rawDataValue.empty();
-                if (hasData && !hash::decodeFrameValue(r.rawDataValue, data)) {
-                    return {false, "Author payload contains an invalid binary value"};
-                }
-                const auto dataJson = hasData ? frameValueJson(data) : std::optional<std::string>{};
-                if (hasData && !dataJson) return {false, "Author payload contains a non-JSON binary value"};
-                if (r.kind == "source") {
-                    oss << "{\"language\":" << jsonEscapeStr(r.format) << ",\"text\":" << jsonEscapeStr(r.payload) << '}';
-                } else if (r.kind == "opaque" && hasData) {
-                    oss << "{\"format\":" << jsonEscapeStr(r.format) << ",\"version\":" << r.payloadVersion
-                        << ",\"data\":" << *dataJson << '}';
-                } else if (hasData) oss << *dataJson;
-                else if (r.format == "application/json") {
-                    MiniJson legacyPayload{};
-                    std::string error;
-                    if (!parseMiniJsonValue(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
-                    if (!validAuthorJson(legacyPayload, error)) return {false, error};
-                    oss << r.payload;
-                }
-                else oss << jsonEscapeStr(r.payload);
-                oss << "}";
+                oss << ",\"revision\":" << r.revision << '}';
             }
         }
         oss << ']';
@@ -2034,29 +2031,22 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             for (size_t i = 0; i < retired.size(); ++i) { if (i) oss << ','; oss << jsonEscapeStr(retired[i]); }
             oss << ']';
         }
-        oss << "},\"runtime\":\"managed\"}";
+        oss << ",\"revision\":" << rev << ",\"version\":" << (env ? env->version : 1u)
+            << "},\"runtime\":\"managed\"}";
         return {true, oss.str()};
     };
 
     auto authorEnvelopeToFrameValue = [](const AuthorEnvelope& env) -> hash::FrameValue {
         using FV = hash::FrameValue;
         using K  = FV::Kind;
-        auto mkInt = [](u64 v) { FV x{}; x.kind = K::Int; x.intVal = static_cast<i64>(v); return x; };
         auto mkStr = [](std::string s) { FV x{}; x.kind = K::String; x.strVal = std::move(s); return x; };
-        FV out{}; out.kind = K::Object;
-        out.objectVal.emplace_back("version", mkInt(env.version > 0u ? env.version : 1u));
-        out.objectVal.emplace_back("revision", mkInt(env.revision));
         FV recs{}; recs.kind = K::Array;
+        recs.arrayVal.reserve(env.records.size());
         std::vector<const AuthorRecord*> ordered;
         ordered.reserve(env.records.size());
         for (const auto& [_, r] : env.records) ordered.push_back(&r);
         std::sort(ordered.begin(), ordered.end(), [](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; });
         for (const AuthorRecord* r : ordered) {
-            FV rv{}; rv.kind = K::Object;
-            rv.objectVal.emplace_back("id", mkStr(r->id));
-            rv.objectVal.emplace_back("revision", mkInt(r->revision));
-            rv.objectVal.emplace_back("name", mkStr(r->name));
-            rv.objectVal.emplace_back("kind", mkStr(r->kind));
             FV refs{}; refs.kind = K::Array;
             if (!r->rawRefsValue.empty()) {
                 hash::FrameValue decoded{};
@@ -2067,32 +2057,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     if (author::parseJsonToFrameValue(rj, elem)) refs.arrayVal.push_back(std::move(elem));
                 }
             }
-            rv.objectVal.emplace_back("refs", std::move(refs));
             FV pv{}; pv.kind = K::Object;
             if (r->kind == "source") {
                 pv.objectVal.emplace_back("language", mkStr(r->format));
                 pv.objectVal.emplace_back("text", mkStr(r->payload));
             } else if (r->kind == "opaque" && !r->rawDataValue.empty()) {
-                pv.objectVal.emplace_back("format", mkStr(r->format));
-                pv.objectVal.emplace_back("version", hash::frameJsonNumber(r->payloadVersion));
-                FV data{};
-                if (hash::decodeFrameValue(r->rawDataValue, data)) pv.objectVal.emplace_back("data", std::move(data));
+                std::optional<FV> data;
+                if (!hash::decodeFrameValue(r->rawDataValue, data.emplace())) data.reset();
+                pv = author::opaquePayloadFields(r->format, r->payloadVersion, std::move(data));
             } else if (!r->rawDataValue.empty()) {
                 hash::FrameValue data{};
                 if (hash::decodeFrameValue(r->rawDataValue, data)) pv = std::move(data);
             }
-            rv.objectVal.emplace_back("payload", std::move(pv));
-            recs.arrayVal.push_back(std::move(rv));
+            recs.arrayVal.push_back(author::authorRecordFields(*r, r->id, r->kind, std::move(pv), std::move(refs)));
         }
-        out.objectVal.emplace_back("records", std::move(recs));
-        if (!env.retired.empty()) {
-            std::vector<std::string> ret(env.retired.begin(), env.retired.end());
-            std::sort(ret.begin(), ret.end());
-            FV retArr{}; retArr.kind = K::Array;
-            for (auto& id : ret) retArr.arrayVal.push_back(mkStr(std::move(id)));
-            out.objectVal.emplace_back("retired", std::move(retArr));
-        }
-        return out;
+        return author::authorEnvelopeFields(env, std::move(recs));
     };
 
     auto frameValueToAuthorEnvelope = [](const hash::FrameValue& envFv) -> AuthorEnvelope {
@@ -2306,9 +2285,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     allocIt != state->authorAllocations.end()) {
                     allocIds.assign(allocIt->second.begin(), allocIt->second.end());
                 }
+                auto records = jsonFrameValue(recsJ, JsonNumbers::Author);
+                author::orderAuthorRecordFields(records);
                 const auto plan = author::planAuthorReplace(
                     prevFv, allocIds, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author));
+                    static_cast<u64>(rv->nVal), records);
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};

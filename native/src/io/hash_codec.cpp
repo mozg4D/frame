@@ -1327,26 +1327,17 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
 FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
     auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
 
-    FrameValue ad{}; ad.kind = FrameValue::Kind::Object;
-    ad.objectVal.emplace_back("version", frameJsonNumber(std::max(env.version, 1u)));
-    ad.objectVal.emplace_back("revision", frameJsonNumber(static_cast<f64>(env.revision)));
-
     FrameValue recsArr{}; recsArr.kind = FrameValue::Kind::Array;
+    recsArr.arrayVal.reserve(env.records.size());
     std::vector<std::pair<std::string_view, const AuthorRecord*>> orderedRecs;
     orderedRecs.reserve(env.records.size());
     for (const auto& [rid, ar] : env.records) orderedRecs.emplace_back(rid, &ar);
     std::sort(orderedRecs.begin(), orderedRecs.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [ridView, arPtr] : orderedRecs) {
-        const std::string rid(ridView);
         const AuthorRecord& ar = *arPtr;
-        FrameValue rv{}; rv.kind = FrameValue::Kind::Object;
-        rv.objectVal.emplace_back("id", makeStr(rid));
-        rv.objectVal.emplace_back("revision", frameJsonNumber(static_cast<f64>(ar.revision)));
-        rv.objectVal.emplace_back("name", makeStr(ar.name));
-        const std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
-                                        ? ar.kind : std::string("opaque");
-        rv.objectVal.emplace_back("kind", makeStr(kindStr));
+        std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
+                                  ? ar.kind : std::string("opaque");
         FrameValue refsArr{}; refsArr.kind = FrameValue::Kind::Array;
         if (!ar.rawRefsValue.empty()) {
             FrameValue decodedRefs{};
@@ -1415,48 +1406,28 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                 }
             }
         }
-        rv.objectVal.emplace_back("refs", std::move(refsArr));
-
         FrameValue pv{}; pv.kind = FrameValue::Kind::Object;
         if (kindStr == "source") {
             const std::string lang = (ar.format == "javascript" || ar.format == "html" || ar.format == "css" || ar.format == "text")
                                          ? ar.format : std::string("text");
             pv.objectVal.emplace_back("language", makeStr(lang));
             pv.objectVal.emplace_back("text", makeStr(ar.payload));
-        } else if (kindStr == "schema" || kindStr == "binding") {
+        } else {
             FrameValue dataVal{};
-            if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal) && dataVal.kind == FrameValue::Kind::Object) {
+            if (ar.rawDataValue.empty() || !decodeFrameValue(ar.rawDataValue, dataVal))
+                dataVal = makeStr(ar.payload);
+            if ((kindStr == "schema" || kindStr == "binding") && dataVal.kind == FrameValue::Kind::Object) {
                 pv = std::move(dataVal);
             } else {
-                pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
-                pv.objectVal.emplace_back("version", frameJsonNumber(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
-                if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal)) {
-                    pv.objectVal.emplace_back("data", std::move(dataVal));
-                } else {
-                    pv.objectVal.emplace_back("data", makeStr(ar.payload));
-                }
-            }
-        } else {
-            pv.objectVal.emplace_back("format", makeStr(ar.format.empty() ? "frame.data" : ar.format));
-            pv.objectVal.emplace_back("version", frameJsonNumber(ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0));
-            FrameValue dataVal{};
-            if (!ar.rawDataValue.empty() && decodeFrameValue(ar.rawDataValue, dataVal)) {
-                pv.objectVal.emplace_back("data", std::move(dataVal));
-            } else {
-                pv.objectVal.emplace_back("data", makeStr(ar.payload));
+                pv = editor::author::opaquePayloadFields(ar.format.empty() ? "frame.data" : ar.format,
+                                                         ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0,
+                                                         std::move(dataVal));
             }
         }
-        rv.objectVal.emplace_back("payload", std::move(pv));
-        recsArr.arrayVal.push_back(std::move(rv));
+        recsArr.arrayVal.push_back(editor::author::authorRecordFields(ar, std::string(ridView), std::move(kindStr),
+                                                                      std::move(pv), std::move(refsArr)));
     }
-    ad.objectVal.emplace_back("records", std::move(recsArr));
-
-    if (!env.retired.empty()) {
-        FrameValue retArr{}; retArr.kind = FrameValue::Kind::Array;
-        for (const std::string& r : env.retired) retArr.arrayVal.push_back(makeStr(r));
-        ad.objectVal.emplace_back("retired", std::move(retArr));
-    }
-    return ad;
+    return editor::author::authorEnvelopeFields(env, std::move(recsArr));
 }
 
 // Transient import layout lives beside opaque authoring, never in exported
