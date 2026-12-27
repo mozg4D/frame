@@ -13736,7 +13736,7 @@ const FrameAuthorData=(()=>{
  const limits=Object.freeze({bytes:4194304,string:1048576,records:512,refs:256,depth:24,items:100000});
  const error=(message,code='INVALID_ARGUMENT')=>{throw Object.assign(Error(message),{code});};
  const id=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(1,v),owner=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(4,v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
- function copyJson(input) {
+ function copyJson(input, checkSize = false) {
    let items = 0, bytes = 0;
    const seen = new Set(), checked = new Set();
    function copy(v, depth) {
@@ -13789,14 +13789,15 @@ const FrameAuthorData=(()=>{
      seen.delete(v);
      return out;
    }
-   return copy(input, 0);
- }
- function json(input) {
-   const result = copyJson(input);
-   if (FrameValue.encode(result).byteLength > limits.bytes)
+   const result = copy(input, 0);
+   // Each value and its optional key use at most a tag and eight bytes each,
+   // plus at most three UTF-8 bytes per UTF-16 unit. Measure borderline data.
+   if (checkSize && items * 18 + bytes / 2 * 3 > limits.bytes &&
+       FrameValue.encode(result).byteLength > limits.bytes)
      error('Author data exceeds encoded limit');
    return result;
  }
+ const json = input => copyJson(input, true);
  function encodeChecked(value) {
    try { return FrameValue.encode(value); }
    catch (e) { error(e?.message || 'Invalid author data'); }

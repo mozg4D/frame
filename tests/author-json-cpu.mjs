@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {authorRuntime, frameWasm} from './scene-data-runtime.mjs';
+import {authorRuntime, fragment, frameWasm} from './scene-data-runtime.mjs';
 import {FrameValue} from './hash-codec-fixture.mjs';
 
 const owner = 'a'.repeat(32);
@@ -159,4 +159,29 @@ test('G13-04 typed references keep fields, order and identity after transport an
     assert.throws(() => store.reference(ref), invalid);
     assert.notEqual(frameWasm.authorValidate(1, FrameValue.encode(ref)), '');
   }
+});
+
+test('B2-04 ordinary JSON skips binary scratch, exact UTF-8 boundary still checked', () => {
+  let encodes = 0;
+  const source = fragment('const FrameAuthorData=', 'const FrameParameters=');
+  const {json, limits} = new Function('FrameValue', source + ';return FrameAuthorData;')({
+    encode(v) { encodes++; return FrameValue.encode(v); }
+  });
+  const records = Array.from({length: 512}, (_, i) => row(i));
+  const ordinary = {records, vectors: [[-0, Math.PI, 1e255], [2147483647, -2147483648, 0]],
+    safe: [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER], key: '測📐'};
+  assert.deepEqual(json(ordinary), ordinary);
+  assert.equal(encodes, 0);
+
+  // Array tag and count, then two string tags and respective 4/3-byte lengths.
+  const exact = ['測'.repeat(1000000), '量'.repeat(398097) + 'xy'];
+  const bytes = FrameValue.encode(exact);
+  assert.equal(bytes.byteLength, limits.bytes);
+  assert.deepEqual(json(exact), exact);
+  assert.equal(frameWasm.authorValidate(0, bytes), '');
+  assert.throws(() => json([exact[0], exact[1] + '!']), /encoded limit/);
+  assert.equal(encodes, 2);
+  // Repeated strings intern on the wire, although every occurrence counts as text.
+  assert.deepEqual(json([exact[0], exact[0]]), [exact[0], exact[0]]);
+  assert.equal(encodes, 3);
 });
