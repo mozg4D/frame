@@ -231,3 +231,28 @@ test('G21-01 numeric object keys still count and array shape stays strict', () =
     Object.defineProperty([text], '0', {enumerable: false})])
     assert.throws(() => data.json(a), invalid);
 });
+
+test('B2-08 dense arrays use their own length descriptor and keep index order', () => {
+  const values = Array.from({length: 128}, (_, i) => i % 2 ? -i : i);
+  let gets = 0;
+  const input = new Proxy(values, {
+    ownKeys(target) { return Reflect.ownKeys(target).reverse(); },
+    get(target, key) { gets++; return target[key]; }
+  });
+  const detached = data.json(input);
+  assert.equal(gets, 0);
+  assert.deepEqual(detached, values);
+  assert.deepEqual(FrameValue.encode(detached), FrameValue.encode(values));
+  const hole = new Proxy([1, , 3], {
+    get() { throw Error('untrusted length'); }
+  });
+  assert.throws(() => data.json(hole), invalid);
+  const fakeLength = new Proxy([1, 2], {
+    getOwnPropertyDescriptor(target, key) {
+      if (key !== 'length') return Object.getOwnPropertyDescriptor(target, key);
+      return {value: {valueOf() { gets++; return 2; }}, writable: true};
+    }
+  });
+  assert.throws(() => data.json(fakeLength), invalid);
+  assert.equal(gets, 0);
+});
