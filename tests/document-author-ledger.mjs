@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {address,checkAuthor,checkDocument,conflict,guid,history,replace,save} from './document-author-checks.mjs';
 import {authorFile,envelope,retiredIds,sourceRecord} from './document-author-fixtures.mjs';
+import {budgetCases,budgetInput} from './document-author-budget.mjs';
 
 const source=guid(12016),witness=guid(12000);
 const data=owner=>envelope(2,[sourceRecord(8501,[address(owner,guid(8501))])]);
@@ -235,7 +236,8 @@ export async function authorDuplicateGroups(web,desktop,modes=[...Object.keys(gr
     if(commands){
       await rejectedGroup(call,commands,code,label);
       const restored=await inspect(call,seed,[0,1],label+' restored',{holders:true});
-      console.log(label,'epoch changed on rollback',token.epoch!==restored.epoch);
+      assert.deepEqual(restored,token,label+' original author token after rollback');
+      await replace(call,'scene',[],token);
       await history(call,'redo');
       await fillSlots(call,seed,free,true,label);
     }else{
@@ -253,10 +255,16 @@ export async function authorDuplicateGroups(web,desktop,modes=[...Object.keys(gr
 // tier can be 150, 300 or 500 steps. EXE supports 500 steps.
 export async function authorFullHistoryRollback(web,desktop){
   const results=[];
+  const {original,edited,added}=budgetInput(budgetCases.find(c=>c.id==='G21-01-wire-over'));
   for(const [host,call] of pair(web,desktop)){
     const label='G21-01-full-history '+host;
-    await call('scene.open',await authorFile({groups:[{hash:source,name:'Source',authorData:data(source)}]}));
+    await call('scene.open',await authorFile({root:original,groups:[{hash:source,name:'Source',authorData:data(source)}]}));
     await call('scene.select',{ids:[source]});
+    // The large envelope leaves no room for a new retired ID. Once the
+    // step owning it expires, only the small state needs to be reversible.
+    await replace(call,'scene',edited.records);
+    const add=()=>replace(call,'scene',added.records);
+    await limit(add);
     const commands=Array.from({length:500},(_,i)=>renameSource('Step '+(i+1)));
     const fill=await call('api.batch',{commands});
     assert.equal(fill.completed,500,label);
@@ -267,15 +275,74 @@ export async function authorFullHistoryRollback(web,desktop){
       await checkAuthor(call,source,data(source),label);
     };
     await check(500,[n,0]);
+    await checkAuthor(call,'scene',edited,label+' smaller state');
     await rejectedGroup(call,[renameSource('Transient'),duplicate,missing],'NOT_FOUND',label);
     await check(500,[n,0]);
     await history(call,'undo');
     await check(499,[n-1,1]);
     await history(call,'redo');
     await check(500,[n,0]);
+    await add();
+    await history(call,'undo');
+    const retired=[...edited.retired,added.records.at(-1).id];
+    const pending=await checkAuthor(call,'scene',{...edited,retired},label+' inverse after eviction');
+    await conflict(()=>replace(call,'scene',added.records,pending));
+    await history(call,'redo');
+    await checkAuthor(call,'scene',{...added,revision:edited.revision+1},label+' replay after eviction');
     results.push({host,n});
     await call('scene.new');
     console.log('PASS',label,n);
   }
+  return results;
+}
+
+// Drive the same copy entry the Browser uses. The source need not be the
+// current selection. A refusal must leave the independent focus untouched.
+export async function authorBrowserCopy(web,page){
+  const results=[];
+  for(const full of [false,true]){
+    const seed=full?ledgerSeed(0):{groups:[
+      {hash:witness,name:'Witness'},{hash:source,name:'Source',authorData:data(source)},
+      {hash:guid(12017),name:'Child',parent:source}
+    ]};
+    await web('scene.open',await authorFile(seed));
+    await web('scene.select',{ids:[witness]});
+    await web('scene.update',{id:witness,name:'Pending'});
+    await history(web,'undo');
+    const rows=seed.groups.map(o=>[o.hash,o.name,o.parent??null]);
+    const original={rows,selected:[witness],depth:[0,1]};
+    const label='G21-01-Browser-'+(full?'refuse':'copy');
+    await checkDocument(web,original,label);
+    const status=await page.evaluate(async ([source,target])=>{
+      try{
+        await frameEngine.duplicateRows([frameNodeByHash(source).id],frameNodeByHash(target).id,'child');
+        return 'ok';
+      }catch(e){return e.code||e.message;}
+    },[source,witness]);
+    if(full){
+      assert.equal(status,'LIMIT_EXCEEDED');
+      await checkDocument(web,original,label+' unchanged');
+      await history(web,'redo');
+      rows[0][1]='Pending';
+      await checkDocument(web,{...original,depth:[1,0]},label+' replay');
+    }else{
+      assert.equal(status,'ok');
+      const {objects}=await web('scene.inspect');
+      const [copy,child]=objects.slice(1,3).map(o=>o.hash);
+      assert.ok(!rows.some(r=>r[0]===copy||r[0]===child)&&copy!==child);
+      const copied={rows:[rows[0],[copy,'Source',witness],[child,'Child',copy],...rows.slice(1)],
+        selected:[copy],depth:[1,0]};
+      await checkDocument(web,copied,label+' target and order');
+      await checkAuthor(web,copy,data(copy),label+' remap');
+      await history(web,'undo');
+      await checkDocument(web,original,label+' undo');
+      await history(web,'redo');
+      await checkDocument(web,copied,label+' redo');
+      await checkAuthor(web,copy,data(copy),label+' replay remap');
+    }
+    results.push({label,status});
+    console.log('PASS',label);
+  }
+  await web('scene.new');
   return results;
 }

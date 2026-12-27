@@ -1284,7 +1284,7 @@ try {
   if(!inventory && !process.argv.includes('--history-only')) {
     const {authorInterchange}=await import('./document-author-interchange.mjs');
     const filter=authorOnly?option('only',''):'';
-    const results=await authorInterchange(web,documentCall,filter);
+    const results=await authorInterchange(web,documentCall,filter,session.page);
     const dir=join(repoRoot,'tests/results/unified-core');
     await mkdir(dir,{recursive:true});
     await writeFile(join(dir,filter?'author-focused.json':'author-interchange.json'),

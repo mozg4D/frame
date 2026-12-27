@@ -181,9 +181,41 @@ inline void duplicateSelectionHistory(void (*check)(bool, const char*)) {
           "Missing prior selection blocks replay before removing copies");
 }
 
+inline void browserCopySelectionHistory(void (*check)(bool, const char*)) {
+    SceneStore scene;
+    EntityCreateDesc d{};
+    d.kind = EntityKind::Group;
+    const EntityId source = scene.createEntity(d), target = scene.createEntity(d), witness = scene.createEntity(d);
+    d.parent = source;
+    const EntityId child = scene.createEntity(d);
+    const EntityId prior[] = {target, witness};
+    scene.setSelectionWithPrimary(prior, witness);
+    const auto before = scene.captureSelection();
+    const auto rows = scene.orderedGuids();
+    const EntityId requested[] = {child, source};
+    check(scene.reparentOrReorderRootsWithUndo(requested, target, 0, true),
+          "Copy and place one complete branch using explicit rows");
+    const auto after = scene.captureSelection();
+    const auto copied = scene.orderedGuids();
+    const auto root = scene.selectedEntity();
+    check(scene.count() == 6 && after.ordered.size() == 1 && scene.parentOf(root) == target &&
+          scene.childrenOf(root).size() == 1, "A covered child stays under its copy root");
+    const auto matches = [&](const HistorySelection& saved) {
+        const auto actual = scene.captureSelection();
+        return saved.ordered == actual.ordered && saved.primary == actual.primary;
+    };
+    scene.selectSingle(source);
+    check(scene.undo() && scene.orderedGuids() == rows && matches(before),
+          "Browser copy Undo restores the unrelated ordered selection and primary");
+    scene.selectSingle(target);
+    check(scene.redo() && scene.orderedGuids() == copied && matches(after),
+          "Browser copy Redo restores the copied focus and all rows");
+}
+
 inline void authorCopyCapacity(void (*check)(bool, const char*)) {
     authorHistoryExchange(check);
     duplicateSelectionHistory(check);
+    browserCopySelectionHistory(check);
     SceneStore scene;
     EntityCreateDesc d{};
     d.kind = EntityKind::Group;

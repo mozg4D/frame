@@ -9,7 +9,7 @@ import {authorExactEditInterchange} from './document-author-exact-edit.mjs';
 import {authorCapacityInterchange} from './document-author-capacity.mjs';
 import {authorBudgetInterchange} from './document-author-budget.mjs';
 import {authorDuplicateRefusal,authorDuplicateRollback,authorLedgerInterchange,
-  authorDuplicateGroups,authorFullHistoryRollback} from './document-author-ledger.mjs';
+  authorDuplicateGroups,authorFullHistoryRollback,authorBrowserCopy} from './document-author-ledger.mjs';
 
 // Independently authored cases use the same throwing adapters and clean scenes.
 // A focused run can use --author-only --only=dictionary,stringOrder.
@@ -27,14 +27,15 @@ const checks={
   ledger:authorLedgerInterchange,
   duplicateGroups:authorDuplicateGroups
 };
-export async function authorInterchange(web,native,filter){
+export async function authorInterchange(web,native,filter,page){
   if(filter==='cost')return {cost:{Web:await authorCost(web),EXE:await authorCost(native)}};
   if(filter==='fullHistory')return {fullHistory:await authorFullHistoryRollback(web,native)};
-  const names=filter?filter.split(','):Object.keys(checks);
+  const routes=page?{...checks,browserCopy:()=>authorBrowserCopy(web,page)}:checks;
+  const names=filter?filter.split(','):Object.keys(routes);
   const results={};
   for(const name of names){
-    if(!Object.hasOwn(checks,name)||Object.hasOwn(results,name))throw Error('Invalid author check: '+name);
-    results[name]=await checks[name](web,native);
+    if(!Object.hasOwn(routes,name)||Object.hasOwn(results,name))throw Error('Invalid author check: '+name);
+    results[name]=await routes[name](web,native);
   }
   return results;
 }
