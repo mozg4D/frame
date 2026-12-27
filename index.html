@@ -13834,15 +13834,31 @@ const FrameAuthorData=(()=>{
    if (!res.ok) error(res.error);
    return res.hasValue ? res.value : null;
  }
+ // Revision lookup follows Undo/Redo. A new edit retains only its ancestors.
+ // These branch constraints never enter HASH or the public author envelope.
+ const replayLimits = new Map(), mergeLimits = new WeakMap();
+ function replayAt(namespace, revision) {
+   let entry = replayLimits.get(namespace);
+   while (entry && entry.revision > revision) entry = entry.prior;
+   return entry;
+ }
+ function rememberLimit(namespace, revision, limit) {
+   if (limit === undefined) return;
+   const prior = replayAt(namespace, revision - 1);
+   replayLimits.set(namespace, limit === prior?.limit ? prior : { revision, limit, prior });
+ }
  function merge(current, incoming, mapping, rootMapping) {
    const req = {
+     replayLimit: replayAt('scene', current?.revision || 0)?.limit,
      current: current === undefined || current === null ? null : json(current),
      incoming: incoming === undefined || incoming === null ? null : json(incoming),
      ownerMap: mapping ? [...mapping.entries()] : [],
      rootMap: rootMapping ? [...rootMapping.entries()] : []
    };
    const res = decodeWasm(globalThis.frameWasm.authorTransform(1, FrameValue.encode(req)));
-   if (!res.ok) error(res.error);
+   if (!res.ok) error(res.error, res.code);
+   if (res.hasValue && res.value.revision !== current?.revision)
+     mergeLimits.set(res.value, res.replayLimit);
    return res.hasValue ? res.value : null;
  }
  function closure(root, objects) {
@@ -13919,7 +13935,16 @@ const FrameAuthorData=(()=>{
    reserveNodes(target, nodes, rootValue);
  }
  function root(){return envelope(readRoot());}
- function setRoot(value){const next=envelope(value),publish=reservationPlan([['scene',next]]);if(frameValueKey(next)!==frameValueKey(root()))writeRoot(next);publish();notify('records');}
+ function setRoot(value) {
+   const next = envelope(value), publish = reservationPlan([['scene', next]]);
+   if (frameValueKey(next) !== frameValueKey(root())) writeRoot(next);
+   publish();
+   if (mergeLimits.has(value)) {
+     rememberLimit('scene', next.revision, mergeLimits.get(value));
+     mergeLimits.delete(value);
+   }
+   notify('records');
+ }
  function owners(){const index=new Map();for(const n of nodes){const prior=index.get(n.nativeHash);if(prior)prior.push(n);else index.set(n.nativeHash,[n]);}return index;}
  function resolveOwner(value, index = null) {
    if (!id(value)) error('Canonical native owner hash required');
@@ -13949,6 +13974,7 @@ const FrameAuthorData=(()=>{
    const req = {
      previous,
      allocated: [...allocations.get(value) || []],
+     replayLimit: replayAt(value, previous.revision)?.limit,
      currentEpoch: epoch,
      expectedEpoch: expected.epoch,
      expectedRevision: expected.revision,
@@ -13963,6 +13989,7 @@ const FrameAuthorData=(()=>{
        if (target) target.authorData = next;
        else setRoot(next);
        publish();
+       rememberLimit(value, next.revision, res.replayLimit);
      }, false);
    frameSyncEngineVisibility();
    return get(value);
@@ -14040,10 +14067,14 @@ const FrameAuthorData=(()=>{
      owners,
      error,
      rev,
+     clearReplayLimits() { replayLimits.clear(); },
      retireFileOwners(owners) {
        const live = new Set(nodes);
        for (const n of owners)
-         if (n.fileSource && live.has(n)) allocations.delete(n.nativeHash);
+         if (n.fileSource && live.has(n)) {
+           allocations.delete(n.nativeHash);
+           replayLimits.delete(n.nativeHash);
+         }
      },
      get ready() {
        return documentReady; },
@@ -14060,7 +14091,10 @@ const FrameAuthorData=(()=>{
        documentToken = crypto.randomUUID();
        epoch = crypto.randomUUID();
        generation = 0;
-       if (replace) allocations = new Map();
+       if (replace) {
+         allocations = new Map();
+         replayLimits.clear();
+       }
        notify('document');
      },
      installed() {
@@ -77512,6 +77546,7 @@ return splinePipelinePromise;
           if(archiveTask)await archiveTask;
           releaseEditHistory();
           undoStack=[];frameUIUndoSequence=[];frameAtomicGroups.clear();
+          FrameAuthorData.clearReplayLimits();
           reportUndo();
         }
         return historyStatus();

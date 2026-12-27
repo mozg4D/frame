@@ -12,6 +12,7 @@ using namespace store_detail;
 
 void SceneStore::clearHistory() {
     if (atomic_.active) { atomic_.failed = true; return; }
+    authorData_.clearReplayLimits();
     const bool hadEntries = !undoStack_.empty() || !redoStack_.empty();
     for (const auto& entry : undoStack_) adjustHistoryTextureLeases(entry, false);
     for (const auto& entry : redoStack_) adjustHistoryTextureLeases(entry, false);

@@ -424,6 +424,25 @@ FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uin
     return 1;
 }
 
+namespace {
+
+u32 authorReplayLimit(const hash::FrameValue& req) {
+    const auto* value = req.findKey("replayLimit");
+    if (!value || value->kind == hash::FrameValue::Kind::Undefined) return kInvalidU32;
+    return value->kind == hash::FrameValue::Kind::Int && value->intVal >= 0 && value->intVal < kInvalidU32
+        ? static_cast<u32>(value->intVal) : 0u;
+}
+
+void writeReplayLimit(hash::FrameValue& res, u32 limit) {
+    if (limit == kInvalidU32) return;
+    hash::FrameValue v{};
+    v.kind = hash::FrameValue::Kind::Int;
+    v.intVal = limit;
+    res.objectVal.emplace_back("replayLimit", std::move(v));
+}
+
+} // namespace
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
     setLastError("");
     auto packFv = [](const hash::FrameValue& v) -> uint32_t {
@@ -434,22 +453,27 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         }
         return storeBytesResult(std::move(out));
     };
-    auto failObj = [&](const std::string& msg) -> uint32_t {
+    auto failObj = [&](const std::string& msg, const char* code = nullptr) -> uint32_t {
         hash::FrameValue res{};
         res.kind = hash::FrameValue::Kind::Object;
         hash::FrameValue okV{}; okV.kind = hash::FrameValue::Kind::Bool; okV.boolVal = false;
         hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = msg;
         res.objectVal.emplace_back("ok", std::move(okV));
         res.objectVal.emplace_back("error", std::move(erV));
+        if (code) {
+            hash::FrameValue c{}; c.kind = hash::FrameValue::Kind::String; c.strVal = code;
+            res.objectVal.emplace_back("code", std::move(c));
+        }
         return packFv(res);
     };
-    auto okObj = [&](bool hasVal, hash::FrameValue val) -> uint32_t {
+    auto okObj = [&](bool hasVal, hash::FrameValue val, u32 limit = kInvalidU32) -> uint32_t {
         hash::FrameValue res{};
         res.kind = hash::FrameValue::Kind::Object;
         hash::FrameValue okV{}; okV.kind = hash::FrameValue::Kind::Bool; okV.boolVal = true;
         hash::FrameValue hvV{}; hvV.kind = hash::FrameValue::Kind::Bool; hvV.boolVal = hasVal;
         res.objectVal.emplace_back("ok", std::move(okV));
         res.objectVal.emplace_back("hasValue", std::move(hvV));
+        writeReplayLimit(res, limit);
         if (hasVal) res.objectVal.emplace_back("value", std::move(val));
         return packFv(res);
     };
@@ -497,11 +521,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         const auto rootMap = readMapPairs(req.findKey("rootMap"));
         bool hasOut = false;
         hash::FrameValue out{};
-        if (!editor::author::mergeAuthorEnvelopes(req.findKey("current"), req.findKey("incoming"),
-                                                  ownerMap, rootMap, hasOut, out, err)) {
-            return failObj(err);
-        }
-        return okObj(hasOut, std::move(out));
+        u32 limit = authorReplayLimit(req);
+        const auto status = editor::author::mergeAuthorEnvelopes(req.findKey("current"), req.findKey("incoming"),
+                                                                 ownerMap, rootMap, hasOut, out, err, limit);
+        if (status != editor::author::AuthorStatus::Ok) return failObj(err, editor::author::statusErrorCode(status));
+        return okObj(hasOut, std::move(out), limit);
     }
     if (mode == 2u) {
         const auto* root = req.findKey("root");
@@ -536,7 +560,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         res.objectVal.emplace_back("code", std::move(cdV));
         res.objectVal.emplace_back("error", std::move(erV));
         res.objectVal.emplace_back("changed", std::move(chV));
-        if (plan.changed) res.objectVal.emplace_back("next", plan.nextEnvelope);
+        if (plan.changed) {
+            writeReplayLimit(res, plan.replayLimit);
+            res.objectVal.emplace_back("next", plan.nextEnvelope);
+        }
         std::vector<uint8_t> out;
         if (!hash::encodeFrameValue(res, out)) {
             setLastError("Failed to encode author replace plan");
@@ -592,7 +619,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         return packResult(failPlan);
     }
     const auto plan = editor::author::planAuthorReplace(
-        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs));
+        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs), authorReplayLimit(req));
     return packResult(plan);
 }
 

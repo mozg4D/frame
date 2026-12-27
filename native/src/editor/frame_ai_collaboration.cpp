@@ -1957,7 +1957,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     }
                 }
             }
-            self.authorData().restoreEnvelope(owner, restored);
+            author::restoreAuthorHistory(self.authorData(), owner, std::move(restored));
         };
         HistoryCustomOp operation{};
         operation.approxBytes = authorEnvelopeBytes(before) + authorEnvelopeBytes(after) + 256u;
@@ -2031,40 +2031,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         oss << ",\"revision\":" << rev << ",\"version\":" << (env ? env->version : 1u)
             << "},\"runtime\":\"managed\"}";
         return {true, oss.str()};
-    };
-
-    auto authorEnvelopeToFrameValue = [](const AuthorEnvelope& env) -> hash::FrameValue {
-        using FV = hash::FrameValue;
-        using K  = FV::Kind;
-        auto mkStr = [](std::string s) { FV x{}; x.kind = K::String; x.strVal = std::move(s); return x; };
-        FV recs{}; recs.kind = K::Array;
-        recs.arrayVal.reserve(env.records.size());
-        for (const AuthorRecord* r : author::orderedAuthorRecords(env)) {
-            FV refs{}; refs.kind = K::Array;
-            if (!r->rawRefsValue.empty()) {
-                hash::FrameValue decoded{};
-                if (hash::decodeFrameValue(r->rawRefsValue, decoded) && decoded.kind == K::Array) refs = std::move(decoded);
-            } else {
-                for (const auto& rj : r->refsJson) {
-                    hash::FrameValue elem{};
-                    if (author::parseJsonToFrameValue(rj, elem)) refs.arrayVal.push_back(std::move(elem));
-                }
-            }
-            FV pv{}; pv.kind = K::Object;
-            if (r->kind == "source") {
-                pv.objectVal.emplace_back("language", mkStr(r->format));
-                pv.objectVal.emplace_back("text", mkStr(r->payload));
-            } else if (r->kind == "opaque" && !r->rawDataValue.empty()) {
-                std::optional<FV> data;
-                if (!hash::decodeFrameValue(r->rawDataValue, data.emplace())) data.reset();
-                pv = author::opaquePayloadFields(r->format, r->payloadVersion, std::move(data));
-            } else if (!r->rawDataValue.empty()) {
-                hash::FrameValue data{};
-                if (hash::decodeFrameValue(r->rawDataValue, data)) pv = std::move(data);
-            }
-            recs.arrayVal.push_back(author::authorRecordFields(*r, r->id, r->kind, std::move(pv), std::move(refs)));
-        }
-        return author::authorEnvelopeFields(env, std::move(recs));
     };
 
     auto frameValueToAuthorEnvelope = [](const hash::FrameValue& envFv) -> AuthorEnvelope {
@@ -2241,7 +2207,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
         [&scene, state, syncCollab, parseMiniJson, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
-         authorEnvelopeToFrameValue, frameValueToAuthorEnvelope,
+         frameValueToAuthorEnvelope,
          syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             syncAuthorReservations();
@@ -2269,7 +2235,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 const AuthorEnvelope* curPtr = scene.authorData().find(guid);
                 const AuthorEnvelope beforeEnv = curPtr ? *curPtr : AuthorEnvelope{};
-                const hash::FrameValue prevFv = authorEnvelopeToFrameValue(beforeEnv);
+                const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
                 std::vector<std::string> allocIds;
                 if (const auto allocIt = state->authorAllocations.find(guid.toHex());
                     allocIt != state->authorAllocations.end()) {
@@ -2277,13 +2243,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 const auto plan = author::planAuthorReplace(
                     prevFv, allocIds, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author));
+                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author), beforeEnv.replayLimit);
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
                 }
                 if (!plan.changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
                 AuthorEnvelope afterEnv = frameValueToAuthorEnvelope(plan.nextEnvelope);
+                afterEnv.replayLimit = plan.replayLimit;
                 std::string validationError;
                 AuthorAllocations allocations;
                 if (!authorAllocationPlan(guid, afterEnv, allocations, validationError)) {
@@ -2341,7 +2308,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             afterEnv.records[rec.id] = std::move(rec);
             std::string err;
             AuthorAllocations allocations;
-            if (!authorAllocationPlan(ownerG, afterEnv, allocations, err)) return {false, err};
+            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err);
+                status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
+            if (!authorAllocationPlan(ownerG, afterEnv, allocations, err)) return {false, err, {}, "LIMIT_EXCEEDED"};
             commitAuthorEnvelope(ownerG, beforeEnv, afterEnv, "Replace AuthorData");
             state->authorAllocations = std::move(allocations);
             return {true, "AuthorData saved"};

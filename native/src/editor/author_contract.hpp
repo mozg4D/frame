@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace frame {
+class AuthorDataStore;
 struct AuthorEnvelope;
 struct AuthorRecord;
 }
@@ -59,7 +60,10 @@ bool sameFrameValue(const hash::FrameValue& a, const hash::FrameValue& b);
 bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b);
 
 // Canonical validators matching FrameAuthorData.{json,reference,record,envelope}.
-bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError);
+struct AuthorUsage {
+    size_t items, textBytes, encodedBytes;
+};
+bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError, AuthorUsage* usage = nullptr);
 bool validateAuthorReference(const hash::FrameValue& ref, std::string& outError);
 bool validateAuthorRecord(const hash::FrameValue& rec, std::string& outError);
 bool validateAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
@@ -88,13 +92,14 @@ bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,
                                   bool hasRootMap);
-bool mergeAuthorEnvelopes(const hash::FrameValue* current,
-                          const hash::FrameValue* incoming,
-                          const StringMap& ownerMap,
-                          const StringMap& rootMap,
-                          bool& outHasEnvelope,
-                          hash::FrameValue& out,
-                          std::string& outError);
+AuthorStatus mergeAuthorEnvelopes(const hash::FrameValue* current,
+                                  const hash::FrameValue* incoming,
+                                  const StringMap& ownerMap,
+                                  const StringMap& rootMap,
+                                  bool& outHasEnvelope,
+                                  hash::FrameValue& out,
+                                  std::string& outError,
+                                  u32& replayLimit);
 bool computeAuthorClosure(const hash::FrameValue& root,
                           std::span<const hash::FrameValue> objectEnvelopes,
                           bool& outHasClosure,
@@ -103,10 +108,18 @@ bool computeAuthorClosure(const hash::FrameValue& root,
 std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
                                                  std::span<const AuthorEnvelope* const> objectEnvelopes);
 
+// History may add any allocated ID missing from a restored live set to its retired list.
+// Keep the tightest reachable limit on the active branch, outside the stored envelope.
+hash::FrameValue authorEnvelopeValue(const AuthorEnvelope& envelope);
+AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error);
+AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvelope& after, std::string& error);
+void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope snapshot);
+
 struct AuthorReplacePlan {
     AuthorStatus     status = AuthorStatus::Ok;
     std::string      error;
     bool             changed = false;
+    u32              replayLimit = kInvalidU32;
     hash::FrameValue nextEnvelope{};
 };
 
@@ -115,7 +128,8 @@ AuthorReplacePlan planAuthorReplace(const hash::FrameValue& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    hash::FrameValue incomingRecords);
+                                    hash::FrameValue incomingRecords,
+                                    u32 replayLimit = kInvalidU32);
 
 std::string_view classifyReferenceStatus(bool unresolved,
                                          bool ownerIsScene,

@@ -620,7 +620,7 @@ bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b) {
     return sameFrameValue(va, vb);
 }
 
-bool validateAuthorJsonValue(const FV& value, std::string& outError) {
+bool validateAuthorJsonValue(const FV& value, std::string& outError, AuthorUsage* usage) {
     size_t items = 0u;
     size_t textBytes = 0u;
     auto visit = [&](auto& self, const FV& v, size_t depth) -> bool {
@@ -727,6 +727,7 @@ bool validateAuthorJsonValue(const FV& value, std::string& outError) {
         outError = "Author data exceeds encoded limit";
         return false;
     }
+    if (usage) *usage = {items, textBytes, encoded.size()};
     return true;
 }
 
@@ -938,63 +939,182 @@ bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
     return changed;
 }
 
-bool mergeAuthorEnvelopes(const FV* current,
-                          const FV* incoming,
-                          const StringMap& ownerMap,
-                          const StringMap& rootMap,
-                          bool& outHasEnvelope,
-                          FV& out,
-                          std::string& outError) {
-    outHasEnvelope = false;
-    out = FV{};
-    FV curValidated{};
-    const bool hasCur = (current && current->kind != K::Null && current->kind != K::Undefined);
-    if (hasCur) {
-        if (!validateAuthorEnvelope(*current, outError)) return false;
-        curValidated = *current;
+namespace {
+
+// A new canonical retired ID adds one JSON value, 32 UTF-16 code units and at
+// most 34 encoded bytes (a fresh ASCII string). Charge the optional key and
+// array once, including the varint growth at 128 entries. A later write must
+// leave room in every older Undo state, even one with fewer live records.
+AuthorStatus preflightReplay(const FV* before, size_t nextLive, size_t nextRetired,
+                             u32& replayLimit, std::string& error, const AuthorUsage* measured = nullptr) {
+    if (nextLive > kMaxAuthorRecords || nextRetired > kMaxAuthorRetired) {
+        error = "Author record or retired ID limit exceeded";
+        return AuthorStatus::LimitExceeded;
     }
-    const bool hasInc = (incoming && incoming->kind != K::Null && incoming->kind != K::Undefined);
-    if (!hasInc) {
-        if (hasCur) {
-            outHasEnvelope = true;
-            out = std::move(curValidated);
+    size_t capacity = kMaxAuthorRetired;
+    if (before) {
+        AuthorUsage used{};
+        if (measured) used = *measured;
+        else if (!validateAuthorJsonValue(*before, error, &used)) return AuthorStatus::InvalidArgument;
+        const auto* records = before->findKey("records");
+        const auto* retired = before->findKey("retired");
+        const size_t live = records ? records->arrayVal.size() : 0;
+        const size_t count = retired ? retired->arrayVal.size() : 0;
+        if (count > kMaxAuthorRetired || live > kMaxAuthorRecords) {
+            error = "Invalid previous author capacity";
+            return AuthorStatus::InvalidArgument;
         }
-        return true;
+        const auto spare = [](size_t available, size_t header) {
+            return available > header ? available - header : 0u;
+        };
+        const size_t wire = spare(kMaxAuthorBytes - used.encodedBytes, retired ? 0u : 11u);
+        size_t extra = std::min({kMaxAuthorRetired - count,
+            spare(kMaxAuthorItems - used.items, retired ? 0u : 1u),
+            spare(kMaxAuthorBytes - used.textBytes, retired ? 0u : 14u) / 64u,
+            wire / 34u});
+        if (count < 128u && count + extra >= 128u && extra * 34u == wire) --extra;
+        capacity = live + count + extra;
     }
-    FV remapped{};
-    if (!remapAuthorEnvelope(*incoming, ownerMap, rootMap, true, remapped, outError)) return false;
-    const FV* incRecs = remapped.findKey("records");
-    if (!incRecs || incRecs->kind != K::Array || incRecs->arrayVal.empty()) {
-        if (hasCur) {
-            outHasEnvelope = true;
-            out = std::move(curValidated);
-        }
-        return true;
+    const size_t limit = std::min<size_t>(capacity, replayLimit);
+    if (nextLive + nextRetired > limit) {
+        error = "Author history cannot reserve retired IDs within the envelope limits";
+        return AuthorStatus::LimitExceeded;
     }
-    u64 curRev = 0u;
-    FV combinedRecs{};
-    combinedRecs.kind = K::Array;
-    if (hasCur) {
-        asSafeNonNegInt(*curValidated.findKey("revision"), curRev);
-        if (const FV* cr = curValidated.findKey("records"); cr && cr->kind == K::Array) {
-            combinedRecs.arrayVal = cr->arrayVal;
-        }
-    }
-    for (FV rec : incRecs->arrayVal) {
-        if (FV* id = rec.findKeyMut("id"); id && id->kind == K::String) {
-            if (const std::string* mapped = findStringMap(rootMap, id->strVal)) {
-                id->strVal = *mapped;
+    replayLimit = static_cast<u32>(limit);
+    return AuthorStatus::Ok;
+}
+
+} // namespace
+
+FV authorEnvelopeValue(const AuthorEnvelope& env) {
+    FV recs{}; recs.kind = K::Array;
+    recs.arrayVal.reserve(env.records.size());
+    for (const AuthorRecord* r : orderedAuthorRecords(env)) {
+        FV refs{}; refs.kind = K::Array;
+        if (!r->rawRefsValue.empty()) {
+            hash::FrameValue decoded{};
+            if (hash::decodeFrameValue(r->rawRefsValue, decoded) && decoded.kind == K::Array) refs = std::move(decoded);
+        } else {
+            for (const auto& rj : r->refsJson) {
+                hash::FrameValue elem{};
+                refs.arrayVal.push_back(parseJsonToFrameValue(rj, elem) ? std::move(elem) : makeStrFv(rj));
             }
         }
+        FV pv{}; pv.kind = K::Object;
+        if (r->kind == "source") {
+            pv.objectVal.emplace_back("language", makeStrFv(r->format));
+            pv.objectVal.emplace_back("text", makeStrFv(r->payload));
+        } else if (r->kind != "schema" && r->kind != "binding") {
+            FV data{};
+            if (r->rawDataValue.empty() || !hash::decodeFrameValue(r->rawDataValue, data))
+                data = makeStrFv(r->payload);
+            pv = opaquePayloadFields(r->format.empty() ? "frame.data" : r->format,
+                                     r->payloadVersion, std::move(data));
+        } else if (!r->rawDataValue.empty()) {
+            hash::FrameValue data{};
+            if (hash::decodeFrameValue(r->rawDataValue, data)) pv = std::move(data);
+        }
+        recs.arrayVal.push_back(authorRecordFields(*r, r->id, r->kind, std::move(pv), std::move(refs)));
+    }
+    return authorEnvelopeFields(env, std::move(recs));
+}
+
+AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error) {
+    if (envelope.records.size() > kMaxAuthorRecords || envelope.retired.size() > kMaxAuthorRetired ||
+        envelope.revision >= static_cast<u64>(kMaxSafeInt)) {
+        error = "Author envelope capacity exceeded";
+        return AuthorStatus::LimitExceeded;
+    }
+    return validateAuthorJsonValue(authorEnvelopeValue(envelope), error)
+        ? AuthorStatus::Ok : AuthorStatus::LimitExceeded;
+}
+
+AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, AuthorEnvelope& after, std::string& error) {
+    for (const auto& id : before.retired) {
+        if (!after.retired.contains(id)) {
+            error = "Author transition would discard a retired ID";
+            return AuthorStatus::Conflict;
+        }
+    }
+    for (const auto& [id, _] : before.records) {
+        if (!after.records.contains(id) && !after.retired.contains(id)) {
+            error = "Author transition would discard a reserved ID";
+            return AuthorStatus::Conflict;
+        }
+    }
+    for (const auto& [id, _] : after.records) {
+        if (after.retired.contains(id)) {
+            error = "Author transition would reuse a retired ID";
+            return AuthorStatus::Conflict;
+        }
+    }
+    if (auto status = validateAuthorCapacity(after, error); status != AuthorStatus::Ok) return status;
+    const auto prior = authorEnvelopeValue(before);
+    after.replayLimit = before.replayLimit;
+    return preflightReplay(&prior, after.records.size(), after.retired.size(), after.replayLimit, error);
+}
+
+void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope restored) {
+    if (const auto* current = store.find(owner)) {
+        for (const auto& id : current->retired)
+            if (!restored.records.contains(id)) restored.retired.insert(id);
+        for (const auto& [id, _] : current->records)
+            if (!restored.records.contains(id)) restored.retired.insert(id);
+    }
+    store.restoreEnvelope(owner, std::move(restored));
+}
+
+AuthorStatus mergeAuthorEnvelopes(const FV* current,
+                                  const FV* incoming,
+                                  const StringMap& ownerMap,
+                                  const StringMap& rootMap,
+                                  bool& outHasEnvelope,
+                                  FV& out,
+                                  std::string& outError,
+                                  u32& replayLimit) {
+    outHasEnvelope = false;
+    out = FV{};
+    const bool hasCur = current && current->kind != K::Null && current->kind != K::Undefined;
+    AuthorUsage usage{};
+    if (hasCur && (!validateAuthorJsonValue(*current, outError, &usage) || !validateEnvelopeCore(*current, outError)))
+        return AuthorStatus::InvalidArgument;
+    FV remapped{};
+    if (incoming && incoming->kind != K::Null && incoming->kind != K::Undefined &&
+        !remapAuthorEnvelope(*incoming, ownerMap, rootMap, true, remapped, outError))
+        return AuthorStatus::InvalidArgument;
+    auto* incRecs = remapped.findKeyMut("records");
+    if (!incRecs || incRecs->arrayVal.empty()) {
+        if (hasCur) {
+            outHasEnvelope = true;
+            out = *current;
+        }
+        return AuthorStatus::Ok;
+    }
+    const auto* active = hasCur ? current->findKey("records") : nullptr;
+    const auto* retired = hasCur ? current->findKey("retired") : nullptr;
+    const size_t nextLive = (active ? active->arrayVal.size() : 0) + incRecs->arrayVal.size();
+    const auto status = preflightReplay(hasCur ? current : nullptr, nextLive,
+                                        retired ? retired->arrayVal.size() : 0, replayLimit, outError, &usage);
+    if (status != AuthorStatus::Ok) return status;
+
+    u64 curRev = 0u;
+    if (hasCur) asSafeNonNegInt(*current->findKey("revision"), curRev);
+    FV combinedRecs{};
+    combinedRecs.kind = K::Array;
+    combinedRecs.arrayVal.reserve(nextLive);
+    if (active) combinedRecs.arrayVal = active->arrayVal;
+    for (auto& rec : incRecs->arrayVal) {
+        auto* id = rec.findKeyMut("id");
+        if (const std::string* mapped = findStringMap(rootMap, id->strVal)) id->strVal = *mapped;
         combinedRecs.arrayVal.push_back(std::move(rec));
     }
     orderAuthorRecordFields(combinedRecs);
-    const FV* retired = curValidated.findKey("retired");
     FV merged = envelopeFields(1u, curRev + 1u, std::move(combinedRecs), retired ? *retired : FV{});
-    if (!validateAuthorEnvelope(merged, outError)) return false;
+    if (!validateAuthorJsonValue(merged, outError)) return AuthorStatus::LimitExceeded;
+    if (!validateEnvelopeCore(merged, outError)) return AuthorStatus::InvalidArgument;
     outHasEnvelope = true;
     out = std::move(merged);
-    return true;
+    return AuthorStatus::Ok;
 }
 
 bool computeAuthorClosure(const FV& root,
@@ -1127,7 +1247,8 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    FV incomingRecords) {
+                                    FV incomingRecords,
+                                    u32 replayLimit) {
     AuthorReplacePlan plan{};
     if (currentEpoch != expectedEpoch) {
         plan.status = AuthorStatus::Conflict;
@@ -1228,16 +1349,18 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         if (!same) anyDiff = true;
     }
 
-    std::vector<std::string_view> retiredAfter;
-    retiredAfter.reserve(retiredBefore.size() + oldMap.size());
-    for (std::string_view id : retiredBefore) retiredAfter.push_back(id);
+    if (!anyDiff && retiredBefore.size() <= kMaxAuthorRetired) return plan;
+    auto retiredAfter = std::move(retiredBefore);
+    const size_t previousCount = retiredAfter.size();
     for (const auto& [oldId, _] : oldMap) {
         if (!std::binary_search(activeIds.begin(), activeIds.end(), oldId)) {
             retiredAfter.push_back(oldId);
         }
     }
-    heapSort(retiredAfter, [](std::string_view a, std::string_view b) { return a < b; });
-    retiredAfter.erase(std::unique(retiredAfter.begin(), retiredAfter.end()), retiredAfter.end());
+    if (retiredAfter.size() != previousCount) {
+        heapSort(retiredAfter, [](std::string_view a, std::string_view b) { return a < b; });
+        retiredAfter.erase(std::unique(retiredAfter.begin(), retiredAfter.end()), retiredAfter.end());
+    }
 
     const auto envCas = author_rules::validateCasEnvelope(0u, 0u, prevRev, expectedRevision,
                                                           incomingRecords.arrayVal.size(), retiredAfter.size());
@@ -1252,16 +1375,15 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         return plan;
     }
     if (envCas == author_rules::CasStatus::RetiredLimitExceeded) {
-        plan.status = AuthorStatus::InvalidArgument;
+        plan.status = AuthorStatus::LimitExceeded;
         plan.error = "Invalid retired author IDs";
         return plan;
     }
 
-    if (!anyDiff) {
-        plan.changed = false;
-        return plan;
-    }
-
+    plan.replayLimit = replayLimit;
+    plan.status = preflightReplay(&previousEnvelope, activeIds.size(), retiredAfter.size(),
+                                  plan.replayLimit, plan.error);
+    if (plan.status != AuthorStatus::Ok) return plan;
     FV retArr{};
     if (!retiredAfter.empty()) {
         retArr.kind = K::Array;
