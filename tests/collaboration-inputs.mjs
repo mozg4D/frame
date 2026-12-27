@@ -84,23 +84,68 @@ export async function checkUnknownCommand(call,session) {
   }
 }
 
-export async function checkOwnerActivity(call,session,id) {
-  const state=()=>call('collab.participants');
-  async function run(requestId,name,args){
-    const before=await state();
-    const invoke=()=>call('collab.run',{session,requestId,name,args});
+function activityProbe(call,session) {
+  return async(requestId,name,args,expected)=>{
+    const before=await call('collab.participants');
+    const invoke=()=>call('collab.run',{session,requestId,name,args,...expected&&{expected}});
     const receipt=await invoke();
+    const {cursor}=await call('collab.participants');
     assert.deepEqual(await invoke(),receipt);
     assert.deepEqual(await call('collab.request',{session,requestId}),receipt);
     const page=await call('collab.events',{session,after:before.cursor,stream:before.stream});
     assert.ok(!page.reset&&!page.truncated&&!page.hasMore);
+    assert.equal(page.nextCursor,cursor);
     assert.equal(page.nextCursor,before.cursor+page.events.length);
     for(const entry of page.events.filter(e=>e.type!=='scene.observed')){
       assert.equal(entry.session,session);
       assert.equal(entry.requestId,requestId);
     }
     return {receipt,events:page.events,before:before.document,after:page.document};
-  }
+  };
+}
+
+export async function checkOldEpoch(call,session,prior,requestId) {
+  const {epoch,revision}=prior;
+  const rejected=await activityProbe(call,session)(requestId,'scene.create',
+    {type:'group',name:'Stale'},{epoch,revision});
+  assert.equal(rejected.before.revision,revision);
+  assert.notEqual(rejected.before.epoch,epoch);
+  assert.equal(rejected.receipt.error.code,'CONFLICT');
+  assert.deepEqual(rejected.events.map(e=>e.type),['request.queued','request.failed']);
+  assert.deepEqual(rejected.after,rejected.before);
+}
+
+// Run with a pending Redo. A missing result path fails before the second
+// update. Cancellation invalidates field observations without a public Undo.
+export async function checkRollbackReplay(call,session,id) {
+  const run=activityProbe(call,session);
+  const {epoch,revision}=(await call('collab.participants')).document;
+  const expected={epoch,revision};
+  const {receipt,events,before,after}=await run('rollback-ref','api.batch',{atomic:true,commands:[
+    {name:'scene.update',as:'first',args:{id,name:'Temporary'}},
+    {name:'scene.update',args:{id:{$ref:'first.missing'},name:'Unreachable'}}
+  ]},expected);
+  assert.equal(receipt.state,'complete');
+  const {ok,rolledBack,completed,failedIndex,results}=receipt.result;
+  assert.deepEqual([ok,rolledBack,completed,failedIndex],[false,true,0,1]);
+  assert.equal(results[0].result.hash,id);
+  assert.equal(results[1].error.code,'INVALID_ARGUMENT');
+  assert.deepEqual(events.filter(e=>e.type!=='scene.observed').map(e=>[e.type,e.name]),[
+    ['request.queued','api.batch'],['command.started','api.batch'],
+    ['command.started','scene.update'],['command.completed','scene.update'],
+    ['command.completed','api.batch'],['request.complete','api.batch']
+  ]);
+  assert.equal(after.id,before.id);
+  assert.equal(after.epoch,before.epoch);
+  assert.ok(after.revision>before.revision);
+  const stale=await run('before-rollback','scene.update',{id,name:'Stale'},expected);
+  assert.equal(stale.receipt.error.code,'CONFLICT');
+  assert.deepEqual(stale.events.map(e=>e.type),['request.queued','request.failed']);
+  assert.deepEqual(stale.after,after);
+}
+
+export async function checkOwnerActivity(call,session,id) {
+  const run=activityProbe(call,session);
   const missing='f'.repeat(32);
   const rejected=await run('bad-name','scene.update',{id:missing,name:12});
   assert.equal(rejected.receipt.error.code,'INVALID_ARGUMENT');

@@ -1,7 +1,7 @@
 // Synthetic two-client contract. Run --core with a rebuilt CPU bridge or
 // --headless against a matching hardware WebGPU / DX12 pair. Add --with-d0
 // for the integrated scene.update schemas and bound owner results. No Hub required.
-import {checkCollaborationClaims,checkOwnerActivity,checkUnknownCommand} from './collaboration-inputs.mjs';
+import {checkCollaborationClaims,checkOldEpoch,checkOwnerActivity,checkRollbackReplay,checkUnknownCommand} from './collaboration-inputs.mjs';
 import assert from 'node:assert/strict';
 import {resolve} from 'node:path';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
@@ -41,6 +41,7 @@ async function exercise(host,call) {
     await checkOwnerActivity(call,a,fixture.hash);
     assert.deepEqual(await inspect(),[[fixture.hash,'Last']]);
     await call('scene.new');
+    await checkOldEpoch(call,a,beforeOwner.document,'prior-document');
   }
   const initial=await state();
   const make={session:a,requestId:'once',name:'scene.create',args:{type:'group',name:'Before'},
@@ -110,6 +111,11 @@ async function exercise(host,call) {
   assert.deepEqual((await state()).document,marker.document);
   await events(marker,['request.queued','command.started','command.completed','request.complete']);
   assert.equal((await run({...edit,requestId:'old',expected:stamp(renamed.document)})).error.code,'CONFLICT');
+  if(process.argv.includes('--with-d0')){
+    await checkOldEpoch(call,b,initial.document,'prior-undo');
+    await checkRollbackReplay(call,a,id);
+    assert.deepEqual(await inspect(),[[id,'Before']]);
+  }
   const status=await history('status');
   assert.deepEqual([status.undoDepth,status.redoDepth],[held.undoDepth,held.redoDepth]);
   assert.equal((await history('redo')).changed,true);

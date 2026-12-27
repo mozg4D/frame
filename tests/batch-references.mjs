@@ -153,19 +153,23 @@ export async function batchCancellation(call,arm) {
   await call('scene.new');
   const session=(await call('collab.join',{name:'Batch cancellation'})).participant.id;
   const disarm=await arm(session);
+  const run=()=>call('collab.run',{session,requestId:'cancel',name:'api.batch',args:{
+    continueOnError:true,commands:[get,replace,{name:'scene.new'},{...get,as:'late'}]
+  }});
   let left;
   try {
     let receipt;
     try {
-      receipt=await call('collab.run',{session,requestId:'cancel',name:'api.batch',args:{
-        continueOnError:true,commands:[get,replace,{name:'scene.new'},{...get,as:'late'}]
-      }});
+      receipt=await run();
     } finally { left=await disarm(); }
     assert.equal(left?.left,true);
     assert.equal(receipt.state,'complete');
     const {ok,completed,results}=receipt.result;
     assert.deepEqual([ok,completed,results.map(s=>s.ok)],[false,2,[true,true,false,false]]);
     assert.deepEqual(results.slice(2).map(s=>s.error.code),['SESSION_EXPIRED','SESSION_EXPIRED']);
+    const {cursor}=await call('collab.events');
+    await assert.rejects(run(),{code:'SESSION_EXPIRED'});
+    assert.equal((await call('collab.events')).cursor,cursor);
     assert.deepEqual(await call(get.name,get.args),results[1].result);
     assert.deepEqual(results[1].result.data.records,records);
   } finally {
