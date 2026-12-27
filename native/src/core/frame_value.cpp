@@ -98,8 +98,14 @@ bool fvIsStrictUtf8(std::string_view s) {
     return true;
 }
 
-void fvWtf8ToUtf16Units(std::string_view s, std::vector<u16>& outUnits) {
-    outUnits.clear();
+} // namespace
+
+std::string fromUtf16(std::span<const u16> units) {
+    return fvUtf16ToUtf8(reinterpret_cast<const u8*>(units.data()), units.size());
+}
+
+std::vector<u16> utf16Units(std::string_view s) {
+    std::vector<u16> outUnits;
     outUnits.reserve(s.size());
     size_t i = 0;
     while (i < s.size()) {
@@ -140,8 +146,10 @@ void fvWtf8ToUtf16Units(std::string_view s, std::vector<u16>& outUnits) {
             ++i;
         }
     }
+    return outUnits;
 }
 
+namespace {
 // Canonical typed-array element byte widths matching index.html:8045:
 // [Uint8, Int8, Uint16, Int16, Uint32, Int32, Float32, Float64, Uint8Clamped]
 constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
@@ -385,8 +393,7 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
         } else {
             // Preserve lone surrogates (WTF-8 from tag 12) using canonical UTF-16LE tag 12
             // instead of emitting invalid UTF-8 under tag 7 (which PWA fatal TextDecoder rejects).
-            std::vector<u16> units;
-            fvWtf8ToUtf16Units(s, units);
+            const auto units = utf16Units(s);
             outBytes.push_back(12);
             writeUint(units.size());
             for (u16 u : units) {

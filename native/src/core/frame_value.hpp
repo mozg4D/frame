@@ -11,6 +11,10 @@
 
 namespace frame::hash {
 
+// Preserve the same UTF-16 code units for editor ranges and FrameValue tag 12.
+std::vector<u16> utf16Units(std::string_view text);
+std::string fromUtf16(std::span<const u16> units);
+
 // Structured binary FrameValue tree (RecordType::Value = 8, tags 0..14)
 struct FrameValue {
     enum class Kind : u8 {

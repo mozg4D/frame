@@ -1432,7 +1432,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
     const std::vector<AnimationTrack>   mergeAnimBefore     = merge ? scene.animation().tracks() : std::vector<AnimationTrack>{};
     const std::vector<PointDeformTrack> mergePointBefore    = merge ? scene.animation().pointTracks() : std::vector<PointDeformTrack>{};
     const TimelineState                 mergeTimelineBefore = merge ? scene.animation().timeline() : TimelineState{};
-    const std::string                   mergeDocBefore      = merge ? scene.documentation().text() : std::string{};
+    std::optional<std::string>          mergeDocBefore;
     std::vector<EntityId>               mergeCreatedEntities;
     std::vector<Guid128>                mergeAddedTextureUids;
     std::vector<Guid128>                mergeAddedMaterialUids;
@@ -1450,7 +1450,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         const std::vector<AnimationTrack>&  animBefore;
         const std::vector<PointDeformTrack>& pointBefore;
         const TimelineState&                timelineBefore;
-        const std::string&                  docBefore;
+        const std::optional<std::string>&   docBefore;
         ~MergeRollbackGuard() {
             if (!active || committed) return;
             for (auto it = createdEntities.rbegin(); it != createdEntities.rend(); ++it) {
@@ -1470,7 +1470,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             scene.animation().tracksMut()      = animBefore;
             scene.animation().pointTracksMut() = pointBefore;
             scene.animation().timeline()       = timelineBefore;
-            if (scene.documentation().text() != docBefore) scene.documentation().setText(docBefore, false);
+            if (docBefore && scene.documentation().text() != *docBefore) scene.documentation().setText(*docBefore, false);
         }
     } mergeRollback{mergeCommitted, merge, scene, outMeshes, mergeMeshesBefore, mergeCreatedEntities,
                     mergeAddedMaterialUids, mergeAddedTextureUids, mergeAnimBefore, mergePointBefore,
@@ -3356,14 +3356,12 @@ bool importHashToSceneImpl(const HashDocument& doc,
     if (merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
         if (const FrameValue* docVal = doc.globalParameters->findKey("documentation");
             docVal && docVal->kind == FrameValue::Kind::String && !SceneDocStore::isWhitespaceOnly(docVal->strVal)) {
-            std::unordered_map<std::string, std::string> hexGuidRemap;
-            hexGuidRemap.reserve(entityByGuid.size());
-            for (const auto& [origG, eid] : entityByGuid) {
-                if (scene.isAlive(eid)) {
-                    hexGuidRemap.emplace(origG.toHex(), scene.guids()[scene.toDense(eid)].toHex());
-                }
-            }
-            if (!scene.documentation().mergeDocumentation(docVal->strVal, hexGuidRemap)) return false;
+            mergeDocBefore.emplace(scene.documentation().text());
+            if (!scene.documentation().mergeDocumentation(docVal->strVal, [&](Guid128 id) -> std::optional<Guid128> {
+                const auto it = entityByGuid.find(id);
+                if (it == entityByGuid.end() || !scene.isAlive(it->second)) return {};
+                return scene.guids()[scene.toDense(it->second)];
+            })) return false;
         }
         if (const FrameValue* ptArr = doc.globalParameters->findKey("pointTracks");
             ptArr && ptArr->kind == FrameValue::Kind::Array) {
@@ -3720,16 +3718,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
         const auto mergeAnimAfter     = scene.animation().tracks();
         const auto mergePointAfter    = scene.animation().pointTracks();
         const auto mergeTimelineAfter = scene.animation().timeline();
-        const std::string mergeDocAfter = scene.documentation().text();
+        const auto& mergeDocAfter = scene.documentation().text();
         const bool animChanged = (mergeAnimAfter.size() != mergeAnimBefore.size()) ||
                                  (mergePointAfter.size() != mergePointBefore.size()) ||
                                  (mergeTimelineAfter.startFrame != mergeTimelineBefore.startFrame) ||
                                  (mergeTimelineAfter.endFrame != mergeTimelineBefore.endFrame) ||
                                  (mergeTimelineAfter.currentFrame != mergeTimelineBefore.currentFrame);
-        const bool docChanged  = (mergeDocAfter != mergeDocBefore);
+        const bool docChanged = mergeDocBefore && mergeDocAfter != *mergeDocBefore;
         if (!addedTexRecords.empty() || animChanged || docChanged) {
             HistoryCustomOp auxOp{};
-            u64 approx = 256u + mergeDocBefore.size() + mergeDocAfter.size();
+            u64 approx = 256u + (docChanged ? mergeDocBefore->size() + mergeDocAfter.size() : 0u);
             for (const auto& tr : addedTexRecords) approx += sizeof(TextureAssetRecord) + tr.path.size() + tr.encodedBytes.size();
             approx += (mergeAnimBefore.size() + mergeAnimAfter.size()) * 256u;
             approx += (mergePointBefore.size() + mergePointAfter.size()) * 512u;
@@ -3749,7 +3747,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     doc.setText(undo ? before : after, false);
                 }
             };
-            const auto docs = docChanged ? std::make_shared<DocChange>(mergeDocBefore, mergeDocAfter) : nullptr;
+            const auto docs = docChanged ? std::make_shared<DocChange>(*mergeDocBefore, mergeDocAfter) : nullptr;
             auxOp.sceneUndoFn = [texUids = std::move(texUids), animChanged, mergeAnimBefore, mergePointBefore,
                                  mergeTimelineBefore, docs](SceneStore& self) {
                 for (auto it = texUids.rbegin(); it != texUids.rend(); ++it) {

@@ -8549,9 +8549,11 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 ds.setText("hello world", true);
                 // Force-diverge text_ via loadFromHash -> undo() must return false cleanly
                 CHECK(ds.undo() && ds.text() == "hello", "C-22 valid DocStore undo succeeds");
-                std::unordered_map<std::string, std::string> rm{{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}};
                 ds.reset();
-                CHECK(ds.mergeDocumentation("object: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", rm) &&
+                CHECK(ds.mergeDocumentation("object: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", [](Guid128 id) {
+                    return id.toHex() == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         ? Guid128::fromHex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") : std::nullopt;
+                }) &&
                       ds.text().find("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") != std::string::npos,
                       "C-22 lowercase object: remapped on mergeDocumentation");
 

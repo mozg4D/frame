@@ -444,6 +444,55 @@ void writeReplayLimit(hash::FrameValue& res, u32 limit) {
 
 } // namespace
 
+// One call per read or edit. Retain neither text nor scene IDs on this side.
+// References are offsets into the original string, including unpaired UTF-16 units.
+FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, uint32_t length,
+        uint32_t argLength, uint32_t start, uint32_t end, uint32_t inserted) {
+    setLastError("");
+    if (op > 3 || !data || (reinterpret_cast<uintptr_t>(data) & 1u) ||
+        length > doc::limit || argLength > doc::limit ||
+        !validInputBytes(data, (length + argLength) * sizeof(u16))) {
+        setLastError("Invalid documentation input");
+        return 0;
+    }
+    const doc::Text text(data, length), arg(data + length, argLength);
+    std::vector<u8> out;
+    const auto word = [&](u32 value) {
+        const size_t at = out.size();
+        out.resize(at + sizeof(value));
+        std::memcpy(out.data() + at, &value, sizeof(value));
+    };
+    if (op == 0) {
+        word(static_cast<u32>(doc::replacement(text, start, end, arg, inserted)));
+    } else if (op == 1) {
+        if (arg.empty()) {
+            setLastError("Nonempty literal search required");
+            return 0;
+        }
+        const auto matches = doc::search(text, arg);
+        word(matches.truncated);
+        for (const u32 offset : matches.starts) word(offset);
+    } else if (op == 2) {
+        for (const auto& ref : doc::references(text)) {
+            word(ref.line);
+            word(ref.start);
+            word(ref.end);
+            word(ref.id.has_value());
+        }
+    } else {
+        const auto policy = doc::admission(start, length);
+        if (policy == doc::Append::Reject) {
+            setLastError("Invalid documentation text");
+            return 0;
+        }
+        const auto prefix = policy == doc::Append::Join ? doc::divider : std::string_view{};
+        word(static_cast<u32>(prefix.size()));
+        for (const char c : prefix) word(static_cast<u8>(c));
+        for (const auto& ref : doc::references(text)) if (ref.id) word(ref.start);
+    }
+    return storeBytesResult(std::move(out));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
     setLastError("");
     auto packFv = [](const hash::FrameValue& v) -> uint32_t {

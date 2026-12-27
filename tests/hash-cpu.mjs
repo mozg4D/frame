@@ -7,7 +7,7 @@ import {execFileSync} from "node:child_process";
 import {fileURLToPath, pathToFileURL} from "node:url";
 import {join} from "node:path";
 import {randomBytes, createHash, webcrypto} from "node:crypto";
-import {authorRuntime} from "./scene-data-runtime.mjs";
+import {authorRuntime,frameWasm} from "./scene-data-runtime.mjs";
 import vm from "node:vm";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {readFileSync} from "node:fs";
@@ -380,6 +380,7 @@ async function hashDocsLifecycleChecks(){
    uploadPolygonSets:()=>{c.gpuAllocations.add(owned);c.polygonResources.set('imported',{resource:owned});c.uvResources.set('imported',{resource:owned});c.uvResources.set('importUV',{resource:uv});},
    restoreStructure:async(os,sel)=>{if(mode==='rollback'&&os.length===1)throw Error('rollback structure failed');c.objects=os;c.objectSelection=sel;c.frames={camera:99};},commitObjectCopy:()=>c.metaUndo.push('commit')};
   c.FrameSpline={request:()=>{},flush:async()=>{await Promise.resolve();if(mode==='overflow'){c.docs.update({text:'x'.repeat(c.FrameDocumentation.limit),version:c.docs.get().version});c.latestDocs=plain(c.docs.get());return;}if(mode==='stale'){c.scene={meshes:[],records:new Map([['replacement',{value:1}]])};c.renderer={replacement:true};c.polygonResources=new Map([['replacement',{resource:baseline}]]);c.uvResources=new Map();c.library='Replacement library';c.docs.reset();c.latestDocs=plain(c.docs.get());throw Error('Scene changed');}throw Error('spline flush failed');}};
+  c.frameWasm=frameWasm;
   c.FrameAuthorData=authorRuntime().FrameAuthorData;
   vm.createContext(c);vm.runInContext(documentation+';globalThis.FrameDocumentation=FrameDocumentation;',c);
   c.docs=c.FrameDocumentation.create({read:()=>c.scene.records.get('parameters')?.value?.documentation||'',write:text=>c.scene.records.set('parameters',{value:{documentation:text}}),objects:()=>[],newEpoch:()=>String(events.length)});
@@ -409,7 +410,18 @@ async function hashDocsLifecycleChecks(){
   const source=fragment("FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'");let reset=0,serial=0;const c={copy:structuredClone,FrameValue,$:()=>({hidden:true}),nodes:[{nativeHash:'obsolete'}],selected:new Set(),selectedTags:new Set(),frameChannels:new Map(),frameCurves:{ranges:new Map(),timeSeen:new Map()},FrameProjectFile:{reset:()=>{}},FramePlugins:{hooks:()=>[]},FrameMorph:{closePose:()=>{}},FramePluginRecords:{collect:()=>{}},frameChangedMaterials:new Set(),frameShareBoundMaterials:()=>{},frameInstallMaterialState:()=>{},frameRestoreChannels:()=>{},frameUIMaterialSlots:()=>new Map(),frameUITags:x=>x,frameRestoreAuthoring:()=>{},render:()=>{},$:()=>({}),create:(type,parent,name)=>{const n={id:++serial,type,parent,name};c.nodes.push(n);return n;},window:{addEventListener:(name,fn)=>c.handler=fn,frameDocumentation:{reset:()=>{reset++;assert.equal(c.nodes.length,2);const child=c.nodes.find(n=>n.nativeHash==='child'),parent=c.nodes.find(n=>n.nativeHash==='parent');assert.equal(child.parent,parent.id);assert.equal(parent.parent,null);}}}};
   c.frameSetSceneFileName=name=>{c.sceneFileName=name;};c.FrameViewWindows={onWindow:(...args)=>c.window.addEventListener(...args)};c.FrameAuthorData=authorRuntime().FrameAuthorData;vm.createContext(c);vm.runInContext(source,c);c.handler({detail:{name:'new.hash',objects:[{hash:'child',parent:'parent',type:1,flags:3},{hash:'parent',type:0,flags:3}]}});assert.equal(reset,1);
  });
- await check('Successful copy history excludes rollback-only appearance snapshots',()=>{assert.ok(hasCode(appearance,'const g={copyBefore:{objects:before.objects,selection:before.selection,frames:before.frames},copyCreated:created}'));});
+ await check('Successful copy history excludes rollback-only appearance snapshots',async()=>{
+  const c=env();
+  c.FrameSpline.flush=async()=>{};
+  Object.assign(c,{transformSequence:0,releaseRedo:()=>{c.metaRedo.length=0;},trimMetadataHistory:()=>{}});
+  vm.runInContext(extractFunction(html,'commitObjectCopy'),c);
+  await c.mergeFile({name:'test.hash'});
+  const action=c.metaUndo.at(-1);
+  assert.deepEqual(Object.keys(action.before).sort(),['authorData','documentation','frames','objects','selection']);
+  assert.deepEqual([...action.created],[c.created]);
+  assert.equal(action.before.documentation.after,c.docs.get().text);
+  assert.ok(!('rollbackAuthor' in action)&&!('appearance' in action));
+ });
  await check('Baseline snapshot failure releases native IO without rollback mutation',async()=>{const c=env();c.captureMergeAppearance=()=>{throw Error('capture failure');};await assert.rejects(c.mergeFile({name:'test.hash'}),/capture failure/);assert.equal(c.nativeIOBusy,false);assert.deepEqual(c.events,['unlock']);assert.deepEqual(c.scene.meshes,[c.originalMesh]);});
  const queueSource=extractBetween(ai,'let documentationWindow=null;','async function settleDocument')+'\n'+extractFunction(ai,'settleDocument')+'\n'+extractStatement(ai,'frameNativeFileTask=(run,');
  const openSource=fragment('async function openSceneFile(',"FrameViewWindows.onWindow('dragover'");

@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-A+ksWsc+896FxNnaAQ7M75po8bWbfKpx/6bPapY70kE=">
-<meta name="frame-version" content="2026 27 dec 20:03">
+<meta name="frame-version" content="2026 27 dec 20:35">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -14647,10 +14647,15 @@ const FrameDocumentation=(()=>{
    current = normalize(current);
    incoming = normalize(incoming);
    if (!incoming) return current;
-   const remapped = incoming.replace(/^(\s*Object:[ \t]*)([a-f0-9]{32})([ \t]*\r?)$/gim,
-     (all, prefix, id, suffix) => prefix + (mapping.get(id.toLowerCase()) || id) + suffix
-   );
-   return normalize(current ? current + '\n\n--- Imported scene documentation ---\n' + remapped : remapped);
+   const plan = globalThis.frameWasm.documentation(3, incoming, '', current.length);
+   let out = current + String.fromCharCode(...plan.subarray(1, 1 + plan[0])), from = 0;
+   for (let i = 1 + plan[0]; i < plan.length; i++) {
+     const at = plan[i], id = mapping.get(incoming.slice(at, at + 32).toLowerCase());
+     if (!id) continue;
+     out += incoming.slice(from, at) + id;
+     from = at + 32;
+   }
+   return out + incoming.slice(from);
  };
  function create({read,write,objects=()=>[],notify=()=>{},newEpoch=()=>crypto.randomUUID()}){
   let epoch=newEpoch(),revision=0;
@@ -14677,42 +14682,29 @@ const FrameDocumentation=(()=>{
     replace({ start, end, expected, text, version }) {
       conflict(version);
       const before = read();
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-          start < 0 || end < start || end > before.length || typeof expected !== 'string' ||
-          before.slice(start, end) !== expected)
-        throw Object.assign(Error('Documentation replacement precondition failed'), { code: 'CONFLICT' });
-      const split = i => i > 0 && i < before.length && /[\uD800-\uDBFF]/.test(before[i - 1]) &&
-        /[\uDC00-\uDFFF]/.test(before[i]);
-      if (split(start) || split(end))
-        throw Error('Replacement splits a Unicode surrogate pair');
       if (typeof text !== 'string') throw Error('Invalid replacement');
+      const valid = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
+        end <= limit && end >= start && typeof expected === 'string' && expected.length <= limit;
+      const status = valid ? globalThis.frameWasm.documentation(0, before, expected, start, end, text.length)[0] : 0;
+      if (!status) throw Object.assign(Error('Documentation replacement precondition failed'), { code: 'CONFLICT' });
+      if (status === 2) throw Error('Replacement splits a Unicode surrogate pair');
+      if (status !== 1) throw Error('Invalid documentation text');
       return set(before.slice(0, start) + text + before.slice(end), version);
     },
     search({ query }) {
-      if (typeof query !== 'string' || !query.length || query.length > limit)
-        throw Error('Nonempty literal search required');
-      const s = state(), matches = [];
-      let at = 0;
-      while (matches.length < 1000) {
-        const i = s.text.indexOf(query, at);
-        if (i < 0) break;
-        matches.push({ start: i, end: i + query.length });
-        at = i + query.length;
-      }
-      return { version: s.version, matches, truncated: s.text.indexOf(query, at) >= 0 };
+      if (typeof query !== 'string' || query.length > limit) throw Error('Nonempty literal search required');
+      const s = state(), rows = globalThis.frameWasm.documentation(1, s.text, query), matches = [];
+      for (let i = 1; i < rows.length; i++) matches.push({start: rows[i], end: rows[i] + query.length});
+      return { version: s.version, matches, truncated: !!rows[0] };
     },
     inspect() {
-      const s = state(), refs = [], known = objects();
-      let line = 0;
-      for (const row of s.text.split('\n')) {
-        line++;
-        const m = /^[ \t]*Object:[ \t]*(.*)\r?$/i.exec(row);
-        if (!m) continue;
-        const hash = m[1].trim(), valid = /^[a-f0-9]{32}$/i.test(hash),
-          count = valid ? known.filter(n => n.nativeHash === hash.toLowerCase()).length : 0;
-        refs.push({
-            line, hash, status: !valid ? 'invalid' : count === 0 ? 'missing' : count === 1 ? 'present' : 'ambiguous'
-          });
+      const s = state(), refs = [], rows = globalThis.frameWasm.documentation(2, s.text);
+      const counts = new Map();
+      if (rows.length) for (const {nativeHash: id} of objects()) counts.set(id, (counts.get(id) || 0) + 1);
+      for (let i = 0; i < rows.length; i += 4) {
+        const hash = s.text.slice(rows[i+1], rows[i+2]), count = counts.get(hash.toLowerCase());
+        refs.push({line: rows[i], hash,
+          status: !rows[i+3] ? 'invalid' : !count ? 'missing' : count === 1 ? 'present' : 'ambiguous'});
       }
       return { version: s.version, exists: !!s.text, length: s.text.length, references: refs };
     }
@@ -36508,7 +36500,8 @@ const FrameWasmCore=(()=>{
   let paTextView=null;
   function ensurePureAnimScratch(minText,minKeys,minFrames){
     if(paRawPtr&&minText<=paTextCap&&minKeys<=paKeyCap&&minFrames<=paFrameCap){syncMemViews();return;}
-    const tCap=((Math.max(16384,paTextCap*2,minText)+7)&~7),kCap=Math.max(64,paKeyCap*2,minKeys),fCap=Math.max(256,paFrameCap*2,minFrames);
+    const capacity=(old,need,base)=>need<=old&&old?old:Math.max(base,old*2,need);
+    const tCap=(capacity(paTextCap,minText,16384)+7)&~7,kCap=capacity(paKeyCap,minKeys,64),fCap=capacity(paFrameCap,minFrames,256);
     const total=632+tCap+kCap*64+fCap*16+16;
     const raw=ex.frame_wasm_alloc(total);
     if(!raw)throw Error('Frame WASM OOM');
@@ -40343,6 +40336,18 @@ const FrameWasmCore=(()=>{
       const kCode=typeof kind==='number'?kind:(kind==='integer'?1:kind==='discrete'?2:0);
       if(!ex.frame_wasm_anim_sample_batch(kn?paKeysPtr:0,kn>>>0,kCode>>>0,minVal==null?-Infinity:+minVal,maxVal==null?Infinity:+maxVal,+baseVal,fn?paFramesPtr:0,fn>>>0,fn?paValuesPtr:0))throw Error('animSampleBatch failed');
       return fn?new Float64Array(mem.buffer,paValuesPtr,fn).slice():new Float64Array(0);
+    },
+    documentation(op,text,arg='',start=0,end=0,inserted=0){
+      requireReady();
+      if(typeof text!=='string'||typeof arg!=='string'||text.length>1048576||arg.length>1048576)
+        throw Error('Invalid documentation text');
+      const count=text.length+arg.length;
+      ensurePureAnimScratch(count*2,0,0);
+      const units=new Uint16Array(mem.buffer,paTextPtr,count);
+      for(let i=0;i<text.length;i++)units[i]=text.charCodeAt(i);
+      for(let i=0;i<arg.length;i++)units[text.length+i]=arg.charCodeAt(i);
+      const h=ex.frame_wasm_doc_v1(op,paTextPtr,text.length,arg.length,start,end,inserted);
+      return new Uint32Array(takeBytes(h).buffer);
     },
     authorValidateText(kind,text){
       requireReady();stats.pureAnimOps++;
@@ -66485,7 +66490,7 @@ state.pending = false; }
           throw Error('Scene or GPU changed during Merge');
       };
       let before, rollbackAuthor, pendingCopy, specs = [], plan, catalog, data, preparedImages, published = false,
-        importedDocumentation = '', documentationMapping = new Map(), importedAuthorData = null,
+        importedDocumentation = '', checkedText, preparedText, importedAuthorData = null,
         rootMapping = new Map(), authorMapping = new Map(), authorPublished = false;
       try{
         before = {
@@ -66558,10 +66563,8 @@ state.pending = false; }
             FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData, authorMapping, rootMapping);
           if (!options.clipboard) {
             importedDocumentation = (plan.records.get(K.parameters)?.value || {}).documentation || '';
-            documentationMapping = new Map(plan.objects.map(o => [o.hash, mapping.get(o.hash)]));
-            FrameDocumentation.merge(window.frameDocumentation.get().text, importedDocumentation,
-              documentationMapping
-            );
+            checkedText = window.frameDocumentation.get().text;
+            preparedText = FrameDocumentation.merge(checkedText, importedDocumentation, authorMapping);
           }
           specs = plan.objects.map(o => ({
                 ...o,
@@ -66733,10 +66736,8 @@ state.pending = false; }
           return roots;
         }
         const currentDocumentation = window.frameDocumentation.get().text;
-        const mergedDocumentation = FrameDocumentation.merge(currentDocumentation,
-          importedDocumentation,
-          documentationMapping
-        );
+        const mergedDocumentation = currentDocumentation === checkedText ? preparedText :
+          FrameDocumentation.merge(currentDocumentation, importedDocumentation, authorMapping);
         const g = {
           copyBefore: { objects: before.objects, selection: before.selection, frames: before.frames },
           copyCreated: created, rollbackAuthor

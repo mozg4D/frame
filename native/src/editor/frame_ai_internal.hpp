@@ -111,8 +111,6 @@ bool parseSimpleJson(std::string_view src, SimpleJson& outRoot);
 // Canonical key-sorted JSON serializer for semantic idempotency signatures (P03, WASM-clean)
 std::string canonicalizeJsonText(std::string_view src);
 
-size_t utf8ByteOffsetToUtf16(std::string_view s, size_t bytePos);
-
 std::string sha256Hex(const u8* data, size_t len);
 
 bool decodeBase64Any(std::string_view input, std::vector<u8>& outBytes);
@@ -141,8 +139,6 @@ bool extractJsonNumberField(std::string_view json, std::string_view key, f64& ou
 bool extractJsonStringField(std::string_view json, std::string_view key, std::string& outVal);
 
 bool extractJsonBoolField(std::string_view json, std::string_view key, bool& outVal);
-
-bool utf16OffsetToUtf8Byte(std::string_view utf8, i64 targetUtf16, size_t& outByte);
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
 

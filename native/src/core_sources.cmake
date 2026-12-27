@@ -61,6 +61,7 @@ set(FRAME_SCENE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_history.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_evaluation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_instances.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/scene/documentation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_programs.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/viewport_camera.cpp"
 )

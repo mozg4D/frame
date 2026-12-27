@@ -25,6 +25,25 @@ async function rewrite(bytes,documentation){
   const {blob}=await H.pack({id:H.K.parameters,type:H.T.value,value});
   return Buffer.concat([bytes.subarray(0,row.offset-26),Buffer.from(await blob.arrayBuffer()),bytes.subarray(row.offset+row.length)]);
 }
+// Run with --cost against a packaged pair. Times include the automation transport.
+async function cost(call) {
+  const {authorFile}=await import('./document-author-fixtures.mjs');
+  const groups=Array.from({length:1024},(_,i)=>({hash:(i+1).toString(16).padStart(32,'0'),name:'Row '+i}));
+  const source=groups.map(o=>'Object: '+o.hash+'\n').join('')+'a'.repeat(262144)+'😀';
+  await call('scene.new');
+  await call('scene.open',await authorFile({groups,documentation:source}));
+  const read=()=>call('docs.inspect'), search=()=>call('docs.search',{query:'a'.repeat(1023)+'b'});
+  const rows={inspect:[],search:[]};
+  for (let i=-3;i<12;i++) {
+    const t=performance.now(), r=await read(), u=performance.now(), s=await search(), v=performance.now();
+    assert.equal(r.references.length,groups.length);
+    assert.ok(r.references.every(ref=>ref.status==='present'));
+    assert.equal(s.matches.length,0);
+    if (i>=0) { rows.inspect.push(u-t); rows.search.push(v-u); }
+  }
+  return rows;
+}
+const measuring=process.argv.includes('--cost');
 const hosts={}, fixtures={};
 const failures=[];
 async function check(label,run){
@@ -99,6 +118,11 @@ async function replay(host,call,dir){
     const bytes=await save(call);
     assert.equal(await textOf(bytes),text);
     fixtures[host]={id,text,bytes};
+  });
+  await test('G19-02 keep literal tag 12 text through open and save',async()=>{
+    const text='\ud803\nObject: '+fixtures[host].id+'\r\n\udc00';
+    await open(call,await rewrite(fixtures[host].bytes,text));
+    assert.equal(await textOf(await save(call)),text);
   });
   await test('G19-02 inspect CRLF and mixed case',async()=>{
     const id=await group('References');
@@ -202,10 +226,11 @@ try {
     await check(name+' host',async()=>{
       const host=hosts[name]=await start(repoRoot);
       console.log(name,host.adapter);
-      await replay(name,host.call,dir);
+      if (measuring) console.log('COST',name,JSON.stringify(await cost(host.call)));
+      else await replay(name,host.call,dir);
     });
   }
-  for(const from of ['web','desktop'])for(const to of ['web','desktop']){
+  if (!measuring) for(const from of ['web','desktop'])for(const to of ['web','desktop']){
     await check('G19-02 '+from+' -> '+to,async()=>{
       const {call}=hosts[to], {id,text,bytes}=fixtures[from];
       await call('scene.new');

@@ -2,6 +2,8 @@
 
 #include "core/pure_math.hpp"
 #include "core/types.hpp"
+#include "core/frame_value.hpp"
+#include "scene/documentation.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -20,7 +22,7 @@ namespace frame {
 
 class SceneDocStore {
 public:
-    static constexpr size_t kMaxUtf16CodeUnits = 1048576u;           // 1 Mi UTF-16 code units (index.html FrameDocumentation.limit)
+    static constexpr size_t kMaxUtf16CodeUnits = doc::limit;           // 1 Mi UTF-16 code units (index.html FrameDocumentation.limit)
     static constexpr size_t kMaxHistoryChars   = 4u * 1024u * 1024u; // 4 Mi character budget across local Undo/Redo history
 
     static bool isWhitespaceOnly(std::string_view s) {
@@ -73,80 +75,37 @@ public:
         text_ = std::move(text);
     }
 
-    static constexpr std::string_view kImportDivider = "\n\n--- Imported scene documentation ---\n";
-
-    // GUID remapping changes neither the byte length nor the UTF-16 length.
     static bool canImport(std::string_view incoming, std::string_view current = {}) {
         const size_t units = utf16CodeUnitCount(incoming);
-        if (units > kMaxUtf16CodeUnits) return false;
-        if (isWhitespaceOnly(current) || isWhitespaceOnly(incoming)) return true;
-        return utf16CodeUnitCount(current) + kImportDivider.size() + units <= kMaxUtf16CodeUnits;
+        return doc::admission(isWhitespaceOnly(current) || isWhitespaceOnly(incoming) ? 0 : utf16CodeUnitCount(current),
+                              units) != doc::Append::Reject;
     }
 
-    // Remap "Object: <32-hex-guid>" lines and append imported documentation during HASH Merge.
-    bool mergeDocumentation(std::string_view incoming,
-                            const std::unordered_map<std::string, std::string>& hexGuidRemap) {
-        if (isWhitespaceOnly(incoming)) return false;
-        std::string remapped;
-        remapped.reserve(incoming.size());
-        size_t pos = 0;
-        while (pos < incoming.size()) {
-            size_t nl = incoming.find('\n', pos);
-            const bool hasNl = (nl != std::string_view::npos);
-            std::string_view line = hasNl ? incoming.substr(pos, nl - pos) : incoming.substr(pos);
-            std::string_view trimmed = line;
-            size_t lead = 0;
-            while (lead < trimmed.size() && (trimmed[lead] == ' ' || trimmed[lead] == '\t')) ++lead;
-            std::string_view rest = trimmed.substr(lead);
-            auto isObjectPrefix = [](std::string_view sv) -> bool {
-                if (sv.size() < 7u || sv[6] != ':') return false;
-                static constexpr char kObj[6] = {'o', 'b', 'j', 'e', 'c', 't'};
-                for (size_t k = 0; k < 6u; ++k) {
-                    char c = sv[k];
-                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                    if (c != kObj[k]) return false;
-                }
-                return true;
-            };
-            if (isObjectPrefix(rest)) {
-                size_t p = 7u;
-                while (p < rest.size() && (rest[p] == ' ' || rest[p] == '\t')) ++p;
-                size_t hEnd = p;
-                while (hEnd < rest.size() &&
-                       ((rest[hEnd] >= '0' && rest[hEnd] <= '9') ||
-                        (rest[hEnd] >= 'a' && rest[hEnd] <= 'f') ||
-                        (rest[hEnd] >= 'A' && rest[hEnd] <= 'F'))) ++hEnd;
-                auto suffix = rest.substr(hEnd);
-                if (suffix.ends_with('\r')) suffix.remove_suffix(1);
-                if (hEnd - p == 32u && suffix.find_first_not_of(" \t") == std::string_view::npos) {
-                    std::string lowerHex(rest.substr(p, 32u));
-                    for (char& c : lowerHex) if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
-                    auto it = hexGuidRemap.find(lowerHex);
-                    if (it != hexGuidRemap.end()) {
-                        remapped.append(line.substr(0, lead + p));
-                        remapped.append(it->second);
-                        remapped.append(rest.substr(hEnd));
-                        if (hasNl) remapped.push_back('\n');
-                        pos = hasNl ? nl + 1u : incoming.size();
-                        continue;
-                    }
-                }
+    template<class Resolve>
+    bool mergeDocumentation(std::string_view incoming, Resolve resolve) {
+        if (isWhitespaceOnly(incoming)) return true;
+        auto units = hash::utf16Units(incoming);
+        const auto policy = doc::admission(isWhitespaceOnly(text_) ? 0 : utf16CodeUnitCount(text_), units.size());
+        if (policy == doc::Append::Reject) return false;
+        bool changed = false;
+        for (const auto& ref : doc::references(units)) {
+            if (!ref.id) continue;
+            if (const auto target = resolve(*ref.id)) {
+                const auto hex = target->toHex();
+                std::copy(hex.begin(), hex.end(), units.begin() + ref.start);
+                changed = true;
             }
-            remapped.append(line);
-            if (hasNl) remapped.push_back('\n');
-            pos = hasNl ? nl + 1u : incoming.size();
         }
         std::string combined;
-        if (isWhitespaceOnly(text_)) {
-            combined = std::move(remapped);
-        } else {
-            combined = text_;
-            combined += kImportDivider;
-            combined += remapped;
+        if (policy == doc::Append::Join) {
+            combined.reserve(text_.size() + doc::divider.size() + incoming.size());
+            combined.append(text_).append(doc::divider);
         }
-        if (utf16CodeUnitCount(combined) > kMaxUtf16CodeUnits) return false;
+        if (changed) combined += hash::fromUtf16(units);
+        else combined += incoming;
         sealUndoBarrier();
-        return setText(std::move(combined), true, -1.0);
+        setText(std::move(combined), true);
+        return true;
     }
 
     // Explicit flush/seal barrier so subsequent typing starts a fresh Undo group (e.g. on blur/paste/save)

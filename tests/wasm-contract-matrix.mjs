@@ -347,6 +347,25 @@ export async function wasmContractMatrix() {
       assert.throws(()=>core.inspectGroups([root,{...target,...invalid}],n=>n),/Invalid inspection/);
   });
 
+  await check('Scene documentation ranges preserve UTF-16 units and exact reference lines', async () => {
+    const core=await loadActualBrowserFrameWasmCore(),id='A2'.repeat(16);
+    const source='\ud800\n  OBJECT:\t'+id+'\r\nObject: '+'\u0141'.repeat(32)+'\nobject: bad\n\udfff';
+    const rows=core.documentation(2,source);
+    assert.deepEqual([...rows].filter((_,i)=>i%4===3),[1,0,0]);
+    assert.equal(source.slice(rows[1],rows[2]),id);
+    assert.deepEqual([...core.documentation(1,source,'\udfff')],[0,source.length-1]);
+    assert.deepEqual([...core.documentation(1,'aba'.repeat(5000),'baaba')].slice(0,4),[1,1,7,13]);
+    assert.equal(core.documentation(0,'\ud800x','Q',0,1,1)[0],0);
+    assert.equal(core.documentation(0,'\ud800x','\ud800',0,1,1)[0],1);
+    assert.equal(core.documentation(0,'\ud800\udc00','\ud800',0,1,1)[0],2);
+    assert.equal(core.documentation(0,'ab','b',1,2,1048576)[0],3);
+    const prefix=core.documentation(3,source,'',1);
+    assert.deepEqual([...prefix.subarray(1+prefix[0])],[source.indexOf(id)]);
+    assert.throws(()=>core.documentation(3,source,'',1048576));
+    for (const args of [[4,0,0],[0,1,2],[2,8,1048577],[3,0xfffffff8,6]])
+      assert.equal(api.exports.frame_wasm_doc_v1(...args,0,0,0,0),0);
+  });
+
   await check('Command admission, stale completions and journal acknowledgments', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,1001,0],[2,1,3],[1,1,4],[2,1,8]])

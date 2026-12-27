@@ -472,20 +472,6 @@ std::string canonicalizeJsonText(std::string_view src) {
     return oss.str();
 }
 
-size_t utf8ByteOffsetToUtf16(std::string_view s, size_t bytePos) {
-    size_t u16 = 0;
-    const size_t lim = std::min(bytePos, s.size());
-    for (size_t i = 0; i < lim;) {
-        const u8 c = static_cast<u8>(s[i]);
-        if (c < 0x80u) { i += 1; u16 += 1; }
-        else if ((c & 0xE0u) == 0xC0u) { i += 2; u16 += 1; }
-        else if ((c & 0xF0u) == 0xE0u) { i += 3; u16 += 1; }
-        else if ((c & 0xF8u) == 0xF0u) { i += 4; u16 += 2; }
-        else { i += 1; u16 += 1; }
-    }
-    return u16;
-}
-
 std::string sha256Hex(const u8* data, size_t len) {
     static constexpr u32 kK[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
@@ -980,27 +966,6 @@ bool extractJsonBoolField(std::string_view json, std::string_view key, bool& out
     while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
     if (json.substr(p, 4) == "true")  { outVal = true;  return true; }
     if (json.substr(p, 5) == "false") { outVal = false; return true; }
-    return false;
-}
-
-bool utf16OffsetToUtf8Byte(std::string_view utf8, i64 targetUtf16, size_t& outByte) {
-    if (targetUtf16 < 0) return false;
-    i64 u16 = 0;
-    size_t i = 0;
-    while (i < utf8.size()) {
-        if (u16 == targetUtf16) { outByte = i; return true; }
-        const u8 b = static_cast<u8>(utf8[i]);
-        size_t adv = 1;
-        i64 u16Step = 1;
-        if ((b & 0x80u) == 0u)         { adv = 1; u16Step = 1; }
-        else if ((b & 0xE0u) == 0xC0u) { adv = 2; u16Step = 1; }
-        else if ((b & 0xF0u) == 0xE0u) { adv = 3; u16Step = 1; }
-        else if ((b & 0xF8u) == 0xF0u) { adv = 4; u16Step = 2; }
-        if (u16 + u16Step > targetUtf16) return false;
-        i = std::min(utf8.size(), i + adv);
-        u16 += u16Step;
-    }
-    if (u16 == targetUtf16) { outByte = utf8.size(); return true; }
     return false;
 }
 

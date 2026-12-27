@@ -1780,43 +1780,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 << ",\"undoDepth\":" << d.undoDepth()
                 << ",\"redoDepth\":" << d.redoDepth()
                 << ",\"references\":[";
-            // Audit "Object: <token>" lines against live scene entities (index.html:17784)
-            bool firstRef = true;
-            u32 lineNo = 0u;
-            size_t pos = 0u;
-            const std::string& src = d.text();
-            while (pos < src.size()) {
-                ++lineNo;
-                size_t nl = src.find('\n', pos);
-                const size_t end = (nl == std::string::npos) ? src.size() : nl;
-                std::string_view line(src.data() + pos, end - pos);
-                while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
-                auto startsWithObjectPrefix = [](std::string_view s) -> bool {
-                    if (s.size() < 7u) return false;
-                    constexpr char kObj[7] = {'o', 'b', 'j', 'e', 'c', 't', ':'};
-                    for (size_t i = 0; i < 7u; ++i) {
-                        const unsigned char c = static_cast<unsigned char>(s[i]);
-                        const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
-                        if (lc != kObj[i]) return false;
-                    }
-                    return true;
-                };
-                if (startsWithObjectPrefix(line)) {
-                    std::string_view tok = line.substr(7);
-                    while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
-                    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r')) tok.remove_suffix(1);
-                    std::string status = "invalid";
-                    if (tok.size() == 32u) {
-                        if (auto g = Guid128::fromHex(tok)) {
-                            const EntityId eid = scene.findByGuid(*g);
-                            status = (eid.isValid() && scene.isAlive(eid)) ? "present" : "missing";
-                        }
-                    }
-                    if (!firstRef) oss << ",";
-                    firstRef = false;
-                    oss << "{\"line\":" << lineNo << ",\"hash\":" << jsonEscapeStr(tok) << ",\"status\":" << jsonEscapeStr(status) << "}";
-                }
-                pos = (nl == std::string::npos) ? src.size() : nl + 1u;
+            const auto text = hash::utf16Units(d.text());
+            bool first = true;
+            for (const auto& ref : doc::references(text)) {
+                if (!first) oss << ",";
+                first = false;
+                const auto token = hash::fromUtf16(doc::Text(text).subspan(ref.start, ref.end - ref.start));
+                const auto* status = !ref.id ? "invalid"
+                    : scene.isAlive(scene.findByGuid(*ref.id)) ? "present" : "missing";
+                oss << "{\"line\":" << ref.line << ",\"hash\":" << jsonEscapeStr(token)
+                    << ",\"status\":\"" << status << "\"}";
             }
             oss << "]}";
             return {true, oss.str()};
@@ -1828,22 +1801,23 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
           {"text", ArgType::String, true}, {"version", ArgType::String, true}}},
         [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
             if (staleDoc(args)) return docConflict;
-            const i64 startU16 = *CommandBus::getArg<i64>(args, "start");
-            const i64 endU16   = *CommandBus::getArg<i64>(args, "end");
-            const std::string& cur = scene.documentation().text();
+            const i64 start = *CommandBus::getArg<i64>(args, "start");
+            const i64 end = *CommandBus::getArg<i64>(args, "end");
             const auto& expected = *CommandBus::getArg<std::string>(args, "expected");
-            size_t b0 = 0, b1 = 0;
-            if (startU16 < 0 || endU16 < startU16 ||
-                !utf16OffsetToUtf8Byte(cur, startU16, b0) || !utf16OffsetToUtf8Byte(cur, endU16, b1) ||
-                cur.compare(b0, b1 - b0, expected) != 0) {
+            const auto& added = *CommandBus::getArg<std::string>(args, "text");
+            auto cur = hash::utf16Units(scene.documentation().text());
+            const auto status = start < 0 || end < start || end > doc::limit || expected.size() > 3ull * doc::limit
+                ? doc::Edit::Conflict
+                : doc::replacement(cur, static_cast<u32>(start), static_cast<u32>(end),
+                                   hash::utf16Units(expected), SceneDocStore::utf16CodeUnitCount(added));
+            if (status == doc::Edit::TooLong)
+                return {false, "Documentation exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
+            if (status != doc::Edit::Ok)
                 return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
-            }
-            const std::string& replacement = *CommandBus::getArg<std::string>(args, "text");
-            std::string updated;
-            updated.reserve(cur.size() - (b1 - b0) + replacement.size());
-            updated.append(cur, 0, b0);
-            updated.append(replacement);
-            updated.append(cur, b1, std::string::npos);
+            const auto units = hash::utf16Units(added);
+            cur.erase(cur.begin() + start, cur.begin() + end);
+            cur.insert(cur.begin() + start, units.begin(), units.end());
+            std::string updated = hash::fromUtf16(cur);
             return writeDoc(std::move(updated));
         });
 
@@ -1856,22 +1830,15 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const size_t width = SceneDocStore::utf16CodeUnitCount(q);
             if (width > SceneDocStore::kMaxUtf16CodeUnits)
                 return {false, "Search query exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
-            const std::string_view src = scene.documentation().text();
+            const auto matches = doc::search(hash::utf16Units(scene.documentation().text()), hash::utf16Units(q));
             std::ostringstream oss;
             oss << "{\"version\":" << jsonEscapeStr(docVersionStr()) << ",\"matches\":[";
-            // Count only the gap since the preceding match, never rescan the whole prefix.
-            size_t next = 0, units = 0, matches = 0;
-            size_t pos = src.find(q);
-            while (pos != std::string_view::npos && matches < 1000u) {
-                units += utf8ByteOffsetToUtf16(src.substr(next), pos - next);
-                if (matches > 0) oss << ",";
-                ++matches;
-                oss << "{\"start\":" << units << ",\"end\":" << units + width << "}";
-                units += width;
-                next = pos + q.size();
-                pos = src.find(q, next);
+            for (size_t i = 0; i < matches.starts.size(); ++i) {
+                const u32 at = matches.starts[i];
+                if (i) oss << ",";
+                oss << "{\"start\":" << at << ",\"end\":" << at + width << "}";
             }
-            oss << "],\"truncated\":" << (pos != std::string_view::npos ? "true" : "false") << "}";
+            oss << "],\"truncated\":" << (matches.truncated ? "true" : "false") << "}";
             return {true, oss.str()};
         });
 
