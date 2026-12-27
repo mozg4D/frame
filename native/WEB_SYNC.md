@@ -2,6 +2,47 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ae cursor zoom
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/fd2ff48bb25ba8b6ecdca1028147b8dcaebc018a) · [Evidence](evidence/U3ae.json) · Source `426d09e4` · Version `2026 28 dec 01:58` · Core `9dceb969bd702993c9b03bbbf16ac541485143edc3e2696e6f7b8ec7b02b354d`
+
+**Accuracy.** The two hosts use the same C++ step for cursor zoom and the same camera-normal and finite XZ planes. Only depth comes from a nearby spline. Before this change the desktop could steer toward the sample, intersect a kilometre-wide half-grid and cast a ray with Float32 axes. It now keeps Float64 axes until GPU packing and uses a 1,000 mm half-grid. In the MSVC control the cursor error fell from 2.253 to 0.000031 pixels and the error on a 10 km centre ray fell from 0.167 mm to zero at measured precision.
+
+**Wheel grouping.** [NAV-14](../tests/wheel-anchor-order-browser.mjs) changed the cursor between ticks while a pick was outstanding. The first candidate, `646ebaae`, moved up to 54.92 px relative to sequential input. Grouping only adjacent ticks on the same ray brought this below 0.000002 px in eight cases at the origin and 10 km away. Pending jobs are invalidated by view and gesture generation. Wire now records stable short rows in a render bundle after two matching frames. The draw and shader paths stay the same.
+
+**Checks.** The three original desktop failures now pass within 66 camera and I/O assertions. NavigationHoverAndDeterminism passed 42 DX12 checks with an offscreen renderer. The [WebGPU gesture fixture](../tests/navigation-input-browser.mjs) passed 34 checks. Two spline anchor checks, 66 CPU navigation checks, 230 WASM assertions and four [coalescing controls](../tests/wheel-coalescing-browser.mjs) cover wheel ownership, limits, stale work and repeated zoom. The paired build verified 183 author routes, both Player exports and command and source identity. Physical input and detached desktop gestures remain open.
+
+**What changed in navigation.** The web host requests an animation frame while the GPU samples depth, then uses the first eligible frame after the pick. A pending frame stays coalesced. Session, camera ownership, view generation, busy pick and cancellation guards remain in place. Per-input zoom limits still apply before merging wheel packets.
+
+Headless hardware WebGPU on RTX 2080 Ti, Chromium 156.0.8078.4, DPR 1. U3ad controls came from the original ABBA run. Two fresh U3ae sessions repeated the same generated scene and inputs, with two passes per session. Each row reports four median times in ms, from a trusted wheel event to the first observed geometry submission with an updated zoom anchor. For overlapping events this is an estimate. The [evidence](evidence/U3ae.json) includes p95, number of frames, GPU time and display intervals.
+
+| Scene and input | U3ad | U3ae |
+| --- | --- | --- |
+| Wire, 191 slots, 32 ticks | 18.6, 18.4, 18.4, 18.3 | 5.5, 5.3, 5.4, 5.4 |
+| Solid + Isoparms, 258,864 triangles, 32 ticks | 18.6, 18.6, 18.9, 18.8 | 7, 7.1, 7.1, 6.6 |
+| Wire, 60 Hz input | 19.1, 18.9, 19.5, 19 | 6, 4.4, 4.6, 3.8 |
+| Wire, two opposite bursts | 19.5, 19.2, 19.7, 19.2 | 15, 13.2, 9.2, 5.8 |
+
+For the first Wire row the event interval was about 33 ms. In U3ad and U3ae the numbers of events matched to a pose submission were 128/128 and 128/128. The median intervals between changed frames were 33.3–33.4 and 33–33.4 ms. Compositor gaps over 25 ms reached 16/232 and 124/124. This counter also includes frames without a camera change. Both releases produced 239 zoom updates for 240 input events at 60 Hz. The compositor counts at that cadence were 2/240 and 5/236. The corresponding drag counts were 3/317 and 3/320 across 336 events per build. Sparse swap feedback cannot establish physical display latency. The dense Solid + Isoparms wheel runs used 1.8–2.2 and 1.8–2 ms of CPU time and 0.363–0.367 and 0.365–0.367 ms of GPU time per frame, as ranges of per-pass medians.
+
+All matched paths left authoring and topology unchanged. End camera coordinates agreed within 0.000001 mm. Reversing extreme zoom can select a new depth in both builds. In the [C0 measurements](https://github.com/mozg4D/frame/commit/1e7a34b6955d3ae2de8b2866b58b44dca550cc02) on RTX 3060 the earlier fixed-cursor candidate reduced median assembly submission time from 17.6 to 4.9 ms. Receipt of changed pixels including capture went from 37.26 to 33.57 ms. That test preceded the ordered wheel correction.
+
+**Local costs.** The native camera grew by 40 bytes. In two warmed MSVC runs a point projection went from 32.9–34.4 to 15.3–15.5 ns. Plane intersections and individual wheel calculations cost more. Node compared all 8,192 camera poses exactly. The perspective adapter took about 2.07 µs on both versions. Orthographic calculation rose from 45–109 to 126–172 ns. The export list moved to a CMake-generated file per target after the linker command exceeded the Windows shell limit.
+
+**Inventory and size.** The [review](../tools/inventory/architecture.py) now tracks 30 shared decisions, 21 partial commands, 6 independent implementations, 6 platform adapters and 48 checked removals. Both releases retain host depth sampling and camera publication.
+
+| Bytes | U3ae | Change from U3ad |
+| --- | ---: | ---: |
+| Inline JS | 3,974,989 | +1,600 |
+| Shared C++ | 5,383,657 | −449 |
+| Desktop C++ | 3,977,345 | 0 |
+| WASM adapter C++ | 519,095 | +1,433 |
+| C++ headers | 1,451,120 | +711 |
+| `index.html` | 4,213,350 | +1,600 |
+| `wasm/frame-core.wasm` | 5,562,222 | +1,533 |
+| `Frame.exe` | 24,608,559 | +2,625 |
+| `Frame.html` | 8,993,553 | +1,460 |
+
 ## U3ad projected spline editing
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/0fd777f8c8ba66791ee8e31ecb26d6086f2f73df) · [Evidence](evidence/U3ad.json) · Source `a961eed1` · Version `2026 28 dec 00:14` · Core `953ca22050c559f7c071233db624a7ce4dd3d64939f6d4a0c7de2d0863cffe30`
