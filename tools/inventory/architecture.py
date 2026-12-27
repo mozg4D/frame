@@ -189,7 +189,10 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'gpu/win32_window.cpp', 'GET_WHEEL_DELTA_WPARAM(wp)'),
         'The graphics host owns resource fences, LOD installation and draw scheduling':
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
-            + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)'),
+            + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)')
+            + locate(sources, WEB, 'function encodeWireRaster(', 'fn shortRow(', 'fn rasterEdge(',
+                     'batch.draw(3,Math.ceil(row.edges/16))')
+            + locate(sources, 'render/visbuf_renderer.cpp', 'const bool isPureWireOrIso ='),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
         'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')
             + locate(sources, 'app_frame/main.cpp', 'case ui::EditorHostEvent::LinkExternalInstanceFile:'),
