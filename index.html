@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-c9BhnFR7lIt6wCM34csAdibNGqJZLHhMY7XReI/UfZ4=">
-<meta name="frame-version" content="2026 27 dec 20:35">
+<meta name="frame-version" content="2026 27 dec 21:33">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -39851,6 +39851,43 @@ const FrameWasmCore=(()=>{
       }
       return {bytes:new Uint8Array(buf),cageVertIds,cageEdgeIds,edgeMap,vertMap};
     },
+    selectPatchLevels(views,owners){
+      // Reuse the spline scratch for views and bounded occurrence batches. No retained camera data.
+      const capacity=256,header=5*views.length,stride=17,targets=[];
+      requireReady();ensureSplineScratch(header+capacity*stride);
+      let p=spTPtr>>>3;
+      for(const {camPos,ortho,halfH,focal} of views){
+        memF64.set(camPos,p);p+=3;
+        memF64[p++]=ortho?0:halfH*focal;memF64[p++]=ortho?halfH*focal:0;
+      }
+      const flush=()=>{
+        const count=targets.length;
+        if(ex.frame_wasm_fast_patch_levels_v1(spTPtr,views.length,count)!==count)throw Error('Invalid patch detail batch');
+        for(let i=0;i<count;i++)targets[i].level=Math.max(targets[i].level,memF64[p+i*stride]);
+        targets.length=0;
+      };
+      const add=(owner,m)=>{
+        if(!m.boundsMin||!m.boundsMax)return;
+        const fp=owner.mesh.fastPatch,w=m.frameWorld;
+        let k=p+targets.length*stride;
+        memF64[k++]=fp.fullLod;memF64[k++]=fp.avgPatchSize;
+        memF64.set(m.boundsMin,k);memF64.set(m.boundsMax,k+3);k+=6;
+        for(let i=0;i<3;i++)for(let j=0;j<3;j++)memF64[k++]=w?w[4*i+j]:+(i===j);
+        if(targets.push(owner)===capacity)flush();
+      };
+      for(const owner of owners){
+        const {mesh,reps}=owner;
+        if(owner.level)continue;
+        let visible=mesh.frameVisible!==false;
+        if(visible)add(owner,mesh);
+        if(reps)for(const rep of reps){
+          if(owner.level===mesh.fastPatch.fullLod)break;
+          if(rep.frameVisible!==false){add(owner,rep);visible=true;}
+        }
+        if(!visible)add(owner,mesh);
+      }
+      if(targets.length)flush();
+    },
     compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
       requireReady();stats.fastPatchPlans++;stats.fastPatchPacks++;
       const opts=typeof optsOrN==='object'&&optsOrN!==null?optsOrN:{subdiv:optsOrN,lodScale:1,patchUV:patchUVArg};
@@ -54602,7 +54639,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return {scene,meshes:scene.meshes,count:scene.meshes.length,nodes,nodeCount:nodes.length,view:viewIndex,mode:shadingMode,
         epoch:poseEpoch,hierarchy:frameReadNodeIndex,camera:cameras.find(n=>n.enabled),cameras,helperNodes:nodes.filter(n=>n.type==='render'||n.type==='target'),geometry:null,
         helpers:!!scene.lightObjects?.length||cameras.length>0||nodes.some(n=>n.type==='target'),
-        autoLod:scene.meshes.some(m=>m.fastPatch?.autoLod&&m.fastPatch.lodLevels.length>1),
+        autoLod:scene.meshes.some(m=>m.fastPatch?.autoLod&&m.fastPatch.fullLod>1),
         transparent:scene.meshes.some(m=>materialTransparent(m,true)),posed:scene.meshes.some(m=>m.posed)};
     }
     function renderFrame(){
@@ -68806,12 +68843,6 @@ state.pending = false; }
     function compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
       return FrameWasmCore.compileFastPatchTopology(data,resolvedCells,optsOrN,patchUVArg);
     }
-    function fastPatchLodChain(fullN){
-      const out=[fullN];
-      let cur=fullN;
-      while(cur>1){const next=cur<=4?1:Math.max(1,Math.round(cur/2.5));if(next>=cur)break;out.push(next);cur=next;}
-      return out;
-    }
     async function buildFastPatchLodGPU(gpu,compiled,sharedBufs,runTopology=true,useAnalyticNormals=(compiled.mode==='organic')){
       const d=gpu.device,pipes=await ensureFastPatchPipelines(gpu,compiled.mode),bufs=[];
       const mk=(label,size,usage)=>{const b=makeGPUBuffer(d,{label,size:Math.max(16,size),usage});bufs.push(b);return b;};
@@ -69371,7 +69402,7 @@ state.pending = false; }
         topoKey:topoKey||fastPatchTopoKey(data,patchMode,reqSubdiv),
         subdivKey:subdivKey||fastPatchSubdivKey(data,resolvedCells.fills,patchMode,reqSubdiv,patchUV),
         subdiv:reqSubdiv,fullLod:fullN,activeLod:fullN,autoLod:!!autoLod,
-        lodLevels:fastPatchLodChain(fullN),lods,resolvedCells,data,patchUV,
+        lods,resolvedCells,data,patchUV,
         avgPatchSize:compiled.avgPatchSize,cageVertIds:compiled.cageVertIds,cageEdgeIds:compiled.cageEdgeIds,edgeMap:compiled.edgeMap,
         edgeEndpoints:compiled.edgeEndpoints,cageVerts,cageEdges,cageVertsBuf,cageEdgesBuf,edgeTablesBuf,edgeParamsBuf,edgesGroup,
         controlStamp:1,edgeStamp:-1,lastLodSwitch:0,normalTask:null,liveTopoTask:null,liveTopoPending:false,pinnedFullCamKey:null
@@ -69542,7 +69573,6 @@ state.pending = false; }
             needFreshNormals=true;
           }
           fp.subdivKey=wantKey;fp.fullLod=nextLod.subdiv;
-          fp.lodLevels=fastPatchLodChain(nextLod.subdiv);
           fp.avgPatchSize=compiled.avgPatchSize;fp.edgeMap=compiled.edgeMap;
           fp.lods=new Map([[nextLod.subdiv,nextLod]]);
           const swappedLod=nextLod;nextLod=null;
@@ -69856,59 +69886,27 @@ state.pending = false; }
           list.push(m);
         }
       }
-      const measurePatchPx=(fp,target)=>{
-        const mn=target.boundsMin,mx=target.boundsMax;
-        if(!mn||!mx)return 0;
-        const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
-        const r=0.5*Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]);
-        const w=target.frameWorld;
-        const worldScale=w?Math.max(
-          Math.hypot(w[0],w[1],w[2]),
-          Math.hypot(w[4],w[5],w[6]),
-          Math.hypot(w[8],w[9],w[10])
-        ):1;
-        let best=0;
-        for(let vi=0;vi<views.length;vi++){
-          const v=views[vi];
-          let px;
-          if(v.ortho){px=fp.avgPatchSize*worldScale*v.focal*v.halfH;}
-          else{const dist=Math.max(1e-3,Math.hypot(cx-v.camPos[0],cy-v.camPos[1],cz-v.camPos[2])-r*0.5);px=fp.avgPatchSize*worldScale*v.focal*v.halfH/dist;}
-          if(px>best)best=px;
-        }
-        return best;
-      };
-      let switched=false,anyTriChanged=false,rebuildReplicas=false,faces=scene.triangleCount;
-      const rawCount=scene.meshes.length;
+      const owners=[],rawCount=scene.meshes.length;
       for(let mi=0;mi<rawCount;mi++){
         const mesh=scene.meshes[mi];
-        const fp=mesh?.fastPatch;if(!fp||!fp.autoLod||mesh.replicaMatrix||fp.lodLevels.length<=1)continue;
+        const fp=mesh?.fastPatch;if(!fp||!fp.autoLod||mesh.replicaMatrix||fp.fullLod<=1)continue;
         if(fp.pinnedFullCamKey){
           if(fp.pinnedFullCamKey===camKey)continue;
           fp.pinnedFullCamKey=null;
         }
-        let chosen=fp.fullLod,patchPx=Infinity;
         const ownerNode=frameNodeByHash(mesh.hashId),editingOwner=FrameSpline.editingHash?FrameSpline.patchOwner(frameNodeByHash(FrameSpline.editingHash)):null;
         const reps=replicasBySource?.get(mesh)||null;
         const lockFull = compEdit && (mesh.wireHighlightDisplay || FrameSpline.editingHash === mesh.hashId ||
             editingOwner?.nativeHash === mesh.hashId || ownerNode && FrameSpline.isActive(ownerNode) ||
             gizmoSession?.scope === 'spline') || mesh.materialTags?.some(t=>t.mask)||reps?.some(r=>r.materialTags?.some(t=>t.mask));
-        if(!lockFull){
-          patchPx=mesh.frameVisible!==false||!reps?.length?measurePatchPx(fp,mesh):0;
-          if(reps){
-            for(let ri=0;ri<reps.length;ri++){
-              const rep=reps[ri];
-              if(rep.frameVisible===false)continue;
-              const rpx=measurePatchPx(fp,rep);
-              if(rpx>patchPx)patchPx=rpx;
-            }
-            if(patchPx===0)patchPx=measurePatchPx(fp,mesh);
-          }
-          const want=Math.max(1,Math.min(fp.fullLod,Math.ceil(patchPx/8)));
-          for(let i=fp.lodLevels.length-1;i>=0;i--){if(fp.lodLevels[i]>=want){chosen=fp.lodLevels[i];break;}}
-          if(chosen===fp.activeLod){fastPatchLodPending.delete(fp);continue;}
-          if(chosen<fp.activeLod&&patchPx>chosen*10){fastPatchLodPending.delete(fp);continue;}
-          if(chosen>fp.activeLod&&patchPx<fp.activeLod*6){fastPatchLodPending.delete(fp);continue;}
-        }else if(chosen===fp.activeLod){fastPatchLodPending.delete(fp);continue;}
+        owners.push({mesh,mi,reps,level:lockFull?fp.fullLod:0});
+      }
+      if(!owners.length)return false;
+      FrameWasmCore.selectPatchLevels(views,owners);
+      let switched=false,anyTriChanged=false,rebuildReplicas=false,faces=scene.triangleCount;
+      for(const {mesh,mi,reps,level} of owners){
+        const fp=mesh.fastPatch,chosen=level||fp.fullLod;
+        if(chosen===fp.activeLod){fastPatchLodPending.delete(fp);continue;}
         const cached=fp.lods.get(chosen);
         if(cached){
           fastPatchLodPending.delete(fp);

@@ -777,7 +777,7 @@ bool componentSplineExact(const SplineNodeData& a, const SplineNodeData& b) {
     if (a.cage.vertices.size()!=b.cage.vertices.size() || a.cage.segments.size()!=b.cage.segments.size()
         || a.isSurfacePatch!=b.isSurfacePatch
         || a.patchMode!=b.patchMode || a.subdiv!=b.subdiv || a.autoLod!=b.autoLod
-        || a.runtimeLodScale!=b.runtimeLodScale) return false;
+        || a.approxAngleDeg!=b.approxAngleDeg) return false;
     for (std::size_t i=0;i<a.cage.vertices.size();++i)
         if (std::memcmp(&a.cage.vertices[i].pos,&b.cage.vertices[i].pos,sizeof(Vec3d))!=0) return false;
     for (std::size_t i=0;i<a.cage.segments.size();++i) {

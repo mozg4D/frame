@@ -215,13 +215,6 @@ inline Vec3d bezTangent(const Vec3d& p0, const Vec3d& p1, const Vec3d& p2, const
     return {c.x / cl, c.y / cl, c.z / cl};
 }
 
-inline u32 organicEffectiveSubdiv(u32 subdiv, size_t cellCount, f64 lodScale) {
-    const f64 base = subdiv > 0u ? static_cast<f64>(subdiv) : 6.0;
-    const u32 req = std::max(1u, std::min(kFastPatchMaxSubdiv, jsRoundPosU32(base * lodScale)));
-    const u32 cap = std::max(1u, static_cast<u32>(std::floor(std::sqrt(static_cast<f64>(kFastPatchMaxQuads) / static_cast<f64>(std::max<size_t>(1, cellCount))))));
-    return std::min(req, cap);
-}
-
 inline void segmentPointsRaw(const FastPatchCageInput& cage, u32 eid, Vec3d outCp[4]) {
     const FastPatchEdgeInput& e = cage.edges[eid];
     const Vec3d& pa = cage.vertices[e.a];
@@ -2525,7 +2518,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     const bool angular = (mode == FastPatchMode::Cad);
     const u32 rawSubdiv = std::min(kFastPatchMaxSubdiv, options.subdiv);
     const f64 lodScale = options.lodScale > 0.0 ? options.lodScale : 1.0;
-    const u32 effOrgSubdiv = angular ? 0u : organicEffectiveSubdiv(rawSubdiv ? rawSubdiv : 6u, Fcage, lodScale);
+    const u32 effOrgSubdiv = angular ? 0u : patch_lod::organic(rawSubdiv, Fcage, lodScale);
 
     const FastPatchReuseInput* reuse = options.reuse;
     const bool hasReuseParams = reuse && !reuse->oldParameters.empty() &&
@@ -3958,26 +3951,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         }
     }
 
-    f64 diagSum = 0.0;
-    for (const auto& fill : cage.fills) {
-        f64 x0 = std::numeric_limits<f64>::infinity();
-        f64 y0 = std::numeric_limits<f64>::infinity();
-        f64 z0 = std::numeric_limits<f64>::infinity();
-        f64 x1 = -std::numeric_limits<f64>::infinity();
-        f64 y1 = -std::numeric_limits<f64>::infinity();
-        f64 z1 = -std::numeric_limits<f64>::infinity();
-        for (const auto& r : fill.loops[0]) {
-            const Vec3d& p = cage.vertices[cage.edges[r.edge].a];
-            if (p.x < x0) x0 = p.x;
-            if (p.y < y0) y0 = p.y;
-            if (p.z < z0) z0 = p.z;
-            if (p.x > x1) x1 = p.x;
-            if (p.y > y1) y1 = p.y;
-            if (p.z > z1) z1 = p.z;
-        }
-        diagSum += vhypot(x1 - x0, y1 - y0, z1 - z0);
-    }
-    const f64 avgPatchSize = Fcage ? (diagSum / static_cast<f64>(Fcage)) : 10.0;
+    const f64 avgPatchSize = patch_lod::averageSize(cage.fills, cage.edges, cage.vertices, [](Vec3d p) { return p; });
     const u32 effSubdiv = angular ? std::max(1u, maxEdgeSubdiv) : effOrgSubdiv;
 
     jobOffsets.push_back(aliasCount);

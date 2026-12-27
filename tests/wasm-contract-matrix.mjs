@@ -73,6 +73,33 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('Camera detail uses projected cells across bounded batches, views and visible copies',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const view={camPos:[0,0,100],halfH:100,focal:1,ortho:false};
+    const target={boundsMin:[0,0,0],boundsMax:[0,0,0]};
+    const row=(size,full=8)=>({mesh:{...target,fastPatch:{fullLod:full,avgPatchSize:size}},level:0});
+    const cases=[[0,1],[8,1],[8.01,3],[24,3],[24.01,8],[320,8]];
+    const owners=Array.from({length:513},(_,i)=>row(cases[i%cases.length][0]));
+    core.selectPatchLevels([view],owners);
+    owners.forEach(({level},i)=>assert.equal(level,cases[i%cases.length][1]));
+    const scale={...target,frameWorld:[1,0,0,0,0,4,0,0,0,0,1,0,0,0,0,1]};
+    const span=row(8),hidden=row(8),locked=row(1),edge=row(8);
+    span.reps=[...Array(256).fill(target),scale];
+    hidden.reps=[{...scale,frameVisible:false}];
+    locked.level=8;
+    edge.mesh.boundsMin=[-2,0,0];edge.mesh.boundsMax=[2,0,0];
+    core.selectPatchLevels([view],[span,hidden,locked,edge]);
+    assert.deepEqual([span.level,hidden.level,locked.level,edge.level],[8,1,8,3]);
+    const multi=row(1),cap=row(256,256);
+    core.selectPatchLevels([view,{...view,ortho:true}],[multi]);
+    core.selectPatchLevels([view],[cap]);
+    assert.equal(multi.level,8);
+    assert.equal(cap.level,41);
+    const call=api.exports.frame_wasm_fast_patch_levels_v1,end=api.memory.buffer.byteLength;
+    for(const args of [[0,1,1],[end-8,1,1],[end-177,1,1],[end-176,0,1],[end-176,1,0],[end-176,1,0xffffffff]])
+      assert.equal(call(...args),0);
+  });
+
   await check('HASH owners preserve exact GUID order and bytes across multiple windows',async()=>{
     const core=await loadActualBrowserFrameWasmCore(),base='fedcba987654321001234567';
     const all=Array.from({length:100003},(_,i)=>base+(100003-i).toString(16).padStart(8,'0'));

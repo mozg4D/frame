@@ -264,6 +264,20 @@ def require_orient_links(pc, web, objects, functions, exports, refs):
                 pivotPreserveStandalone=pivot in pc, wasmPivotPreserveStandalone=pivot in web)
 
 
+def require_patch_links(pc, web, objects, functions, exports, refs):
+    """Inline tier selection must reach both live camera consumers and the full compute plan."""
+    caller = 'frame::SceneStore::updateSplinePatchAutoLodViews'
+    plan = 'frame::fast_patch::compileFastPatchTopology'
+    decision = 'frame::patch_lod::select'
+    abi = 'frame_wasm_fast_patch_levels_v1'
+    if ({'scene_evaluation.cpp', 'rmf_ribbon_plan.cpp', 'fast_patch_topology.cpp'} - objects
+            or {caller, plan, 'frame::buildRmfRibbonPlan'} - pc
+            or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable patch detail link evidence')
+    return dict(desktop=caller, implementation=decision, computePlan=plan, wasmExport=abi,
+                desktopStandalone=decision in pc, wasmStandalone=decision in web)
+
+
 def require_project_links(pc, web, objects, functions, exports, refs):
     """Verify shared Float64 mm point projection linkage even when LTO folds helpers."""
     impl = 'frame::projectPointMm'
@@ -567,6 +581,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
+                   patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),

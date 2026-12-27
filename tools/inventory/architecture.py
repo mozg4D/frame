@@ -13,6 +13,7 @@ DECISIONS = {
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
+    'portable patch detail': 'patchDetail',
     'portable object selection and focus': 'selection',
     'portable Browser row order': 'rowOrder',
     'portable Browser drop': 'browserDrop',
@@ -36,6 +37,7 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'view.set': 'host camera installation, scheduling and renderer resource publication',
     'docs.inspect': 'live reference lookup and host diagnostics',
     'docs.search': 'text access, version tokens and match result assembly',
     'docs.replace': 'host document versions and publication',
@@ -55,6 +57,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3aa', WEB, 'function fastPatchLodChain(', 'JS patch subdivision chain'),
+    ('U3aa', WEB, 'const measurePatchPx=', 'JS patch projection and tier selection'),
+    ('U3aa', 'native/src/geometry/spline_patch.cpp', 'u32 computeAutoLodSubdiv(', 'Desktop diameter thresholds'),
+    ('U3aa', 'native/src/geometry/spline_patch.cpp', 'std::vector<u32> splinePatchLodChain(', 'Allocated desktop patch chain'),
+    ('U3aa', 'native/src/geometry/fast_patch_topology.cpp', 'inline u32 organicEffectiveSubdiv(', 'Separate organic subdivision cap for compute plans'),
     ('G19-01', WEB, 'const i = s.text.indexOf(query, at)', 'Browser literal document search and truncation loop'),
     ('G19-01', 'native/src/editor/frame_ai_values.cpp', 'size_t utf8ByteOffsetToUtf16(',
      'Native document match prefix recount'),
@@ -161,6 +168,9 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
     }
     adapters = {
+        'The graphics host owns resource fences, LOD installation and draw scheduling':
+            locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
+            + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews)'),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
         'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')
             + locate(sources, 'app_frame/main.cpp', 'case ui::EditorHostEvent::LinkExternalInstanceFile:'),

@@ -369,6 +369,16 @@ def public_rows(scan, sources, registry):
         locate(sources, APP, 'panes[0].cam.resetEmptyPerspective()'),
         'Use one exact empty document pose in world millimetres. Each host converts it to its live coordinate frame.',
         'U2.3', 'shared')
+    add('view.set', 'portable patch detail',
+        locate(sources, 'geometry/patch_lod.hpp', 'inline u32 tier(', 'inline u32 select(', 'f64 averageSize(') +
+        locate(sources, 'geometry/fast_patch_topology.cpp', 'patch_lod::organic(', 'patch_lod::averageSize(') +
+        locate(sources, 'geometry/rmf_ribbon_plan.cpp', 'result.subdiv, result.avgPatchSize') +
+        locate(sources, 'scene/scene_evaluation.cpp', 'bool SceneStore::updateSplinePatchAutoLodViews(', 'return patch_lod::select(') +
+        locate(sources, APP, 'scene.updateSplinePatchAutoLodViews(lodViews)') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_fast_patch_levels_v1(', 'r.full = frame::patch_lod::select(') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_levels_v1(', 'FrameWasmCore.selectPatchLevels(views,owners)'),
+        'Choose the finest visible tier from projected cell size. Hosts supply visible bounds, edit locks and resources.',
+        'U3', 'shared')
     add('view.set', 'perspective admission',
         locate(sources, 'scene/viewport_camera.hpp', 'bool validCameraRecord(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(', 'validCameraRecord(*input)') +

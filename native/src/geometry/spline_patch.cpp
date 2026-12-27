@@ -1415,39 +1415,6 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
     return true;
 }
 
-u32 clampSplinePatchSubdiv(u32 requestedSubdiv, size_t cellCount) {
-    u32 n = std::clamp<u32>(requestedSubdiv, 1u, kFastPatchMaxSubdiv);
-    if (cellCount > 0) {
-        const u64 maxPerCell = std::max<u64>(1ull, kFastPatchMaxQuads / static_cast<u64>(cellCount));
-        const u32 capN = static_cast<u32>(std::floor(std::sqrt(static_cast<f64>(maxPerCell))));
-        n = std::min<u32>(n, std::max<u32>(1u, capN));
-    }
-    return n;
-}
-
-std::vector<u32> splinePatchLodChain(u32 fullSubdiv) {
-    const u32 fullN = std::clamp(fullSubdiv, 1u, kFastPatchMaxSubdiv);
-    std::vector<u32> out{fullN};
-    const u32 cands[3] = {
-        std::max(1u, static_cast<u32>(std::lround(static_cast<f64>(fullN) * 0.5))),
-        std::max(1u, static_cast<u32>(std::lround(static_cast<f64>(fullN) * 0.25))),
-        1u
-    };
-    for (u32 c : cands) {
-        if (c < fullN && std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
-    }
-    return out;
-}
-
-u32 computeAutoLodSubdiv(u32 fullSubdiv, f32 projectedDiameterPx) {
-    const auto chain = splinePatchLodChain(fullSubdiv);
-    if (chain.empty()) return 1u;
-    if (projectedDiameterPx >= 320.0f) return chain[0];
-    if (projectedDiameterPx >= 140.0f) return chain[std::min<size_t>(1, chain.size() - 1)];
-    if (projectedDiameterPx >= 50.0f)  return chain[std::min<size_t>(2, chain.size() - 1)];
-    return chain.back();
-}
-
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage) {
     return !cage.sourceCells.empty() ? cage.sourceCells : resolveFallbackCells(cage);
 }
@@ -2114,10 +2081,9 @@ static bool evaluateSplinePatchInternal(const SplineCageData& inCage,
     const SplineCageData& cage = *activeCagePtr;
     const std::vector<SplineCell>& cells = *activeCellsPtr;
 
-    const u32 scaledReq = static_cast<u32>(std::max<long>(1l, std::lround(static_cast<f64>(options.subdiv) * std::clamp(options.lodScale, 0.125f, 1.0f))));
-    const u32 subdiv = clampSplinePatchSubdiv(scaledReq, cells.size());
+    const f32 lodScale = std::clamp(options.lodScale, 1.0f / kFastPatchMaxSubdiv, 1.0f);
+    const u32 subdiv = patch_lod::organic(options.subdiv, cells.size(), lodScale);
     const bool isOrganic = (options.mode == SplinePatchMode::Organic);
-    const f32 lodScale = std::clamp(options.lodScale, 0.125f, 1.0f);
 
     // SYNC-009 CAD per-edge adaptive subdivision (straight edges -> 1, curved -> angular approx + twist)
     std::vector<u32> edgeSubdivs(cage.segments.size(), subdiv);
@@ -2898,6 +2864,11 @@ static bool evaluateSplinePatchInternal(const SplineCageData& inCage,
     if (outMesh.indices.empty()) {
         if (outError) *outError = "SplinePatch produced zero triangles";
         return false;
+    }
+    if (options.outLodProfile && lodScale == 1.0f) {
+        const auto full = isOrganic || edgeSubdivs.empty() ? subdiv : *std::max_element(edgeSubdivs.begin(), edgeSubdivs.end());
+        *options.outLodProfile = {full, patch_lod::averageSize(inCells, inCage.segments, inCage.vertices,
+            [](const auto& vertex) { return vertex.pos; })};
     }
     outMesh.hasAuthoredUv = (options.patchUV != nullptr);
     outMesh.recomputeBounds();

@@ -727,10 +727,28 @@ static void testSplinePatchGenerator() {
         }
     }
 
-    // 4. Verify splinePatchLodChain matches index.html fastPatchLodChain(8) -> [8, 4, 2, 1]
-    const auto chain = splinePatchLodChain(8);
-    CHECK(chain.size() == 4 && chain[0] == 8 && chain[1] == 4 && chain[2] == 2 && chain[3] == 1,
-          "splinePatchLodChain(8) == [8, 4, 2, 1]");
+    // One sample per eight pixels, chosen from the same descending tiers as the viewport.
+    for (const auto& [pixels, expected] : std::array<std::pair<f32, u32>, 6>{{
+             {0.f, 1u}, {8.f, 1u}, {8.01f, 3u}, {24.f, 3u}, {24.01f, 8u}, {320.f, 8u}}}) {
+        CHECK(patch_lod::tier(8, pixels) == expected, "Organic 8 uses the 8 / 3 / 1 viewport tiers");
+    }
+    CHECK(patch_lod::organic(256, 5000, 1) == 20 && patch_lod::organic(256, 5000, 0.4) == 8,
+          "Lower tiers scale the capped full grid, including very large surfaces");
+    CHECK(patch_lod::tier(256, 256) == 41 && patch_lod::tier(256, 8) == 1,
+          "Maximum subdivision still reaches the coarsest tier");
+    patch_lod::Profile cpu{}, gpu{};
+    SplinePatchOptions options{.mode = SplinePatchMode::Organic, .subdiv = 8, .outLodProfile = &cpu};
+    CanonicalMesh surface;
+    CHECK(evaluateSplinePatch(*decoded.data, options, surface), "Measure the organic CPU surface");
+    options.outLodProfile = &gpu;
+    RmfRibbonPlan plan;
+    CHECK(buildRmfRibbonPlan(*decoded.data, options, plan) && gpu.full == 8 && gpu.full == cpu.full &&
+          cpu.averageMm > 0 && std::abs(gpu.averageMm - cpu.averageMm) < 1e-10,
+          "CPU and compute plans measure the same full-detail cells");
+    const std::array<patch_lod::View, 2> views{{{{0, 0, 100}, 100, 0}, {{}, 0, 100}}};
+    CHECK(patch_lod::select({8, 1}, {}, 0, 1, views) == 8 &&
+          patch_lod::select({8, 1}, {}, 0, 1, std::span(views).first(1)) == 1,
+          "An orthographic pane can require more detail than the perspective pane");
     std::printf("  SplinePatch curved cube: %zu verts, %zu tris, vol=%.3f, meshlets=%zu\n",
                 cm.positions.size(), cm.indices.size() / 3, vol6 / 6.0, ml.meshlets.size());
 }
@@ -4977,6 +4995,17 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
         CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
               "Full-LOD restore evaluates only the SplinePatch");
         CHECK(!cSc.restoreSplinePatchFullLod(), "Second restoreSplinePatchFullLod is a no-op");
+        const auto farView = SceneStore::AutoLodView::fromMetres({4, 0, 200}, 0.8, 360, false, 1);
+        const auto orthoView = SceneStore::AutoLodView::fromMetres({}, 0.8, 360, true, 0.1);
+        const std::array pair{farView, orthoView};
+        CHECK(cSc.updateSplinePatchAutoLodViews(std::span(pair).first(1)) &&
+              cSc.splinePatchOptions(spId).lodScale < 1 && cSc.splineData(spId)->subdiv == 4u,
+              "Restoring detail invalidates the camera cache and never changes authored subdivision");
+        CHECK(!cSc.updateSplinePatchAutoLodViews(std::span(pair).first(1)), "Identical camera does no more work");
+        CHECK(cSc.updateSplinePatchAutoLodViews(pair) && cSc.splinePatchOptions(spId).lodScale == 1,
+              "Another visible pane restores full detail");
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
+              "Coalesced detail changes publish only the final mesh");
     }
 
     // 4. Curvature-Guided QEM Retopology, Isotropic Remesh, Loop Subdivide, Taubin Smooth & Plane Slice

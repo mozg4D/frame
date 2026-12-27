@@ -109,7 +109,6 @@ struct SplineNodeData {
     SplinePatchMode patchMode       = SplinePatchMode::Cad;
     u32             subdiv          = 6;     // 1..256 (Organic mode)
     bool            autoLod         = true;
-    f32             runtimeLodScale = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
     f64             approxAngleDeg  = 10.0;  // Authoring approximation angle (degrees)
 };
 
@@ -117,7 +116,6 @@ struct SplinePatchParams {
     SplinePatchMode mode                  = SplinePatchMode::Cad;
     u32             subdiv                = 6;     // 1..256
     bool            autoLod               = true;
-    f32             runtimeLodScale       = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
     PatchUvTable    patchUV{};
     bool            hasPatchUV            = false;
     bool            hasCustomUvProjection = false;
@@ -191,6 +189,9 @@ struct ResolvedSplineSummary {
     u32 vertices = 0;
     u32 segments = 0;
     u32 cells    = 0;
+    u32 activeLod = 0; // Zero means full detail.
+    patch_lod::Profile lod{};
+    f32 lodScale() const { return activeLod ? static_cast<f32>(activeLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
 
 struct BooleanEvalReport {
@@ -1101,13 +1102,8 @@ public:
                                const GpuSplinePatchFn& gpuPatchFn = {},
                                const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {},
                                JobSystem* jobs = nullptr);
-    struct AutoLodView {
-        Vec3d cameraWorldPos{};
-        f64   fovYRad          = 0.8;
-        f64   viewportHeightPx = 720.0;
-        bool  isOrtho          = false;
-        f64   orthoHeight      = 1.0;
-    };
+    SplinePatchOptions splinePatchOptions(EntityId id) const;
+    using AutoLodView = patch_lod::View;
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
     bool restoreSplinePatchFullLod();
@@ -1647,6 +1643,8 @@ private:
     u64             lastCadEvalTransformRev_= 0;
     bool            interactiveTransformActive_ = false;
     std::unordered_set<u32> pendingAutoLodEntities_;
+    std::vector<AutoLodView> lastLodViews_;
+    std::array<u64, 5> lastLodRevisions_{};
     std::unordered_map<u32, u64> meshSlotRev_;
     struct ParamSolidCacheEntry {
         parametric::ParamSolidDesc desc{};

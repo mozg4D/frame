@@ -2480,6 +2480,33 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
 
 } // namespace
 
+// One reusable span: five Float64s per view, then seventeen per occurrence.
+// The first scalar of each occurrence is replaced by its selected tier.
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_levels_v1(double* data, uint32_t viewCount, uint32_t rows) {
+    using frame::patch_lod::View;
+    struct Row {
+        double full, average;
+        frame::Vec3d lo, hi, x, y, z;
+    };
+    static_assert(sizeof(View) == 5 * sizeof(double) && sizeof(Row) == 17 * sizeof(double));
+    const uint64_t count = 5ull * viewCount + 17ull * rows;
+    if (!viewCount || !rows || !readableRange(data, count, sizeof(double), alignof(double))) return 0;
+    const std::span<const View> views{reinterpret_cast<const View*>(data), viewCount};
+    auto* records = reinterpret_cast<Row*>(data + 5ull * viewCount);
+    for (uint32_t i = 0; i < rows; ++i) {
+        const auto& r = records[i];
+        if (!(r.full >= 1 && r.full <= UINT32_MAX && r.full == std::floor(r.full)) ||
+            !std::isfinite(r.average) || r.average < 0) return 0;
+    }
+    for (uint32_t i = 0; i < rows; ++i) {
+        auto& r = records[i];
+        const auto scale = std::sqrt(std::max({dot(r.x, r.x), dot(r.y, r.y), dot(r.z, r.z)}));
+        r.full = frame::patch_lod::select({static_cast<uint32_t>(r.full), r.average},
+            (r.lo + r.hi) * 0.5, length(r.hi - r.lo) * 0.5, scale, views);
+    }
+    return rows;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen) {
     setLastError("");
     frame::fast_patch::FastPatchCageInput cage;

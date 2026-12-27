@@ -10172,18 +10172,7 @@ int main(int argc, char** argv) {
                             const u32 slotD = scene.toDense(patchSurf);
                             const u32 miD   = (slotD < scene.count()) ? scene.meshIndices()[slotD] : kInvalidU32;
                             if (miD < assets.canonical.size()) {
-                                SplinePatchOptions pOpts{};
-                                if (const auto* pp = scene.splinePatchParams(patchSurf)) {
-                                    pOpts.mode     = pp->mode;
-                                    pOpts.subdiv   = std::clamp(pp->subdiv, 1u, kFastPatchMaxSubdiv);
-                                    pOpts.autoLod  = pp->autoLod;
-                                    pOpts.lodScale = pp->autoLod ? pp->runtimeLodScale : 1.0f;
-                                } else {
-                                    pOpts.mode     = sdDrag->patchMode;
-                                    pOpts.subdiv   = std::clamp(sdDrag->subdiv, 1u, kFastPatchMaxSubdiv);
-                                    pOpts.autoLod  = sdDrag->autoLod;
-                                    pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
-                                }
+                                const auto pOpts = scene.splinePatchOptions(patchSurf);
                                 if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
                                     const u32 rebMi = miD;
                                     updateDeformedMeshesFast({&rebMi, 1});
@@ -12036,18 +12025,7 @@ int main(int argc, char** argv) {
                             const u32 slotD = scene.toDense(patchSurf);
                             const u32 miD   = (slotD < scene.count()) ? scene.meshIndices()[slotD] : kInvalidU32;
                             if (miD < assets.canonical.size()) {
-                                SplinePatchOptions pOpts{};
-                                if (const auto* pp = scene.splinePatchParams(patchSurf)) {
-                                    pOpts.mode     = pp->mode;
-                                    pOpts.subdiv   = std::clamp(pp->subdiv, 1u, kFastPatchMaxSubdiv);
-                                    pOpts.autoLod  = pp->autoLod;
-                                    pOpts.lodScale = pp->autoLod ? pp->runtimeLodScale : 1.0f;
-                                } else {
-                                    pOpts.mode     = sdDrag->patchMode;
-                                    pOpts.subdiv   = std::clamp(sdDrag->subdiv, 1u, kFastPatchMaxSubdiv);
-                                    pOpts.autoLod  = sdDrag->autoLod;
-                                    pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
-                                }
+                                const auto pOpts = scene.splinePatchOptions(patchSurf);
                                 if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
                                     const u32 rebMi = miD;
                                     updateDeformedMeshesFast({&rebMi, 1});
@@ -13355,7 +13333,7 @@ int main(int argc, char** argv) {
                 std::vector<SceneStore::AutoLodView> lodViews;
                 lodViews.reserve(8u);
                 auto pushPaneView = [&](const ViewportCamera& c, f64 vpH) {
-                    lodViews.push_back({c.positionWorld(), c.fovYRad(), std::max(vpH, 1.0), c.isOrtho(), c.orthoHalfHeight() * 2.0});
+                    lodViews.push_back(SceneStore::AutoLodView::fromMetres(c.positionWorld(), c.fovYRad(), std::max(vpH, 1.0), c.isOrtho(), c.orthoHalfHeight() * 2.0));
                 };
                 if (!mainMin) {
                     if (!quadView) {

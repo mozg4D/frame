@@ -253,6 +253,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_wire_pack
     _frame_wasm_fast_patch_wire_header
     _frame_wasm_fast_patch_wire_free
+    _frame_wasm_fast_patch_levels_v1
     _frame_wasm_fast_patch_compile
     _frame_wasm_fast_patch_plan_header
     _frame_wasm_fast_patch_plan_free

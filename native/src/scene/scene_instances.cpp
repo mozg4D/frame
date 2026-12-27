@@ -1464,6 +1464,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     }
 
     lastEvaluatedOccurrences_ = std::move(nextOccs);
+    lastLodViews_.clear();
     outGpuInstances.resize(lastEvaluatedOccurrences_.size());
     for (size_t i = 0; i < lastEvaluatedOccurrences_.size(); ++i) {
         packOccurrence(lastEvaluatedOccurrences_[i], outGpuInstances[i]);

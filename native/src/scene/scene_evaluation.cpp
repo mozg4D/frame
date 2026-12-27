@@ -240,107 +240,96 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
 // Procedural CAD Generator Evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean)
 // =============================================================================
 
-bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos,
-                                          f64 fovYRad,
-                                          f64 viewportHeightPx,
-                                          bool isOrtho,
-                                          f64 orthoHeight) {
-    const AutoLodView view{cameraWorldPos, fovYRad, viewportHeightPx, isOrtho, orthoHeight};
-    return updateSplinePatchAutoLodViews(std::span<const AutoLodView>(&view, 1));
+SplinePatchOptions SceneStore::splinePatchOptions(EntityId id) const {
+    SplinePatchOptions opts{};
+    if (const auto* sp = splinePatchParams(id)) {
+        opts.mode = sp->mode;
+        opts.subdiv = sp->subdiv;
+        opts.autoLod = sp->autoLod;
+        if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
+    } else if (const auto* sd = splineData(id)) {
+        opts.mode = sd->patchMode;
+        opts.subdiv = sd->subdiv;
+        opts.autoLod = sd->autoLod;
+    }
+    opts.subdiv = std::clamp(opts.subdiv, 1u, kFastPatchMaxSubdiv);
+    if (opts.autoLod) {
+        if (const auto* summary = resolvedSplineSummary(id)) opts.lodScale = summary->lodScale();
+    }
+    return opts;
+}
+
+bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx,
+                                          bool isOrtho, f64 orthoHeight) {
+    const auto view = AutoLodView::fromMetres(cameraWorldPos, fovYRad, viewportHeightPx, isOrtho, orthoHeight);
+    return updateSplinePatchAutoLodViews({&view, 1});
 }
 
 bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> views) {
-    if ((splineData_.empty() && splinePatchParams_.empty()) || views.empty()) return false;
-    bool changed = false;
+    if (resolvedSplineSummaries_.empty() || views.empty()) return false;
+    const std::array revisions{structureRevision_, transformRevision_, visibilityRevision_, materialRevision_, cadGeneratorRevision_};
+    if (revisions == lastLodRevisions_ &&
+        std::equal(views.begin(), views.end(), lastLodViews_.begin(), lastLodViews_.end())) return false;
+    lastLodViews_.assign(views.begin(), views.end());
+    lastLodRevisions_ = revisions;
 
-    // Entities with face-masked materials (triangle indices depend on fixed tessellation!) or
-    // enabled Boolean/Unite ancestors must remain at full scale = 1.0 so Auto-LOD never
-    // invalidates face masks or triggers expensive CSG Boolean rebuilds during navigation.
-    auto isLodLocked = [&](u32 slot, EntityId id) -> bool {
-        if (auto it = materialTags_.find(id.raw); it != materialTags_.end()) {
-            for (const auto& mt : it->second) {
-                if (!mt.faceIndices.empty()) return true;
-            }
-        }
-        for (u32 p = parentSlots_[slot]; p != kInvalidU32; p = parentSlots_[p]) {
-            if ((flags_[p] & kEntityEnabled) != 0u &&
-                (kinds_[p] == EntityKind::Boolean || kinds_[p] == EntityKind::Unite)) {
-                return true;
-            }
-        }
+    const auto masked = [&](EntityId id) {
+        auto it = materialTags_.find(id.raw);
+        if (it != materialTags_.end())
+            for (const auto& tag : it->second) if (!tag.faceIndices.empty()) return true;
         return false;
     };
-
-    auto computeScaleFor = [&](u32 slot, EntityId id, u32 fullSubdiv, f32& curScale) {
-        if (isLodLocked(slot, id)) {
-            if (std::abs(curScale - 1.0f) > 0.05f) {
-                curScale = 1.0f;
-                pendingAutoLodEntities_.insert(id.raw);
-                changed = true;
-            }
-            return;
-        }
-        const BoundingSphere4f ls = localSpheres_[slot];
-        const Mat4d w = placedEntityWorld(id, worldTransforms_[slot].metres());
-        const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-        const f64 wr = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.01);
-        f32 maxPxDiam = 0.0f;
-        for (const auto& v : views) {
-            const f64 projFactor = v.isOrtho
-                                       ? (v.viewportHeightPx / std::max(v.orthoHeight, 1e-4))
-                                       : (v.viewportHeightPx / std::max(2.0 * std::tan(std::max(v.fovYRad, 0.05) * 0.5), 1e-4));
-            const f64 dist = v.isOrtho ? 1.0 : std::max(length(wc - v.cameraWorldPos), 0.05);
-            const f32 pxDiam = static_cast<f32>((2.0 * wr * projFactor) / dist);
-            if (pxDiam > maxPxDiam) maxPxDiam = pxDiam;
-        }
-        const u32 fullN = std::clamp(fullSubdiv, 1u, kFastPatchMaxSubdiv);
-        const u32 lodN  = computeAutoLodSubdiv(fullN, maxPxDiam);
-        const f32 nextScale = std::clamp(static_cast<f32>(lodN) / static_cast<f32>(fullN), 0.125f, 1.0f);
-        if (std::abs(nextScale - curScale) > 0.05f) {
-            curScale = nextScale;
-            pendingAutoLodEntities_.insert(id.raw);
-            changed  = true;
-        }
+    const auto measure = [&](patch_lod::Profile profile, const Mat4d& world, BoundingSphere4f sphere) {
+        const auto scale = world.maxAxisScale();
+        const auto center = world.transformPoint({sphere.x, sphere.y, sphere.z});
+        return patch_lod::select(profile, center * 1000, sphere.r * scale * 1000, scale, views);
     };
 
-    for (auto& [raw, sd] : splineData_) {
-        if (!sd.isSurfacePatch || !sd.autoLod) continue;
-        const EntityId id{raw};
-        if (!isAlive(id)) continue;
-        const u32 slot = handles_.toDense(id);
-        if (slot < count()) computeScaleFor(slot, id, sd.subdiv, sd.runtimeLodScale);
+    // The last published list includes visible primary meshes as well as nested copies.
+    // Accumulate only owners that actually have multiple levels, once per changed view.
+    std::unordered_map<u32, u32> visible;
+    for (const auto& occ : lastEvaluatedOccurrences_) {
+        const auto* source = resolvedSplineSummary(occ.sourceId);
+        if (!source || source->lod.full <= 1) continue;
+        auto& tier = visible[occ.sourceId.raw];
+        if (tier == source->lod.full) continue;
+        tier = masked(occ.ownerId) ? source->lod.full
+            : std::max(tier, measure(source->lod, occ.world, occ.localSphere));
     }
-    for (auto& [raw, sp] : splinePatchParams_) {
-        if (!sp.autoLod) continue;
+
+    bool changed = false;
+    for (auto& [raw, surface] : resolvedSplineSummaries_) {
         const EntityId id{raw};
-        if (!isAlive(id)) continue;
-        const u32 slot = handles_.toDense(id);
-        if (slot < count()) computeScaleFor(slot, id, sp.subdiv, sp.runtimeLodScale);
+        if (surface.lod.full <= 1 || !isAlive(id)) continue;
+        const auto slot = handles_.toDense(id);
+        const auto found = visible.find(raw);
+        auto level = found != visible.end() ? found->second
+            : measure(surface.lod, placedEntityWorld(id, worldTransforms_[slot].metres()), localSpheres_[slot]);
+        if (masked(id)) level = surface.lod.full;
+        for (u32 p = parentSlots_[slot]; p != kInvalidU32; p = parentSlots_[p]) {
+            if ((flags_[p] & kEntityEnabled) && (kinds_[p] == EntityKind::Boolean || kinds_[p] == EntityKind::Unite)) {
+                level = surface.lod.full;
+                break;
+            }
+        }
+        if (level == surface.lod.full) level = 0;
+        if (surface.activeLod == level) continue;
+        surface.activeLod = level;
+        pendingAutoLodEntities_.insert(raw);
+        changed = true;
     }
     return changed;
 }
 
 bool SceneStore::restoreSplinePatchFullLod() {
-    if (splineData_.empty() && splinePatchParams_.empty()) return false;
     bool changed = false;
-    for (auto& [raw, sd] : splineData_) {
-        if (!sd.isSurfacePatch || !sd.autoLod) continue;
-        if (!isAlive(EntityId{raw})) continue;
-        if (std::abs(sd.runtimeLodScale - 1.0f) > 0.05f) {
-            sd.runtimeLodScale = 1.0f;
-            pendingAutoLodEntities_.insert(raw);
-            changed = true;
-        }
+    for (auto& [raw, surface] : resolvedSplineSummaries_) {
+        if (!surface.activeLod || !isAlive(EntityId{raw})) continue;
+        surface.activeLod = 0;
+        pendingAutoLodEntities_.insert(raw);
+        changed = true;
     }
-    for (auto& [raw, sp] : splinePatchParams_) {
-        if (!sp.autoLod) continue;
-        if (!isAlive(EntityId{raw})) continue;
-        if (std::abs(sp.runtimeLodScale - 1.0f) > 0.05f) {
-            sp.runtimeLodScale = 1.0f;
-            pendingAutoLodEntities_.insert(raw);
-            changed = true;
-        }
-    }
+    if (changed) lastLodViews_.clear();
     return changed;
 }
 
@@ -525,6 +514,10 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     };
 
     auto clearGeneratedMesh = [&](EntityId id) {
+        if (auto it = resolvedSplineSummaries_.find(id.raw); it != resolvedSplineSummaries_.end()) {
+            it->second.lod = {};
+            it->second.activeLod = 0;
+        }
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
         assignMeshIndexSlot(slot, kInvalidU32);
@@ -595,22 +588,24 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
     const u32 n = count();
 
+    if (genOrStructDirty) lastLodViews_.clear();
     auto evaluateSplinePatchEntity = [&](u32 i, EntityId id) {
         const EntityKind k = kinds_[i];
+        auto opts = splinePatchOptions(id);
+        const auto* prior = resolvedSplineSummary(id);
+        const u32 detail = genOrStructDirty || !prior ? 0 : prior->activeLod;
+        patch_lod::Profile lod = detail ? prior->lod : patch_lod::Profile{};
+        if (!detail) opts.lodScale = 1.0f;
+        if (opts.autoLod && !detail) opts.outLodProfile = &lod;
         if (k == EntityKind::Spline) {
             const SplineNodeData* sd = splineData(id);
             if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
                 CanonicalMesh cm{};
-                SplinePatchOptions opts{};
-                opts.mode     = sd->patchMode;
-                opts.subdiv   = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod  = sd->autoLod;
-                opts.lodScale = sd->autoLod ? sd->runtimeLodScale : 1.0f;
                 if (evalPatch(sd->cage, opts, cm)) {
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(sd->cage.vertices.size()),
                         static_cast<u32>(sd->cage.segments.size()),
-                        countDistinctCells(cm, sd->cage)
+                        countDistinctCells(cm, sd->cage), detail, lod
                     };
                     cm.name = names_[i];
                     const u32 prevMi = meshIndices_[i];
@@ -633,14 +628,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             }
         } else if (k == EntityKind::SplinePatch) {
             const SplinePatchParams* sp = splinePatchParams(id);
-            SplinePatchOptions opts{};
-            if (sp) {
-                opts.mode     = sp->mode;
-                opts.subdiv   = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod  = sp->autoLod;
-                opts.lodScale = sp->autoLod ? sp->runtimeLodScale : 1.0f;
-                if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
-            }
             std::vector<SplineCageData> cages;
             if (const SplineNodeData* ownSd = splineData(id); ownSd && !ownSd->cage.vertices.empty()) {
                 cages.push_back(ownSd->cage);
@@ -700,7 +687,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(evalCage.vertices.size()),
                         static_cast<u32>(evalCage.segments.size()),
-                        countDistinctCells(result, evalCage)
+                        countDistinctCells(result, evalCage), detail, lod
                     };
                     result.name = names_[i];
                     result.hasAuthoredUv = (opts.patchUV != nullptr);

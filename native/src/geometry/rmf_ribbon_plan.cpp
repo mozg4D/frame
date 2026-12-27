@@ -134,6 +134,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     const u32 totalEdgeCount = result.baseEdgeCount + static_cast<u32>(result.virtualEdgeEndpoints.size() / 2);
     outPlan.mode = options.mode;
     outPlan.effectiveSubdiv = result.subdiv;
+    if (options.outLodProfile && options.lodScale == 1.0f)
+        *options.outLodProfile = {result.subdiv, result.avgPatchSize};
     outPlan.lodScale = options.lodScale;
     outPlan.edgeCount = totalEdgeCount;
     outPlan.cellCount = result.gpuCellCount;

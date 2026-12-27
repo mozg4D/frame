@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "geometry/patch_lod.hpp"
 
 #include <array>
 #include <cstdint>
@@ -11,8 +12,6 @@
 
 namespace frame::fast_patch {
 
-constexpr u32 kFastPatchMaxSubdiv = 256u;
-constexpr u32 kFastPatchMaxQuads = 2000000u;
 constexpr u32 kFastRmfSteps = 16u;
 
 inline constexpr std::array<f64, 5> kPentVx = {

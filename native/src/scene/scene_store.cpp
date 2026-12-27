@@ -790,6 +790,7 @@ void SceneStore::clear() {
     entityMeshLocalOrigin_.clear();
     lastGeneratorErrors_.clear();
     resolvedSplineSummaries_.clear();
+    lastLodViews_.clear();
     booleanEvalReports_.clear();
     opaqueObjectParams_.clear();
     doc_.reset();

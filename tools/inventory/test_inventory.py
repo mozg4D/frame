@@ -9,7 +9,7 @@ from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
-                   require_project_links, require_rescale_links, require_transfer_links,
+                   require_patch_links, require_project_links, require_rescale_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
@@ -230,6 +230,18 @@ class InventoryTests(unittest.TestCase):
         empty_wasm = b'\x00asm\x01\x00\x00\x00'
         with self.assertRaises(ValueError):
             verify_wasm_symbols(empty_wasm, '0:frame_wasm_ok\n', ['frame_wasm_ok'])
+
+    def test_patch_tier_needs_both_plans_and_browser_call(self):
+        pc = {'frame::SceneStore::updateSplinePatchAutoLodViews', 'frame::fast_patch::compileFastPatchTopology',
+              'frame::buildRmfRibbonPlan'}
+        objects = {'scene_evaluation.cpp', 'rmf_ribbon_plan.cpp', 'fast_patch_topology.cpp'}
+        abi = {'frame_wasm_fast_patch_levels_v1'}
+        args = [pc, set(), objects, abi, abi, abi]
+        self.assertFalse(require_patch_links(*args)['desktopStandalone'])
+        for i, names in enumerate(args):
+            for name in names:
+                with self.assertRaises(ValueError):
+                    require_patch_links(*args[:i], names - {name}, *args[i+1:])
 
     def test_project_link_proof_requires_objects_symbol_and_wasm_export(self):
         pc = {'frame::editor::ai_detail::registerViewAndDiagnostics'}
