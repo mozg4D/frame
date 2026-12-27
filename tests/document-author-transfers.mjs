@@ -93,17 +93,15 @@ async function destination(call,input,label){
   return before(call,input.root,'Resident',[0,1],label+' pending');
 }
 
-async function importedState(call,root,count,writer,label){
+async function importedState(call,root,count,label){
   const {objects,selection}=await call('scene.inspect');
   const hash=objects.find(o=>o.name==='Imported')?.hash;
   assert.match(hash,/^[0-9a-f]{32}$/);
   assert.notEqual(hash,anchor,label+' owner collision');
-  // Once assigned, the exact row order and selection must survive replay.
-  // The independent first-insertion order/focus check is below.
-  const rows=objects.map(o=>[o.hash,o.name,o.parent]);
-  assert.deepEqual([...rows].sort((a,b)=>a[1].localeCompare(b[1])),
-    [[hash,'Imported',null],[anchor,'Resident',null]],label+' membership');
-  const order={rows,selected:selection.objects,primary:selection.primary};
+  const order={rows:[[hash,'Imported',null],[anchor,'Resident',null]],selected:[hash],primary:hash};
+  assert.deepEqual(objects.map(o=>[o.hash,o.name,o.parent]),order.rows,label+' insertion order');
+  assert.deepEqual(selection.objects,order.selected,label+' copied roots');
+  assert.equal(selection.primary,hash,label+' first root focus');
   const current=await call('authorData.get',{owner:'scene'});
   const existing=new Set(root.records.map(r=>r.id));
   const suffix=current.data.records.filter(r=>!existing.has(r.id));
@@ -118,16 +116,15 @@ async function importedState(call,root,count,writer,label){
   const second=suffix.find(r=>r.name==='Source 8002')?.id;
   assert.equal(!!fresh,count>0);
   assert.equal(!!second,count===2);
-  // Each new ID is host-generated. The Web writer appends the source order.
+  // Both writers append in source order independent of new ID values.
   // Preserve resident order and require the exact initial order on replay.
   const expected=count===2?[fresh,second]:count?[fresh]:[];
-  if(writer==='EXE')expected.sort();
   assert.deepEqual(added,expected,label+' ordered fresh records');
   const mapped=expected.map(id=>id===fresh?dependency(hash,fresh,second):
     {...sourceRecord(8002,[ref(fresh)]),id:second});
   const next=count?envelope(18,[...root.records,...mapped],root.retired):root;
   const inverse=count?envelope(17,root.records,[...root.retired??[],...added]):root;
-  return forReader({hash,fresh,order,next,inverse,localData:local(hash,fresh),count},writer);
+  return {hash,fresh,order,next,inverse,localData:local(hash,fresh)};
 }
 
 async function after(call,state,depth,label,opened=false){
@@ -138,16 +135,7 @@ async function after(call,state,depth,label,opened=false){
   return checkAuthor(call,hash,localData,label+' imported');
 }
 
-// Desktop enumerates root records by ID, including the two freshly generated
-// IDs. Pin that exact order on first read and throughout all subsequent edits.
-function forReader(state,reader){
-  if(reader!=='EXE'||!state.count)return state;
-  const records=[...state.next.records].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
-  return {...state,next:{...state.next,records}};
-}
-
-async function roundTrip(from,to,file,input,writer,reader,label){
-  const state=forReader(input,reader);
+async function roundTrip(from,to,file,state,label){
   await to('scene.open',file);
   const token=await after(to,state,[0,0],label+' reopen',true);
   const edited={...state,localData:envelope(6,[{...state.localData.records[0],revision:1,name:'Edited'}],[guid(3)])};
@@ -160,7 +148,7 @@ async function roundTrip(from,to,file,input,writer,reader,label){
   await history(to,'redo');
   await after(to,edited,[1,0],label+' replay',true);
   await from('scene.open',await save(to));
-  await after(from,forReader(edited,writer),[0,0],label+' return',true);
+  await after(from,edited,[0,0],label+' return',true);
 }
 
 export function authorTransferInterchange(web,desktop){
@@ -183,7 +171,7 @@ export function authorTransferInterchange(web,desktop){
         await before(call,input.root,'Pending',[1,1],label+' continued Undo');
       }else{
         await apply(count);
-        const state=await importedState(call,input.root,count,writer,label);
+        const state=await importedState(call,input.root,count,label);
         await after(call,state,[1,0],label+' admitted');
         await history(call,'undo');
         const token=await before(call,state.inverse,'Resident',[0,1],label+' inverse');
@@ -195,7 +183,7 @@ export function authorTransferInterchange(web,desktop){
         await after(call,state,[1,0],label+' replay');
         const file=await save(call);
         for(const [reader,to] of hosts){
-          await roundTrip(call,to,file,state,writer,reader,label+' to '+reader);
+          await roundTrip(call,to,file,state,label+' to '+reader);
           result.readers.push(reader);
         }
       }
@@ -212,7 +200,7 @@ export function authorTransferOrder(web,desktop){
     await prepare(call,transferSeed(1,paste),paste);
     await destination(call,input,label);
     await apply(1);
-    const {hash}=await importedState(call,input.root,1,writer,label);
+    const {hash}=await importedState(call,input.root,1,label);
     const expected={rows:[[hash,'Imported',null],[anchor,'Resident',null]],selected:[hash],depth:[1,0]};
     await checkDocument(call,expected,label+' new root first');
     await history(call,'undo');

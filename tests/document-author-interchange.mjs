@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {guid,history,save,stamp} from './document-author-checks.mjs';
 import {authorValueInterchange} from './document-author-values.mjs';
+import {authorSubsetInterchange} from './document-author-subset.mjs';
+import {authorTransferInterchange,authorTransferOrder} from './document-author-transfers.mjs';
 import {authorVectorInterchange} from './document-author-vectors.mjs';
 import {authorStringOrderInterchange} from './document-author-string-order.mjs';
 import {authorNumberTypes} from './document-author-numbers.mjs';
@@ -25,7 +27,10 @@ const checks={
   duplicateRefusal:authorDuplicateRefusal,
   duplicateRollback:authorDuplicateRollback,
   ledger:authorLedgerInterchange,
-  duplicateGroups:authorDuplicateGroups
+  duplicateGroups:authorDuplicateGroups,
+  subset:authorSubsetInterchange,
+  transfers:authorTransferInterchange,
+  transferOrder:authorTransferOrder
 };
 export async function authorInterchange(web,native,filter,page){
   if(filter==='cost')return {cost:{Web:await authorCost(web),EXE:await authorCost(native)}};
