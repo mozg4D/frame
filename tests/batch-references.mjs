@@ -298,11 +298,15 @@ if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
     });
     assert.ok(adapter.vendor && !adapter.fallback && adapter.dpr===1 && !/software|swiftshader|llvmpipe/i.test(JSON.stringify(adapter)));
     native=await desktopHost(repoRoot);
-    const web=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
-    const raw=(name,args)=>page.evaluate(async ([n,a])=>{
-      try {return await frameAI.call(n,a);}
-      catch({code,message}) {return {ok:false,code,message};}
-    },[name,args]);
+    const web=async(name,args={})=>{
+      const reply=await page.evaluate(async ([n,a])=>{
+        try {return {value:await frameAI.call(n,a)};}
+        catch({code,message}) {return {error:{code,message}};}
+      },[name,args]);
+      if(reply.error)throw Object.assign(Error(reply.error.message),reply.error);
+      return reply.value;
+    };
+    const raw=(name,args)=>web(name,args).catch(({code,message})=>({ok:false,code,message}));
     const id=(await web('diagnostics.frame')).coreSourceId;
     assert.ok(id);
     assert.equal((await native.call('diagnostics.frame')).coreSourceId,id);
@@ -324,6 +328,8 @@ if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
       };
     });
     await batchReferences('EXE',native.call,native.call);
+    const {authorBatchInterchange,authorBatchMerge}=await import('./document-batch-merge.mjs');
+    for(const run of [authorBatchInterchange,authorBatchMerge])assert.equal((await run(web,native.call)).length,4);
   } finally {
     try {await native?.close();} finally {await browser.close();}
   }
