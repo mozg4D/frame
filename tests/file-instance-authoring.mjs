@@ -207,6 +207,7 @@ async function exercise(call, install) {
       {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
     ]});
     compare('First step actually localized', rollback.results?.[0]?.ok, true);
+    compare('Failure follows localization', rollback.failedIndex, 1);
     compare('Later refusal rolls back', rollback.rolledBack, true);
     await checkLocal('Cancelled localization','instance');
     compare('Rollback preserves pending Redo', await depths(), ready);
@@ -291,7 +292,16 @@ try {
     });
     assert.ok(adapter.slice(0,4).some(Boolean) && !adapter[4] && !/swiftshader|llvmpipe|software|basic render|lavapipe/i.test(adapter.join(' ')));
     console.log({adapter});
-    await exercise((tool,args={}) => page.evaluate(([t,a]) => frameAI.call(t,a), [tool,args]),
+    await exercise((tool,args={}) => page.evaluate(async ([t,a]) => {
+      // A linked file may start a nested read just after the previous call.
+      // Wait for admission before dispatching. Never replay a mutation.
+      const start = performance.now();
+      while (!frameEngine.idle) {
+        if (performance.now() - start > 15000) throw Error('Editor still busy before ' + t);
+        await new Promise(requestAnimationFrame);
+      }
+      return frameAI.call(t,a);
+    }, [tool,args]),
       (bytes,name=part) => page.evaluate(async ({name,bytes,attach}) => {
         const dir = await navigator.storage.getDirectory();
         const handle = await dir.getFileHandle(name,{create:true}), writer = await handle.createWritable();
@@ -303,7 +313,10 @@ try {
     compare('GPU validation',await page.evaluate(async () => (await frameEngine.renderer.device.popErrorScope())?.message || null),null);
   } else {
     session = await connectNativeBridge({executable:binary,mode:host,onDiagnostic:line=>console.error(line)});
-    await exercise(session.call, async (bytes,name=part) => {
+    // A failed atomic batch still returns the structured rollback receipt.
+    const call = (tool,args={}) => tool === 'api.batch' ?
+      session.request({op:'call',tool,args}) : session.call(tool,args);
+    await exercise(call, async (bytes,name=part) => {
       folder ??= await mkdtemp(join(tmpdir(),'frame-g22-'));
       const path = join(folder,name);
       await writeFile(path,Buffer.from(bytes,'base64'),{flag:'wx'});
