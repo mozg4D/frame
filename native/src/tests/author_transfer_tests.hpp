@@ -1,0 +1,161 @@
+#pragma once
+
+// Included after the native test harness defines CHECK.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void testAuthorTransfer() {
+    using namespace frame;
+    JobSystem jobs(1);
+    const auto id = [](u64 n) { return Guid128::fromSeed(n).toHex(); };
+    const auto addGroup = [](SceneStore& scene, std::string name, Guid128 guid, EntityId parent = EntityId::invalid()) {
+        EntityCreateDesc d{};
+        d.name = std::move(name);
+        d.guid = guid;
+        d.kind = EntityKind::Group;
+        d.parent = parent;
+        return scene.createEntity(d);
+    };
+    const auto record = [](std::string key, std::string name, std::vector<std::string> refs = {}) {
+        AuthorRecord r{};
+        r.id = std::move(key);
+        r.name = std::move(name);
+        r.kind = "source";
+        r.format = "text";
+        r.payload = r.name;
+        r.revision = 3;
+        r.refsJson = std::move(refs);
+        return r;
+    };
+    const auto link = [](const std::string& key) {
+        return "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + key + "\"}";
+    };
+    const auto refValue = [](const AuthorRecord* r, size_t index, const char* field) -> std::string {
+        hash::FrameValue refs{};
+        if (!r || !hash::decodeFrameValue(r->rawRefsValue, refs) || refs.arrayVal.size() <= index) return {};
+        const auto* v = refs.arrayVal[index].findKey(field);
+        return v ? v->strVal : std::string{};
+    };
+    const auto snapshot = [](const SceneStore& scene, hash::HashDocument& doc) {
+        std::vector<u8> bytes;
+        return hash::exportSceneToHash(scene, {}, bytes, 1000.0, true) && hash::decodeHashBytes(bytes, doc);
+    };
+    const auto parent = Guid128::fromSeed(10001), child = Guid128::fromSeed(10002);
+    const auto first = id(1), second = id(2), unused = id(3), retired = id(10003);
+    for (const u32 count : {1u, 2u}) {
+        SceneStore src;
+        const auto group = addGroup(src, "Imported", parent);
+        addGroup(src, "Child", child, group);
+        AuthorEnvelope root{};
+        root.revision = 5;
+        root.retired.insert(retired);
+        root.records.emplace(first, record(first, "First", {link(first), link(count == 1 ? first : second),
+            "{\"kind\":\"object\",\"owner\":\"" + child.toHex() + "\"}"}));
+        if (count == 2) root.records.emplace(second, record(second, "Second", {link(first)}));
+        root.records.emplace(unused, record(unused, "Incoming only", {link(first)}));
+        src.authorData().restoreEnvelope({}, root);
+        AuthorEnvelope local{};
+        local.revision = 7;
+        local.records.emplace(first, record(first, "Owner", {link(first)}));
+        for (auto owner : {parent, child}) src.authorData().restoreEnvelope(owner, local);
+        src.selectSingle(group);
+        SceneClipboard clip;
+        CHECK(clip.copySelected(src) && clip.count() == 2, "G15-03 copy freezes both owners");
+        SceneStore subset;
+        std::string reason;
+        CHECK(editor::buildSubsetSceneForIds(src, {group}, subset, reason), "G7-03 export selected group");
+        const auto* subsetRoot = subset.authorData().find({});
+        CHECK(subsetRoot && subsetRoot->revision == root.revision && subsetRoot->records.size() == count &&
+              !subsetRoot->records.contains(unused) && subsetRoot->retired == root.retired,
+              "G7-03 subset retains reachable root cycles and reservations without incoming records");
+        hash::HashDocument doc;
+        CHECK(snapshot(subset, doc), "G15-04 synthetic subset encodes and decodes");
+        src.clear(); // Copy remains independent of the source document.
+        for (const bool paste : {true, false}) {
+            const auto apply = [&](SceneStore& dst, std::vector<CanonicalMesh>& meshes) {
+                if (paste) return !clip.paste(dst).empty();
+                hash::HashImportResult result{};
+                return hash::mergeHashToScene(doc, dst, meshes, jobs, result, 0.001, true);
+            };
+            struct Case { u32 live, retired; bool ok; };
+            for (const auto test : {Case{511 - count, 0, true}, Case{512 - count, 0, true},
+                                    Case{513 - count, 0, false}, Case{512, 0, false},
+                                    Case{1, 4096 - count, true}, Case{1, 4097 - count, false},
+                                    Case{1, 4096, false}}) {
+                SceneStore dst;
+                std::vector<CanonicalMesh> meshes;
+                dst.setCanonicalMeshesRef(&meshes);
+                const auto existing = addGroup(dst, "Existing", parent);
+                dst.selectSingle(existing);
+                AuthorEnvelope before{};
+                before.revision = 17;
+                for (u32 i = 1; i <= test.live; ++i) before.records.emplace(id(i), record(id(i), "Resident"));
+                for (u32 i = 0; i < test.retired; ++i) before.retired.insert(id(i + 20000));
+                dst.authorData().restoreEnvelope({}, before);
+                CHECK(dst.setNameWithUndo(existing, "Pending redo") && dst.undo(), "G15 create pending Redo");
+                const auto order = dst.orderedGuids();
+                const auto selected = dst.captureSelection();
+                const auto generation = dst.authorData().globalCasGeneration();
+                const auto bytes = dst.historyBytes();
+                const auto materials = dst.materials().size();
+                const bool ok = apply(dst, meshes);
+                CHECK(ok == test.ok, paste ? "G15-03 Paste admission" : "G15-04 Merge admission");
+                const auto* after = dst.authorData().find({});
+                if (!test.ok) {
+                    CHECK(after && after->revision == before.revision && after->records.size() == before.records.size() &&
+                          after->retired == before.retired && dst.authorData().globalCasGeneration() == generation &&
+                          dst.orderedGuids() == order && dst.captureSelection().ordered == selected.ordered &&
+                          dst.captureSelection().primary == selected.primary && dst.materials().size() == materials &&
+                          dst.historyBytes() == bytes && dst.undoDepth() == 0 && dst.redoDepth() == 1,
+                          "G15 refusal preserves scene, root CAS, selection and pending history");
+                    CHECK(dst.redo() && dst.names()[dst.toDense(existing)] == "Pending redo" && dst.undo(),
+                          "G15 rejected transfer leaves replay usable");
+                    continue;
+                }
+                if (!ok || !after) continue;
+                std::string a, b;
+                for (const auto& [key, r] : after->records) {
+                    if (r.name == "First") a = key;
+                    if (r.name == "Second") b = key;
+                }
+                const auto* left = dst.authorData().get({}, a);
+                const auto* right = dst.authorData().get({}, b);
+                const auto mergedOrder = dst.orderedGuids();
+                const auto mergedSelection = dst.captureSelection();
+                CHECK(dst.count() == 3 && dst.undoDepth() == 1 && dst.redoDepth() == 0 &&
+                      after->revision == before.revision + 1 && after->retired == before.retired &&
+                      after->records.size() == before.records.size() + count && after->records.at(first).name == "Resident" &&
+                      left && left->revision == 3 && a != first && refValue(left, 0, "id") == a &&
+                      refValue(left, 1, "id") == (count == 1 ? a : b) && (count == 1 || (right && refValue(right, 0, "id") == a)),
+                      "G15 transfer preserves resident identities and cycles in one reversible step");
+                for (const auto& owner : mergedOrder) {
+                    if (owner == parent) continue;
+                    const auto* r = dst.authorData().get(owner, first);
+                    const auto eid = dst.findByGuid(owner);
+                    CHECK(r && refValue(r, 0, "id") == a, "G15 both owners share a cloned record without renaming local IDs");
+                    if (dst.parentOf(eid).isValid())
+                        CHECK(refValue(left, 2, "owner") == owner.toHex(), "G15 root object ref points to copied child");
+                }
+                CHECK(dst.undo() && dst.orderedGuids() == order && dst.captureSelection().ordered == selected.ordered,
+                      "G15 transfer Undo restores both order and selection");
+                const auto* undone = dst.authorData().find({});
+                CHECK(undone && undone->revision == before.revision && undone->records.size() == before.records.size() &&
+                      undone->retired.size() == before.retired.size() + count && undone->retired.contains(a) &&
+                      (count == 1 || undone->retired.contains(b)), "G15 Undo retires exactly the admitted IDs");
+                CHECK(dst.redo() && dst.orderedGuids() == mergedOrder &&
+                      dst.captureSelection().ordered == mergedSelection.ordered && dst.authorData().get({}, a),
+                      "G15 Redo restores exact owner and root IDs");
+                if (test.live == 1 && test.retired == 4096 - count) {
+                    hash::HashDocument again;
+                    hash::HashImportResult ir{};
+                    SceneStore opened;
+                    CHECK(snapshot(dst, again) && hash::importHashToScene(again, opened, meshes, jobs, ir) &&
+                          opened.authorData().get({}, a) && opened.authorData().find({})->retired == before.retired,
+                          "G15 transferred live and retired IDs survive reopen");
+                }
+            }
+        }
+    }
+}
