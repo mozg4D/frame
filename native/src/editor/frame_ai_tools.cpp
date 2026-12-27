@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
@@ -21,95 +22,58 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
                             std::string& outErr) {
     std::unordered_set<u32> keepRaw;
     std::vector<EntityId> queue;
+    const auto enqueue = [&](EntityId id) {
+        if (scene.isAlive(id) && keepRaw.insert(id.raw).second) queue.push_back(id);
+    };
     for (EntityId id : filterIds) {
         if (!id.isValid() || !scene.isAlive(id)) {
             outErr = "Entity not alive in ids filter";
             return false;
         }
-        queue.push_back(id);
+        enqueue(id);
     }
-    auto enqueueWithSubtree = [&](EntityId root) {
-        if (!root.isValid() || !scene.isAlive(root)) return;
-        for (EntityId sub : scene.subtreeOf(root)) {
-            if (keepRaw.insert(sub.raw).second) queue.push_back(sub);
-        }
-    };
-    std::unordered_set<std::string> wantedRootRecIds;
-    std::vector<std::string> rootRecQueue;
-    const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{});
-    auto enqueueAuthorRecordRefs = [&](const AuthorRecord& rec) {
-        auto handleRef = [&](bool unresolved, const std::string& owner, const std::string& kind, const std::string& rid) {
-            if (unresolved || owner.empty()) return;
-            if (owner == "scene") {
-                if (kind == "record" && !rid.empty() && rootEnv && rootEnv->records.contains(rid)) {
-                    if (wantedRootRecIds.insert(rid).second) rootRecQueue.push_back(rid);
+    const AuthorEnvelope* rootEnv = scene.authorData().find({});
+    std::unordered_set<std::string> wantedRootRecIds, mentionedRetired;
+    std::vector<const AuthorRecord*> rootRecQueue;
+    const auto enqueueAuthorRecordRefs = [&](const AuthorRecord& rec) {
+        hash::FrameValue refs{};
+        if (!author::readAuthorRefs(rec, refs)) return;
+        for (const auto& ref : refs.arrayVal) {
+            const auto target = author::authorRefTarget(ref);
+            if (target.rootRecord && rootEnv) {
+                const auto& key = *target.rootRecord;
+                const auto it = rootEnv->records.find(key);
+                if (it != rootEnv->records.end()) {
+                    if (wantedRootRecIds.insert(key).second) rootRecQueue.push_back(&it->second);
+                } else if (wantedRootRecIds.empty() && rootEnv->retired.contains(key)) {
+                    mentionedRetired.insert(key);
                 }
-            } else if (auto og = Guid128::fromHex(owner)) {
-                enqueueWithSubtree(scene.findByGuid(*og));
-            }
-        };
-        if (!rec.refsJson.empty()) {
-            for (const auto& rj : rec.refsJson) {
-                SimpleJson rv{};
-                if (!parseSimpleJson(rj, rv) || rv.k != SimpleJson::K::Obj) continue;
-                bool unresolved = false;
-                if (const SimpleJson* u = rv.find("unresolved"); u && u->k == SimpleJson::K::Bool) unresolved = u->b;
-                std::string owner, kind, rid;
-                if (const SimpleJson* o = rv.find("owner"); o && o->k == SimpleJson::K::Str) owner = o->s;
-                if (const SimpleJson* k = rv.find("kind");  k && k->k == SimpleJson::K::Str) kind = k->s;
-                if (const SimpleJson* idv = rv.find("id");  idv && idv->k == SimpleJson::K::Str) rid = idv->s;
-                handleRef(unresolved, owner, kind, rid);
-            }
-        } else if (!rec.rawRefsValue.empty()) {
-            hash::FrameValue fv{};
-            if (hash::decodeFrameValue(rec.rawRefsValue, fv) && fv.kind == hash::FrameValue::Kind::Array) {
-                for (const auto& item : fv.arrayVal) {
-                    if (item.kind != hash::FrameValue::Kind::Object) continue;
-                    bool unresolved = false;
-                    if (const auto* u = item.findKey("unresolved"); u && u->kind == hash::FrameValue::Kind::Bool) unresolved = u->boolVal;
-                    std::string owner, kind, rid;
-                    if (const auto* o = item.findKey("owner"); o && o->kind == hash::FrameValue::Kind::String) owner = o->strVal;
-                    if (const auto* k = item.findKey("kind");  k && k->kind == hash::FrameValue::Kind::String) kind = k->strVal;
-                    if (const auto* idv = item.findKey("id");  idv && idv->kind == hash::FrameValue::Kind::String) rid = idv->strVal;
-                    handleRef(unresolved, owner, kind, rid);
-                }
+            } else if (const auto guid = Guid128::fromHex(target.owner)) {
+                enqueue(scene.findByGuid(*guid));
             }
         }
     };
+    // Each object and reachable root record enters its queue at most once,
+    // even when a record links back to a selected ancestor.
     size_t qi = 0, rqi = 0;
     while (qi < queue.size() || rqi < rootRecQueue.size()) {
         while (qi < queue.size()) {
             const EntityId cur = queue[qi++];
-            enqueueWithSubtree(cur);
-            if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
-            }
-            if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
-            }
-            if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
-            }
+            for (const auto child : scene.childrenOf(cur)) enqueue(child);
+            if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid())
+                enqueue(scene.findByGuid(ip->sourceGuid));
+            if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid())
+                enqueue(scene.findByGuid(tp->targetGuid));
+            if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid())
+                enqueue(scene.findByGuid(cp->targetGuid));
             if (const auto* pt = scene.physicsTag(cur)) {
-                for (const Guid128& cg : pt->colliderEntityGuids) {
-                    if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
-                }
+                for (const auto guid : pt->colliderEntityGuids)
+                    if (guid.isValid()) enqueue(scene.findByGuid(guid));
             }
-            if (const AuthorEnvelope* env = scene.authorData().find(scene.guids()[scene.toDense(cur)])) {
-                for (const auto& [rid, rec] : env->records) {
-                    (void)rid;
-                    enqueueAuthorRecordRefs(rec);
-                }
-            }
+            if (const auto* env = scene.authorData().find(scene.guids()[scene.toDense(cur)]))
+                for (const auto& [_, rec] : env->records) enqueueAuthorRecordRefs(rec);
         }
-        while (rqi < rootRecQueue.size()) {
-            const std::string& rid = rootRecQueue[rqi++];
-            if (rootEnv) {
-                if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
-                    enqueueAuthorRecordRefs(it->second);
-                }
-            }
-        }
+        while (rqi < rootRecQueue.size()) enqueueAuthorRecordRefs(*rootRecQueue[rqi++]);
     }
     for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
     for (const auto& m : scene.materials()) subset.addMaterial(m);
@@ -146,18 +110,13 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
         }
         subset.restoreEntitySnapshot(snap);
     }
-    if (!wantedRootRecIds.empty() && rootEnv) {
+    if (rootEnv && (!rootRecQueue.empty() || !mentionedRetired.empty())) {
         AuthorEnvelope subsetRoot{};
-        subsetRoot.version  = rootEnv->version;
+        subsetRoot.version = rootEnv->version;
         subsetRoot.revision = rootEnv->revision;
-        for (const auto& rid : wantedRootRecIds) {
-            if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
-                subsetRoot.records.emplace(rid, it->second);
-            }
-        }
-        if (!subsetRoot.records.empty()) {
-            subset.authorData().restoreEnvelope(Guid128{}, std::move(subsetRoot));
-        }
+        for (const auto* rec : rootRecQueue) subsetRoot.records.emplace(rec->id, *rec);
+        subsetRoot.retired = rootRecQueue.empty() ? std::move(mentionedRetired) : rootEnv->retired;
+        subset.authorData().restoreEnvelope({}, std::move(subsetRoot));
     }
     subset.animation().timeline() = scene.animation().timeline();
     for (const auto& tr : scene.animation().tracks()) {

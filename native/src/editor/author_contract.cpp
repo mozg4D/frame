@@ -896,28 +896,40 @@ AuthorStatus remapAuthorEnvelope(const FV& input,
     return AuthorStatus::Ok;
 }
 
+bool readAuthorRefs(const AuthorRecord& rec, FV& refs) {
+    if (!rec.rawRefsValue.empty() && hash::decodeFrameValue(rec.rawRefsValue, refs) &&
+        refs.kind == K::Array) return true;
+    refs = FV{};
+    refs.kind = K::Array;
+    refs.arrayVal.reserve(rec.refsJson.size());
+    for (const auto& text : rec.refsJson) {
+        FV value{};
+        if (!parseJsonToFrameValue(text, value)) value = makeStrFv(text);
+        refs.arrayVal.push_back(std::move(value));
+    }
+    return !refs.arrayVal.empty();
+}
+
+AuthorRefTarget authorRefTarget(const FV& ref) {
+    if (ref.kind != K::Object) return {};
+    const FV* unres = ref.findKey("unresolved");
+    if (unres && unres->kind == K::Bool && unres->boolVal) return {};
+    const FV* owner = ref.findKey("owner");
+    if (!owner || owner->kind != K::String) return {};
+    if (owner->strVal != "scene") return {owner->strVal, {}};
+    const FV* kind = ref.findKey("kind");
+    const FV* rid = ref.findKey("id");
+    if (!kind || kind->kind != K::String || kind->strVal != "record" ||
+        !rid || rid->kind != K::String) return {};
+    return {owner->strVal, &rid->strVal};
+}
+
 bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,
                                   bool hasRootMap) {
     FV refsArr{};
-    bool decoded = false;
-    if (!rec.rawRefsValue.empty()) {
-        decoded = hash::decodeFrameValue(rec.rawRefsValue, refsArr) && refsArr.kind == K::Array;
-    }
-    if (!decoded && !rec.refsJson.empty()) {
-        refsArr = FV{};
-        refsArr.kind = K::Array;
-        refsArr.arrayVal.reserve(rec.refsJson.size());
-        bool allOk = true;
-        for (const std::string& rj : rec.refsJson) {
-            FV elem{};
-            if (!parseJsonToFrameValue(rj, elem)) { allOk = false; break; }
-            refsArr.arrayVal.push_back(std::move(elem));
-        }
-        decoded = allOk;
-    }
-    if (!decoded) return false;
+    if (!readAuthorRefs(rec, refsArr)) return false;
     bool changed = remapAuthorRefsArray(refsArr, ownerMap, rootMap, hasRootMap);
     // Preserve legacy native bare-hex string entries (e.g. C-79/C-81) without
     // weakening canonical remapAuthorRefsArray / validateAuthorReference rules.
@@ -1170,11 +1182,10 @@ bool computeAuthorClosure(const FV& root,
     outHasClosure = false;
     outClosure = FV{};
     if (root.kind == K::Null || root.kind == K::Undefined) return true;
-    FV rootVal{};
     if (!validateAuthorEnvelope(root, outError)) return false;
-    rootVal = root;
-    const FV* rootRecs = rootVal.findKey("records");
-    if (!rootRecs || rootRecs->kind != K::Array || rootRecs->arrayVal.empty()) return true;
+    const FV* rootRecs = root.findKey("records");
+    const FV* retired = root.findKey("retired");
+    if (rootRecs->arrayVal.empty() && (!retired || retired->arrayVal.empty())) return true;
 
     std::vector<std::pair<std::string_view, const FV*>> byId;
     byId.reserve(rootRecs->arrayVal.size());
@@ -1184,21 +1195,27 @@ bool computeAuthorClosure(const FV& root,
     heapSort(byId, [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<std::string_view> keep;
     std::vector<const FV*> stack;
+    std::vector<std::string_view> tombstones, mentioned;
+    if (retired) {
+        for (const auto& id : retired->arrayVal) tombstones.push_back(id.strVal);
+        heapSort(tombstones, [](auto a, auto b) { return a < b; });
+    }
     auto visitRecord = [&](const FV& r) {
         const FV* refs = r.findKey("refs");
         if (!refs || refs->kind != K::Array) return;
         for (const auto& ref : refs->arrayVal) {
-            if (ref.kind != K::Object) continue;
-            if (const FV* unres = ref.findKey("unresolved"); unres && unres->kind == K::Bool && unres->boolVal) continue;
-            const FV* kind = ref.findKey("kind");
-            const FV* owner = ref.findKey("owner");
-            const FV* rid = ref.findKey("id");
-            if (!kind || kind->kind != K::String || kind->strVal != "record" ||
-                !owner || owner->kind != K::String || owner->strVal != "scene" ||
-                !rid || rid->kind != K::String) continue;
-            const auto it = std::lower_bound(byId.begin(), byId.end(), std::string_view(rid->strVal),
+            const auto* target = authorRefTarget(ref).rootRecord;
+            if (!target) continue;
+            const std::string_view id = *target;
+            const auto it = std::lower_bound(byId.begin(), byId.end(), id,
                                              [](const auto& e, std::string_view k) { return e.first < k; });
-            if (it == byId.end() || it->first != rid->strVal) continue;
+            if (it == byId.end() || it->first != id) {
+                if (keep.empty() && std::binary_search(tombstones.begin(), tombstones.end(), id)) {
+                    const auto p = std::lower_bound(mentioned.begin(), mentioned.end(), id);
+                    if (p == mentioned.end() || *p != id) mentioned.insert(p, id);
+                }
+                continue;
+            }
             const auto kp = std::lower_bound(keep.begin(), keep.end(), it->first);
             if (kp == keep.end() || *kp != it->first) {
                 keep.insert(kp, it->first);
@@ -1216,16 +1233,25 @@ bool computeAuthorClosure(const FV& root,
         stack.pop_back();
         visitRecord(*cur);
     }
-    if (keep.empty()) return true;
-    FV filteredRecs{};
-    filteredRecs.kind = K::Array;
-    for (const auto& r : rootRecs->arrayVal) {
-        if (std::binary_search(keep.begin(), keep.end(), std::string_view(r.findKey("id")->strVal))) {
-            filteredRecs.arrayVal.push_back(r);
+    if (keep.empty() && mentioned.empty()) return true;
+    // A live closure carries its root namespace. A retired-only selection must
+    // protect referenced addresses without exporting unrelated reservations.
+    outClosure.kind = K::Object;
+    for (const auto& [key, value] : root.objectVal) {
+        if (key != "records" && (key != "retired" || !keep.empty())) {
+            outClosure.objectVal.emplace_back(key, value);
+            continue;
         }
+        const auto& selected = key == "records" ? keep : mentioned;
+        FV filtered{};
+        filtered.kind = K::Array;
+        filtered.arrayVal.reserve(selected.size());
+        for (const auto& item : value.arrayVal) {
+            const auto& id = key == "records" ? item.findKey("id")->strVal : item.strVal;
+            if (std::binary_search(selected.begin(), selected.end(), std::string_view(id))) filtered.arrayVal.push_back(item);
+        }
+        outClosure.objectVal.emplace_back(key, std::move(filtered));
     }
-    outClosure = std::move(rootVal);
-    setObjectKey(outClosure, "records", std::move(filteredRecs));
     outHasClosure = true;
     return true;
 }
@@ -1237,30 +1263,11 @@ std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
     std::vector<std::string_view> stack;
     auto visitRecord = [&](const AuthorRecord& r) {
         FV refsVal{};
-        bool okRefs = false;
-        if (!r.rawRefsValue.empty()) {
-            okRefs = hash::decodeFrameValue(r.rawRefsValue, refsVal) && refsVal.kind == K::Array;
-        }
-        if (!okRefs && !r.refsJson.empty()) {
-            refsVal = FV{};
-            refsVal.kind = K::Array;
-            for (const std::string& rj : r.refsJson) {
-                FV elem{};
-                if (parseJsonToFrameValue(rj, elem)) refsVal.arrayVal.push_back(std::move(elem));
-            }
-            okRefs = true;
-        }
-        if (!okRefs) return;
+        if (!readAuthorRefs(r, refsVal)) return;
         for (const auto& ref : refsVal.arrayVal) {
-            if (ref.kind != K::Object) continue;
-            if (const FV* unres = ref.findKey("unresolved"); unres && unres->kind == K::Bool && unres->boolVal) continue;
-            const FV* kind = ref.findKey("kind");
-            const FV* owner = ref.findKey("owner");
-            const FV* rid = ref.findKey("id");
-            if (!kind || kind->kind != K::String || kind->strVal != "record" ||
-                !owner || owner->kind != K::String || owner->strVal != "scene" ||
-                !rid || rid->kind != K::String) continue;
-            const auto rit = root.records.find(rid->strVal);
+            const auto* id = authorRefTarget(ref).rootRecord;
+            if (!id) continue;
+            const auto rit = root.records.find(*id);
             if (rit == root.records.end()) continue;
             const std::string_view key = rit->first;
             const auto kp = std::lower_bound(keep.begin(), keep.end(), key);

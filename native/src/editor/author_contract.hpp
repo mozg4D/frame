@@ -77,6 +77,11 @@ hash::FrameValue authorEnvelopeFields(const AuthorEnvelope& envelope, hash::Fram
 std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope);
 bool reindexAuthorRecords(AuthorEnvelope& envelope, size_t first = 0);
 
+// The wire value is authoritative when both native representations exist.
+bool readAuthorRefs(const AuthorRecord& rec, hash::FrameValue& refs);
+struct AuthorRefTarget { std::string_view owner; const std::string* rootRecord = nullptr; };
+AuthorRefTarget authorRefTarget(const hash::FrameValue& ref);
+
 // Canonical reference remapping, envelope merge, and transitive closure.
 bool remapAuthorRefsArray(hash::FrameValue& refsArr,
                           const StringMap& ownerMap,

@@ -13880,7 +13880,9 @@ const FrameAuthorData=(()=>{
    if (root === undefined || root === null) return null;
    const req = {
      root: json(root),
-     objectEnvelopes: objects.map(o => o.authoring?.authorData).filter(Boolean).map(json)
+     // Validate each owner separately. Only typed links can affect the closure.
+     objectEnvelopes: objects.map(o => o.authoring?.authorData).filter(Boolean).map(data =>
+       ({ records: json(data).records.map(({ refs }) => ({ refs })) }))
    };
    const res = decodeWasm(globalThis.frameWasm.authorTransform(2, FrameValue.encode(req)));
    if (!res.ok) error(res.error);

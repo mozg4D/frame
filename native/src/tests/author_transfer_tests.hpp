@@ -44,6 +44,38 @@ static void testAuthorTransfer() {
     };
     const auto parent = Guid128::fromSeed(10001), child = Guid128::fromSeed(10002);
     const auto first = id(1), second = id(2), unused = id(3), retired = id(10003);
+    {
+        SceneStore src, part;
+        const auto picked = addGroup(src, "Picked", parent);
+        const auto target = addGroup(src, "Dependency", child);
+        const auto nested = Guid128::fromSeed(10004);
+        addGroup(src, "Nested", nested, target);
+        addGroup(src, "Unrelated", Guid128::fromSeed(10005));
+        AuthorEnvelope root{};
+        root.revision = 8;
+        root.retired = {retired, unused};
+        src.authorData().restoreEnvelope({}, root);
+        AuthorEnvelope local{};
+        local.records.emplace(first, record(first, "Follow", {
+            "{\"kind\":\"object\",\"owner\":\"" + child.toHex() + "\"}",
+            "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + unused + "\",\"unresolved\":true}"}));
+        src.authorData().restoreEnvelope(parent, local);
+        local.records.at(first).refsJson = {link(retired), "{\"kind\":\"object\",\"owner\":\"" + parent.toHex() + "\"}"};
+        src.authorData().restoreEnvelope(nested, local);
+        std::string reason;
+        CHECK(editor::buildSubsetSceneForIds(src, {picked}, part, reason) && part.count() == 3 &&
+              part.findByGuid(nested).isValid(), "G7-03 single-owner export follows external subtrees once across cycles");
+        const auto* data = part.authorData().find({});
+        CHECK(data && data->revision == 8 && data->records.empty() && data->retired.size() == 1 &&
+              data->retired.contains(retired), "G7-03 preserve only reachable retired IDs in a retired-only subset");
+        hash::HashDocument doc;
+        SceneStore reopened;
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult result{};
+        CHECK(snapshot(part, doc) && hash::importHashToScene(doc, reopened, meshes, jobs, result) &&
+              reopened.authorData().find({}) && reopened.authorData().find({})->retired.contains(retired),
+              "G7-03 HASH reopen preserves a retired-only reservation");
+    }
     for (const u32 count : {1u, 2u}) {
         SceneStore src;
         const auto group = addGroup(src, "Imported", parent);
