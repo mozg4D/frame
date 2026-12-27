@@ -887,7 +887,7 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
             const f64 chLen = vlen(ch);
             const Vec3d h = r.isStart ? cage.segments[r.segIdx].ha : cage.segments[r.segIdx].hb;
             const f64 hLen = vlen(h);
-            r.usable = hLen > std::max(1e-6, 1e-8 * chLen);
+            r.usable = hLen > std::max(1e-6 * unitsPerMm, 1e-8 * chLen);
             r.chord = unitSafe(ch);
             r.direction = unitSafe(r.usable ? h : ch);
             r.length = r.usable ? hLen : (chLen / 3.0);
@@ -975,7 +975,10 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
                 const Vec3d o1 = inc[1].isStart ? cage.segments[inc[1].segIdx].hb : cage.segments[inc[1].segIdx].ha;
                 dir = vsub(o0, o1);
                 dir = vsub(dir, vmul(t, vdot(dir, t)));
-                if (vdot(dir, dir) < 1e-20) dir = orthoAxis(vdot(t, t) > 0.5 ? t : Vec3d{1.0, 0.0, 0.0});
+                // This last candidate is a difference of authored handles,
+                // unlike the dimensionless unit directions tested above.
+                if (vdot(dir, dir) < 1e-20 * unitsPerMm * unitsPerMm)
+                    dir = orthoAxis(vdot(t, t) > 0.5 ? t : Vec3d{1.0, 0.0, 0.0});
             }
             dir = unitSafe(dir);
             writeHandle(inc[0], vmul(dir, inc[0].length));

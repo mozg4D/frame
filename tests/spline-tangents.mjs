@@ -105,6 +105,22 @@ function controls(core) {
   assert.equal(bytes,80);
   near(large.segments.s1022.hb[0],0);
   near(large.segments.s1023.ha[0],0);
+  const tiny=chain();
+  tiny.vertices.v1=[1,0,0];
+  tiny.vertices.v2=[2,0,0];
+  tiny.segments.s1.ha=[0,1e-4,0];
+  edit(tiny,['v0'],'soft');
+  assert.deepEqual(tiny.segments.s1.ha,[0,1e-4,0]);
+  tiny.segments.s1.ha=[0,1e-7,0];
+  edit(tiny,['v0'],'soft');
+  near(tiny.segments.s1.ha[0],1/3);
+  tiny.segments.s2.a='v0';
+  tiny.segments.s1.ha=tiny.segments.s2.ha=[1,0,0];
+  tiny.segments.s1.hb=[0,1e-8,1e-8];
+  tiny.segments.s2.hb=[0,0,0];
+  edit(tiny,['v0'],'soft');
+  near(tiny.segments.s1.ha[1],Math.SQRT1_2);
+  near(tiny.segments.s1.ha[2],Math.SQRT1_2);
 }
 function bench(edit,label) {
   for (const n of [64,256,1024]) for (const sparse of [true,false]) {
@@ -149,6 +165,13 @@ async function publicCommands(call) {
   assert.ok(softened.segments.s1.hb[0]<0 && softened.segments.s2.ha[0]>0);
   await history('undo'); await check(0,0);
   await history('undo'); await check(-3,3);
+  const tiny=chain();
+  tiny.segments.s1.ha=[0,1e-4,0];
+  await call('spline.replace',{id,data:tiny});
+  await call('spline.tangents',{id,vertices:['v0'],action:'soft'});
+  const small=(await read()).segments.s1.ha;
+  near(small[0],0);
+  near(small[1],1e-4);
 }
 
 if (process.argv.includes('--headless')) {

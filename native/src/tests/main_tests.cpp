@@ -5814,6 +5814,33 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
               "U4 cancellation restores original free handles");
     }
 
+    // U4. The absolute Soft thresholds are specified in millimetres.
+    {
+        SplineCageData cage;
+        cage.vertices.resize(3);
+        cage.vertices[1].pos = {0.001, 0, 0};
+        cage.vertices[2].pos = {0.002, 0, 0};
+        cage.segments.resize(1);
+        cage.segments[0].a = 0; cage.segments[0].b = 1;
+        cage.segments[0].ha = {0, 1e-7, 0};
+        spline_edit::setVertexHandlesSoft(cage, 0);
+        CHECK(cage.segments[0].ha.x == 0 && cage.segments[0].ha.y == 1e-7,
+              "U4 Soft preserves a usable 0.0001 mm handle");
+        cage.segments[0].ha = {0, 1e-10, 0};
+        spline_edit::setVertexHandlesSoft(cage, 0);
+        CHECK(std::abs(cage.segments[0].ha.x - 0.001 / 3) < 1e-15 && cage.segments[0].ha.y == 0,
+              "U4 Soft regenerates a sub-threshold handle from its chord");
+        cage.segments.resize(2);
+        cage.segments[1].a = 0; cage.segments[1].b = 2;
+        cage.segments[0].id = "a"; cage.segments[1].id = "b";
+        cage.segments[0].ha = cage.segments[1].ha = {0.001, 0, 0};
+        cage.segments[0].hb = {0, 1e-11, 1e-11};
+        spline_edit::setVertexHandlesSoft(cage, 0);
+        const auto& h = cage.segments[0].ha;
+        CHECK(std::abs(h.y - 0.001 / std::sqrt(2.0)) < 1e-15 && std::abs(h.z - h.y) < 1e-15,
+              "U4 Soft uses the opposite handles for coincident incoming directions");
+    }
+
     // U4. A segment masks the free handle on its own side, including a hard segment.
     {
         using Mode = spline_edit::TangentMode;
