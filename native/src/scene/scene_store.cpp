@@ -1,6 +1,5 @@
 #include "scene_store_internal.hpp"
 #include "editor/author_contract.hpp"
-#include "editor/selection.hpp"
 
 namespace frame {
 
@@ -218,43 +217,18 @@ SceneStore::TransferRows::TransferRows(const SceneStore& scene, size_t count) {
     for (const auto slot : scene.authoredSlots()) {
         const auto prior = scene.siblingOrders_[slot];
         if (prior > last) break;
-        if (!displaced_) {
-            displaced_ = std::make_shared<HistoryRowsOp>();
-            displaced_->wasCustom = wasCustom_;
-        }
-        displaced_->keys.push_back({scene.guids_[slot], prior, static_cast<i32>(++last)});
+        displaced_.push_back({scene.guids_[slot], prior, static_cast<i32>(++last)});
     }
 }
 
 void SceneStore::TransferRows::publish(SceneStore& scene, std::span<EntityId> roots, HistoryEntry& history) {
     if (roots.empty() || first_ == kInvalidSiblingOrder) return;
-    const auto place = [keys = displaced_, prior = wasCustom_](SceneStore& self, bool inverse) {
-        if (keys) self.writeRowKeys(*keys, inverse);
-        else self.hasCustomSiblingOrder_ = !inverse || prior;
-    };
-    place(scene, false);
+    scene.writeRowKeys(displaced_, wasCustom_, false);
     const auto earlier = [&](EntityId a, EntityId b) { return scene.siblingOrderOf(a) < scene.siblingOrderOf(b); };
     if (!std::is_sorted(roots.begin(), roots.end(), earlier)) std::sort(roots.begin(), roots.end(), earlier);
     scene.setSelectionWithPrimary(roots, roots.front());
-    auto after = scene.captureSelection();
-    const auto restore = [place](HistorySelection saved, bool inverse) {
-        return [saved = std::move(saved), place, inverse](SceneStore& self) {
-            place(self, inverse);
-            std::vector<EntityId> ids(saved.ordered.size());
-            EntityId primary;
-            if (editor::writeSelection({saved.ordered, saved.primary}, std::span(ids), primary,
-                                       EntityId::invalid(), [&](Guid128 id, u32) { return self.findByGuid(id); }))
-                self.setSelectionWithPrimary(ids, primary);
-        };
-    };
-    HistoryCustomOp op{};
-    op.approxBytes = vectorHeapBytes(before_.ordered) + vectorHeapBytes(after.ordered);
-    if (displaced_) op.approxBytes += sizeof(HistoryRowsOp) + vectorHeapBytes(displaced_->keys);
-    auto undo = restore(std::move(before_), true), redo = restore(std::move(after), false);
-    op.approxBytes += sizeof(undo) + sizeof(redo);
-    op.sceneUndoFn = std::move(undo);
-    op.sceneRedoFn = std::move(redo);
-    history.ops.push_back(std::move(op));
+    history.ops.emplace_back(HistorySelectionOp{std::move(before_), scene.captureSelection(),
+                                                std::move(displaced_), wasCustom_});
 }
 
 bool SceneClipboard::copySelected(const SceneStore& scene) {

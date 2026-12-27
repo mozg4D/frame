@@ -753,7 +753,7 @@ public:
         i32 first_ = kInvalidSiblingOrder, step_ = 16;
         bool wasCustom_ = false;
         HistorySelection before_;
-        std::shared_ptr<HistoryRowsOp> displaced_;
+        std::vector<HistoryRowsOp::Key> displaced_;
     };
     EntityId createEntity(const EntityCreateDesc& desc, Insert insert = Insert::Append);
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
