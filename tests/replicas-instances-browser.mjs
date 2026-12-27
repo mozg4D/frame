@@ -191,9 +191,11 @@ try{
  const symFile=await call('scene.export',{includeData:true});await write('sym-cyl.hash',symFile.base64);
  await call('scene.new');const symLink=await call('scene.create',{type:'instance',params:{file:'sym-cyl.hash'}});
  await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:symLink.hash});
- const camAtCyl=[0,0,1,0,0,0,300,-500,0,300,-350,150];
+ // The eye is at Z=-350. Look towards -Z so the reflected surface is in front and the placement pivot stays behind.
+ const camAtCyl=[Math.PI,0,1,0,0,0,300,-500,0,300,-350,150];
  await call('view.set',{index:0,single:true,camera:camAtCyl});
  const hitPt=(await call('view.project',{point:[0,300,-500]})).screen;
+ check('Reflected cylinder projects in front of the eye with the placement pivot behind it',hitPt?.every(Number.isFinite)&&(await call('view.project',{id:symLink.hash,point:[0,0,0]})).screen===null,{hitPt});
  for(let k=0;k<5;k++){
   await call('scene.select',{ids:[]});
   await page.mouse.click(hitPt[0],hitPt[1]);
