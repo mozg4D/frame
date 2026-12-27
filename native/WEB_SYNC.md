@@ -2,6 +2,48 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3aa viewport
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/13e41e5dd266d92f15b98fb027e7865f3e8b3065) · [Evidence](evidence/U3aa.json) · Source `fa2928db` · `2026 27 dec 21:33` · Core `74a78874ae69e5f80ea115983d53f7ddcb1ab162a0d6a83f0659441abd99ea44`
+
+[Patch detail](src/geometry/patch_lod.hpp) now uses the same C++ for cell measurement, the organic quad budget and projected tier selection. The camera with the finest requirement wins across visible panes and copies. The Web host reuses spline scratch for up to 256 occurrences per call. Windows keeps the requested and published levels outside author snapshots. Entering component editing pins the active surface without promoting unrelated ones. The hosts own visibility, projection inputs, edit locks and GPU resource publication.
+
+A stationary pointer no longer extends the input deadline. Reusing a cached tier preserves ordered occurrence bindings. Translation-only origin changes update a three-float subrange and reuse the matched authored eye. A delayed pick used to truncate 1,300 pixels of coalesced wheel input to 1,260. Limit each tick after unit conversion and keep the sum. [Wheel tests](../tests/wheel-coalescing-browser.mjs) replay both directions. Windows wheel detents and browser units have different adapters. Zoom gain and anchor placement still have separate implementations.
+
+**Geometry safety.** For six curved cells at subdivision 8 plus one scaled instance, a distant native STL had 24 triangles instead of 1,536. File and command exports now resolve full detail before borrowing mesh spans. Repeated and distant exports matched all 76,884 bytes. Filtering to the source or using Make Editable on it preserved 768 triangles. DX12 also checked the middle tier, mask promotion, mesh inspection, diagnostics and a single Undo step.
+
+**Verification.** The [nested exchange](../tests/nested-occurrence-interchange.mjs) compared 48 initial and 54 edited matrices across four host routes including Undo, Redo and reopen. Native checks covered 99 CPU and 128 DX12 assertions. The WASM contract passed 229 checks, camera CPU code 62 and targeted hardware browser suites 206. The largest eye error in the wheel fixture was 0.000051 mm after rounding up. Both hosts passed the paired contract and 183 author exchanges. The standalone editor and exported Player worked offline. An independent RTX 3060 run on the same delivery reproduced the four wheel returns, idle hold, 1/3/8 detail switching and four exchange routes. Its DX12 full and distant STL digests both matched the reference. Physical input, WebView2, DPR 2 and broad manual acceptance are still open.
+
+**Time per settled frame in milliseconds.** Each cell gives the median and p95 on an RTX 2080 Ti at DPR 1. The dense assembly used 258,864 triangles and 40 samples per build. The grid used 100 million triangles and 64 samples per build. Raw pixels and triangle identifiers matched. A frame timestamp omits the wait for input, compilation and presentation.
+
+| Camera | U3z CPU | U3aa CPU | U3z GPU | U3aa GPU |
+| --- | ---: | ---: | ---: | ---: |
+| Distant | 18.0 / 25.1 | 13.4 / 20.7 | 0.088 / 0.092 | 0.088 / 0.090 |
+| Origin translation | 39.1 / 47.3 | 10.4 / 14.2 | 0.016 / 0.016 | 0.016 / 0.017 |
+| Restore detail | 41.4 / 48.1 | 12.0 / 18.3 | 5.067 / 6.650 | 5.077 / 7.120 |
+| Fitted grid | 0.7 / 1.1 | 0.8 / 1.2 | 62.503 / 80.073 | 15.358 / 82.581 |
+| Rotated grid | 0.8 / 1.2 | 0.7 / 1.1 | 24.575 / 54.809 | 14.029 / 24.432 |
+
+GPU p95 increased on restoration and the fitted grid. The fitted maximum rose from 91.0 to 108.3 ms. The wide spread warrants separate interactive profiling. Sampled peak browser private and dedicated GPU memory for the dense assembly fell from 1,616 / 667 MB to 1,417 / 517 MB. Grid samples moved from 11,171 / 9,815 MB to 11,199 / 9,758 MB. Sampling can miss transient allocations.
+
+The projection step alone, including Web packing and the WASM call, took 11.832 ms at the median for 131,072 copies against 23.313 ms in JS. Four views over 1,000 sources took 0.084 ms against 0.236 ms. One source in one view rose from 0.3 to 0.5 microseconds.
+
+**Open data risk.** U3z desktop spline imports and replacements can change free handles, precision and authored metadata. Combining mixed units with Equal can magnify a handle by several orders of magnitude. Avoid this edit and inspect/replace round trips in this build. A separate test also found that both hosts can lose authored cell boundaries through inspection, replacement and export. The viewport changes leave those paths open.
+
+**Inventory and size.** The [review](../tools/inventory/architecture.py) now tracks 23 shared decisions, 16 partial commands, 6 independent implementations, 6 platform adapters and 29 checked removals. Five removed paths include the JS projection and tier chain, the independent desktop thresholds and chain, and the duplicate organic cap. The maps match the delivered module and executable code. Camera installation and resource publication remain host decisions.
+
+| Bytes | U3aa | Change from U3z |
+| --- | ---: | ---: |
+| Inline JS | 3,968,727 | +4,242 |
+| Shared C++ | 5,390,751 | −541 |
+| Desktop C++ | 3,963,402 | −184 |
+| WASM adapter C++ | 513,458 | +1,388 |
+| C++ headers | 1,446,985 | +3,273 |
+| `index.html` | 4,207,088 | +4,242 |
+| `wasm/frame-core.wasm` | 5,550,200 | −141 |
+| `Frame.exe` | 24,587,292 | +10,867 |
+| `Frame.html` | 8,982,879 | +3,160 |
+
 ## U3z Scene Doc
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/e72984a354bc40f839501a460c16dd19cd471b4d) · [Evidence](evidence/U3z.json) · Source `905e0332` · `2026 27 dec 20:35` · Core `af093f8e9067b68c85e70948cc52cd1021866cdda2dd5528ce4176bf958e6001`

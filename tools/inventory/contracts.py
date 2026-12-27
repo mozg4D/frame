@@ -379,6 +379,14 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_fast_patch_levels_v1(', 'FrameWasmCore.selectPatchLevels(views,owners)'),
         'Choose the finest visible tier from projected cell size. Hosts supply visible bounds, edit locks and resources.',
         'U3', 'shared')
+    add('view.set', 'host camera installation, scheduling and renderer resource publication',
+        locate(sources, WEB, 'viewStates[0]=normalizedPerspective(v)', 'async function runFastPatchLodQueue(',
+               'function bindFastPatchLodToMesh(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(') +
+        locate(sources, APP, 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)') +
+        locate(sources, 'scene/scene_evaluation.cpp', 'pendingAutoLodEntities_.insert(raw)',
+               'lodOnlyIds = std::move(pendingAutoLodEntities_)'),
+        'Trace camera changes through the pending tier, edit locks and the installed mesh in each renderer.', 'U3')
     add('view.set', 'perspective admission',
         locate(sources, 'scene/viewport_camera.hpp', 'bool validCameraRecord(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(', 'validCameraRecord(*input)') +
