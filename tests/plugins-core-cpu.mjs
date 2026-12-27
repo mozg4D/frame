@@ -158,7 +158,20 @@ async function pluginReferenceChecks(){
  check('Actual authoring serializer persists the dropped native hash',()=>assert.equal(savedAuthoring.plugin.params.Owner,A));
  const restoreAuthoring=runtimeFunction('FramePlugins','defaults','definitions','tagDefinitions',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),{[declaration.type]:['Fixture','icon',declaration.fields]},{}),restored={tags:[]};restoreAuthoring(restored,savedAuthoring);
  check('Actual authoring restore preserves native references and literal controls',()=>assert.deepEqual(restored.params,ref.params));
- check('Pointer drop and Delete/Backspace are wired to the shared validated path',()=>{assert.ok(hasCode(html,'if(d.link){frameSetObjectReference(d.link,g.ids[0]);}'));assert.ok(hasCode(extractFunction(html,'renderAttributes'),"for(const field of all('.cloner-object-drop',content))")&&hasCode(extractFunction(html,'renderAttributes'),'frameSetObjectReference(field);'));});
+ check('Pointer drop routes the first dragged owner to the reference field without moving rows',()=>{
+  const calls=[],link={dataset:{field:'Owner'}},idle=()=>{};
+  const env={treeGesture:{kind:'node',moved:true,ids:[A,B],drop:{link}},
+   FrameViewWindows:{onDocument:(event,release)=>{assert.equal(event,'pointerup');release({ctrlKey:true});}},
+   $:()=>({style:{}}),endTreeCursor:idle,hideTreeDrop:idle,finishTreeMarquee:idle,
+   moveRows:()=>assert.fail('A reference drop must not reorder the Browser'),
+   frameSetObjectReference:(...args)=>calls.push(args)};
+  new Function(...Object.keys(env),line("FrameViewWindows.onDocument('pointerup',e=>{const g=treeGesture;"))(...Object.values(env));
+  assert.deepEqual(calls,[[link,A]]);
+ });
+ check('Delete/Backspace uses the same reference setter',()=>{
+  const render=extractFunction(html,'renderAttributes');
+  assert.ok(hasCode(render,"for(const field of all('.cloner-object-drop',content))")&&hasCode(render,'frameSetObjectReference(field);'));
+ });
  const recordValues={[R]:{type:4,value:[B,E]},[hash('0')]:{type:7,value:A}},objects=[
   {hash:A,type:0,name:'Parent A',parent:null,tags:[],authoring:{version:1,tags:[],animation:[]}},
   {hash:B,type:0,name:'Owner B',parent:null,tags:[],authoring:{version:1,plugin:{id:A,type:A,params:{Owner:A}},tags:[],animation:[]}},
