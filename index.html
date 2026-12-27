@@ -13929,13 +13929,16 @@ const FrameAuthorData=(()=>{
  // Only unpublished copies can release allocations. Undo keeps the entire ledger.
  function provisionalCopies(copies) {
    const token = documentToken, rootIds = allocations.get('scene'), rootLimit = replayLimits.get('scene');
-   if (allocations.size) for (const {hash} of copies)
+   // A pending batch may retain this callback. Keep only IDs, never the object specs.
+   let hashes = copies.map(({hash}) => {
      if (allocations.has(hash)) error('Copy owner is already reserved', 'CONFLICT');
+     return hash;
+   });
    return rootPublished => {
-     if (!copies || documentToken !== token) return;
+     if (!hashes || documentToken !== token) return;
      const discarded = new Set();
-     for (const {hash} of copies) if (allocations.has(hash)) discarded.add(hash);
-     copies = null;
+     for (const hash of hashes) if (allocations.has(hash)) discarded.add(hash);
+     hashes = null;
      if (discarded.size) for (const n of nodes) discarded.delete(n.nativeHash);
      for (const hash of discarded) discardReservations(hash);
      if (rootPublished) {
@@ -57264,6 +57267,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
           archive: null
         });
       trimMetadataHistory();
+      const batch = window.frameAtomicPending?.();
+      if (batch && g.rollbackAuthor) (batch.authorRollbacks ??= []).push(g.rollbackAuthor);
     }
     function materialHistoryReferences() {
       return new Set([...metaUndo, ...metaRedo].flatMap(a =>
@@ -73882,6 +73887,9 @@ return splinePipelinePromise;
               if (failed && pending.length) {
                 globalThis.__frameSuppressHistoryEvent = true;
                 rolledBack = !!await undoEdit() && !current().length;
+                // Ordinary Undo keeps IDs. A fully cancelled batch never published its copies.
+                if (rolledBack && frameAtomicHistory.authorRollbacks)
+                  for (const discard of frameAtomicHistory.authorRollbacks.reverse()) discard();
               }
             } finally {
               globalThis.__frameSuppressHistoryEvent = false;

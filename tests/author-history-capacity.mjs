@@ -162,8 +162,10 @@ export function authorHistoryCapacityChecks() {
     const reserved = row => data.history(null, null, row.hash)?.retired;
     data.reserveObjects([prior])();
     assert.throws(() => data.provisionalCopies([prior]), {code: 'CONFLICT'});
-    const rollback = data.provisionalCopies([copy]);
+    const specs = [copy], rollback = data.provisionalCopies(specs);
     data.reserveObjects([copy])();
+    // Reusing the staging array must not redirect a delayed batch rollback.
+    specs[0] = prior;
     const merge = () => data.merge(before, envelope(0, [source(10001)]), new Map(), new Map());
     data.setRoot(merge());
     data.setRoot(before);
