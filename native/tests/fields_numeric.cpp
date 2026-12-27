@@ -1,4 +1,5 @@
 #include "scene/scene_store.hpp"
+#include "render/sample_count.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -32,6 +33,19 @@ int main() {
     assert(CameraParams::clampSamples(1.5) == 2u);
     assert(CameraParams::clampSamples(-1e100) == 1u);
     assert(CameraParams::clampSamples(1e100) == UINT32_MAX);
+    // Exercise CPU arithmetic for large camera counts without scheduling a render.
+    for (const u32 total : {1u, 8u, 9u, 0x80000000u, UINT32_MAX - 7u, UINT32_MAX}) {
+        for (u32 batch = 1; batch <= 16; ++batch) {
+            const u64 expected = (static_cast<u64>(total) + batch - 1u) / batch;
+            assert(render::sampleBatchCount(total, batch) == expected);
+            const u64 accumulated = static_cast<u64>(total - 1u) + batch;
+            assert(render::addSampleCount(total - 1u, batch) == std::min<u64>(accumulated, UINT32_MAX));
+        }
+    }
+    assert(render::addSampleCount(UINT32_MAX - 1u, 16u) == UINT32_MAX);
+    assert(render::pendingSamplePercent(0x80000000u, UINT32_MAX) == 50u);
+    assert(render::pendingSamplePercent(UINT32_MAX, UINT32_MAX) == 99u);
+    assert(render::pendingSamplePercent(0u, 0u) == 0u);
     std::cout << "sizeof mesh, plant, stock, unite: " << sizeof(mesh) << ' ' << sizeof(plant)
               << ' ' << sizeof(stock) << ' ' << sizeof(cad::UniteParams) << '\n';
 }

@@ -1,4 +1,5 @@
 #include "editor_ui_internal.hpp"
+#include "render/sample_count.hpp"
 
 namespace frame::ui {
 
@@ -3046,7 +3047,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 renderLbl = std::to_string(std::min<u32>(state.exportPct, 99u)) + "%";
                             } else if (isActiveCam && state.ptStatus.accumulatedSpp > 0u && cp->samples > 0u &&
                                        state.ptStatus.accumulatedSpp < cp->samples) {
-                                const u32 pct = std::min<u32>(99u, (state.ptStatus.accumulatedSpp * 100u) / cp->samples);
+                                const u32 pct = render::pendingSamplePercent(state.ptStatus.accumulatedSpp, cp->samples);
                                 renderLbl = std::to_string(pct) + "%";
                             }
                             yoga.addText(renderLbl, FontKind::Mono, 14.0f, palette::kTextDim);

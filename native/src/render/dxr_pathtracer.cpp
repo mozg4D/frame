@@ -1,4 +1,5 @@
 #include "render/dxr_pathtracer.hpp"
+#include "render/sample_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -380,7 +381,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
     } else {
     if (useAccum) {
-        st.accumulatedSpp += spp;
+        st.accumulatedSpp = addSampleCount(st.accumulatedSpp, spp);
     } else {
         st.accumulatedSpp = resetNow ? spp : std::min(st.accumulatedSpp + spp, 9999u);
     }

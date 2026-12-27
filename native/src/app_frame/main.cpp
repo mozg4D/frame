@@ -3,6 +3,7 @@
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
+#include "render/sample_count.hpp"
 #include <cstring>
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
@@ -4047,7 +4048,7 @@ int main(int argc, char** argv) {
 
         const u32 targetSamples = std::max<u32>(cp.samples, 1u);
         const u32 batchSpp = doDxr ? std::min<u32>(targetSamples, 8u) : 1u;
-        const u32 batches  = doDxr ? ((targetSamples + batchSpp - 1u) / batchSpp) : 1u;
+        const u32 batches  = doDxr ? render::sampleBatchCount(targetSamples, batchSpp) : 1u;
         if (doDxr) {
             if (dxrBlasDirty) syncDxrBlas();
             pathTracer.freeViewport(kOfflinePtViewportId);
@@ -9261,7 +9262,7 @@ int main(int argc, char** argv) {
             std::vector<u8> rgba;
             const bool rendered = renderCameraFrameSync(
                 camEnt, vw, vh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
-                [&](u32 done, u32 total) { activeExportPct = total > 0u ? std::min<u32>(99u, (done * 100u) / total) : 0u; });
+                [&](u32 done, u32 total) { activeExportPct = render::pendingSamplePercent(done, total); });
             activeExportKind = 0u;
             activeExportPct  = 0u;
             const bool saved = rendered && render::VisBufRenderer::saveRgbaToPngFile(chosen, vw, vh, rgba);
@@ -9295,7 +9296,7 @@ int main(int argc, char** argv) {
             std::vector<u8> rgba;
             const bool rendered = renderCameraFrameSync(
                 camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
-                [&](u32 done, u32 total) { activeExportPct = total > 0u ? std::min<u32>(99u, (done * 100u) / total) : 0u; });
+                [&](u32 done, u32 total) { activeExportPct = render::pendingSamplePercent(done, total); });
             activeExportKind = 0u;
             activeExportPct  = 0u;
             const bool saved = rendered && render::VisBufRenderer::saveRgbaToPngFile(chosen, rw, rh, rgba);
