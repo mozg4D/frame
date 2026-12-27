@@ -28,11 +28,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         resolvedCells = cage.sourceCells;
     } else if (std::abs(scale - 1.0) > 1e-12) {
         SplineCageData scaledCage = cage;
-        for (auto& v : scaledCage.vertices) v.pos = v.pos * scale;
-        for (auto& s : scaledCage.segments) {
-            s.ha = s.ha * scale;
-            s.hb = s.hb * scale;
-        }
+        rescaleSplineCage(scaledCage, scale);
         resolvedCells = resolveSplineCells(scaledCage);
     } else {
         resolvedCells = resolveSplineCells(cage);

@@ -1265,12 +1265,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     }
 
     if (std::abs(desc.unitScale - 1.0) > 1e-12) {
-        const f64 sc = desc.unitScale;
-        for (auto& v : outCage.vertices) v.pos = v.pos * sc;
-        for (auto& s : outCage.segments) {
-            s.ha = s.ha * sc;
-            s.hb = s.hb * sc;
-        }
+        rescaleSplineCage(outCage, desc.unitScale);
     }
 
     for (const auto& v : outCage.vertices) {

@@ -604,8 +604,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
         // Match HTML/WASM & Dx12SplinePatchGenerator: evaluate planar/cell tolerances in millimetres (1000x scene metres).
         SplineCageData mmCage = *evalCage;
-        for (auto& v : mmCage.vertices) v.pos = v.pos * 1000.0;
-        for (auto& s : mmCage.segments) { s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0; }
+        rescaleSplineCage(mmCage, 1000.0);
         if (!evaluateSplinePatch(mmCage, opts, outCm)) return false;
         for (auto& p : outCm.positions) p = p * 0.001f;
         if (rebase) outCm.localOrigin = originM;
@@ -690,10 +689,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     evalCage = std::move(cages[0]);
                 } else {
                     std::vector<SplineCageData> scaledMm = std::move(cages);
-                    for (auto& cg : scaledMm) {
-                        for (auto& v : cg.vertices) v.pos = v.pos * 1000.0;
-                        for (auto& s : cg.segments) { s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0; }
-                    }
+                    for (auto& cg : scaledMm) rescaleSplineCage(cg, 1000.0);
                     evalCage = spline_generators::mergeSplineCages(scaledMm);
                     u32 segOffset = 0u;
                     for (const auto& cg : scaledMm) {
@@ -722,8 +718,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         }
                         segOffset += static_cast<u32>(cg.segments.size());
                     }
-                    for (auto& v : evalCage.vertices) v.pos = v.pos * 0.001;
-                    for (auto& s : evalCage.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+                    rescaleSplineCage(evalCage, 0.001);
                 }
                 CanonicalMesh result{};
                 if (evalPatch(evalCage, opts, result) && !result.indices.empty()) {
@@ -1322,18 +1317,14 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (!anySolidOperand && splineBranches.size() >= 2u) {
                 // 2D Planar Spline Boolean via shared C++23 boolean_kernel::evaluatePlanarBoolean!
                 clearGeneratedMesh(id);
-                std::vector<SplineCageData> mmCages;
-                mmCages.reserve(splineBranches.size());
+                auto mmCages = std::move(splineBranches);
                 f64 minApprox = 10.0;
-                for (const auto& sc : splineBranches) {
-                    SplineCageData mc = sc;
-                    for (auto& v : mc.vertices) v.pos = v.pos * 1000.0;
+                for (auto& mc : mmCages) {
+                    rescaleSplineCage(mc, 1000.0);
                     if (mc.approxAngle > 0.0) minApprox = std::min(minApprox, mc.approxAngle);
-                    for (auto& s : mc.segments) {
-                        s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0;
+                    for (const auto& s : mc.segments) {
                         if (s.approxAngle && *s.approxAngle > 0.0) minApprox = std::min(minApprox, *s.approxAngle);
                     }
-                    mmCages.push_back(std::move(mc));
                 }
                 auto runPlanarPair = [&](const SplineCageData& cgA, const SplineCageData& cgB, cad::BooleanOp opKind, SplineCageData& outMm, std::string& errOut) -> bool {
                     std::vector<std::string> idsA, idsB;
@@ -1485,8 +1476,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 rep.backend   = "planar-boundary-r6";
                 if (pOk) {
                     clearEntityError(id);
-                    for (auto& v : accMm.vertices) v.pos = v.pos * 0.001;
-                    for (auto& s : accMm.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+                    rescaleSplineCage(accMm, 0.001);
                     SplineNodeData sd{};
                     sd.cage = std::move(accMm);
                     sd.approxAngleDeg = minApprox;

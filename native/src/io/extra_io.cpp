@@ -1072,16 +1072,14 @@ static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& nam
         if (!o.isSpline) continue;
         ++splineCount;
         soleSplineIdx = i;
-        for (auto& v : o.cage.vertices) {
-            v.pos = v.pos * mmToSceneScale;
+        rescaleSplineCage(o.cage, mmToSceneScale);
+        for (const auto& v : o.cage.vertices) {
             if (!finitePosition(v.pos)) {
                 if (outError) *outError = "Malformed or nonfinite SVG geometry";
                 return false;
             }
         }
-        for (auto& e : o.cage.segments) {
-            e.ha = e.ha * mmToSceneScale;
-            e.hb = e.hb * mmToSceneScale;
+        for (const auto& e : o.cage.segments) {
             if (!finitePosition(e.ha) || !finitePosition(e.hb)) {
                 if (outError) *outError = "Malformed or nonfinite SVG geometry";
                 return false;

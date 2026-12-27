@@ -1710,16 +1710,11 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
         if (frame::surface_recognition::recognizeMesh(
                 nullptr, posMm.data(), vc, mesh.indices.data(), static_cast<u32>(mesh.indices.size()),
                 rOpts, rec, &recErr)) {
-            auto scaleCageMmToM = [](SplineCageData& c) {
-                for (auto& v : c.vertices) v.pos = v.pos * 0.001;
-                for (auto& s : c.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
-                for (auto& fh : c.freeHandles) { fh.in = fh.in * 0.001; fh.out = fh.out * 0.001; }
-            };
             SplineCageData cand{};
             bool haveCand = false;
             if (rec.hasData && !rec.data.segments.empty() && rec.report.fallback != "source-triangles") {
                 cand = std::move(rec.data);
-                scaleCageMmToM(cand);
+                rescaleSplineCage(cand, 0.001);
                 haveCand = true;
             } else if (rec.hasParts && !rec.parts.empty()) {
                 cand.version = 4;
@@ -1727,7 +1722,7 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
                 cand.nextId = 1u;
                 for (auto& part : rec.parts) {
                     if (part.data.segments.empty()) continue;
-                    scaleCageMmToM(part.data);
+                    rescaleSplineCage(part.data, 0.001);
                     const u32 vOff = static_cast<u32>(cand.vertices.size());
                     const u32 sOff = static_cast<u32>(cand.segments.size());
                     for (auto& v : part.data.vertices) {

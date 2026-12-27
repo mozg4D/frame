@@ -951,8 +951,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
                     if (!built) return {false, "Failed to construct belt geometry cage"};
                     // Native SceneStore coordinates are metres (mm * 0.001)
-                    for (auto& v : cage.vertices) v.pos = v.pos * 0.001;
-                    for (auto& s : cage.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+                    rescaleSplineCage(cage, 0.001);
 
                     EntityId parentId = EntityId::invalid();
                     if (const auto* pJ = cj.get("parent"); pJ && pJ->kind == MiniJson::Kind::String && !pJ->sVal.empty()) {
