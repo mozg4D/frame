@@ -115,6 +115,15 @@ struct SplineCageData {
     std::vector<SplineCell>       sourceCells;
 };
 
+// Convert an authored cage between length units. A free end and a segment
+// end are both vectors in the same local coordinates as their vertex.
+inline void rescaleSplineCage(SplineCageData& cage, f64 scale) {
+    if (scale == 1.0) return;
+    for (auto& v : cage.vertices) v.pos = v.pos * scale;
+    for (auto& s : cage.segments) { s.ha = s.ha * scale; s.hb = s.hb * scale; }
+    for (auto& h : cage.freeHandles) { h.in = h.in * scale; h.out = h.out * scale; }
+}
+
 // Scans existing base-36/decimal IDs so minted IDs can never collide after stale nextId (e.g. Planar Boolean / imports).
 inline u32 syncSplineNextId(const SplineCageData& cage) {
     const size_t minCount = cage.vertices.size() + cage.segments.size() + cage.sequences.size();

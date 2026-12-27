@@ -5754,6 +5754,36 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
 static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
     std::printf("[Test] Full Core: Advanced Polygon/Spline Tools & Extended 3D/Vector I/O (PLY/VTK/3MF/SVG/DXF/glTF) ...\n");
 
+    // Read the internal metre value as well as the saved millimetres. A
+    // missing scale on both sides can otherwise pass an untouched round trip.
+    for (auto type : {SplineShapeType::Spline, SplineShapeType::SplinePatch}) {
+        SceneStore scene;
+        hash::HashDocument input, output;
+        auto& object = input.objects.emplace_back();
+        object.id = scene.allocateFreshGuid();
+        auto& shape = object.spline.emplace();
+        shape.type = type;
+        shape.data = spline_edit::makeCircleSpline(10, 2);
+        shape.data->freeHandles = {{0, {-2, 0, 0}, {0, 7, 0}}};
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult imported{};
+        CHECK(hash::importHashToScene(input, scene, meshes, jobs, imported, 0.001) && imported.rootEntities.size() == 1,
+              "U4 import an authored cage with free handles");
+        if (imported.rootEntities.empty()) continue;
+        const auto* node = scene.splineData(imported.rootEntities.front());
+        CHECK(node && node->cage.freeHandles.size() == 1 &&
+              std::abs(node->cage.freeHandles[0].in.x + 0.002) < 1e-15 &&
+              std::abs(node->cage.freeHandles[0].out.y - 0.007) < 1e-15,
+              "U4 free handles use scene units internally");
+        std::vector<u8> bytes;
+        CHECK(hash::exportSceneToHash(scene, meshes, bytes, 1000, true) && hash::decodeHashBytes(bytes, output) &&
+              output.objects.size() == 1 && output.objects[0].spline && output.objects[0].spline->data &&
+              output.objects[0].spline->data->freeHandles.size() == 1 &&
+              std::abs(output.objects[0].spline->data->freeHandles[0].in.x + 2) < 1e-13 &&
+              std::abs(output.objects[0].spline->data->freeHandles[0].out.y - 7) < 1e-13,
+              "U4 free handles return to millimetres on export");
+    }
+
     // U4. Carry all incident branches, including off-axis and free handles.
     {
         SplineCageData cage;

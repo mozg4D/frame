@@ -2056,8 +2056,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (obj.spline->data.has_value()) {
                 SplineCageData scaled = *obj.spline->data;
-                for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;
-                for (auto& s : scaled.segments) { s.ha = s.ha * mmToSceneScale; s.hb = s.hb * mmToSceneScale; }
+                rescaleSplineCage(scaled, mmToSceneScale);
                 desc.splineData.cage = std::move(scaled);
                 desc.splineData.isSurfacePatch = true;
                 desc.splineData.patchMode      = desc.splinePatchParams.mode;
@@ -2204,8 +2203,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                    obj.spline->type == SplineShapeType::Spline) {
             desc.kind = EntityKind::Spline;
             SplineCageData scaled = *obj.spline->data;
-            for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;
-            for (auto& s : scaled.segments) { s.ha = s.ha * mmToSceneScale; s.hb = s.hb * mmToSceneScale; }
+            rescaleSplineCage(scaled, mmToSceneScale);
             desc.splineData.cage = std::move(scaled);
             desc.splineData.isSurfacePatch = false;
             if (meshIdx == kInvalidU32) {
@@ -4718,8 +4716,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     sb.params.push_back({"auto lod", sd->autoLod});
                 }
                 SplineCageData mmCage = sd->cage;
-                for (auto& v : mmCage.vertices) v.pos = v.pos * sceneToMmScale;
-                for (auto& s : mmCage.segments) { s.ha = s.ha * sceneToMmScale; s.hb = s.hb * sceneToMmScale; }
+                rescaleSplineCage(mmCage, sceneToMmScale);
                 sb.data = std::move(mmCage);
                 writeSplineBlob(sb);
             }
@@ -4733,8 +4730,7 @@ bool exportSceneToHash(const SceneStore& scene,
             }
             if (const SplineNodeData* sd = scene.splineData(eids[i]); sd && !sd->cage.vertices.empty()) {
                 SplineCageData mmCage = sd->cage;
-                for (auto& v : mmCage.vertices) v.pos = v.pos * sceneToMmScale;
-                for (auto& s : mmCage.segments) { s.ha = s.ha * sceneToMmScale; s.hb = s.hb * sceneToMmScale; }
+                rescaleSplineCage(mmCage, sceneToMmScale);
                 sb.data = std::move(mmCage);
             }
             writeSplineBlob(sb);
