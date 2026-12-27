@@ -196,6 +196,17 @@ FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
     return 1;
 }
 
+FRAME_WASM_EXPORT int32_t frame_wasm_curves_value_bounds(const frame::anim::AxisKey* keys,
+    uint32_t count, uint32_t keysOnly, double* out) {
+    if (keysOnly > 1 || !readableRange(keys, count, sizeof(*keys), alignof(frame::anim::AxisKey)) ||
+        !writableRange(out, 2, sizeof(double), alignof(double))) return 0;
+    double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+    frame::anim::extendAxisValueBounds(keys, count, keysOnly != 0, lo, hi);
+    out[0] = lo <= hi ? lo : -1.;
+    out[1] = lo <= hi ? hi : 1.;
+    return 1;
+}
+
 // One packed plot per dependency view. Flags 0..2 mark discrete tracks,
 // 3..5 mark readouts sampled at exact keys only.
 FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisKey* input,

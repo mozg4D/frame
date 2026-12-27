@@ -1,6 +1,8 @@
 #include "editor_ui_internal.hpp"
 #include "render/sample_count.hpp"
 
+#include <limits>
+
 namespace frame::ui {
 
 using namespace ui_detail;
@@ -4633,20 +4635,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         // Fit / initialize Time view window [curvesViewF0_, curvesViewF1_] and value bounds
         if (curvesFitRequested_ || !curvesValBoundsInit_ || curvesViewF1_ <= curvesViewF0_ + 1e-4) {
             f64 minF = tl.startFrame, maxF = tl.endFrame;
-            f64 minV = 1e30, maxV = -1e30;
+            f64 minV = std::numeric_limits<f64>::infinity(), maxV = -minV;
             if (!visTrackIndices.empty()) {
                 f64 kMinF = 1e30, kMaxF = -1e30;
                 for (size_t ti : visTrackIndices) {
-                    for (const auto& kf : allTracks[ti].keys) {
-                        kMinF = std::min(kMinF, kf.frame);
-                        kMaxF = std::max(kMaxF, kf.frame);
-                        minV  = std::min(minV, kf.value);
-                        maxV  = std::max(maxV, kf.value);
-                        if (kf.interp == InterpMode::CubicBezier) {
-                            minV = std::min({minV, kf.value + kf.inTangent.y * 0.5, kf.value + kf.outTangent.y * 0.5});
-                            maxV = std::max({maxV, kf.value + kf.inTangent.y * 0.5, kf.value + kf.outTangent.y * 0.5});
-                        }
-                    }
+                    const auto& track = allTracks[ti];
+                    if (track.keys.empty()) continue;
+                    kMinF = std::min(kMinF, track.keys.front().frame);
+                    kMaxF = std::max(kMaxF, track.keys.back().frame);
+                    track.extendValueBounds(minV, maxV);
                 }
                 if (kMaxF >= kMinF) {
                     minF = std::min(tl.startFrame, kMinF);

@@ -57,6 +57,10 @@ f64 keySecantSlope(const AxisKey* keys, u32 count, u32 idx);
 // Applies proportional handle clamping whenever da + db > span.
 bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]);
 
+// Extend a Time Fit range with finite keys and interior cubic extrema.
+// A selected-key subset or a discrete readout has no interpolated segments.
+void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& lo, f64& hi);
+
 // Unit-interval Newton-Raphson + bisection solver for monotone cubic x(u) = targetF, u in [0, 1].
 f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF);
 

@@ -9924,7 +9924,6 @@ function frameInsertCurveKey(t,frame,onlyAxis=null){
   }return inserted;
 }
 function frameCubicNumber(a,b,c,d,t){return globalThis.frameWasm.animEvalCubic(a,b,c,d,t);}
-function frameBezierNumber(a,b,c,d,u){return frameCubicNumber(a,b,c,d,u);}
 // A menu owns a compact snapshot of the selected point IDs. Materialize all
 // descriptors only for an action that needs them, not merely to paint the menu.
 // Opening an unanimated face menu needs eligibility, not millions of corner
@@ -10266,12 +10265,8 @@ function frameCurvesRange(ch=null){
   const c=frameCurves;ch=typeof ch==='string'?c.channels?.find(q=>q.id===ch):ch||frameCurvesActiveChannel();return ch&&c.ranges.get(ch.id)||c.view||{v0:-1,v1:1};
 }
 function frameCurveValueBounds(ch,frames=null){
-  const fs=frames||frameSortedFrames(ch.t,ch.axis),values=fs.map(f=>frameKeyNumbers(ch.t,ch.t.keys.get(f))[ch.axis]);
-  if(!frames)for(let i=0;i+1<fs.length;i++){const p=frameSegmentControl(ch.t,fs,i,ch.axis),a=-p[1]+3*p[3]-3*p[5]+p[7],b=2*(p[1]-2*p[3]+p[5]),d=p[3]-p[1],roots=[];
-    if(Math.abs(a)<1e-18){if(Math.abs(b)>1e-18)roots.push(-d/b);}else{const disc=b*b-4*a*d;if(disc>=0){roots.push((-b+Math.sqrt(disc))/(2*a),(-b-Math.sqrt(disc))/(2*a));}}
-    for(const u of roots)if(u>0&&u<1)values.push(frameBezierNumber(p[1],p[3],p[5],p[7],u));
-  }
-  let lo=Infinity,hi=-Infinity;for(const v of values)if(Number.isFinite(v)){lo=Math.min(lo,v);hi=Math.max(hi,v);}if(!Number.isFinite(lo)){lo=-1;hi=1;}
+  const {t,axis,readOnly}=ch,fs=frames||frameSortedFrames(t,axis);
+  const [lo,hi]=globalThis.frameWasm.curvesValueBounds(t,fs,axis,!!frames||!!readOnly||t.kind==='discrete');
   const span=hi-lo>1e-12?hi-lo:Math.max(1,Math.abs(lo)*.1);return {v0:(lo+hi)/2-span*.66,v1:(lo+hi)/2+span*.66};
 }
 function frameCurvesFit(){
@@ -36560,6 +36555,13 @@ const FrameWasmCore=(()=>{
       memU8[b+54]=0;memU8[b+55]=0;memF64[d+7]=0;
     }
   }
+  function packCurveValues(ptr,t,frames,axis){
+    // Plugin readouts can carry typed vectors and missing samples.
+    for(let j=0,d=ptr>>>3;j<frames.length;j++,d+=8){
+      const f=frames[j],raw=t.keys.get(f)?.v,v=typeof raw==='number'?raw:raw?.[axis];
+      memF64[d]=f;memF64[d+1]=Number.isFinite(v)?v:NaN;
+    }
+  }
   function packPlainAxisKeys(ptr,keys){
     for(let i=0;i<keys.length;i++){
       const k=keys[i],hasTout=k.tout!=null,hasHout=k.hout!=null,hasTin=k.tin!=null,hasHin=k.hin!=null;
@@ -40441,6 +40443,15 @@ const FrameWasmCore=(()=>{
       const o=paCtrlPtr>>>3;
       return [memF64[o],memF64[o+1],memF64[o+2],memF64[o+3],memF64[o+4],memF64[o+5],memF64[o+6],memF64[o+7]];
     },
+    curvesValueBounds(t,frames,axis,keysOnly){
+      requireReady();stats.pureAnimOps++;
+      ensurePureAnimScratch(0,frames.length,0);
+      if(keysOnly)packCurveValues(paKeysPtr,t,frames,axis);
+      else packTrackAxisWindow(paKeysPtr,t,frames,0,frames.length-1,axis);
+      if(!ex.frame_wasm_curves_value_bounds(paKeysPtr,frames.length,keysOnly?1:0,paCtrlPtr))throw Error('Invalid Curves range');
+      const i=paCtrlPtr>>>3;
+      return [memF64[i],memF64[i+1]];
+    },
     curvesDependency(axes){
       requireReady();stats.pureAnimOps++;
       if(axes.length!==2&&axes.length!==3)throw Error('Invalid Curves axes');
@@ -40451,11 +40462,7 @@ const FrameWasmCore=(()=>{
         const {t,frames,axis,readOnly}=axes[i];
         if(readOnly){
           flags|=8<<i;
-          // Plugin readouts can carry typed vectors and missing samples.
-          for(let j=0,d=ptr>>>3;j<frames.length;j++,d+=8){
-            const f=frames[j],v=t.keys.get(f)?.v?.[axis];
-            memF64[d]=f;memF64[d+1]=Number.isFinite(v)?v:NaN;
-          }
+          packCurveValues(ptr,t,frames,axis);
         }else{
           if(t.kind==='discrete')flags|=1<<i;
           packTrackAxisWindow(ptr,t,frames,0,frames.length-1,axis);

@@ -83,6 +83,7 @@ struct AnimationTrack {
 
     void recomputeAutoTangents();
     f64  evaluate(f64 frame) const;
+    void extendValueBounds(f64& lo, f64& hi) const;
     bool hasKeyNear(f64 frame, f64 tol = 0.25) const;
 };
 

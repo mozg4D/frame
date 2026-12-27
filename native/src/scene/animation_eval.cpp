@@ -294,6 +294,43 @@ f64 evalCubicScalar(f64 y0, f64 y1, f64 y2, f64 y3, f64 u) {
     return std::lerp(std::lerp(a, b, u), std::lerp(b, c, u), u);
 }
 
+void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& lo, f64& hi) {
+    const auto include = [&](f64 v) {
+        if (std::isfinite(v)) { lo = std::min(lo, v); hi = std::max(hi, v); }
+    };
+    for (u32 i = 0; i < count; ++i) {
+        include(keys[i].value);
+        if (keysOnly || i == 0 || keys[i - 1].mode == static_cast<u8>(KeyMode::Step) ||
+            (keys[i - 1].mode != static_cast<u8>(KeyMode::Soft) && keys[i].mode != static_cast<u8>(KeyMode::Soft))) continue;
+        f64 p[8]{};
+        if (!segmentControl(keys, count, i - 1, p)) continue;
+        if (p[3] >= lo && p[3] <= hi && p[5] >= lo && p[5] <= hi) continue;
+
+        // The derivative in Bernstein form has the three adjacent differences
+        // as coefficients. Normalize before forming the discriminant.
+        const auto root = [&](f64 u) {
+            if (u > 0 && u < 1) include(evalCubicScalar(p[1], p[3], p[5], p[7], u));
+        };
+        const f64 scale = std::max({std::abs(p[1]), std::abs(p[3]), std::abs(p[5]), std::abs(p[7])});
+        const f64 factor = scale > std::numeric_limits<f64>::max() * .5 ? .5 : 1.;
+        const f64 d0 = p[3] * factor - p[1] * factor;
+        const f64 d1 = p[5] * factor - p[3] * factor;
+        const f64 d2 = p[7] * factor - p[5] * factor;
+        const f64 m = std::max({std::abs(d0), std::abs(d1), std::abs(d2)});
+        if (!(m > 0)) continue;
+        const f64 c = d0 / m, b = 2 * (d1 / m - c), a = c - 2 * (d1 / m) + d2 / m;
+        if (a == 0) {
+            if (b != 0) root(-c / b);
+        } else {
+            const f64 disc = b * b - 4 * a * c;
+            if (disc < 0) continue;
+            const f64 q = -.5 * (b + std::copysign(std::sqrt(disc), b));
+            root(q / a);
+            if (q != 0) root(c / q);
+        }
+    }
+}
+
 f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
                      f64 f1, f64 v1, KeyMode mode1, f64 inDt1, f64 inDv1,
                      f64 targetF) {

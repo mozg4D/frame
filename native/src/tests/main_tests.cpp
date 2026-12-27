@@ -17177,6 +17177,17 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 40.0, 0.2, InterpMode::CubicBezier);
             scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 60.0, 2.8, InterpMode::CubicBezier);
 
+            AnimationTrack fitPeak;
+            fitPeak.keys.resize(2);
+            fitPeak.keys[0].autoTangent = fitPeak.keys[1].autoTangent = false;
+            fitPeak.keys[0].outTangent = {1, 100};
+            fitPeak.keys[1].frame = 3;
+            fitPeak.keys[1].inTangent = {-1, 100};
+            f64 fitLo = 0, fitHi = 0;
+            fitPeak.extendValueBounds(fitLo, fitHi);
+            CHECK(fitLo == 0 && fitHi == 75 && fitHi == fitPeak.evaluate(1.5),
+                  "OP-15.02 Time Fit includes the actual cubic peak above half-handle height");
+
             bool cOpen = false;
             std::string cMode;
             std::vector<u32> cAxes;

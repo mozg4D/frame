@@ -36,8 +36,18 @@ function dependency(html,core) {
   };
 }
 
-function median(times) {
-  return times.sort((a,b)=>a-b)[times.length>>1];
+function benchmark(info,baseline,plot) {
+  const median=times=>times.sort((a,b)=>a-b)[times.length>>1],js=[],wasm=[];
+  // Alternate order. Discard two warmup rounds, then median seven groups.
+  for (let i=0;i<9;i++) {
+    const order=i%2?[[plot,wasm],[baseline,js]]:[[baseline,js],[plot,wasm]];
+    for (const [run,times] of order) {
+      const start=performance.now();
+      for(let j=0;j<10;j++) run();
+      if(i>=2) times.push((performance.now()-start)/10);
+    }
+  }
+  console.log({...info,jsMedianMs:median(js),wasmMedianMs:median(wasm)});
 }
 
 function compare(baseline,plot) {
@@ -57,18 +67,8 @@ function compare(baseline,plot) {
     for (const mode of ['2d','3d']) assert.deepEqual(plot(tracks,mode),baseline(tracks,mode),name+' '+mode);
   }
   for (const mode of ['2d','3d']) {
-    const tracks=fixtures[4][1], js=[], wasm=[];
-    const bench=fn=>{
-      const start=performance.now();
-      for(let i=0;i<10;i++) fn(tracks,mode);
-      return (performance.now()-start)/10;
-    };
-    for(let i=0;i<9;i++) {
-      const order=i%2?[[plot,wasm],[baseline,js]]:[[baseline,js],[plot,wasm]];
-      for(const [fn,times] of order) { const ms=bench(fn); if(i>=2) times.push(ms); }
-    }
-    const {points,triangles}=plot(tracks,mode);
-    console.log({mode,samples:points.length,triangles:triangles.length,jsMedianMs:median(js),wasmMedianMs:median(wasm)});
+    const tracks=fixtures[4][1],{points,triangles}=plot(tracks,mode);
+    benchmark({mode,samples:points.length,triangles:triangles.length},()=>baseline(tracks,mode),()=>plot(tracks,mode));
   }
 }
 
@@ -108,6 +108,46 @@ export function checkCurvesMath(core,baselineHtml) {
     assert.deepEqual(plot(masked),original(masked));
     assert.deepEqual(plot(quantized),original(quantized));
     compare(original,plot);
+  }
+}
+
+function valueFit(html,core) {
+  const names=['frameHasAxis','frameSortedFrames','frameCurveValueBounds'];
+  if (html.includes('function frameBezierNumber('))
+    names.push('frameKeyNumbers','frameCubicNumber','frameBezierNumber','frameSegmentControl');
+  const code=names.map(name=>extractFunction(html,name)).join('\n');
+  return new Function('globalThis',code+'\nreturn frameCurveValueBounds;')({frameWasm:core});
+}
+
+export function checkCurveFit(core,baselineHtml) {
+  const fit=valueFit(readFileSync(join(repoRoot,'index.html'),'utf8'),core);
+  const peak=(a,b,dt=1)=>({axis:0,t:{kind:'number',keys:new Map([
+    [0,{v:[0],interp:'soft',tout:[dt],hout:[a]}],
+    [3,{v:[0],interp:'soft',tin:[dt],hin:[b]}]
+  ])}});
+  assert.deepEqual(fit(peak(100,100)),{v0:-12,v1:87});
+  assert.deepEqual(fit(peak(-100,-100)),{v0:-87,v1:12});
+  assert.deepEqual(fit(peak(100,100,3)),{v0:-6,v1:43.5}); // proportional handle clamp
+  assert.deepEqual(fit(peak(100,100),[0,3]),{v0:-.66,v1:.66});
+  const discrete=peak(100,100);
+  discrete.t.kind='discrete';
+  assert.deepEqual(fit(discrete),{v0:-.66,v1:.66});
+  const readout=channels([[2],[NaN],[12]].map(v=>new Float64Array(v)),[0,1,2],true)[0];
+  const limits=fit(readout);
+  assert.ok(Math.abs(limits.v0-.4)<1e-12&&Math.abs(limits.v1-13.6)<1e-12);
+  assert.deepEqual(fit(channels([])[0]),{v0:-1.32,v1:1.32});
+  const two=fit(peak(100,-100)),extent=100/Math.sqrt(12)*1.32;
+  assert.ok(Math.abs(two.v0+extent)<1e-12&&Math.abs(two.v1-extent)<1e-12);
+  if (baselineHtml) {
+    const old=valueFit(baselineHtml,core);
+    for (const [a,b,dt] of [[100,100,1],[1,-4,1],[0,1,2],[-50,20,5],[100,-100,1]]) {
+      const ch=peak(a,b,dt),expected=old(ch),actual=fit(ch);
+      for (const k of ['v0','v1']) assert.ok(Math.abs(expected[k]-actual[k])<1e-11,k);
+    }
+    const keys=new Map(Array.from({length:201},(_,i)=>[i,{v:[i%5],interp:'soft',tout:[.25],tin:[.25],hout:[7],hin:[-8]}]));
+    const ch={axis:0,t:{kind:'number',keys}};
+    for(const k of ['v0','v1']) assert.ok(Math.abs(old(ch)[k]-fit(ch)[k])<1e-11,k);
+    benchmark({mode:'Time Fit',keys:keys.size},()=>old(ch),()=>fit(ch));
   }
 }
 
@@ -155,7 +195,9 @@ if (isMainModule(import.meta.url)) {
   const baseline=option('baseline');
   if (baseline) assert.match(baseline,/^[a-f0-9]{7,40}$/i);
   const old=baseline&&execFileSync('git',['show',baseline+':index.html'],{cwd:repoRoot,encoding:'utf8',maxBuffer:32<<20});
-  checkCurvesMath(await loadActualBrowserFrameWasmCore(),old);
+  const core=await loadActualBrowserFrameWasmCore();
+  checkCurvesMath(core,old);
+  checkCurveFit(core,old);
   console.log('PASS Curves embedded WASM');
   if(process.argv.includes('--hosts')) await hosts();
 }

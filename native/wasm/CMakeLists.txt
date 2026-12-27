@@ -372,6 +372,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_anim_eval_cubic
     _frame_wasm_anim_sample_batch
     _frame_wasm_curves_dependency
+    _frame_wasm_curves_value_bounds
     _frame_wasm_author_validate_text
     _frame_wasm_author_validate_cas
     _frame_wasm_clearance_closest

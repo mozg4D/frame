@@ -380,6 +380,33 @@ f64 AnimationTrack::evaluate(f64 frame) const {
     return evalCubicBezierSegment(k0, k1, frame);
 }
 
+void AnimationTrack::extendValueBounds(f64& lo, f64& hi) const {
+    if (keys.empty()) return;
+    // Native keys already contain the evaluated automatic handles. Pack only
+    // a sliding pair, with the incoming time expressed as a positive length.
+    const auto packed = [](const Keyframe& k) {
+        anim::AxisKey a{};
+        a.frame = k.frame;
+        a.value = k.value;
+        a.mode = static_cast<u8>(toAnimMode(k.interp));
+        a.tout = k.outTangent.x; a.hout = k.outTangent.y;
+        a.tin = -k.inTangent.x; a.hin = k.inTangent.y;
+        a.hasTout = a.hasHout = a.hasTin = a.hasHin = 1;
+        return a;
+    };
+    anim::AxisKey pair[2]{packed(keys.front()), {}};
+    if (keys.size() == 1) anim::extendAxisValueBounds(pair, 1, true, lo, hi);
+    for (size_t i = 1; i < keys.size(); ++i) {
+        pair[1] = packed(keys[i]);
+        // Step controls the outgoing segment. A preceding cubic can still
+        // use this key's incoming tangent in evalCubicSegment.
+        if (keys[i].interp == InterpMode::Step) pair[1].mode = static_cast<u8>(anim::KeyMode::Soft);
+        anim::extendAxisValueBounds(pair, 2, false, lo, hi);
+        pair[0] = pair[1];
+        pair[0].mode = static_cast<u8>(toAnimMode(keys[i].interp));
+    }
+}
+
 bool AnimationTrack::hasKeyNear(f64 frame, f64 tol) const {
     for (const auto& k : keys) {
         if (std::abs(k.frame - frame) <= tol) return true;
