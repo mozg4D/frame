@@ -2,6 +2,54 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ac Wire navigation
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/72a9b17a8f8890e52a19570020d61f816cd748fd) · [Evidence](evidence/U3ac.json) · Source `25cbb18b` · `2026 27 dec 23:49` · Core `37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14`
+
+**WebGPU.** Serial dispatches dominated camera motion in Wire on assemblies. For meshes with at most 4,096 edges in a scene with multiple mesh records, a 4 × 4 attachment distributes short jobs across fragments and permits batching in one pass. It costs 64 bytes. Long rows, single meshes and ordered instance batches keep compute. Both paths call the same WGSL clip and one-pixel diamond test and update the same mask. [Regression tests](../tests/navigation-input-browser.mjs) compare full color against forced compute on buffer and paged storage and check connected edges, creases and border orientation.
+
+**Topology.** A reciprocal corner index and reserved values encode paired, border, duplicate and nonmanifold cases in one 32-bit word per corner. Normal construction borrows scratch for the second incident corner and crease flags. The old ordering of interior pairs could change after a rebuild. Reversing that direction alone changed the leftmost pixel at two tested headings. Emit internal pairs in ascending vertex order and keep authored border direction on both stores.
+
+**Navigation.** Chromium 156.0.8078.4, RTX 2080 Ti, DPR 1, headless. Each build opened the same generated assembly twice in ABBA order. Each run used two sets of 28 moves per drag and 32 wheel inputs per set. Input digests, end cameras, near and distant geometry and the return from the shifted origin agreed. No extra geometry frames after release or changes to the authored scene. Values below are ranges of per-gesture medians in milliseconds.
+
+| Input on the 191-slot assembly | U3ab GPU | U3ac GPU | U3ab CPU | U3ac CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Orbit | 10.294–11.359 | 0.797–0.901 | 1.7–2.0 | 1.6–2.3 |
+| Pan | 8.142–8.672 | 0.648–0.663 | 1.6–2.0 | 1.6–2.0 |
+| Right drag | 10.937–12.540 | 0.758–0.810 | 1.6–1.9 | 1.6–1.9 |
+| Wheel | 2.287–2.345 | 0.131–0.140 | 1.7–1.9 | 1.6–2.1 |
+
+On 336 moves per build, Chromium reported 61 of 261 display intervals over 25 ms in U3ab and 2 of 320 in U3ac. For the wheel both had 16 of 232. Wheel input to submit still took 18.3–18.8 ms at the median. Physical input, detached windows and the desktop renderer need separate measurements.
+
+**Camera replay.** In each of four runs, repeat 14 camera positions three times and measure one frame per change. Hash full color separately on the first cycle. Both U3ac passes matched all 98 controls. For two assemblies the controls use unchanged U3ab output. For five synthetic grids the controls direct shared U3ab edges low to high outside timing. The evidence also records differences with unmodified U3ab frames. The 191-slot case replaced 189 compute dispatches with 189 draws. It went from 10.319 to 0.645 ms GPU and 1.3 to 1.5 ms CPU. The 1,418-slot case went from 73.176 to 4.786 ms GPU and 2.9 to 3.0 ms CPU.
+
+**Slower case.** For a 512 × 512 panel with seven additional instances, both versions used eight compute dispatches and three draws. Camera replay rose from 0.909 to 1.726 ms GPU p50 and from 1.834 to 2.009 ms p95. CPU p50 stayed at 0.8 ms. A reverse-order run with 14 orbit frames per launch measured 1.294 and 1.331 ms GPU p50. At the last pose, 24 warm-ups and 84 repeated draws per launch gave 1.753–1.755 ms p50 in U3ab and 1.749–2.035 ms in U3ac. Changing only U3ab interior edge directions left both medians within 0.006 ms of the original. The first run shows a slowdown. Its magnitude varied across launches and the cause remains open.
+
+**100 million triangles.** The same 64 grids and 150,120,000 edges produced identical fitted and rotated color across eight launches. Tracked buffers fell from 9,781,478,852 to 7,381,478,852 bytes. The two retired buffers each used 1,200,000,000 bytes. Peak dedicated memory sampled for the Chromium processes fell from 9.73 to 7.62 GB. Opening took 3.66–4.38 s in U3ab and 2.08–2.32 s in U3ac.
+
+| Pose and order | U3ab CPU p50 | U3ac CPU p50 | U3ab GPU p50 / p95 | U3ac GPU p50 / p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Fitted ABBA | 0.7 | 0.6 | 23.14 / 46.30 | 12.03 / 12.68 |
+| Rotated ABBA | 0.7 | 0.8 | 22.26 / 132.83 | 11.11 / 11.82 |
+| Fitted BAAB | 0.8 | 0.6 | 24.27 / 35.21 | 11.79 / 12.84 |
+| Rotated BAAB | 0.7 | 0.8 | 21.48 / 31.66 | 11.21 / 12.20 |
+
+Times are milliseconds for 90 measured frames per entry. The old configuration was close to device capacity and timing varied across launches. The same change can have a different effect with more free VRAM. The [sync checks](../tests/web-sync-contract.mjs), matching EXE and WASM build, both offline Player exports, archive round trips, Wire on both stores, component selection, polygon edits, replicas, Fast Patch and camera lines passed. The desktop Line Cut warning from U3ab still applies.
+
+**Inventory and size.** The [review](../tools/inventory/architecture.py) now tracks 26 shared decisions, 18 partial commands, 7 independent implementations, 6 platform adapters and 36 checked removals. The WebGPU host owns the rendering changes. There is no new shared command in this release.
+
+| Bytes | U3ac | Change from U3ab |
+| --- | ---: | ---: |
+| Inline JS | 3,972,197 | +2,230 |
+| Shared C++ | 5,391,006 | 0 |
+| Desktop C++ | 3,969,972 | 0 |
+| WASM adapter C++ | 516,729 | 0 |
+| C++ headers | 1,449,127 | 0 |
+| `index.html` | 4,210,558 | +2,230 |
+| `wasm/frame-core.wasm` | 5,561,121 | 0 |
+| `Frame.exe` | 24,599,651 | +839 |
+| `Frame.html` | 8,989,234 | +1,104 |
+
 ## U3ab spline authoring
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/c63270a1a168eabffead238dd7c0dd0316d5c15b) · [Evidence](evidence/U3ab.json) · Source `ec72414e` · `2026 27 dec 22:43` · Core `37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14`
