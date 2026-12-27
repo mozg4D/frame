@@ -494,8 +494,7 @@ struct HistoryPositionOp {
     bool apply(SceneFrame& frame, bool inverse) const;
 };
 
-// Ordered membership and primary focus are independent. Only one side of
-// a history exchange is stored. A replay collects the other side by GUID.
+// Ordered membership and primary focus are independent.
 struct HistorySelection {
     std::vector<Guid128> ordered;
     Guid128 primary{};
@@ -516,6 +515,14 @@ struct HistoryRowsOp {
     Guid128 expandedOwner{};
     bool folded = false;
     HistorySelection selection;
+};
+
+// A copy selects new roots. Later selection changes must not replace either
+// endpoint. Paste and Merge can also displace existing Browser row keys.
+struct HistorySelectionOp {
+    HistorySelection before, after;
+    std::vector<HistoryRowsOp::Key> keys{};
+    std::optional<bool> wasCustom{}; // Absent when the operation leaves row order alone.
 };
 
 struct HistoryReparentOp {
@@ -664,7 +671,8 @@ using HistoryOp = std::variant<
     HistoryEntityMetaOp,
     HistoryMaterialOp,
     HistoryCustomOp,
-    HistoryAuthorOp>;
+    HistoryAuthorOp,
+    HistorySelectionOp>;
 
 struct HistoryEntry {
     std::string            label;
@@ -740,6 +748,7 @@ public:
     bool selectObjectRows(std::span<const EntityId> requested, bool toggle = false);
     void setSelectionWithPrimary(std::span<const EntityId> ids, EntityId primary);
     HistorySelection captureSelection() const;
+    bool restoreSelection(const HistorySelection& saved);
     bool saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer);
     void setHovered(EntityId id);
     void clearSelection();
@@ -1433,7 +1442,8 @@ private:
     void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
     void publishHistory(HistoryEntry&& entry);
     bool exchangeSelection(HistorySelection& saved);
-    void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
+    void writeRowKeys(std::span<const HistoryRowsOp::Key> keys, bool wasCustom, bool inverse);
+    void writeRowKeys(const HistoryRowsOp& edit, bool inverse) { writeRowKeys(edit.keys, edit.wasCustom, inverse); }
     bool exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
     void freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen);
     void replayGroupPivots(std::span<const Guid128> frozen, bool inverse);

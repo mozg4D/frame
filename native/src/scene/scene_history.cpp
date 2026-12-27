@@ -582,18 +582,21 @@ HistorySelection SceneStore::captureSelection() const {
     return result;
 }
 
-bool SceneStore::exchangeSelection(HistorySelection& saved) {
+bool SceneStore::restoreSelection(const HistorySelection& saved) {
     std::vector<EntityId> restored(saved.ordered.size());
     EntityId primary;
     if (!editor::writeSelection({saved.ordered, saved.primary}, std::span(restored), primary,
                                 EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); })) return false;
-    // Rollback discards staged entries. Do not allocate a Redo snapshot
-    // under pressure or charge one to the retained Redo branch.
-    if (!atomic_.active) {
-        auto live = captureSelection();
-        saved = std::move(live);
-    }
     setSelectionWithPrimary(restored, primary);
+    return true;
+}
+
+bool SceneStore::exchangeSelection(HistorySelection& saved) {
+    // Rollback discards staged entries and needs no Redo snapshot.
+    if (atomic_.active) return restoreSelection(saved);
+    auto live = captureSelection();
+    if (!restoreSelection(saved)) return false;
+    saved = std::move(live);
     return true;
 }
 
@@ -763,6 +766,9 @@ public:
                     ++materialCount;
                 }
                 return true;
+            } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
+                for (const auto& key : item.keys) if (!link(key.guid)) return false;
+                return selection(undo ? item.before : item.after);
             } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
                 return !item.owner.isValid() || link(item.owner).has_value();
             } else {
@@ -1039,6 +1045,9 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                     updateMaterial(idx, isUndo ? item.beforeMat : item.afterMat);
                 } else ok = false;
             }
+        } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
+            ok = restoreSelection(isUndo ? item.before : item.after);
+            if (ok && item.wasCustom.has_value()) writeRowKeys(item.keys, *item.wasCustom, isUndo);
         } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
             // Only committed actions retire the newly allocated identities.
             if (!atomic_.active) editor::author::exchangeAuthorHistory(authorData_, item.owner, item.alternate);

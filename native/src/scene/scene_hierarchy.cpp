@@ -474,15 +474,15 @@ bool SceneStore::freezeTargetsForRemovedEntities(std::span<const EntityId> remov
     return freezeDeletedTargets(removedIds, removed, outDelta);
 }
 
-void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
-    for (const auto& key : edit.keys) {
+void SceneStore::writeRowKeys(std::span<const HistoryRowsOp::Key> keys, bool wasCustom, bool inverse) {
+    for (const auto& key : keys) {
         const auto slot = handles_.toDense(findByGuid(key.guid));
         if (slot == kInvalidU32) continue;
         siblingOrders_[slot] = inverse ? key.before : key.after;
         noteSiblingOrder(siblingOrders_[slot]);
     }
-    hasCustomSiblingOrder_ = !inverse || edit.wasCustom;
-    if (edit.keys.empty()) return;
+    hasCustomSiblingOrder_ = !inverse || wasCustom;
+    if (keys.empty()) return;
     ++structureRevision_; ++cadStructureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     if (!targetParams_.empty()) {
@@ -1723,11 +1723,6 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
     }
     if (normalizedRoots.empty()) return newRoots;
 
-    std::vector<Guid128> beforeSelGuids;
-    for (EntityId sid : selectedEntities()) {
-        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
-    }
-
     // Collect full subtrees iteratively in parent-before-child order (O(1) call stack, C-116 / C55-05)
     std::vector<EntitySnapshot> snaps;
     std::unordered_set<u32> visited;
@@ -1756,6 +1751,7 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
 
     HistoryEntry hist{};
     hist.label = "Duplicate";
+    auto before = recordUndo ? captureSelection() : HistorySelection{};
 
     for (auto& copy : snaps) {
         const Guid128 original = copy.guid;
@@ -1814,31 +1810,9 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         }
     }
 
-    if (!newRoots.empty()) setSelection(newRoots);
+    if (!newRoots.empty()) setSelectionWithPrimary(newRoots, newRoots.front());
     if (recordUndo && !hist.ops.empty()) {
-        std::vector<Guid128> afterSelGuids;
-        for (EntityId sid : newRoots) {
-            if (isAlive(sid)) afterSelGuids.push_back(guids_[handles_.toDense(sid)]);
-        }
-        HistoryCustomOp selOp{};
-        selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-        selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-            }
-            self.setSelection(ids);
-        };
-        selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : afterSelGuids) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-            }
-            self.setSelection(ids);
-        };
-        hist.ops.push_back(std::move(selOp));
+        hist.ops.emplace_back(HistorySelectionOp{std::move(before), captureSelection()});
         commitHistory(std::move(hist));
     }
     return newRoots;

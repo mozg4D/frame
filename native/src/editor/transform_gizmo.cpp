@@ -1458,11 +1458,11 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     // Frame contract: Ctrl-drag in Object mode copies selected roots & moves the copies in ONE Undo!
     snapshots_.clear();
     duplicatedCreateSnaps_.clear();
-    preDupSelection_.clear();
+    preDupSelection_ = {};
     if (ctrlDuplicate && !pivotEdit_) {
         const auto origRoots = scene.selectedRoots();
         if (!origRoots.empty()) {
-            preDupSelection_ = scene.selectedEntities();
+            preDupSelection_ = scene.captureSelection();
             const auto newRoots = scene.duplicateEntities(origRoots, false);
             // Consume a refused copy gesture without ever targeting the originals.
             if (newRoots.empty()) return true;
@@ -1698,14 +1698,14 @@ void TransformGizmo::updateDrag(SceneStore& scene,
 }
 
 static void discardTemporaryCopies(SceneStore& scene, std::span<const EntitySnapshot> copies,
-                                   std::span<const EntityId> selection) {
+                                   const HistorySelection& selection) {
     for (auto it = copies.rbegin(); it != copies.rend(); ++it) {
         const auto id = scene.findByGuid(it->guid);
         if (!id.isValid()) continue;
         scene.authorData().discardOwner(it->guid);
         scene.destroyEntity(id);
     }
-    scene.setSelection(selection);
+    scene.restoreSelection(selection);
 }
 
 void TransformGizmo::endDrag(SceneStore& scene) {
@@ -1723,42 +1723,16 @@ void TransformGizmo::endDrag(SceneStore& scene) {
             // Commit ONE combined Undo entry containing created copies at their final transforms + selection restore!
             HistoryEntry hist{};
             hist.label = "Ctrl-Duplicate";
-            std::vector<Guid128> beforeSelGuids;
-            for (EntityId sid : preDupSelection_) {
-                if (scene.isAlive(sid)) beforeSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
-            }
-            std::vector<Guid128> afterSelGuids;
-            for (EntityId sid : scene.selectedEntities()) {
-                if (scene.isAlive(sid)) afterSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
-            }
             for (auto& sn : duplicatedCreateSnaps_) {
                 EntityId eid = scene.findByGuid(sn.guid);
                 if (eid.isValid()) {
                     sn.local = scene.localFrames()[scene.toDense(eid)];
                     sn.pivot = scene.pivotFrames()[scene.toDense(eid)];
                 }
-                hist.ops.push_back(HistoryEntityCreateOp{sn});
+                hist.ops.emplace_back(HistoryEntityCreateOp{std::move(sn)});
             }
             if (!hist.ops.empty()) {
-                HistoryCustomOp selOp{};
-                selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-                selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
-                    std::vector<EntityId> ids;
-                    for (const Guid128& g : beforeSelGuids) {
-                        const EntityId eid = self.findByGuid(g);
-                        if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-                    }
-                    self.setSelection(ids);
-                };
-                selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
-                    std::vector<EntityId> ids;
-                    for (const Guid128& g : afterSelGuids) {
-                        const EntityId eid = self.findByGuid(g);
-                        if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-                    }
-                    self.setSelection(ids);
-                };
-                hist.ops.push_back(std::move(selOp));
+                hist.ops.emplace_back(HistorySelectionOp{std::move(preDupSelection_), scene.captureSelection()});
                 scene.commitHistory(std::move(hist));
             }
         }
@@ -1785,7 +1759,7 @@ void TransformGizmo::endDrag(SceneStore& scene) {
 
     snapshots_.clear();
     duplicatedCreateSnaps_.clear();
-    preDupSelection_.clear();
+    preDupSelection_ = {};
     ctrlDuplicated_ = false;
     dragPivotEdit_  = false;
     activePart_     = GizmoPart::None;
@@ -1808,7 +1782,7 @@ void TransformGizmo::cancelDrag(SceneStore& scene) {
     }
     snapshots_.clear();
     duplicatedCreateSnaps_.clear();
-    preDupSelection_.clear();
+    preDupSelection_ = {};
     ctrlDuplicated_ = false;
     dragPivotEdit_  = false;
     hasStartCam_    = false;

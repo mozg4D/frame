@@ -545,7 +545,7 @@ private:
     // Object-mode snapshots + Ctrl-duplicate undo data
     std::vector<DragSnapshot>   snapshots_;
     std::vector<EntitySnapshot> duplicatedCreateSnaps_;
-    std::vector<EntityId>       preDupSelection_;
+    HistorySelection            preDupSelection_;
 
     // Component-mode snapshots
     EntityId                        compOwnerId_         = EntityId::invalid();

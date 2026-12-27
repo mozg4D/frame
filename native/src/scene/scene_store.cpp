@@ -79,6 +79,9 @@ u64 HistoryEntry::approxBytes() const {
                 total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
                 if (item.selection) total += vectorHeapBytes(item.selection->ordered);
+            } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
+                total += vectorHeapBytes(item.before.ordered) + vectorHeapBytes(item.after.ordered) +
+                         vectorHeapBytes(item.keys);
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 total += vectorHeapBytes(item.keys) + vectorHeapBytes(item.placements) +
                          vectorHeapBytes(item.retired) + vectorHeapBytes(item.selection.ordered);

@@ -153,8 +153,37 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
           "A restored owner supports a second complete author and UI replay");
 }
 
+inline void duplicateSelectionHistory(void (*check)(bool, const char*)) {
+    SceneStore scene;
+    EntityCreateDesc row{};
+    row.kind = EntityKind::Group;
+    const EntityId roots[] = {scene.createEntity(row), scene.createEntity(row)};
+    const EntityId witness = scene.createEntity(row);
+    const EntityId prior[] = {roots[1], roots[0]};
+    scene.setSelectionWithPrimary(prior, roots[0]);
+    const auto before = scene.captureSelection();
+    const auto copies = scene.duplicateEntities(roots);
+    if (copies.size() != 2) return check(false, "Create two independent copy roots");
+    const auto after = scene.captureSelection();
+    check(scene.selectedEntity() == copies.front() && after.ordered.size() == 2,
+          "Duplicate selects the first copied root as primary");
+    const auto matches = [&](const HistorySelection& saved) {
+        const auto live = scene.captureSelection();
+        return live.ordered == saved.ordered && live.primary == saved.primary;
+    };
+    scene.selectSingle(witness);
+    check(scene.undo() && matches(before), "Duplicate Undo restores ordered membership and independent primary");
+    scene.selectSingle(witness);
+    check(scene.redo() && matches(after), "Duplicate Redo ignores later changes to the live selection");
+    scene.destroyEntity(roots[0]);
+    const auto count = scene.count();
+    check(!scene.undo() && scene.count() == count && matches(after) && scene.undoDepth() == 1,
+          "Missing prior selection blocks replay before removing copies");
+}
+
 inline void authorCopyCapacity(void (*check)(bool, const char*)) {
     authorHistoryExchange(check);
+    duplicateSelectionHistory(check);
     SceneStore scene;
     EntityCreateDesc d{};
     d.kind = EntityKind::Group;
