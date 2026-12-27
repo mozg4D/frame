@@ -5754,6 +5754,37 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
 static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
     std::printf("[Test] Full Core: Advanced Polygon/Spline Tools & Extended 3D/Vector I/O (PLY/VTK/3MF/SVG/DXF/glTF) ...\n");
 
+    // U4. A segment masks the free handle on its own side, including a hard segment.
+    {
+        using Mode = spline_edit::TangentMode;
+        SplineCageData cage;
+        cage.vertices.resize(3);
+        cage.segments.resize(1);
+        auto& edge = cage.segments[0];
+        edge.a = 0; edge.b = 1;
+        edge.ha = {0.004, 0, 0};
+        edge.hb = {0, -4e-13, 0};
+        cage.freeHandles = {{0, {-0.002, 0, 0}, {0.09, 0, 0}},
+                            {1, {0, 0.07, 0}, {0, 2e-13, 0}},
+                            {2, {0, 0, -0.002}, {0, 0, 0.006}}};
+        const u32 selection[]{1, 0, 2, 1};
+        CHECK(spline_edit::setVertexHandles(cage, selection, Mode::Equal), "U4 Equal changes the selected stars");
+        CHECK(std::abs(edge.ha.x - 0.003) < 1e-15 &&
+              std::abs(cage.freeHandles[0].in.x + 0.003) < 1e-15 && cage.freeHandles[0].out.x == 0.09,
+              "U4 Equal ignores a shadowed outgoing handle");
+        CHECK(std::abs(edge.hb.y + 3e-13) < 1e-26 && cage.freeHandles[1].in.y == 0.07,
+              "U4 Equal uses the millimetre tolerance for metre-valued cages");
+        CHECK(std::abs(cage.freeHandles[2].out.z - 0.004) < 1e-15 &&
+              !spline_edit::setVertexHandles(cage, selection, Mode::Equal),
+              "U4 floating handles equalize and a repeated Equal is a no-op");
+        CHECK(spline_edit::setVertexHandlesHard(cage, 2) &&
+              length(cage.freeHandles[2].in) == 0 && length(cage.freeHandles[2].out) == 0 &&
+              !spline_edit::setVertexHandlesHard(cage, 2), "U4 free-only Hard edits count exactly once");
+        edge.ha = {};
+        CHECK(!spline_edit::equalizeVertexHandles(cage, 0) && cage.freeHandles[0].out.x == 0.09,
+              "U4 a zero segment still masks its free side");
+    }
+
     // 1. Polygon tools: delete 1 face -> Close Hole, Bridge, Edge Loop, Island, Soft Selection, Insert Vertex, Line Cut, Face Paint
     {
         CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
