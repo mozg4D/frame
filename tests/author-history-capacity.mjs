@@ -134,6 +134,24 @@ export function authorHistoryCapacityChecks() {
       assert.equal(plan.code, spare === 2 ? '' : 'LIMIT_EXCEEDED');
     }
   });
+  check('Stale reservations preserve later IDs and cannot cross a document replacement', () => {
+    const owner = id(20000), {data} = fixture(envelope(0), owner);
+    const row = (hash, n) => ({hash, authoring: {authorData: envelope(0, [source(n)])}});
+    const publish = data.reserveObjects([row(owner, 10001)]);
+    data.reserveObjects([row(owner, 10002), row(id(20001), 10003)])();
+    publish();
+    assert.deepEqual(new Set(data.history(null, null, owner).retired),
+      new Set([id(10000), id(10001), id(10002)]));
+    assert.deepEqual(data.history(null, null, id(20001)).retired, [id(10003)]);
+    // The currently visible envelope excludes two older reservations.
+    assert.throws(() => data.replace(owner, {epoch: data.epoch, revision: 7},
+      [source(10000), source(10001)]), {code: 'CONFLICT'});
+    const stale = data.reserveObjects([row(id(20002), 10004)]);
+    data.invalidateDocument();
+    data.installed();
+    stale();
+    assert.equal(data.history(null, null, id(20002)), null);
+  });
   check('A cancelled copy drops only its own IDs and leaves pending Redo intact', () => {
     const f = fixture(envelope(4095)), updated = source(10000, 1, 'edited');
     f.replace([updated]);

@@ -13875,32 +13875,55 @@ const FrameAuthorData=(()=>{
  let epoch=crypto.randomUUID(),generation=0,fileRevision=0,busy=0,documentReady=false,readRoot=()=>null,writeRoot=()=>error('Native scene not ready','NOT_READY');
  const empty=()=>({version:1,revision:0,records:[]});
 
- const reservationLimits=Object.freeze({owners:4096,ids:65536,ownerIds:4608});let allocations=new Map();
+ const reservationLimits=Object.freeze({owners:4096,ids:65536,ownerIds:4608});
+ let allocations = new Map(), allocationCount = 0, allocationRevision = 0;
  const entriesNodes=values=>values.filter(n=>n.authorData).map(n=>[n.nativeHash,n.authorData]),entriesObjects=values=>values.filter(o=>o.authoring?.authorData).map(o=>[o.hash,o.authoring.authorData]);
- function reservationPlan(entries, base = allocations) {
-   const next = new Map(base);
-   let total = [...next.values()].reduce((n, ids) => n + ids.size, 0);
+ function setReservations(namespace, ids) {
+   const prior = allocations.get(namespace);
+   if (ids === prior) return;
+   allocationCount += (ids?.size || 0) - (prior?.size || 0);
+   if (ids) allocations.set(namespace, ids);
+   else allocations.delete(namespace);
+   ++allocationRevision;
+ }
+ function reservationPlan(entries, base = allocations, checked = false) {
+   const changes = new Map(), token = documentToken, revision = allocationRevision;
+   let owners = base.size, total = base === allocations ? allocationCount : 0;
    for (const [namespace, input] of entries) {
-     const value = envelope(input);
+     const value = checked ? input : envelope(input);
      if (!value) continue;
      if (!owner(namespace)) error('Invalid author allocation owner');
-     const prior = next.get(namespace),
-       ids = new Set([...prior || [], ...value.retired || [], ...value.records.map(r => r.id)]);
-     if (ids.size > reservationLimits.ownerIds)
+     const prior = base.get(namespace);
+     let ids = changes.get(namespace) || prior;
+     function include(id) {
+       if (ids?.has(id)) return;
+       if (ids === prior) {
+         ids = new Set(prior);
+         changes.set(namespace, ids);
+         if (!prior) ++owners;
+       }
+       ids.add(id);
+       ++total;
+     }
+     if (value.retired) for (const id of value.retired) include(id);
+     for (const record of value.records) include(record.id);
+     if (ids && ids.size > reservationLimits.ownerIds)
        error('Author identity reservation owner limit', 'LIMIT_EXCEEDED');
-     total += ids.size - (prior?.size || 0);
-     if (ids.size) next.set(namespace, ids);
-     if (next.size > reservationLimits.owners || total > reservationLimits.ids)
+     if (owners > reservationLimits.owners || total > reservationLimits.ids)
        error('Author identity reservation document limit', 'LIMIT_EXCEEDED');
    }
    return () => {
-     allocations = next; };
+     if (!changes.size || token !== documentToken || base !== allocations) return;
+     if (revision !== allocationRevision) reservationPlan(entries, base, checked)();
+     else for (const [namespace, ids] of changes) setReservations(namespace, ids);
+     changes.clear();
+   };
  }
  function reserveNodes(target,current=[],rootValue=root()){return reservationPlan([['scene',rootValue],...entriesNodes(current),...entriesNodes(target)]);}
  function reserveObjects(target,rootValue=root()){return reservationPlan([['scene',rootValue],...documentReady?entriesNodes(nodes):[],...entriesObjects(target)]);}
  function preflightDocument(objects,rootValue){reservationPlan([['scene',rootValue],...entriesObjects(objects)],new Map());}
  function discardReservations(namespace) {
-   allocations.delete(namespace);
+   setReservations(namespace, undefined);
    replayLimits.delete(namespace);
  }
  // Only unpublished copies can release allocations. Undo keeps the entire ledger.
@@ -13917,7 +13940,7 @@ const FrameAuthorData=(()=>{
      for (const hash of discarded) discardReservations(hash);
      if (rootPublished) {
        discardReservations('scene');
-       if (rootIds) allocations.set('scene', rootIds);
+       if (rootIds) setReservations('scene', rootIds);
        if (rootLimit) replayLimits.set('scene', rootLimit);
      }
    };
@@ -13959,7 +13982,7 @@ const FrameAuthorData=(()=>{
  }
  function root(){return envelope(readRoot());}
  function setRoot(value) {
-   const next = envelope(value), publish = reservationPlan([['scene', next]]);
+   const next = envelope(value), publish = reservationPlan([['scene', next]], allocations, true);
    if (frameValueKey(next) !== frameValueKey(root())) writeRoot(next);
    publish();
    if (mergeLimits.has(value)) {
@@ -13990,13 +14013,16 @@ const FrameAuthorData=(()=>{
  function get(value){if(!owner(value))error('Invalid author owner');return {epoch,owner:value,data:(value==='scene'?root():envelope(resolveOwner(value).authorData))||empty(),runtime:'managed'};}
  function replace(value, expected, records) {
    keys(expected, ['epoch', 'revision']);
-   const current = expected.epoch === epoch ? get(value) : null;
-   if (!current || expected.revision !== current.data.revision)
+   const state = expected.epoch === epoch && get(value);
+   if (!state || expected.revision !== state.data.revision)
      error('Author data changed; read current revision', 'CONFLICT');
-   const previous = current.data, cleanRecords = json(records);
+   const previous = state.data, cleanRecords = json(records), ids = allocations.get(value);
+   // The planner already has every ID in previous. Transmit a distinct ledger only when needed.
+   const extra = ids && (ids.size !== previous.records.length + (previous.retired?.length || 0) ||
+     previous.records.some(r => !ids.has(r.id)) || previous.retired?.some(id => !ids.has(id)));
    const req = {
      previous,
-     allocated: [...allocations.get(value) || []],
+     allocated: extra ? [...ids] : [],
      replayLimit: replayAt(value, previous.revision)?.limit,
      currentEpoch: epoch,
      expectedEpoch: expected.epoch,
@@ -14005,14 +14031,15 @@ const FrameAuthorData=(()=>{
    };
    const res = decodeWasm(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(req)));
    if (res.status !== 0) error(res.error, res.code || 'INVALID_ARGUMENT');
-   if (!res.changed) return current;
+   if (!res.changed) return state;
    const next = res.next, target = value === 'scene' ? null : resolveOwner(value),
-     publish = reservationPlan([[value, previous], [value, next]]);
+     publish = reservationPlan([[value, next]], allocations, true);
    commit(() => {
        if (target) target.authorData = next;
-       else setRoot(next);
+       else writeRoot(next);
        publish();
        rememberLimit(value, next.revision, res.replayLimit);
+       if (!target) notify('records');
      }, false);
    frameSyncEngineVisibility();
    return get(value);
@@ -14114,6 +14141,7 @@ const FrameAuthorData=(()=>{
        generation = 0;
        if (replace) {
          allocations = new Map();
+         allocationCount = 0;
          replayLimits.clear();
        }
        notify('document');
