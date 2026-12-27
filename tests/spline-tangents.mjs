@@ -26,6 +26,8 @@ function editor(core) {
   return Function('globalThis',code+'\nreturn editSplineTangents;')({frameWasm:core});
 }
 function controls(core) {
+  const {splineSetSoft}=core;
+  assert.equal(splineSetSoft(chain(),['v1']).segments.s1.soft,true);
   let calls=0, edges=0, bytes=0, numeric=0;
   const edit=editor({splineTangents(part,...args) {
     calls++;

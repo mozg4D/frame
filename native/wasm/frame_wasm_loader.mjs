@@ -3047,7 +3047,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         splineSetSoft(data, vertices, soft = true, anchor = null) {
-            return this.splineTangents(data, vertices, soft ? 'soft' : 'hard', anchor);
+            return api.splineTangents(data, vertices, soft ? 'soft' : 'hard', anchor);
         },
         splineTangents(data, vertices, action, anchor = null) {
             if (!['soft', 'hard', 'equal'].includes(action)) throw new Error('Unknown spline tangent action');

@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-3gsfH534x8US4Yq6nY2+5qd8N6VyKHIMFDYofvr2BI4=">
-<meta name="frame-version" content="2026 27 dec 21:33">
+<meta name="frame-version" content="2026 27 dec 22:43">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -39412,7 +39412,7 @@ const FrameWasmCore=(()=>{
     sourceAccuracyFastPatch(data,resolvedCells,edgeMap,edgeSubdivs,mode='cad',localBounds=null,planarProofCache=null,cellSigs=null){requireReady();stats.sourceAccuracies++;return spHelpers.sourceAccuracyFastPatch(ex,mem,lastErr,allocCopy,takeBytes,data,resolvedCells,edgeMap,edgeSubdivs,mode,localBounds,planarProofCache,cellSigs);},
     splineDeleteElements(data,opts={}){requireReady();stats.splineAuthorOps++;return spHelpers.splineDeleteElements(ex,mem,lastErr,allocCopy,takeBytes,data,opts);},
     splineWeldVertices(data,target,source){requireReady();stats.splineAuthorOps++;return spHelpers.splineWeldVertices(ex,mem,lastErr,allocCopy,takeBytes,data,target,source);},
-    splineSetSoft(data,vertices,soft=true,anchor=null){return this.splineTangents(data,vertices,soft?'soft':'hard',anchor);},
+    splineSetSoft(data,vertices,soft=true,anchor=null){return api.splineTangents(data,vertices,soft?'soft':'hard',anchor);},
     splineTangents(data,vertices,action,anchor=null){requireReady();stats.splineAuthorOps++;return spHelpers.splineTangents(ex,mem,lastErr,allocCopy,takeBytes,data,vertices,action,anchor);},
     splineSetSegmentsAsSequence(data,segments){requireReady();stats.splineAuthorOps++;return spHelpers.splineSetSegmentsAsSequence(ex,mem,lastErr,allocCopy,takeBytes,data,segments);},
     splineResolveTopology(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineResolveTopology(ex,mem,lastErr,allocCopy,takeBytes,data);},
