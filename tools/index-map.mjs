@@ -50,7 +50,7 @@ const LANDMARKS = [
   ['FrameSplinePhysics', /\bwindow\.FrameSplinePhysics\s*=/, 'XPBD spline vertex-mass physics'],
   ['FrameSpline', /\bwindow\.FrameSpline\s*=/, 'Editable cubic cages, tools & Patch orchestration'],
   // Native WebGPU engine script
-  ['FrameWasmCore', /\bconst\s+FrameWasmCore\s*=/, 'Standalone WASM geometry/IO bridge'],
+  ['FrameWasmCore', /\bconst\s+\{\s*FrameWasmCore\s*,\s*measureClearance\s*\}\s*=/, 'Standalone WASM geometry/IO bridge'],
   ['FrameUnite', /\bconst\s+FrameUnite\s*=/, 'GPU slab/Hermite QEF Unite generator'],
   ['window.frameEngine', /\bwindow\.frameEngine\s*=\s*\(\(\)\s*=>/, 'WebGPU single-device engine root'],
   ['initializeCreaseSettings / normals', /\bfunction\s+initializeCreaseSettings\s*\(/, 'Logical vertex aliases & crease normal leases'],

@@ -36502,7 +36502,7 @@ frameHTMLSourceIdentity=framePlayer?null:FrameHTMLPackage.sourceIdentity(documen
 frameHTMLSourceIdentity?.catch(()=>{});
 // Shared C++23 WASM Core compiled from native/src/ (-O3 + LTO + SIMD128).
 // Loaded once, cached offline by Service Worker, shared across Web Workers via precompiled WebAssembly.Module.
-const FrameWasmCore=(()=>{
+const {FrameWasmCore,measureClearance}=(()=>{
   const MODULE_PATH='wasm/frame-core.wasm';
   const td=new TextDecoder('utf-8'),te=new TextEncoder(),groupText=new TextDecoder('utf-8',{ignoreBOM:true,fatal:true});
   const stats = {
@@ -38458,7 +38458,7 @@ const FrameWasmCore=(()=>{
   function warmup(){readyPromise??=init();return readyPromise;}
   const ID16=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
   function Writer(cap=4096){
-    let buf=new Uint8Array(cap),d=new DataView(buf.buffer),o=0;
+    let buf=typeof cap==='number'?new Uint8Array(cap):cap,d=new DataView(buf.buffer,buf.byteOffset,buf.byteLength),o=0;
     const grow=n=>{if(o+n<=buf.byteLength)return;let nc=buf.byteLength*2;while(nc<o+n)nc*=2;const nb=new Uint8Array(nc);nb.set(buf.subarray(0,o));buf=nb;d=new DataView(buf.buffer);};
     return {
       tag(s){grow(4);for(let i=0;i<4;i++)buf[o++]=s.charCodeAt(i);},
@@ -38493,7 +38493,8 @@ const FrameWasmCore=(()=>{
   }
   function callBytes(fn,payload){const p=allocCopy(payload);try{return takeBytes(fn(p,payload.byteLength>>>0));}finally{ex.frame_wasm_free(p);}}
   // Editor-only clearance records share a mesh payload and exclusion lists.
-  function measureClearance(setA,setB,opts,swept){
+  function measureClearance(setA,setB,opts,{nearest,swept,readback}){
+    if(!nearest&&!swept)return [];
     requireReady();stats.geometryOps++;
     let size=4+24+(swept?32:0)+4*4;
     const encode=list=>(list||[]).map(m=>{
@@ -38508,28 +38509,51 @@ const FrameWasmCore=(()=>{
     const sets=[encode(setA),encode(setB)];
     const strings=list=>(list||[]).map(s=>{const b=te.encode(String(s));size+=4+b.length;return b;});
     const excludes=[strings(opts.excludedIds),strings(opts.excludedPairs)];
-    const w=Writer(size);
-    w.tag(swept?'CLS1':'CLC1');
-    const v=swept?(opts.direction||[1,0,0]):(opts.shiftA||[0,0,0]);
-    for(let k=0;k<3;k++)w.f64(+v[k]||0);
-    if(swept){
-      w.f64(Number.isFinite(+opts.travelMin)?+opts.travelMin:0);
-      w.f64(Number.isFinite(+opts.travelMax)?+opts.travelMax:0);
-      w.f64(Number.isFinite(+opts.clearanceMargin)?+opts.clearanceMargin:0);
-      w.f64(Number.isFinite(+opts.tolerance)?+opts.tolerance:1e-4);
-    }
-    for(const list of sets){
-      w.u32(list.length);
-      for(const m of list){
-        w.block(m.id);w.block(m.occ);w.f64(m.scale);
-        for(let k=0;k<16;k++)w.f64(+m.wm[k]||0);
-        w.block(m.pos,m.vc,m.vc*12);
-        w.block(m.idx,m.ic,m.ic*4);
+    function writeHeader(w,swept){
+      w.tag(swept?'CLS1':'CLC1');
+      const v=swept?(opts.direction||[1,0,0]):(opts.shiftA||[0,0,0]);
+      for(let k=0;k<3;k++)w.f64(+v[k]||0);
+      if(swept){
+        w.f64(Number.isFinite(+opts.travelMin)?+opts.travelMin:0);
+        w.f64(Number.isFinite(+opts.travelMax)?+opts.travelMax:0);
+        w.f64(Number.isFinite(+opts.clearanceMargin)?+opts.clearanceMargin:0);
+        w.f64(Number.isFinite(+opts.tolerance)?+opts.tolerance:1e-4);
       }
     }
-    for(const list of excludes){w.u32(list.length);for(const b of list)w.block(b);}
-    const fn=swept?ex.frame_wasm_clearance_swept:ex.frame_wasm_clearance_closest;
-    const bytes=callBytes(fn,w.finish()),r=Reader(bytes);
+    // Editor readbacks are independent of the WASM heap. Public inputs can alias it.
+    const offset=nearest&&swept?32:0;
+    let p=0;
+    try{
+      if(readback){
+        p=size<=0xffffffff?ex.frame_wasm_alloc(size)>>>0:0;
+        if(!p)throw Error('Frame WASM OOM');
+      }
+      const bytes=p?new Uint8Array(mem.buffer,p,size):new Uint8Array(size);
+      const w=Writer(offset?bytes.subarray(offset):bytes);
+      writeHeader(w,!nearest);
+      for(const list of sets){
+        w.u32(list.length);
+        for(const m of list){
+          w.block(m.id);w.block(m.occ);w.f64(m.scale);
+          for(let k=0;k<16;k++)w.f64(+m.wm[k]||0);
+          w.block(m.pos,m.vc,m.vc*12);
+          w.block(m.idx,m.ic,m.ic*4);
+        }
+      }
+      for(const list of excludes){w.u32(list.length);for(const b of list)w.block(b);}
+      if(w.finish().length!==size-offset)throw Error('Invalid clearance packet size');
+      if(!p)p=allocCopy(bytes);
+      const c=nearest?readClearance(takeBytes(ex.frame_wasm_clearance_closest(p+offset,size-offset)),false):null;
+      if(!swept)return [c];
+      if(nearest){
+        // Reacquire memory after the first call. CLS1 extends the 28-byte CLC1 header by four doubles.
+        stats.geometryOps++;writeHeader(Writer(new Uint8Array(mem.buffer,p,60)),true);
+      }
+      return [c,readClearance(takeBytes(ex.frame_wasm_clearance_swept(p,size)),true)];
+    }finally{if(p)ex.frame_wasm_free(p);}
+  }
+  function readClearance(bytes,swept){
+    const r=Reader(bytes);
     if(bytes.length<13||r.u32()!==(swept?0x4f534c43:0x4f434c43))throw Error(swept?'Invalid CLSO response':'Invalid CLCO response');
     const flags=r.u8(),valid=!!(flags&1);
     if(!swept)return {valid,intersecting:!!(flags&2),distance:r.f64(),pointA:r.v3(),pointB:r.v3(),
@@ -39497,8 +39521,8 @@ const FrameWasmCore=(()=>{
     splineSetSegmentsAsSequence(data,segments){requireReady();stats.splineAuthorOps++;return spHelpers.splineSetSegmentsAsSequence(ex,mem,lastErr,allocCopy,takeBytes,data,segments);},
     splineResolveTopology(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineResolveTopology(ex,mem,lastErr,allocCopy,takeBytes,data);},
     splineValidate(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineValidate(ex,mem,lastErr,allocCopy,takeBytes,data);},
-    clearanceClosest(setA,setB,opts={}){return measureClearance(setA,setB,opts,false);},
-    clearanceSwept(movingSet,staticSet,opts={}){return measureClearance(movingSet,staticSet,opts,true);},
+    clearanceClosest(setA,setB,opts={}){return measureClearance(setA,setB,opts,{nearest:true})[0];},
+    clearanceSwept(movingSet,staticSet,opts={}){return measureClearance(movingSet,staticSet,opts,{swept:true})[1];},
     beltRoute(input={},buildMode=0){requireReady();stats.geometryOps++;return spHelpers.beltRoute(ex,mem,lastErr,allocCopy,takeBytes,input,buildMode);},
     stockAudit(sheet={}){requireReady();stats.geometryOps++;return spHelpers.stockAudit(ex,mem,lastErr,allocCopy,takeBytes,sheet);},
     diagnostics:()=>({
@@ -40636,7 +40660,7 @@ const FrameWasmCore=(()=>{
   });
   globalThis.frameWasm=api;
   warmup().catch(()=>{}); // start() awaits the same promise and reports initialization errors.
-  return api;
+  return {FrameWasmCore:api,measureClearance};
 })();
 // A directional solid field on the renderer's device, with bounded Z slabs.
 const FrameUnite=(()=>{
@@ -77788,48 +77812,34 @@ return splinePipelinePromise;
             const setB = await packMeshes(toMeshes);
             vertsA = setA.reduce((s, m) => s + (m.positions.length / 3), 0);
             vertsB = setB.reduce((s, m) => s + (m.positions.length / 3), 0);
-            if (mode !== 'projection' && setA.length && setB.length) {
-              const c = FrameWasmCore.clearanceClosest(setA, setB, {
-                excludedIds: [...excludedIds],
-                excludedPairs: [...excludedPairs]
-              });
-              if (c.valid) {
-                closest = {
-                  distance: c.distance,
-                  intersecting: c.intersecting,
-                  pointA: c.pointA,
-                  pointB: c.pointB,
-                  fromId: c.idA,
-                  toId: c.idB,
-                  occurrenceA: c.occurrenceA,
-                  occurrenceB: c.occurrenceB,
-                  pairsChecked: c.pairsChecked,
-                  excludedPairs: c.excludedPairs
-                };
-              }
-            }
-            if (wantSweep) {
-              const sw = FrameWasmCore.clearanceSwept(setA, setB, {
-                direction: x,
-                travelMin: a.sweep.min,
-                travelMax: a.sweep.max,
-                clearanceMargin: a.sweep.clearance ?? 0,
-                tolerance: a.sweep.tolerance ?? 1e-4,
-                excludedIds: [...excludedIds],
-                excludedPairs: [...excludedPairs]
-              });
-              sweepRes = {
-                valid: sw.valid,
-                clear: sw.clear,
-                travelMin: sw.travelMin,
-                travelMax: sw.travelMax,
-                clearanceMargin: sw.clearanceMargin,
-                pairsChecked: sw.pairsChecked,
-                excludedPairs: sw.excludedPairs,
-                firstContact: sw.firstContact?.hit ? sw.firstContact : null,
-                minClearance: sw.minClearance?.hit ? sw.minClearance : null
-              };
-            }
+            const [c, sw] = measureClearance(setA, setB, {
+              direction: x, travelMin: a.sweep?.min, travelMax: a.sweep?.max,
+              clearanceMargin: a.sweep?.clearance ?? 0, tolerance: a.sweep?.tolerance ?? 1e-4,
+              excludedIds: [...excludedIds], excludedPairs: [...excludedPairs]
+            }, { nearest: mode !== 'projection' && setA.length && setB.length, swept: wantSweep, readback: true });
+            if (c?.valid) closest = {
+              distance: c.distance,
+              intersecting: c.intersecting,
+              pointA: c.pointA,
+              pointB: c.pointB,
+              fromId: c.idA,
+              toId: c.idB,
+              occurrenceA: c.occurrenceA,
+              occurrenceB: c.occurrenceB,
+              pairsChecked: c.pairsChecked,
+              excludedPairs: c.excludedPairs
+            };
+            if (sw) sweepRes = {
+              valid: sw.valid,
+              clear: sw.clear,
+              travelMin: sw.travelMin,
+              travelMax: sw.travelMax,
+              clearanceMargin: sw.clearanceMargin,
+              pairsChecked: sw.pairsChecked,
+              excludedPairs: sw.excludedPairs,
+              firstContact: sw.firstContact?.hit ? sw.firstContact : null,
+              minClearance: sw.minClearance?.hit ? sw.minClearance : null
+            };
           } finally {
             fastPatchFullLodLocks--;
           }

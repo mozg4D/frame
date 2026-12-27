@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict';
 import {isMainModule, printSuiteResult} from './test-policy.mjs';
-import {createActualBrowserFrameWasmCore, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {createActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 
 // Interpose on JS-facing allocations only. The shipped module still executes every kernel.
 async function allocatorProbe() {
   const live = new Set(), runtime = Object.create(WebAssembly);
-  const state = {step: 0, fail: 0, grow: 0, live};
+  const state = {step: 0, fail: 0, grow: 0, live, packets: []};
   runtime.instantiate = async (mod, imports) => {
     const {exports: ex} = await WebAssembly.instantiate(mod, imports);
     state.ex = ex;
+    const capture = fn => (p, n) => {
+      state.packets.push(new Uint8Array(ex.memory.buffer, p, n).slice());
+      if (state.packets.length === state.fault) throw Error('Kernel fault');
+      const h = fn(p, n);
+      if (state.growBetween) ex.memory.grow(1);
+      return h;
+    };
     return {exports: {
       ...ex,
+      frame_wasm_clearance_closest: capture(ex.frame_wasm_clearance_closest),
+      frame_wasm_clearance_swept: capture(ex.frame_wasm_clearance_swept),
       frame_wasm_alloc(size) {
         if (++state.step === state.fail) return 0;
         const p = ex.frame_wasm_alloc(size);
@@ -24,7 +33,7 @@ async function allocatorProbe() {
       }
     }};
   };
-  state.core = await createActualBrowserFrameWasmCore(runtime);
+  Object.assign(state, await createActualBrowserFrameWasmBridge(runtime));
   assert.equal(live.size, 0);
   return state;
 }
@@ -95,6 +104,28 @@ export async function wasmGeometryBridgeCPU() {
   check('Morph replays point maps, accepts separate polygon buffers and counts each call once');
 
   const probe = await allocatorProbe(), ex = probe.ex;
+  const pair = () => probe.measureClearance([a], [b], options, {nearest: true, swept: true, readback: true});
+  const expected = [probe.core.clearanceClosest([a], [b], options), probe.core.clearanceSwept([a], [b], options)];
+  const packets = probe.packets, ops = probe.core.diagnostics().stats.geometryOps;
+  Object.assign(probe, {step: 0, packets: [], growBetween: true});
+  assert.deepEqual(pair(), expected);
+  assert.deepEqual(probe.packets, packets);
+  assert.equal(probe.step, 1);
+  assert.equal(probe.live.size, 0);
+  assert.equal(probe.core.diagnostics().stats.geometryOps, ops + 2);
+  assert.deepEqual(probe.measureClearance([a], [b], options, {nearest: true, readback: true}), [expected[0]]);
+  assert.deepEqual(probe.measureClearance([a], [b], options, {swept: true, readback: true}), [null, expected[1]]);
+  check('One editor allocation serves two exact clearance packets across memory growth');
+  for (const fault of [1,2]) {
+    Object.assign(probe, {packets: [], growBetween: false, fault});
+    assert.throws(pair, /Kernel fault/);
+    assert.equal(probe.live.size, 0);
+  }
+  Object.assign(probe, {step: 0, fault: 0, fail: 1});
+  assert.throws(pair, /Frame WASM OOM/);
+  assert.equal(probe.live.size, 0);
+  check('Editor clearance releases the shared input after either kernel fails');
+
   const adapt = (pos, idx) => probe.core.morphAdaptPolygon(model, ['a','b','c'], pos, idx);
   const positions = Float32Array.of(0,0,0, 2,0,0, 0,2,0, 1,0,0), indices = Uint32Array.of(0,3,2, 3,1,2);
   for (const fail of [1,2,3]) {
