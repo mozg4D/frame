@@ -312,7 +312,7 @@ struct EditorUiState {
     bool                       isolated            = false;
     u32                        envMode             = 0;
     bool                       lookThroughCamera   = false;
-    f32                        selectedCreaseDeg   = 44.0f;
+    f64                        selectedCreaseDeg   = 44.0;
     bool                       selectedCreaseMixed = false;
     u32                        selectedCompCnt   = 0;
     f32                        smoothedFps     = 60.0f;
@@ -620,9 +620,9 @@ public:
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
     u32         activeMapSlot() const { return activeMapSlot_; }
-    f32         pendingCreaseDeg() const { return pendingCreaseDeg_; }
+    f64         pendingCreaseDeg() const { return pendingCreaseDeg_; }
     bool        pendingCreaseRecordUndo() const { return pendingCreaseRecordUndo_; }
-    f32         pendingCreaseBeforeDeg() const { return pendingCreaseBeforeDeg_; }
+    f64         pendingCreaseBeforeDeg() const { return pendingCreaseBeforeDeg_; }
     f32         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
     void        selectQuadPatchTag(EntityId owner) {
         selectedTagKind_  = SelectedTagKind::QuadPatch;
@@ -1172,8 +1172,8 @@ private:
     Vec4f                       lastHelpRect_{};
 
     // Pending mesh/soft-selection numeric edits communicated to host
-    f32  pendingCreaseDeg_        = 44.0f;
-    f32  pendingCreaseBeforeDeg_  = 44.0f;
+    f64  pendingCreaseDeg_        = 44.0;
+    f64  pendingCreaseBeforeDeg_  = 44.0;
     bool pendingCreaseRecordUndo_ = true;
     f32  pendingSoftSelRadius_    = 0.1f;
 

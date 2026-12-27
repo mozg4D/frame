@@ -146,7 +146,7 @@ struct CanonicalMesh {
     bool               hasAuthoredUv = false; // True when UVs are authored/imported; false uses Frame Cubic Triplanar UV
     bool               hasCustomUvProjection = false; // True when local K::projection 1000mm Cubic UV frame is customized
     Mat4d              uvProjectionMatrix    = Mat4d::identity();
-    f32                creaseAngleDeg = 44.0f; // Matches Frame default polygon crease angle
+    f64                creaseAngleDeg = 44.0; // Matches Frame default polygon crease angle
 
     Aabb3f           bounds{};
     BoundingSphere4f sphere{};

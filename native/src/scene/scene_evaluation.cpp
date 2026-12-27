@@ -1804,7 +1804,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 const u32 subdiv = (qt.cells <= 200u) ? 6u : (qt.cells <= 800u ? 5u : (qt.cells <= 2500u ? 4u : 3u));
                 cad::QuadSplinePatchParams qp{};
                 qp.targetCells    = qt.cells;
-                qp.creaseAngleDeg = std::clamp(qt.sourceBackup->creaseAngleDeg, 5.0f, 175.0f);
+                qp.creaseAngleDeg = static_cast<f32>(std::clamp(qt.sourceBackup->creaseAngleDeg, 5.0, 175.0));
                 qp.organicMode    = true;
                 qp.subdiv         = subdiv;
 

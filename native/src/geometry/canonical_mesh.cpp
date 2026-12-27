@@ -267,7 +267,6 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     auto& uvs             = mesh.uvs;
     auto& indices         = mesh.indices;
     auto& vertexEdgeFlags = mesh.vertexEdgeFlags;
-    const f32 creaseAngleDeg = mesh.creaseAngleDeg;
 
     const size_t origVCount = positions.size();
     const size_t triCount   = indices.size() / 3;
@@ -286,7 +285,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     const bool   useCornerUvs = (cornerUvs.size() == cornerCount);
     const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
-    const f64    creaseDegD   = static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f));
+    const f64    creaseDegD   = std::clamp(mesh.creaseAngleDeg, 0.0, 180.0);
     const f64    cosThreshD   = (creaseDegD >= 179.999)
                                     ? -2.0
                                     : (creaseDegD <= 1e-6

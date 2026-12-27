@@ -262,10 +262,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 for (const auto& s : editSessionBeforeAttr_) ids.push_back(s.id);
                 const auto afterSnaps = captureAttrSnaps(scene, ids);
                 commitAttrSnapsUndo(scene, "Edit Attributes", editSessionBeforeAttr_, afterSnaps);
-            } else if (std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
+            } else if (editFieldId_ == kMeshCreaseDeg ? editStartValue_ != editSessionOrigValue_ :
+                       std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
                 if (editFieldId_ == kMeshCreaseDeg) {
                     const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
-                    pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(editSessionOrigValue_, 0.0, 180.0));
+                    pendingCreaseBeforeDeg_ = std::clamp(editSessionOrigValue_, 0.0, 180.0);
                     if (ev != EditorHostEvent::None) hostEvent = ev;
                 } else {
                     applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
@@ -340,7 +341,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         scrubStartValue_   = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
         scrubLastValue_    = scrubStartValue_;
         scrubCrossingStep_ = stepForNumericSpec(spec, scrubStartValue_);
-        if (fid == kMeshCreaseDeg) pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+        if (fid == kMeshCreaseDeg) pendingCreaseBeforeDeg_ = std::clamp(scrubStartValue_, 0.0, 180.0);
         scrubMutated_      = false;
         scrubEntity_       = scene.selectedEntity();
         scrubAffectsPivot_ = gizmo.pivotEdit();
@@ -1318,7 +1319,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 } else if (scrubLastValue_ != scrubStartValue_) {
                     if (scrubFieldId_ == kMeshCreaseDeg) {
                         const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
-                        pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                        pendingCreaseBeforeDeg_ = std::clamp(scrubStartValue_, 0.0, 180.0);
                         if (ev != EditorHostEvent::None) hostEvent = ev;
                     } else {
                         applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);

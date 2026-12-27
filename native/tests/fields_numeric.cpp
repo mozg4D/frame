@@ -1,0 +1,22 @@
+#include "scene/scene_store.hpp"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+
+// G16-02 / G16-03. Keep authored precision independent of the GPU normals.
+int main() {
+    using namespace frame;
+    CanonicalMesh mesh;
+    plants::PlantParams plant;
+    StockAssetParams stock;
+    for (const double degrees : {44.1, std::nextafter(44., 45.), 0., 180.}) {
+        mesh.creaseAngleDeg = degrees;
+        plant.creaseAngleDeg = degrees;
+        stock.creaseAngleDeg = degrees;
+        assert(mesh.creaseAngleDeg == degrees);
+        assert(plant.creaseAngleDeg == degrees);
+        assert(stock.creaseAngleDeg == degrees);
+    }
+    std::cout << "sizeof mesh, plant, stock, unite: " << sizeof(mesh) << ' ' << sizeof(plant)
+              << ' ' << sizeof(stock) << ' ' << sizeof(cad::UniteParams) << '\n';
+}

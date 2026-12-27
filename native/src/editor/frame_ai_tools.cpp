@@ -1869,7 +1869,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 struct MeshCreaseSnap {
                     Guid128 ownerGuid{};
                     u32     meshIndex      = kInvalidU32;
-                    f32     creaseAngleDeg = 44.0f;
+                    f64     creaseAngleDeg = 44.0;
                 };
                 std::vector<MeshCreaseSnap>                meshCreases;
             };
@@ -2031,7 +2031,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 self.setMeshIndex(ownerEid, mc.meshIndex, (*meshes)[mc.meshIndex].sphere);
                             }
                         }
-                        if (std::abs((*meshes)[mc.meshIndex].creaseAngleDeg - mc.creaseAngleDeg) > 1e-4f) {
+                        if ((*meshes)[mc.meshIndex].creaseAngleDeg != mc.creaseAngleDeg) {
                             (*meshes)[mc.meshIndex].creaseAngleDeg = mc.creaseAngleDeg;
                             mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mc.meshIndex]);
                         }
@@ -2978,7 +2978,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         JobSystem jobs(2);
                         cad::QuadSplinePatchParams qp{};
                         qp.targetCells    = cells;
-                        qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                        qp.creaseAngleDeg = static_cast<f32>(std::clamp(srcMesh.creaseAngleDeg, 5.0, 175.0));
                         qp.organicMode    = true;
                         qp.subdiv         = subdiv;
                         if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr, {}, qt->cachedBvh.get())) {

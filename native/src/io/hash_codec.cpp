@@ -1719,7 +1719,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             cm.indices = obj.indices;
             if (obj.parameters) {
                 if (const FrameValue* ca = obj.parameters->findKey("creaseAngle")) {
-                    cm.creaseAngleDeg = static_cast<f32>(ca->asNumber(44.0));
+                    cm.creaseAngleDeg = ca->asNumber(44.0);
                 }
             }
 
@@ -1927,6 +1927,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     if (const FrameValue* v = lp->findKey("leaf slenderness")) pp.leafSlenderness = std::clamp(v->asNumber(pp.leafSlenderness), 0.0, 100.0);
                     if (const FrameValue* v = lp->findKey("seed"))             pp.seed            = static_cast<u32>(std::clamp<i64>(std::llround(v->asNumber(pp.seed)), 0ll, 99999ll));
                 }
+                if (const auto* ca = obj.parameters->findKey("creaseAngle")) {
+                    pp.creaseAngleDeg = std::clamp(ca->asNumber(44.0), 0.0, 180.0);
+                }
                 parseLibrarySlots(pp.librarySlots);
                 desc.plantParams = pp;
             } else if (ltype == "car" || ltype == "human") {
@@ -1935,7 +1938,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 parseLibrarySlots(desc.stockAssetParams.librarySlots);
                 if (obj.parameters) {
                     if (const FrameValue* ca = obj.parameters->findKey("creaseAngle")) {
-                        desc.stockAssetParams.creaseAngleDeg = static_cast<f32>(std::clamp(ca->asNumber(44.0), 0.0, 180.0));
+                        desc.stockAssetParams.creaseAngleDeg = std::clamp(ca->asNumber(44.0), 0.0, 180.0);
                     }
                 }
                 if (ltype == "human") {
@@ -2222,7 +2225,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 cm.name = obj.name;
                 if (obj.parameters) {
                     if (const FrameValue* ca = obj.parameters->findKey("creaseAngle")) {
-                        cm.creaseAngleDeg = static_cast<f32>(ca->asNumber(44.0));
+                        cm.creaseAngleDeg = ca->asNumber(44.0);
                     }
                 }
                 meshIdx = static_cast<u32>(outMeshes.size());
@@ -5058,10 +5061,15 @@ bool exportSceneToHash(const SceneStore& scene,
             }
             // PWA nativeDecodePlan (index.html:65608) allows creaseAngle ONLY on polygon geometry
             // (including emptyMesh) or library assets without K::spline or plugin authoring.
-            if (!exportedAuthoringSpline && !hasPluginAuthoring &&
-                (isPolygonOwner || kinds[i] == EntityKind::StockAsset) &&
-                sourceMesh && sourceMesh->creaseAngleDeg != 44.0f) {
-                objParams.objectVal.push_back({"creaseAngle", makeDbl(sourceMesh->creaseAngleDeg)});
+            if (!exportedAuthoringSpline && !hasPluginAuthoring) {
+                f64 angle = 44.0;
+                if (isPolygonOwner && sourceMesh) angle = sourceMesh->creaseAngleDeg;
+                else if (isPlant) {
+                    if (const auto* pp = scene.plantParams(eids[i])) angle = pp->creaseAngleDeg;
+                } else if (kinds[i] == EntityKind::StockAsset) {
+                    if (const auto* sap = scene.stockAssetParams(eids[i])) angle = sap->creaseAngleDeg;
+                }
+                if (angle != 44.0) objParams.objectVal.push_back({"creaseAngle", makeDbl(angle)});
             }
             auto retainedTagUid = [&](std::string_view kind, size_t ordinal, Guid128 fallback) {
                 Guid128 chosen = fallback;
@@ -6349,7 +6357,7 @@ bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
         }
     }
 
-    if (std::abs(outAsset.mesh.creaseAngleDeg - sap.creaseAngleDeg) > 1e-4f) {
+    if (outAsset.mesh.creaseAngleDeg != sap.creaseAngleDeg) {
         outAsset.mesh.creaseAngleDeg = sap.creaseAngleDeg;
         mesh_edit::recomputeCreaseNormalsPreservingUvs(outAsset.mesh);
     }

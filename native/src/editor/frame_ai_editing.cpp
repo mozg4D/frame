@@ -2901,7 +2901,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             SplineCageData cage{};
-            const f32 ang = std::clamp((*meshes)[mi].creaseAngleDeg, 1.0f, 180.0f);
+            const f32 ang = static_cast<f32>(std::clamp((*meshes)[mi].creaseAngleDeg, 1.0, 180.0));
             if (!spline_edit::convertMeshToSplinePatch((*meshes)[mi], cage, ang)) return {false, "To SplinePatch failed"};
             if (!scene.convertMeshEntityToSplinePatchInPlace(id, std::move(cage), *meshes, true)) {
                 return {false, "In-place SplinePatch conversion failed"};

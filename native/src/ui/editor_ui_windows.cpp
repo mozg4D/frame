@@ -111,7 +111,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                     applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
                 }
                 if (scrubFieldId_ == kMeshCreaseDeg && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
-                    const f32 restoreDeg = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                    const f64 restoreDeg = std::clamp(scrubStartValue_, 0.0, 180.0);
                     if (const auto* ppCur = scene.plantParams(scrubEntity_)) {
                         plants::PlantParams ppNext = *ppCur;
                         ppNext.creaseAngleDeg = restoreDeg;

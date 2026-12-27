@@ -1163,7 +1163,7 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         return EditorHostEvent::None;
     }
     if (fieldId == kMeshCreaseDeg) {
-        pendingCreaseDeg_        = static_cast<f32>(std::clamp(newValue, 0.0, 180.0));
+        pendingCreaseDeg_        = std::clamp(newValue, 0.0, 180.0);
         pendingCreaseRecordUndo_ = recordUndo;
         pendingCreaseBeforeDeg_  = -1.0f;
         return EditorHostEvent::ApplyMeshCreaseAngle;

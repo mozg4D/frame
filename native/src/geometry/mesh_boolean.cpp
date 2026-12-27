@@ -185,10 +185,10 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     outMesh.name = std::string("Boolean_") + booleanOpLabel(op);
     if (partsA.empty() || partsB.empty()) return false;
 
-    f32 creaseDeg = 44.0f;
+    f64 creaseDeg = 44.0;
     for (const auto& p : partsA) {
         if (p.mesh) {
-            creaseDeg = std::clamp(p.mesh->creaseAngleDeg, 0.0f, 180.0f);
+            creaseDeg = std::clamp(p.mesh->creaseAngleDeg, 0.0, 180.0);
             break;
         }
     }
@@ -373,7 +373,7 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
         edgeMap[eab].push_back({static_cast<u32>(t), 4u});
     }
 
-    const f32 cosHard = std::cos(creaseDeg * (kPiF / 180.0f));
+    const f32 cosHard = std::cos(static_cast<f32>(creaseDeg) * (kPiF / 180.0f));
     for (const auto& [ek, refs] : edgeMap) {
         bool mark = (refs.size() != 2);
         if (!mark && refs.size() == 2) {

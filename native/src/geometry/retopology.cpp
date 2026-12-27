@@ -927,7 +927,7 @@ bool isotropicRemesh(const CanonicalMesh& input,
     }
     if (!std::isfinite(L) || L <= 1e-9f) return false;
     const f32 highL = L * (4.0f / 3.0f);
-    const f32 cosCrease = std::cos(input.creaseAngleDeg * (kPiF / 180.0f));
+    const f32 cosCrease = std::cos(static_cast<f32>(input.creaseAngleDeg) * (kPiF / 180.0f));
     const u32 iters = std::clamp(iterations, 1u, 8u);
 
     for (u32 iter = 0; iter < iters; ++iter) {
@@ -1086,7 +1086,7 @@ bool subdivideMesh(const CanonicalMesh& input,
             }
         }
 
-        const f32 cosCrease = std::cos(cur.creaseAngleDeg * (kPiF / 180.0f));
+        const f32 cosCrease = std::cos(static_cast<f32>(cur.creaseAngleDeg) * (kPiF / 180.0f));
         for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
             auto& ea = edgeMap[topo.uniqueEdges[ei]];
             const auto& inc = topo.edgeIncidentTris[ei];

@@ -1365,7 +1365,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     std::optional<plants::PlantParams> beforePlant, afterPlant;
                     std::optional<CameraParams> beforeCamera, afterCamera;
                     std::optional<StockAssetParams> beforeStock, afterStock;
-                    std::vector<std::pair<Guid128, std::pair<u32, f32>>> beforeMeshCrease, afterMeshCrease;
+                    std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
                     bool touchedName = false, touchedVis = false, touchedParams = false, touchedMeshCrease = false;
                 };
                 struct WriteRef {
@@ -1448,7 +1448,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     if (pl.preset != pr) {
                         const u32 savedSeed = pl.seed;
                         const f64 savedGrowth = pl.growth, savedDay = pl.dayOfYear, savedDensity = pl.density, savedTwig = pl.twigThickness;
-                        const f32 savedCrease = pl.creaseAngleDeg;
+                        const f64 savedCrease = pl.creaseAngleDeg;
                         pl = plants::defaultPlantParams(pr, pl.unitScale);
                         pl.seed = savedSeed; pl.growth = savedGrowth; pl.dayOfYear = savedDay;
                         pl.density = savedDensity; pl.twigThickness = savedTwig; pl.creaseAngleDeg = savedCrease;
@@ -1691,8 +1691,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                             auto& b = bags.at(g);
                             for (size_t ci = 0u; ci < b.afterMeshCrease.size(); ++ci) {
                                 const auto& [mg, pairVal] = b.afterMeshCrease[ci];
-                                const f32 targetAng = pairVal.second;
-                                const f32 beforeAng = b.beforeMeshCrease[ci].second.second;
+                                const f64 targetAng = pairVal.second;
+                                const f64 beforeAng = b.beforeMeshCrease[ci].second.second;
                                 if (targetAng == beforeAng) continue;
                                 const EntityId meid = scene.findByGuid(mg);
                                 if (!meid.isValid() || !scene.isAlive(meid)) continue;
@@ -1756,7 +1756,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                     for (size_t ci = 0u; ci < vec.size(); ++ci) {
                                         const auto& [mg, pairVal] = vec[ci];
                                         const u32 targetMi = pairVal.first;
-                                        const f32 targetAng = pairVal.second;
+                                        const f64 targetAng = pairVal.second;
                                         if (targetMi >= meshes->size()) continue;
                                         const EntityId meid = targetScene.findByGuid(mg);
                                         if (meid.isValid() && targetScene.isAlive(meid)) {

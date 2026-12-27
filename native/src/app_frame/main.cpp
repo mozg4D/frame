@@ -1616,7 +1616,7 @@ int main(int argc, char** argv) {
                 } else {
                     cad::QuadSplinePatchParams qp{};
                     qp.targetCells    = cells;
-                    qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                    qp.creaseAngleDeg = static_cast<f32>(std::clamp(srcMesh.creaseAngleDeg, 5.0, 175.0));
                     qp.organicMode    = true;
                     qp.subdiv         = subdiv;
                     if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
@@ -2516,7 +2516,7 @@ int main(int argc, char** argv) {
         const u32 mIdx = scene.meshIndices()[slot];
         if (mIdx >= assets.canonical.size()) { statusBanner = "Select a polygon mesh for To Spline Patch"; return; }
         SplineCageData cage{};
-        if (!spline_edit::convertMeshToSplinePatch(assets.canonical[mIdx], cage, assets.canonical[mIdx].creaseAngleDeg)) {
+        if (!spline_edit::convertMeshToSplinePatch(assets.canonical[mIdx], cage, static_cast<f32>(assets.canonical[mIdx].creaseAngleDeg))) {
             statusBanner = "Could not convert mesh to Spline Patch";
             return;
         }
@@ -4415,7 +4415,7 @@ int main(int argc, char** argv) {
                 } else {
                     cad::QuadSplinePatchParams qp{};
                     qp.targetCells    = cells;
-                    qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                    qp.creaseAngleDeg = static_cast<f32>(std::clamp(srcMesh.creaseAngleDeg, 5.0, 175.0));
                     qp.organicMode    = true;
                     qp.subdiv         = subdiv;
                     if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
@@ -7732,9 +7732,9 @@ int main(int argc, char** argv) {
         {
             std::vector<u32> selCreaseMeshes;
             bool hasFirst = false;
-            f32 firstDeg  = 44.0f;
+            f64 firstDeg  = 44.0;
             bool mixedDeg = false;
-            auto noteDeg = [&](f32 d) {
+            auto noteDeg = [&](f64 d) {
                 if (!hasFirst) { firstDeg = d; hasFirst = true; }
                 else if (std::abs(d - firstDeg) > 1e-3f) mixedDeg = true;
             };
@@ -8551,7 +8551,7 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::ApplyMeshCreaseAngle: {
-            const f32 targetDeg = std::clamp(editorUi.pendingCreaseDeg(), 0.0f, 180.0f);
+            const f64 targetDeg = std::clamp(editorUi.pendingCreaseDeg(), 0.0, 180.0);
 
             std::vector<EntityId> selEntities;
             auto addSelEnt = [&](EntityId eid) {
@@ -8625,7 +8625,7 @@ int main(int argc, char** argv) {
                     }
                     creaseScrubCacheValid = true;
                 };
-                auto syncOwnerCreaseMeta = [&](f32 deg) {
+                auto syncOwnerCreaseMeta = [&](f64 deg) {
                     for (EntityId eid : selEntities) {
                         if (!scene.isAlive(eid)) continue;
                         if (const auto* pp = scene.plantParams(eid)) {
@@ -8668,7 +8668,7 @@ int main(int argc, char** argv) {
                     compTopoDirty  = true;
                     gpuMeshesDirty = true;
                 } else {
-                    const f32 beforeDegHint = editorUi.pendingCreaseBeforeDeg();
+                    const f64 beforeDegHint = editorUi.pendingCreaseBeforeDeg();
                     struct CreaseSnap {
                         u32           meshIdx;
                         CanonicalMesh before;
@@ -8684,7 +8684,7 @@ int main(int argc, char** argv) {
                                 if (cmIdx == mIdx) { before = cmSnap; foundCached = true; break; }
                             }
                         }
-                        if (!foundCached && beforeDegHint >= 0.0f && std::abs(before.creaseAngleDeg - beforeDegHint) > 1e-4f) {
+                        if (!foundCached && beforeDegHint >= 0.0f && before.creaseAngleDeg != beforeDegHint) {
                             before.creaseAngleDeg = beforeDegHint;
                             mesh_edit::recomputeCreaseNormalsPreservingUvs(before);
                         }
