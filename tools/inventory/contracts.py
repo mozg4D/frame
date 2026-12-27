@@ -236,8 +236,31 @@ def public_rows(scan, sources, registry):
                'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +
         locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.authorPlanReplace(', 'ex.frame_wasm_author_validate_v1(',
                'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
-        'Share AuthorData schema validation, typed ref remap, merge, closure and semantic CAS planning.',
+        'Share schema validation, reference remapping, semantic replacement and inverse capacity planning.',
         'U9', 'shared')
+    for name in ('edit.paste', 'scene.merge'):
+        add(name, 'portable author root merge',
+            locate(sources, 'editor/author_contract.cpp', 'AuthorStatus mergeAuthorEnvelopes(', 'AuthorStatus preflightReplay(') +
+            locate(sources, 'scene/scene_store.cpp', 'AuthorTransfer::prepare(', 'const auto status = mergeAuthorEnvelopes(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::mergeAuthorEnvelopes(') +
+            locate(sources, WEB, 'globalThis.frameWasm.authorTransform(1,', 'ex.frame_wasm_author_transform_v1(') +
+            (locate(sources, 'scene/scene_store.cpp', 'author.prepare(scene,') +
+             locate(sources, WEB, 'g.clipboard ? FrameAuthorData.merge(') if name == 'edit.paste' else
+             locate(sources, 'io/hash_codec.cpp', 'author.prepare(scene,') +
+             locate(sources, WEB, 'const mergedAuthorData = FrameAuthorData.merge(')),
+            'Append in source order, remap typed references and admit the entire inverse. Keep the destination ledger.',
+            'U3', 'shared')
+    for name in ('edit.copy', 'scene.export'):
+        add(name, 'portable outgoing record traversal',
+            locate(sources, 'editor/author_contract.cpp', 'void AuthorClosure::follow(', 'graph.follow(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::computeAuthorClosure(') +
+            locate(sources, WEB, 'globalThis.frameWasm.authorTransform(2,', 'ex.frame_wasm_author_transform_v1(') +
+            (locate(sources, 'scene/scene_store.cpp', 'closure.include(') +
+             locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(), clip.objects)') if name == 'edit.copy' else
+             locate(sources, 'editor/frame_ai_tools.cpp', 'closure.include(') +
+             locate(sources, WEB, 'FrameAuthorData.closureQuery(FrameAuthorData.root())')),
+            'Visit each reachable root once. Ignore unresolved and incoming-only links. Protect referenced retired IDs.',
+            'U3', 'shared')
     add('authorData.replace', 'host author publication and replay',
         locate(sources, WEB, 'function replace(value, expected, records)', 'function checkpoint(before)', 'function frameUndoUI(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'commitAuthorEnvelope(guid,', 'auto commitAuthorEnvelope ='),
@@ -372,7 +395,15 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function resolveRowOrder(', 'function resolveGroupSlot(', 'ex.frame_wasm_write_row_order_v1('),
         'Resolve drops, group insertion and promotion by live GUID. Preserve untouched row order and exchange prior neighbors on replay.',
         'U2.2', 'shared')
-    add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
+    add('scene.update', 'portable Browser copy placement',
+        locate(sources, 'editor/ungroup.cpp', 'uint32_t planDrop(', 'uint32_t copyRows(', 'return planDrop(rows, target, zone, true)') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copyRows(', 'SceneStore::reparentOrReorderRootsWithUndo(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::copyRows(') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo(browserDragRoots_, tgt, zone, copy)') +
+        locate(sources, WEB, 'window.frameEngine.duplicateRows(ids,', 'function planRowCopy(', 'FrameWasmCore.moveRows(objects,', 'ex.frame_wasm_copy_rows_v1('),
+        'Find copy roots, descendants, parent and insertion cut before changing selection. Reject stale or cyclic drops.',
+        'U3', 'shared')
+    add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(', 'return planDrop(rows, target, zone, false)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +
         locate(sources, WEB, 'globalThis.frameWasm.moveRows(', 'ex.frame_wasm_move_rows_v1('),

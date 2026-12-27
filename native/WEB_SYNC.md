@@ -2,6 +2,39 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3x Reversible author transfers
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/7937545f9008f2179aba9e038f865a4b0c3e88a7) · [Evidence](evidence/U3x.json) · Source `8f0505ed` · `2026 27 dec 18:36` · Core `3101d01d50540346865569a1ae641bda05ff3e7b167b9b68720339e31a3a5079`
+
+**Shared decisions.** [Copy placement](src/editor/ungroup.cpp) determines the selected roots, branch order, parent and insertion point before either host changes selection. [Author traversal and merge](src/editor/author_contract.cpp) follow outgoing references, including cycles and referenced tombstones. Paste and Merge append rows in the saved order and admit the inverse before publication. Each history entry owns its capacity constraint. Evicting that entry releases the constraint. Cancellation discards provisional identities. The native clipboard now uses the same traversal as partial HASH export. The separate Browser branch clone, native drop order callbacks, reference parser and API envelope decoder have also been removed.
+
+**Failures reproduced.** A Ctrl-drag of an unselected Browser row could replace the prior focus even after refusal or Undo. Both input adapters now defer this selection through the drag threshold. Native disk and packed Player loads stop on failed HASH admission. Mutable Open rejects repeated owners, malformed data, oversized ledgers and legacy maps whose canonical form cannot reopen.
+
+**Checks.** The delivered PWA and EXE passed 179 author routes including return saves, plus a 500-entry history check per host. The isolated hardware runs used WebGPU at DPR 1 and DX12. They covered actual browser pointer events and injected desktop editor events, including Ctrl at press or release. Physical mouse input remains unverified. Each host passed 67 shared checks. Four focused native suites passed 894 assertions and the desktop gesture suite passed 42. Scene Control passed 882 browser checks. The paired release also passed standalone HTML, offline Player and EXE export checks. The [inventory](../tools/inventory/architecture.py) checks both consuming paths and the final binaries for the three new common decisions. Separate identity ledgers, resource installation, hierarchy creation, JS binary encoding and history dispatch remain open.
+
+**Measured latency in ms.** Same machine, Chromium 156, RTX 2080 Ti, DPR 1. Two sessions per version in U3w, U3x, U3x, U3w order. Each cell shows median / p95. The 512-record edit ran inside the page. Other timings include command transport. Copy through export use a 128-record cycle.
+
+| Operation | Calls per version | U3w PWA | U3x PWA | U3w EXE | U3x EXE |
+|---|---:|---:|---:|---:|---:|
+| Edit 512 object records | 40 | 109.1 / 119.0 | 38.3 / 40.9 | — | — |
+| Write 128 records | 20 | 46.745 / 53.573 | 29.975 / 32.122 | 3.629 / 3.848 | 3.343 / 3.421 |
+| Copy | 24 | 14.377 / 17.953 | 9.024 / 9.842 | 0.294 / 0.330 | 0.346 / 0.409 |
+| Paste | 24 | 58.366 / 76.525 | 29.935 / 36.901 | 1.464 / 1.608 | 2.639 / 3.019 |
+| Undo | 24 | 73.189 / 87.755 | 38.305 / 40.658 | 0.336 / 0.473 | 0.296 / 0.473 |
+| Redo | 24 | 81.173 / 94.287 | 43.409 / 46.709 | 0.326 / 0.449 | 0.218 / 0.345 |
+| Export subset | 24 | 41.325 / 53.433 | 19.116 / 22.310 | 1.351 / 1.514 | 1.439 / 1.758 |
+
+**Remaining costs.** Desktop Paste gained 1.175 ms at the median. Check reference conversion and admission costs before changing the validation path. A separate DX12 Duplicate with 512 records and 32 self-references per record retained 1,978,768 bytes in history compared with 218,000 bytes for the same records without references. These figures measure the history owner's byte accounting. The next block covers file localization and stored references.
+
+**Bytes versus U3w.** Script bodies grew by 9,702 bytes to 3,960,309. Common C++ translation units shrank by 8,772 and desktop C++ by 12,860. Headers grew by 9,065 and the WASM adapter by 1,690. Of the reviewed decisions, 15 now have a common implementation. Eight commands still split work across hosts. The report also lists four separate algorithms, three required adapters and seven retired handlers. These counts cover reviewed paths only.
+
+| Artifact | Bytes | Change | Brotli 11 change |
+|---|---:|---:|---:|
+| index.html | 4,198,670 | +9,702 | +2,439 |
+| frame-core.wasm | 5,551,673 | +10,949 | +2,951 |
+| Frame.exe | 24,587,288 | +9,982 | — |
+| Frame.html | 8,977,987 | +9,503 | — |
+
 ## U3w Author record interchange
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/ec812c74524a48519b208be7463d8bcb1e5ea0e1) · [Evidence](evidence/U3w.json) · Source `d6c8ff69` · `2026 27 dec 16:49` · Core `1a3e3815eb780d2fad0673783804349cdc985c458c6195f64a8bdedb7fe60932`

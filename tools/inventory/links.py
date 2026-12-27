@@ -340,6 +340,29 @@ def require_author_links(pc, web, objects, functions, exports, refs):
                 wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web)
 
 
+def require_transfer_links(pc, web, objects, functions, exports, refs):
+    """Check desktop decisions plus exported, referenced WASM adapters after LTO."""
+    decisions = {
+        'authorMerge': ('frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
+                        'frame_wasm_author_transform_v1', 'author_contract.cpp'),
+        'authorClosure': ('frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
+                          'frame_wasm_author_transform_v1', 'author_contract.cpp'),
+        # Both single-line wrappers inline into the desktop consumer. Require the
+        # actual linked algorithm for both modes and the distinct ABI for each.
+        'browserDrop': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
+                        'frame_wasm_move_rows_v1', 'ungroup.cpp'),
+        'browserCopy': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
+                        'frame_wasm_copy_rows_v1', 'ungroup.cpp'),
+    }
+    linked = functions & set(exports) & refs
+    proof = {}
+    for key, (fn, consumer, abi, obj) in decisions.items():
+        if obj not in objects or fn not in pc or consumer not in pc or abi not in linked:
+            raise ValueError('Missing final transfer link for ' + key)
+        proof[key] = dict(desktop=fn, caller=consumer, wasmExport=abi, wasmStandalone=fn in web)
+    return proof
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -418,10 +441,6 @@ def link_report(registry, sources, desktop, wasm_dir):
     place_abi = 'frame_wasm_place_hierarchy_v1'
     if placement not in pc or place_abi not in functions or place_abi not in exports or place_abi not in refs:
         raise ValueError('Missing group placement link evidence')
-    move = 'frame::editor::moveRows'
-    drop = 'frame_wasm_move_rows_v1'
-    if move not in pc or drop not in functions or drop not in exports or drop not in refs:
-        raise ValueError('Missing portable Browser drop link evidence')
     row_order = 'frame::editor::writeRowOrder'
     row_abi = 'frame_wasm_write_row_order_v1'
     if row_order not in pc or row_abi not in functions or row_abi not in exports or row_abi not in refs:
@@ -510,7 +529,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    numericScrub=scrub_links,
                    fieldsContract=fields_links,
                    authorContract=author_links,
-                   browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
+                   **require_transfer_links(pc, web, objects, functions, exports, refs),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),

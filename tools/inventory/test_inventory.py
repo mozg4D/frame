@@ -9,7 +9,7 @@ from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
-                   require_project_links, require_rescale_links,
+                   require_project_links, require_rescale_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
@@ -326,6 +326,21 @@ class InventoryTests(unittest.TestCase):
             require_fields_links(pc, web, {'frame_ai_collaboration.cpp'}, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_fields_links(pc, web, objects, set(abis[:2]), abis, set(abis))
+
+    def test_transfer_paths_need_decisions_and_product_callers(self):
+        pc = {'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
+              'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
+              'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
+        objects = {'author_contract.cpp', 'ungroup.cpp'}
+        abi = {'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
+        proof = require_transfer_links(pc, set(), objects, abi, abi, abi)
+        self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop'})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_transfer_links(pc - {missing}, set(), objects, abi, abi, abi)
+        for missing in abi:
+            with self.assertRaises(ValueError):
+                require_transfer_links(pc, set(), objects, abi, abi, abi - {missing})
 
     def test_author_link_proof_requires_objects_consumer_and_wasm_exports(self):
         pc = {'frame::editor::ai_detail::registerCollaborationAndData'}

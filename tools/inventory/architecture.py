@@ -16,6 +16,9 @@ DECISIONS = {
     'portable object selection and focus': 'selection',
     'portable Browser row order': 'rowOrder',
     'portable Browser drop': 'browserDrop',
+    'portable Browser copy placement': 'browserCopy',
+    'portable author root merge': 'authorMerge',
+    'portable outgoing record traversal': 'authorClosure',
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable admission and transaction policy': 'commands',
@@ -30,10 +33,23 @@ PARTIAL = {
     'fields.write': 'host field classification and publication',
     'scene.group': 'group journals retained on each host',
     'edit.history': 'separate UI, resource and desktop histories',
+    'edit.copy': 'separate geometry capture and clipboard storage',
+    'edit.paste': 'separate owner restoration and resource installation',
+    'scene.merge': 'separate geometry, material and document publication',
+    'scene.export': 'separate scene dependency discovery and HASH assembly',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('G21-01', WEB, 'function cloneBranch(', 'Pre-engine copy of Browser nodes with duplicate native identities'),
+    ('G21-01', 'native/src/scene/scene_hierarchy.cpp', 'HistoryCustomOp ordOp{}',
+     'Per-drop order replay callbacks'),
+    ('G15-04', 'native/src/io/hash_codec.cpp', 'bool parseJsonAuthorStr(',
+     'Standalone HASH reference JSON parser'),
+    ('G15-04', 'native/src/editor/frame_ai_collaboration.cpp', 'auto frameValueToAuthorEnvelope =',
+     'API-only envelope decoder'),
+    ('G7-03', 'native/src/editor/author_contract.cpp', 'computeAuthorClosureIds(',
+     'Independent clipboard root traversal'),
     ('G11-06', WEB, 'Reflect.ownKeys(descriptors).sort((a, b) => String(a).localeCompare(String(b)))',
      'Locale-dependent recursive author field sort'),
     ('G11-06', 'native/src/editor/frame_ai_collaboration.cpp', '[](const AuthorRecord* a, const AuthorRecord* b) { return a->id < b->id; }',
@@ -89,6 +105,8 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
+        'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
+            + locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger('),
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
                                         'function decode(input,reviver,stringsOnly=false){')
             + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
