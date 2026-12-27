@@ -13813,11 +13813,6 @@ const FrameAuthorData=(()=>{
    if (err) error(err);
    return ref;
  }
- function record(r) {
-   const err = globalThis.frameWasm.authorValidate(2, encodeChecked(r));
-   if (err) error(err);
-   return r;
- }
  function envelope(input) {
    if (input === undefined || input === null) return null;
    const value = copyJson(input);
