@@ -17691,24 +17691,9 @@ function add(type){
   if(type==='infinite'&&lightPlacement&&focusId){const n=node(focusId);if(n)window.frameEngine?.initializeLight?.(n.nativeHash,lightPlacement);}
   frameSelectEngineObjects(false);activateTab('tabAttributes');$('obScroll').scrollTop=0;
 }
-function cloneBranch(id, parent, map = new Map()) {
-  const original = node(id), list = children(id).map(n => n.id), copy = structuredClone(original);
-  copy.id = 'n' + (++serial);
-  map.set(id, copy.id);
-  copy.parent = parent;
-  nodes.push(copy);
-  for (const child of list) cloneBranch(child, copy.id, map);
-  return copy.id;
-}
 function duplicate() {
   if (window.frameEngine?.scene)
     return window.frameEngine.duplicateSelection().catch(fileOperationError);
-  commit(() => {
-      const ids = roots(selected).map(id => cloneBranch(id, node(id).parent));
-      selected = new Set(ids);
-      focusId = ids[0];
-      selectedTag = null;
-    });
 }
 function framePruneRemovedMaterials(before){
   const alive=new Set(nodes.map(n=>n.id)),removed=before.nodes.filter(n=>!alive.has(n.id));if(!removed.length)return;
@@ -19688,8 +19673,13 @@ $('attrContent').oncontextmenu = $('hud').oncontextmenu =
 };
 
 async function moveRows(ids, target, mode, copy) {
+  if (copy) {
+    if (window.frameEngine?.scene)
+      return window.frameEngine.duplicateRows(ids, target?.id, mode).catch(fileOperationError);
+    return;
+  }
   let reparentBefore = null, detached = false;
-  if (!copy && FramePlugins.hooks().some(h => h.beforeReparent)) {
+  if (FramePlugins.hooks().some(h => h.beforeReparent)) {
     reparentBefore = snapshot();
     const parent = target ? (mode === 'child' ? target : node(target.parent)) : null;
     frameBatchDepth++;
@@ -19701,35 +19691,19 @@ async function moveRows(ids, target, mode, copy) {
   }
   if (detached) frameBatchDepth++;
   try {
-    if (copy && window.frameEngine?.scene) {
-      window.frameEngine.duplicateRows(ids, target?.id, mode).catch(fileOperationError);
-      return;
-    }
-    const plan=branches=>globalThis.frameWasm.moveRows(nodes,branches,target,mode,frameLookupNode);
     globalThis.frameWasm.finishGesture(5,()=>{
-      let edit=copy?null:plan(ids);
-      if(!edit&&!copy)return;
+      const edit=globalThis.frameWasm.moveRows(nodes,ids,target,mode,frameLookupNode);
+      if(!edit)return;
       const apply=()=>{
-        let focus=edit?.primary.id;
-        if(copy){
-          const mapping=new Map(),parent=target?(mode==='child'?target.id:target.parent):null;
-          const clones=ids.map(id=>cloneBranch(id,parent,mapping));
-          edit=plan(clones);
-          focus=clones[0];
-          selected=new Set([...selected].map(id=>mapping.get(id)).filter(id=>id!=null));
-          if(!selected.size)selected=new Set(clones);
-        }
-        if(edit){
-          if(copy||!window.frameEngine?.scene)
-            for(const {node,parent} of edit.roots)node.parent=parent;
-          nodes=edit.order;
-        }
+        if(!window.frameEngine?.scene)
+          for(const {node,parent} of edit.roots)node.parent=parent;
+        nodes=edit.order;
         if(target)target.folded=false;
-        focusId=anchorId=focus;
+        focusId=anchorId=edit.primary.id;
         selectedTag=null;
         selectedTags.clear();
       };
-      if(!copy&&window.frameEngine?.scene)window.frameEngine.commitBrowserMove(edit,target,apply);
+      if(window.frameEngine?.scene)window.frameEngine.commitBrowserMove(edit,target,apply);
       else commit(apply);
     });
   }finally{if(detached){frameBatchDepth--;checkpoint(reparentBefore);}}}
@@ -39106,11 +39080,12 @@ const FrameWasmCore=(()=>{
         return {objects:Array.from({length:count},(_,i)=>list[order[2*i]]),primary:list[order[1]]};
       }finally{if(ptr)ex.frame_wasm_free(ptr);}
     },
-    moveRows(list,ids,target,mode,lookup){
+    moveRows(list,ids,target,mode,lookup,copy=false){
       requireReady();
       const count=list.length,bytes=count*12,none=0xffffffff;
+      const key=copy?'hash':'id';
       const zone=target?({before:-1,child:0,after:1})[mode]:2;
-      const at=target?lookup(target.id,'slot'):none;
+      const at=target?lookup(target[key],'slot'):none;
       if(!count||!Number.isInteger(zone)||at==null||target&&list[at]!==target)return null;
       if(bytes>0xffffffff)throw RangeError('Browser rows exceed WASM memory');
       const ptr=ex.frame_wasm_alloc(bytes)>>>0;
@@ -39131,17 +39106,18 @@ const FrameWasmCore=(()=>{
           if(!data[i*3+1])data[i*3+1]=first?4:1;
           first=false;
         }
-        if(!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
-        const order=new Array(count),roots=[],moving=[];
+        const cut=copy?ex.frame_wasm_copy_rows_v1(ptr,count,at,zone)>>>0:null;
+        if(copy?cut===none:!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
+        const order=copy?null:new Array(count),roots=[],moving=[];
         let primary;
         for(let i=0;i<count;i++){
-          order[i]=list[data[i*3+2]];
+          if(order)order[i]=list[data[i*3+2]];
           const role=data[i*3+1];
           if(role>=2)moving.push(list[i]);
           if(role===4)primary=list[i];
-          if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
+          if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.[key]??null});
         }
-        return {order,roots,primary,moving};
+        return copy?{cut,roots,primary,moving}:{order,roots,primary,moving};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children,readPose){
@@ -56750,6 +56726,25 @@ fn occupied(p:vec2i,channel:u32)->bool{
       );
       draw();
     }
+    function planRowCopy(objects, sources, {target, mode}) {
+      const index = new Map();
+      for (let i = 0; i < objects.length; ++i) index.set(objects[i].hash, i);
+      const anchor = target == null ? null : objects[index.get(target)];
+      if (target != null && !anchor) throw Error('Missing copy destination');
+      const plan = FrameWasmCore.moveRows(objects, sources, anchor, mode, h => index.get(h), true);
+      if (!plan) throw Error('Invalid copy destination or hierarchy cycle');
+      const changes = new Map();
+      frameReadHierarchy(() => {
+        for (const {node: {hash}, parent} of plan.roots) {
+          const source = frameNodeByHash(hash), into = parent == null ? null : frameNodeByHash(parent);
+          if (!source || (parent != null && !into)) throw Error('Missing copy owner');
+          const change = prepareParentChange(source, into);
+          if (!change) throw Error('Invalid copy parent frame');
+          if (change.changed) changes.set(hash, {parent, matrix: change.local});
+        }
+      });
+      return {changes, cut: plan.cut, roots: plan.roots.map(r => r.node.hash), objects: plan.moving};
+    }
     async function duplicateGizmoObjects(g){const finishAuthoring=FrameAuthorData.begin();try{
       await FramePlugins.flush({author:true});
       if (g.copySources) {
@@ -56758,11 +56753,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       const existingMeshes = new Set(scene.meshes), gpu = renderer, currentObjects = poseObjects(),
         objects = g.clipboard?.objects || currentObjects,
+        drop = g.destination && planRowCopy(objects, g.copySources, g.destination),
         // A Cloner breaks transform inheritance, but its children are still copied with it.
-        roots = g.clipboard?.roots || (g.copySources ?
+        roots = drop?.roots || g.clipboard?.roots || (g.copySources ?
           frameSelectionRoots(g.copySources, h => nativeValue(h, 'parent')?.[0]) : selectedRoots()),
-        ids = new Set(roots.flatMap(h => objectDescendants(h, objects))),
-        mapping = new Map([...ids].map(h => [h, FrameHash.newId()])), specs = [],
+        ids = drop ? null : new Set(roots.flatMap(h => objectDescendants(h, objects))),
+        sources = drop?.objects || objects.filter(o => ids.has(o.hash)),
+        mapping = new Map(sources.map(o => [o.hash, FrameHash.newId()])), specs = [],
         created = [];
       const importedAuthorData = g.clipboard ?
         (g.clipboard.records?.get(FrameHash.K.parameters)?.value || {}).authorData || null : null,
@@ -56774,7 +56771,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         mapping,
         rootMapping
       ) : null;
-      FrameAuthorData.reserveObjects(objects.filter(o=>ids.has(o.hash)).map(o=>({hash:mapping.get(o.hash),authoring:o.authoring})),g.clipboard?mergedAuthorData:FrameAuthorData.root());
+      FrameAuthorData.reserveObjects(sources.map(o=>({hash:mapping.get(o.hash),authoring:o.authoring})),g.clipboard?mergedAuthorData:FrameAuthorData.root());
       g.copyMapping = mapping;
       g.copyBefore = {
         objects: currentObjects.map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
@@ -56783,7 +56780,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         authorData: FrameAuthorData.root()
       };
       try{
-        for (const o of objects.filter(o => ids.has(o.hash))) {
+        for (const o of sources) {
           const n = {
             ...o,
             hash: mapping.get(o.hash),
@@ -56805,6 +56802,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
             matrix: o.matrix?.slice(),
             pivot: o.pivot?.slice()
           };
+          const change = drop?.changes.get(o.hash);
+          if (change) Object.assign(n, change);
           if (n.authoring?.instanceCloud)
             for (const row of n.authoring.instanceCloud)
             row.source = mapping.get(row.source) || row.source;
@@ -56852,31 +56851,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
           specs.push(n);
         }
         if(g.pasteParent)parentClipboardRoots(specs,g.pasteParent);
-        if (g.destination) {
-          const { parent, target, mode }= g.destination;
-          for (const h of roots) {
-            const copied = specs.find(n => n.hash === mapping.get(h));
-            copied.parent = parent;
-            copied.matrix = FM.pack(FM.mul(parent && !nodes.some(
-                  n => n.nativeHash === parent && n.type === 'cloner'
-                ) ? FM.inv(objectWorld(parent)) : FM.I(), objectWorld(h)));
-          }
-          if (target) {
-            const at = objects.findIndex(o => o.hash === target);
-            g.copyOrder = [
-              ...objects.slice(0, at + (mode === 'before' ? 0 : 1)),
-              ...specs,
-              ...objects.slice(at + (mode === 'before' ? 0 : 1))
-            ];
-          } else g.copyOrder = [...specs, ...objects];
-        }
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         g.rollbackAuthor = FrameAuthorData.provisionalCopies(specs);
         scene.meshes.push(...created);
         g.copyCreated = created;
         g.copySpecs = specs;
         const selection = roots.map(h => mapping.get(h));
-        await restoreStructure(g.copyOrder || [...specs, ...currentObjects], selection);
+        const cut = drop?.cut || 0;
+        await restoreStructure(cut ? [...objects.slice(0, cut), ...specs, ...objects.slice(cut)] :
+          [...specs, ...currentObjects], selection);
         frameBatchDepth++;
         try {
           await FramePlugins.dispatch('afterCopy', specs.map(o => o.hash));
@@ -57241,28 +57224,19 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return task;
     }
     async function duplicateRows(ids, targetId, mode) {
-      const list = ids.map(node).filter(Boolean), target = node(targetId);
-      if (target && list.some(n => n === target || descendants(n.id).includes(target.id)))
-        throw Error('Copy would create a hierarchy cycle');
-      await selectObjects(scene.meshes.map((m, i) => list.some(
-            n => objectDescendants(n.nativeHash).includes(m.hashId)
-          ) ? i : -1).filter(i => i >= 0), { objectHashes: list.map(n => n.nativeHash) });
-      await selectionQueue;
-      await editSerial;
-      const parent = target ? (mode === 'child' ? target.nativeHash : node(target.parent)?.nativeHash ||
-          null) : null,
-        g = { space: scene, destination: { parent, target: target?.nativeHash, mode } };
-      await duplicateGizmoObjects(g);
-      commitObjectCopy(g);
-      await FrameSpline.flush();
-      return selectedRoots();
+      const sources = new Set(ids.map(id => node(id)?.nativeHash)), target = node(targetId)?.nativeHash;
+      if (!sources.size || sources.has(undefined) || sources.has(null) || targetId != null && !target)
+        throw Error('Missing Browser row');
+      return duplicateSelection(sources, {target, mode});
     }
     let objectActionQueue=Promise.resolve();
-    function duplicateSelection(copySources) {
+    function duplicateSelection(copySources, destination) {
+      const space = scene;
       const task = objectActionQueue.then(async() => {
           await selectionQueue;
           await editSerial;
-          const g = { space: scene, copySources };
+          if (space !== scene) throw new DOMException('Scene changed', 'AbortError');
+          const g = { space, copySources, destination };
           if (!copySources && !objectSelection.length) return;
           await duplicateGizmoObjects(g);
           commitObjectCopy(g);

@@ -52,6 +52,10 @@ struct MoveRow {
 // Before (-1), first child (0), after (1) or end of document (2).
 // A false result leaves the caller's document untouched. Discard scratch.
 bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
+// Copy each covered row in authored order, starting at the returned cut
+// (zone 2 prepends). The first copied root owns focus. Ignore source.
+// noParent rejects the whole drop, including drops inside the source.
+uint32_t copyRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
 
 // Transient authored positions, never tree preorder or a host handle.
 // The saved neighbor is the next row outside the entire moving set.

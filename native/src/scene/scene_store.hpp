@@ -1669,7 +1669,9 @@ private:
     i32                              orderSpacing_          = 16;
     bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
-    bool moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone);
+    struct CopyPlacement;
+    std::vector<EntityId> duplicateRoots(std::span<const EntityId> roots, bool recordUndo,
+                                         std::string* authorError, CopyPlacement* placement);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;
         while (key & (orderSpacing_ - 1)) orderSpacing_ >>= 1;

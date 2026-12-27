@@ -597,6 +597,17 @@ export async function wasmContractMatrix() {
     assert.equal(move(['outer'],other,'after'),null);
     assert.equal(move(['missing'],first,'child'),null);
     assert.equal(move(['leaf'],first,'unknown'),null);
+    const poses=rows.map(({id:hash,parent})=>({hash,parent}));
+    const copy=(ids,anchor,mode)=>core.moveRows(poses,ids,anchor,mode,lookup,true);
+    for(const [mode,cut,parent] of [['before',1,null],['child',2,'first'],['after',2,null]]){
+      assert.deepEqual(copy(['leaf','outer','outer'],poses[1],mode),{
+        cut,roots:[{node:poses[2],parent}],primary:poses[2],moving:[poses[0],poses[2],poses[3]]
+      });
+    }
+    assert.equal(copy(['outer','first'],null,'end').cut,0);
+    assert.equal(copy(['outer','first'],null,'end').primary,poses[1]);
+    assert.equal(copy(['outer'],poses[0],'child'),null);
+    assert.equal(copy(['outer','stale'],poses[1],'before'),null);
     assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),{objects:[leaf,first,other],primary:other});
     assert.deepEqual(core.orderSelection(rows,[],lookup),{objects:[],primary:null});
     assert.deepEqual(core.orderSelection(rows,[first],lookup),{objects:[first],primary:first});
@@ -661,8 +672,10 @@ export async function wasmContractMatrix() {
     for(const [p,n,c] of [[0,1,1],[end-20,0,1],[end-21,1,1],[end-16,1,1],[end-20,2,1],
       [end-20,0xffffffff,0xffffffff],[end-20,1,0xffffffff],[end-20,0x10000000,0x10000000]])
       assert.equal(restoreOrder(p,n,c),0);
-    for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]])
+    for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]]){
       assert.equal(drop(ptr,n,0,0),0);
+      assert.equal(api.exports.frame_wasm_copy_rows_v1(ptr,n,0,0)>>>0,none);
+    }
     const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;
     for(const ptr of [0,end-265,end-256,0xfffffff8])assert.equal(place(ptr,0,42.25,0),0);
     for(const ptr of [0,end-145,end-136,0xfffffff8])assert.equal(replay(ptr,1),0);

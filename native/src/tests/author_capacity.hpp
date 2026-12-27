@@ -153,7 +153,7 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
           store.get(owner, record.id) && scene.redo() && store.reservedIds() == 1,
           "A restored owner supports a second complete author and UI replay");
     scene.coalesceUndoEntriesSince(0, "Author and name");
-    const EntityId roots[] = {id};
+    const EntityId roots[] = {scene.findByGuid(owner)};
     const auto copies = scene.duplicateEntities(roots);
     check(copies.size() == 1 && scene.authorReplayLimit(owner) == kMaxAuthorRetired &&
           scene.authorReplayLimit(scene.guids()[scene.toDense(copies.front())]) == kInvalidU32,
@@ -195,14 +195,28 @@ inline void browserCopySelectionHistory(void (*check)(bool, const char*)) {
     SceneStore scene;
     EntityCreateDesc d{};
     d.kind = EntityKind::Group;
-    const EntityId source = scene.createEntity(d), target = scene.createEntity(d), witness = scene.createEntity(d);
+    d.siblingOrder = 4;
+    const EntityId source = scene.createEntity(d);
+    d.siblingOrder = 2;
+    const EntityId target = scene.createEntity(d);
+    d.siblingOrder = 3;
+    const EntityId witness = scene.createEntity(d);
+    d.siblingOrder = 1;
     d.parent = source;
     const EntityId child = scene.createEntity(d);
     const EntityId prior[] = {target, witness};
     scene.setSelectionWithPrimary(prior, witness);
     const auto before = scene.captureSelection();
     const auto rows = scene.orderedGuids();
+    const auto flat = [&]() {
+        std::vector<Guid128> result;
+        for (auto slot : scene.authoredSlots()) result.push_back(scene.guids()[slot]);
+        return result;
+    };
+    const auto original = flat();
     const EntityId requested[] = {child, source};
+    check(!scene.reparentOrReorderRootsWithUndo(requested, child, 0, true) && !scene.undoDepth() &&
+          flat() == original && scene.selectedEntity() == witness, "Reject a copy drop inside its own branch");
     check(scene.reparentOrReorderRootsWithUndo(requested, target, 0, true),
           "Copy and place one complete branch using explicit rows");
     const auto after = scene.captureSelection();
@@ -210,15 +224,20 @@ inline void browserCopySelectionHistory(void (*check)(bool, const char*)) {
     const auto root = scene.selectedEntity();
     check(scene.count() == 6 && after.ordered.size() == 1 && scene.parentOf(root) == target &&
           scene.childrenOf(root).size() == 1, "A covered child stays under its copy root");
+    if (scene.childrenOf(root).empty()) return;
+    auto placed = original;
+    placed.insert(placed.begin() + 2, {scene.guids()[scene.toDense(scene.childrenOf(root).front())],
+                                       scene.guids()[scene.toDense(root)]});
+    check(flat() == placed, "Copy preserves flat order even when a child precedes its parent");
     const auto matches = [&](const HistorySelection& saved) {
         const auto actual = scene.captureSelection();
         return saved.ordered == actual.ordered && saved.primary == actual.primary;
     };
     scene.selectSingle(source);
-    check(scene.undo() && scene.orderedGuids() == rows && matches(before),
+    check(scene.undo() && scene.orderedGuids() == rows && flat() == original && matches(before),
           "Browser copy Undo restores the unrelated ordered selection and primary");
     scene.selectSingle(target);
-    check(scene.redo() && scene.orderedGuids() == copied && matches(after),
+    check(scene.redo() && scene.orderedGuids() == copied && flat() == placed && matches(after),
           "Browser copy Redo restores the copied focus and all rows");
 }
 

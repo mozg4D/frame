@@ -815,13 +815,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_toggle_selection_v1(editor::SelectionRow* 
     return selectRows(rows, count, true);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,
-                                               uint32_t target, int32_t zone) {
+static std::span<editor::MoveRow> browserRows(editor::MoveRow* rows, uint32_t count) {
     static_assert(sizeof(editor::MoveRow) == 12);
     if (!rows || !count || reinterpret_cast<uintptr_t>(rows) % alignof(editor::MoveRow) ||
         count > UINT32_MAX / sizeof(editor::MoveRow) ||
-        !validInputBytes(rows, count * sizeof(editor::MoveRow))) return 0;
-    return editor::moveRows({rows, count}, target, zone);
+        !validInputBytes(rows, count * sizeof(editor::MoveRow))) return {};
+    return {rows, count};
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,
+                                                   uint32_t target, int32_t zone) {
+    return editor::moveRows(browserRows(rows, count), target, zone);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_copy_rows_v1(editor::MoveRow* rows, uint32_t count,
+                                                   uint32_t target, int32_t zone) {
+    return editor::copyRows(browserRows(rows, count), target, zone);
 }
 
 // Caller-owned rows, root scratch and ordered writes, in a single span.

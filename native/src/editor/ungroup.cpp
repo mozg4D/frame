@@ -77,19 +77,19 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
     return size;
 }
 
-bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
+static uint32_t planDrop(std::span<MoveRow> rows, uint32_t target, int32_t zone, bool copy) {
     if (rows.empty() || rows.size() >= newGroup || zone < -1 || zone > 2 ||
-        (zone == 2 ? target != noParent : target >= rows.size())) return false;
+        (zone == 2 ? target != noParent : target >= rows.size())) return noParent;
     const auto size = static_cast<uint32_t>(rows.size());
     uint32_t preferred = noParent;
     for (auto& row : rows) {
         if (row.role == RowRole::Primary) {
-            if (preferred != noParent) return false;
+            if (preferred != noParent) return noParent;
             preferred = static_cast<uint32_t>(&row - rows.data());
             row.role = RowRole::Requested;
         }
         if ((row.parent != noParent && row.parent >= size) ||
-            (row.role != RowRole::Still && row.role != RowRole::Requested)) return false;
+            (row.role != RowRole::Still && row.role != RowRole::Requested)) return noParent;
         row.source = noParent;
     }
     // Thread the path through source, then unwind from the first resolved
@@ -101,7 +101,7 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
         uint32_t head = noParent, at = i;
         while (at != noParent && rows[at].source != done) {
             auto& row = rows[at];
-            if (row.source != noParent) return false;
+            if (row.source != noParent) return noParent;
             row.source = head == noParent ? at : head;
             head = at;
             at = row.parent;
@@ -117,20 +117,24 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
             row.source = done;
         }
     }
-    if (!moved || moving(target)) return false;
+    if (!moved || moving(target)) return noParent;
     const auto parent = zone == 2 ? noParent : zone == 0 ? target : rows[target].parent;
-    const uint32_t cut = zone == 2 ? size : target + (zone >= 0);
+    // A drop on the background prepends new objects. Moving existing rows
+    // to the background puts them at the end of the document.
+    const uint32_t cut = zone == 2 ? (copy ? 0u : size) : target + (zone >= 0);
     uint32_t start = 0;
-    for (uint32_t i = 0; i < cut; ++i) if (!moving(i)) ++start;
+    if (!copy) for (uint32_t i = 0; i < cut; ++i) if (!moving(i)) ++start;
 
-    // Stable splice of entire branches, including interleaved descendants.
-    bool changed = false;
+    // Copies keep every original row. Moves compact the gaps first.
+    bool changed = copy;
     uint32_t next = 0, branch = start, first = noParent;
     for (uint32_t i = 0; i < size; ++i) {
-        if (next == start) next += moved;
-        const auto dest = moving(i) ? branch++ : next++;
-        rows[dest].source = i;
-        if (i != dest) changed = true;
+        if (!copy) {
+            if (next == start) next += moved;
+            const auto dest = moving(i) ? branch++ : next++;
+            rows[dest].source = i;
+            if (i != dest) changed = true;
+        }
         if (rows[i].role != RowRole::Root) continue;
         if (first == noParent) first = i;
         if (rows[i].parent != parent) {
@@ -138,10 +142,18 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
             changed = true;
         }
     }
-    if (!changed) return false;
-    if (preferred == noParent || rows[preferred].role != RowRole::Root) preferred = first;
+    if (!changed) return noParent;
+    if (copy || preferred == noParent || rows[preferred].role != RowRole::Root) preferred = first;
     rows[preferred].role = RowRole::Primary;
-    return true;
+    return cut;
+}
+
+bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
+    return planDrop(rows, target, zone, false) != noParent;
+}
+
+uint32_t copyRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
+    return planDrop(rows, target, zone, true);
 }
 
 bool writeRowOrder(std::span<RowWrite> writes, std::span<RowPlacement> inverse, uint32_t count) {
