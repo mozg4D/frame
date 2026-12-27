@@ -70,6 +70,45 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     check(label+' native HASH spline bytes roundtrip exactly',()=>{const bytes=codec.encode({type:'spline',params:{},data:history.data()}),decoded=codec.decode(bytes.slice());assert.deepEqual(normalize(decoded.data),after);assert.deepEqual(codec.encode(decoded),bytes);});
     const recordId=hash.address('a'.repeat(32),'spline'),bytes=codec.encode({type:'spline',params:{},data:history.data()}),packed=await hash.pack({id:recordId,type:hash.T.bytes,value:bytes}),index=await hash.index(packed.blob),read=await hash.read(packed.blob,index.get(recordId));check(label+' native HASH record pack/index/read retains authored spline bytes',()=>{assert.deepEqual(read,bytes);assert.deepEqual(normalize(codec.decode(read).data),after);});
    }
+   check('Split uses one WASM call, preserves tiny curves and handles motion frames',()=>{
+    const {data:d,edge}=splitFixture(K,false);
+    d.motionFrames=true; d.next=72;
+    d.freeHandles[Object.keys(d.vertices)[0]]={in:[3,2,1],out:[2,1,0]};
+    const before=structuredClone(d.freeHandles),op=globalThis.frameWasm.diagnostics().stats.splineAuthorOps;
+    const r=K.splitSplineSegment(d,edge,.5);
+    assert.equal(r.vertex,'v20');assert.equal(r.right,'s21');
+    assert.deepEqual(d.freeHandles,before);
+    assert.deepEqual(d.segments[edge].hb,[-2.5,0,0]);assert.deepEqual(d.segments[r.right].ha,[2.5,0,0]);
+    assert.equal(globalThis.frameWasm.diagnostics().stats.splineAuthorOps,op+1);
+    const short=splitFixture(K,false);
+    short.data.segments[short.edge].ha=[2e-9,0,0];
+    K.splitSplineSegment(short.data,short.edge,5e-5);
+    assert.ok(short.data.segments[short.edge].ha[0]>0);
+   });
+   check('Split rejects invalid coordinates, absent sequence membership and exhausted IDs without mutation',()=>{
+    for(const corrupt of [(d,id)=>d.segments[id].hb[1]=NaN,d=>d.sequences[0].segments=[],d=>d.next=0xfffffffe]){
+     const {data,edge}=splitFixture(K);corrupt(data,edge);
+     const before=structuredClone(data);
+     assert.throws(()=>K.splitSplineSegment(data,edge,.5));
+     assert.deepEqual(data,before);
+    }
+   });
+   check('A v4 split leaves unrelated loop storage in place',()=>{
+    const d=profile(K,[[0,0,10],[0,0,3]],'normal');
+    d.version=4;
+    const loops=d.sequences.map(q=>q.segments.map(edge=>({edge,reversed:false})));
+    d.sourceCells=[{loops}];
+    const hole=loops[1],edge=loops[0][0].edge,split=K.splitSplineSegment(d,edge,.5);
+    assert.equal(d.sourceCells[0].loops[1],hole);
+    assert.equal(loops[0][1].edge,split.right);
+   });
+   check('A stale Split counter cannot overwrite authored control points',()=>{
+    const {data,edge}=splitFixture(K);data.next=2;
+    const before=structuredClone(data.vertices),r=K.splitSplineSegment(data,edge,.5);
+    assert.equal(Object.hasOwn(before,r.vertex),false);
+    for(const [id,p] of Object.entries(before))assert.deepEqual(data.vertices[id],p);
+    assert.notEqual(r.right,edge);
+   });
    for(const input of [Symbol('bad'),1n])check(typeof input+' rejects before mutation',()=>{const {data,edge}=splitFixture(K),before=JSON.stringify(data);assert.throws(()=>K.splitSplineSegment(data,edge,input));assert.equal(JSON.stringify(data),before);});
    check('Missing segment rejects before mutation',()=>{const {data}=splitFixture(K),before=JSON.stringify(data);assert.throws(()=>K.splitSplineSegment(data,'missing',0),/segment not found/);assert.equal(JSON.stringify(data),before);});
    for(const input of [0,1,.5])check('Straight split '+input+' retains zero handles and line geometry',()=>{const {data,edge}=splitFixture(K,false),r=K.splitSplineSegment(data,edge,input);assert.ok(Object.values(data.segments).every(s=>[...s.ha,...s.hb].every(x=>x===0)));assert.equal(data.vertices[r.vertex][1],0);assert.equal(data.vertices[r.vertex][2],0);});

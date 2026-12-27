@@ -5814,6 +5814,67 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
               "U4 generate missing IDs and paths only in the serialized cage");
     }
 
+    // U4. Split the same authored edge with the desktop command and Line Cut.
+    {
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Spline;
+        auto& cage = desc.splineData.cage;
+        cage.nextId = 72;
+        cage.vertices = {{"v1", {}}, {"v2", {0.012,0,0}}, {"v3", {0,0.012,0}}};
+        cage.sequences = {{"q1", true, 0, {0,1,2}}};
+        for (u32 i = 0; i < 3; ++i) {
+            auto& edge = cage.segments.emplace_back();
+            edge.id = "s" + std::to_string(i);
+            edge.a = i;
+            edge.b = (i + 1) % 3;
+            edge.sequence = "q1";
+        }
+        cage.segments[0].approxAngle = 7;
+        cage.sourceCells.emplace_back().loops = {{{2,true},{1,true},{0,true}}};
+        cage.freeHandles = {{0, {0,0.001,0}, {}}};
+        auto after = desc.splineData;
+        const u32 mid = spline_edit::subdivideSegmentAt(after.cage, 0, 0.5);
+        auto splitOk = [](const SplineCageData& c) {
+            if (c.vertices.size() != 4 || c.segments.size() != 4 || c.sourceCells.size() != 1 ||
+                c.sourceCells[0].loops.size() != 1 || c.sequences.size() != 1) return false;
+            const auto& loop = c.sourceCells[0].loops[0];
+            return c.vertices[3].id == "v20" && c.segments[3].id == "s21" && c.nextId == 74 &&
+                   std::abs(c.vertices[3].pos.x - 0.006) < 1e-16 && c.segments[3].approxAngle == 7 &&
+                   length(c.segments[0].hb) == 0 && length(c.segments[3].ha) == 0 &&
+                   c.freeHandles.size() == 1 && c.freeHandles[0].in.y == 0.001 &&
+                   c.sequences[0].segments == std::vector<u32>({0,3,1,2}) &&
+                   loop.size() == 4 && loop[2].edge == 3 && loop[3].edge == 0 && loop[2].reversed && loop[3].reversed;
+        };
+        CHECK(mid == 3 && splitOk(after.cage), "U4 Split keeps zero handles, IDs, sequence and reversed v4 rim");
+        spline_line_cut::Options opt{};
+        opt.unitsPerMm = 0.001;
+        opt.hasPlan = true;
+        opt.plan.points = {{0.006,0,0}};
+        opt.plan.hits = {{"s0",0.5,"",0}};
+        spline_line_cut::Result result;
+        CHECK(spline_line_cut::execute(cage, opt, result) && result.changed && splitOk(result.data),
+              "U4 Line Cut shares the same split and remap");
+        SceneStore scene;
+        const EntityId id = scene.createEntity(desc);
+        scene.setSplineData(id, after, true);
+        CHECK(scene.undo() && scene.splineData(id) && scene.splineData(id)->cage.nextId == 72 &&
+              scene.splineData(id)->cage.segments.size() == 3 && scene.redo() && scene.splineData(id) &&
+              splitOk(scene.splineData(id)->cage), "U4 one Undo and Redo restore original and split cages");
+        for (double t : {0.0, 5e-5, 1.0}) {
+            auto curved = cage;
+            curved.segments[0].ha = {0.004,0.003,0};
+            curved.segments[0].hb = {-0.004,0.003,0};
+            const auto v = spline_edit::subdivideSegmentAt(curved, 0, t);
+            CHECK(v == 3 && std::abs(curved.vertices[v].pos.x - 0.012 * std::clamp(t, 1e-6, 0.999999)) < 1e-16,
+                  "U4 native Split uses the same endpoint clamp as the browser");
+        }
+        auto invalid = cage;
+        invalid.sequences.clear();
+        CHECK(spline_edit::subdivideSegmentAt(invalid, 0, 0.5) == kInvalidU32 &&
+              invalid.nextId == 72 && invalid.vertices.size() == 3 && invalid.segments.size() == 3,
+              "U4 missing sequence refuses before mutation");
+    }
+
     // U4. Carry all incident branches, including off-axis and free handles.
     {
         SplineCageData cage;
@@ -14255,7 +14316,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             CHECK(hitVertOnly.kind == spline_edit::SplinePickKind::None,
                   "W6.3 OP-09.03 pickSplineControl Vertex-only pickMask (0x2) ignores curves");
 
-            // Near-endpoint split (t = 5e-4) allowed by widened [1e-4, 1-1e-4] clamp!
+            // An interior near-endpoint hit remains selectable.
             const u32 nearSplit = spline_edit::subdivideSegmentAt(circ, 0u, 5e-4);
             CHECK(nearSplit != kInvalidU32, "W6.3 OP-09.02 subdivideSegmentAt supports near-endpoint t=5e-4");
         }
