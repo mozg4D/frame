@@ -1611,13 +1611,24 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
 
+    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
+    objIdxById.reserve(doc.objects.size());
+    for (size_t i = 0; i < doc.objects.size(); ++i) objIdxById[doc.objects[i].id] = i;
+
     // Resolve identity collisions and admit all remapped author data before
     // creating even the first texture, material, mesh or object.
     AuthorTransfer author;
     if (merge) {
+        if (objIdxById.size() != doc.objects.size() || objIdxById.contains(Guid128{})) {
+            outResult.authorError = {"INVALID_ARGUMENT", "HASH Merge requires distinct object identities"};
+            return false;
+        }
         for (const auto& object : doc.objects) {
-            if (scene.findByGuid(object.id).isValid())
-                author.owners.emplace(object.id, scene.allocateFreshGuid());
+            if (scene.findByGuid(object.id).isValid() || scene.authorData().hasReservations(object.id)) {
+                Guid128 fresh;
+                do { fresh = scene.allocateFreshGuid(); } while (objIdxById.contains(fresh));
+                author.owners.emplace(object.id, fresh);
+            }
             const auto* data = object.parameters ? object.parameters->findKey("authorData") : nullptr;
             if (data && data->kind == FrameValue::Kind::Object)
                 author.objects.emplace(object.id, decodeAuthorDataEnvelope(*data, nullptr));
@@ -1656,7 +1667,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
         ~MergeRollbackGuard() {
             if (!active || committed) return;
             for (auto it = createdEntities.rbegin(); it != createdEntities.rend(); ++it) {
-                if (scene.isAlive(*it)) scene.destroyEntity(*it);
+                if (scene.isAlive(*it)) {
+                    scene.authorData().discardOwner(scene.guids()[scene.toDense(*it)]);
+                    scene.destroyEntity(*it);
+                }
             }
             if (meshes.size() > meshesBefore) meshes.resize(meshesBefore);
             for (auto it = addedMatUids.rbegin(); it != addedMatUids.rend(); ++it) {
@@ -1756,12 +1770,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
     // Identify children so spline_patch generators can consume their child spline cages
     std::unordered_map<Guid128, std::vector<const HashObject*>, Guid128Hash> childrenByParent;
-    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
-    for (size_t i = 0; i < doc.objects.size(); ++i) {
-        objIdxById[doc.objects[i].id] = i;
-        if (doc.objects[i].parent.isValid()) {
-            childrenByParent[doc.objects[i].parent].push_back(&doc.objects[i]);
-        }
+    for (const auto& object : doc.objects) {
+        if (object.parent.isValid()) childrenByParent[object.parent].push_back(&object);
     }
 
     // Stable depth-sorted topological order: parents precede children while siblings preserve exact K::all order (BUG-C018)

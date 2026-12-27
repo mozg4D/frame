@@ -113,6 +113,44 @@ static void testAuthorTransfer() {
                 error = std::move(result.authorError);
                 return ok;
             };
+            if (count == 1) {
+                SceneStore dst;
+                std::vector<CanonicalMesh> meshes;
+                dst.setCanonicalMeshesRef(&meshes);
+                auto& store = dst.authorData();
+                AuthorEnvelope past{};
+                past.retired.insert(first);
+                // An absent child still owns its namespace. The new group,
+                // child and root must fit together in the last three slots.
+                for (u64 i = 0; i < 4093; ++i) {
+                    const auto owner = i ? Guid128::fromSeed(50000 + i) : child;
+                    store.restoreEnvelope(owner, past);
+                    store.eraseOwner(owner);
+                }
+                if (!paste && doc.objects.size() == 2) {
+                    auto duplicate = doc;
+                    duplicate.objects.back().id = duplicate.objects.front().id;
+                    hash::HashImportResult result{};
+                    const auto generation = store.globalCasGeneration();
+                    CHECK(!hash::mergeHashToScene(duplicate, dst, meshes, jobs, result, 0.001, true) &&
+                          dst.count() == 0 && store.globalCasGeneration() == generation && dst.undoDepth() == 0,
+                          "G15-04 duplicate source identities cannot alias two remapped envelopes");
+                }
+                AuthorTransferError error;
+                CHECK(apply(dst, meshes, error) && !error.code && dst.count() == 2 &&
+                      !dst.findByGuid(child).isValid() && !store.find(child) && store.hasReservations(child) &&
+                      store.reservedOwners() == 4096 && store.reservedIds() == 4096,
+                      "G15 a fresh child never revives an unrelated absent owner");
+                const auto order = dst.orderedGuids();
+                CHECK(dst.undo() && dst.count() == 0 && store.reservedOwners() == 4096 &&
+                      store.reservedIds() == 4096, "G15 Undo retains every object and root reservation");
+                const auto generation = store.globalCasGeneration();
+                CHECK(!apply(dst, meshes, error) && error.code && std::string_view(error.code) == "LIMIT_EXCEEDED" &&
+                      store.globalCasGeneration() == generation && dst.count() == 0 && dst.redoDepth() == 1,
+                      "G15 a repeated transfer cannot steal a pending Redo namespace");
+                CHECK(dst.redo() && dst.orderedGuids() == order && store.reservedIds() == 4096,
+                      "G15 Redo revives the original namespaces without another charge");
+            }
             struct Case { u32 live, retired; bool ok; };
             for (const auto test : {Case{511 - count, 0, true}, Case{512 - count, 0, true},
                                     Case{513 - count, 0, false}, Case{512, 0, false},

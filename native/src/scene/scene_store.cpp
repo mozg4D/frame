@@ -121,14 +121,14 @@ u64 HistoryEntry::approxBytes() const {
 SceneStore::SceneStore() : nextGuidSeed_(initialEntropySeed(this)) {}
 
 Guid128 SceneStore::allocateFreshGuid() {
-    for (u32 guard = 0; guard < 1024u; ++guard) {
+    for (;;) {
         const u64 s = splitMix64(nextGuidSeed_++);
         const Guid128 g = Guid128::fromSeed(s);
-        if (g.isValid() && !guidMap_.contains(g) && !materialGuidMap_.contains(g) && !assetGuidMap_.contains(g)) {
+        if (g.isValid() && !guidMap_.contains(g) && !materialGuidMap_.contains(g) &&
+            !assetGuidMap_.contains(g) && !authorData_.hasReservations(g)) {
             return g;
         }
     }
-    return Guid128::fromSeed(splitMix64(nextGuidSeed_++));
 }
 
 
@@ -167,6 +167,8 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
         if (auto status = preflightAuthorTransition(before, after, error); status != AuthorStatus::Ok)
             return {statusErrorCode(status), std::move(error)};
     }
+    std::vector<const AuthorEnvelope*> added;
+    added.reserve(objects.size());
     for (auto& [owner, envelope] : objects) {
         // New object ownership starts a new replay branch. The incoming
         // revisions, owner-local IDs and retired set remain authored data.
@@ -175,7 +177,10 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
             remapAuthorRecordRefsInPlace(record, ownerMap, rootMap, true);
         if (auto status = validateAuthorCapacity(envelope, error); status != AuthorStatus::Ok)
             return {statusErrorCode(status), std::move(error)};
+        added.push_back(&envelope);
     }
+    const auto status = preflightAuthorLedger(scene.authorData(), {}, root_ ? &*root_ : nullptr, added, error);
+    if (status != AuthorStatus::Ok) return {statusErrorCode(status), std::move(error)};
     return {};
 }
 
