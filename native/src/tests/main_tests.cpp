@@ -105,6 +105,7 @@
 
 #include "tests/core_coverage_combinations.hpp"
 #include "tests/author_json_numbers.hpp"
+#include "tests/author_capacity.hpp"
 #include "tests/frame_value_roundtrip.hpp"
 #include "tests/surface_coverage.hpp"
 
@@ -22975,6 +22976,8 @@ static void testU3vUnifiedAuthorContractAndMerge() {
     const auto check = [](bool ok, const char* message) { CHECK(ok, message); };
     frame::tests::frameValueRoundTrip(check);
     frame::tests::authorJsonNumbers(check);
+    frame::tests::authorHistoryCapacity(check);
+    frame::tests::authorCopyCapacity(check);
     using namespace frame;
     auto makeBase64 = [](const std::vector<u8>& bytes) -> std::string {
         static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
