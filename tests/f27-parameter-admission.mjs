@@ -425,7 +425,15 @@ async function editor(host, call) {
     for (const [size,length] of [['M20',30],['M6',75]])
       await reject(name,{type:'bolt',params:{type:'ISO 7380-1',size,length}});
   await call('scene.new');
+  for (const type of ['bolt','washer','nut']) {
+    const angle = adjacent(14,1);
+    const offer = await call('scene.catalogue',{type,params:{'angle approximation':angle}});
+    assert.equal(offer.params['angle approximation'],angle);
+    for (const params of [{unknown:1},{'angle approximation':false}])
+      await reject('scene.catalogue',{type,params});
+  }
   const bolt = {type:'DIN 7991',size:'M2',length:10};
+  await reject('scene.catalogue',{type:'bolt',params:{...bolt,length:adjacent(10,1)}});
   await reject('scene.create',{type:'bolt',params:{...bolt,length:adjacent(10,1)}});
   const b = await call('scene.create',{type:'bolt',params:bolt});
   assert.equal(b.params.length,10);

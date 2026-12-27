@@ -1714,35 +1714,40 @@ std::vector<f64> boltLengthsMmForTypeSize(std::string_view type, std::string_vie
     return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
 }
 
+HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, std::string_view size,
+                                 f64 preferredLengthMm) {
+    HardwareSelection result;
+    result.types = hardwareTypesForShape(shape);
+    if (result.types.empty()) return result;
+    if (!std::ranges::contains(result.types, type))
+        type = shape == SplineShapeType::Bolt ? std::string_view{"DIN 912"} : result.types.front();
+    result.type = type;
+    result.sizes = hardwareSizesForType(shape, type);
+    if (result.sizes.empty()) return result;
+    if (!std::ranges::contains(result.sizes, size))
+        size = std::ranges::contains(result.sizes, "M6") ? std::string_view{"M6"} : result.sizes.front();
+    result.size = size;
+    if (shape == SplineShapeType::Bolt) {
+        result.lengths = boltLengthsMmForTypeSize(type, size);
+        const f64 requested = preferredLengthMm > 0.0 ? preferredLengthMm : 20.0;
+        if (!result.lengths.empty())
+            result.lengthMm = std::ranges::min(result.lengths, {}, [requested](f64 mm) {
+                return std::abs(mm - requested);
+            });
+    }
+    return result;
+}
+
 void clampHardwareToCatalogue(ParamSolidDesc& desc) {
-    if (desc.shape != SplineShapeType::Nut &&
-        desc.shape != SplineShapeType::Washer &&
-        desc.shape != SplineShapeType::Bolt) {
-        return;
-    }
-    const auto types = hardwareTypesForShape(desc.shape);
-    if (!types.empty() && std::find(types.begin(), types.end(), desc.hardwareType) == types.end()) {
-        desc.hardwareType = (desc.shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
-    }
-    const auto sizes = hardwareSizesForType(desc.shape, desc.hardwareType);
-    if (!sizes.empty() && std::find(sizes.begin(), sizes.end(), desc.hardwareSize) == sizes.end()) {
-        if (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) desc.hardwareSize = "M6";
-        else desc.hardwareSize = sizes.front();
-    }
-    if (desc.shape == SplineShapeType::Bolt) {
-        const auto lens = boltLengthsMmForTypeSize(desc.hardwareType, desc.hardwareSize);
-        if (!lens.empty()) {
-            const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
-            const f64 curMm = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
-            f64 best = lens.front();
-            f64 bestDiff = std::abs(best - (curMm > 0.0 ? curMm : 20.0));
-            for (f64 l : lens) {
-                const f64 diff = std::abs(l - (curMm > 0.0 ? curMm : 20.0));
-                if (diff < bestDiff) { bestDiff = diff; best = l; }
-            }
-            desc.boltLength = best * desc.unitScale;
-            desc.exactBoltLength.record(best, desc.boltLength);
-        }
+    const f64 scToMm = desc.unitScale > 1e-12 ? 1.0 / desc.unitScale : 1000.0;
+    const auto choice = selectHardware(desc.shape, desc.hardwareType, desc.hardwareSize,
+                                       desc.exactBoltLength.resolve(desc.boltLength, scToMm));
+    if (choice.types.empty()) return;
+    desc.hardwareType = choice.type;
+    desc.hardwareSize = choice.size;
+    if (!choice.lengths.empty()) {
+        desc.boltLength = choice.lengthMm * desc.unitScale;
+        desc.exactBoltLength.record(choice.lengthMm, desc.boltLength);
     }
 }
 

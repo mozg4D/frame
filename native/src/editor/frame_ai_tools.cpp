@@ -5,6 +5,7 @@
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/cage_resolver.hpp"
+#include <type_traits>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -1032,50 +1033,28 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     // =========================================================================
     // 2. Scene, File & Host (canonical Web schemas!)
     // =========================================================================
-    auto validateHardwareParamsJson = [](SplineShapeType shape,
-                                         std::string curType,
-                                         std::string curSize,
-                                         const SimpleJson& pobj,
-                                         std::string& outErr) -> bool {
-        if (shape != SplineShapeType::Nut && shape != SplineShapeType::Washer && shape != SplineShapeType::Bolt) {
+    auto validateHardwareParamsJson = [](SplineShapeType shape, std::string_view curType,
+                                         std::string_view curSize, const SimpleJson& pobj,
+                                         std::string& outErr, parametric::HardwareSelection* result = nullptr) {
+        if (shape != SplineShapeType::Nut && shape != SplineShapeType::Washer && shape != SplineShapeType::Bolt)
+            return true;
+        const auto* family = pobj.find("type");
+        const auto* size = pobj.find("size");
+        const auto* length = pobj.find("length");
+        if (!result && !family && !size && !length) return true;
+        auto choice = parametric::selectHardware(shape, family ? family->s : curType, size ? size->s : curSize,
+                                                 length ? length->n : 20.0);
+        if (family && (family->k != SimpleJson::K::Str || family->s != choice.type))
+            outErr = "Type is not listed in this hardware catalogue";
+        else if (size && (size->k != SimpleJson::K::Str || size->s != choice.size))
+            outErr = "Size is not listed in this hardware catalogue";
+        else if (length && (length->k != SimpleJson::K::Num || choice.lengths.empty() || length->n != choice.lengthMm))
+            outErr = "Length is not listed in this hardware catalogue";
+        else {
+            if (result) *result = std::move(choice);
             return true;
         }
-        const auto types = parametric::hardwareTypesForShape(shape);
-        if (const SimpleJson* tv = pobj.find("type")) {
-            if (tv->k != SimpleJson::K::Str) { outErr = "Invalid parameter type"; return false; }
-            if (std::find(types.begin(), types.end(), tv->s) == types.end()) {
-                outErr = "Type is not listed in this hardware catalogue";
-                return false;
-            }
-            curType = tv->s;
-        } else if (curType.empty() && !types.empty()) {
-            curType = (shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
-        }
-        const auto sizes = parametric::hardwareSizesForType(shape, curType);
-        if (const SimpleJson* sv = pobj.find("size")) {
-            if (sv->k != SimpleJson::K::Str) { outErr = "Invalid parameter size"; return false; }
-            if (std::find(sizes.begin(), sizes.end(), sv->s) == sizes.end()) {
-                outErr = "Size is not listed in this hardware catalogue";
-                return false;
-            }
-            curSize = sv->s;
-        } else if (curSize.empty() || std::find(sizes.begin(), sizes.end(), curSize) == sizes.end()) {
-            curSize = (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) ? "M6" : (sizes.empty() ? std::string{} : sizes.front());
-        }
-        if (shape == SplineShapeType::Bolt) {
-            if (const SimpleJson* lv = pobj.find("length")) {
-                if (lv->k != SimpleJson::K::Num || !std::isfinite(lv->n)) {
-                    outErr = "Invalid parameter length";
-                    return false;
-                }
-                const auto lens = parametric::boltLengthsMmForTypeSize(curType, curSize);
-                if (!std::ranges::contains(lens, lv->n)) {
-                    outErr = "Length is not listed in this hardware catalogue";
-                    return false;
-                }
-            }
-        }
-        return true;
+        return false;
     };
 
     bus.registerCommand(
@@ -1088,63 +1067,43 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
                                             : (t == "washer") ? SplineShapeType::Washer
                                                               : SplineShapeType::Bolt;
-                const std::string* pArg = CommandBus::getArg<std::string>(args, "params");
+                const auto* pArg = CommandBus::getArg<std::string>(args, "params");
                 SimpleJson pView{};
-                const auto types = parametric::hardwareTypesForShape(shape);
-                std::string curType = (shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
-                std::string curSize = "M6";
-                f64 curLen = 20.0;
-                if (pArg) {
-                    std::string err;
-                    if (!parseSimpleJson(*pArg, pView) || pView.k != SimpleJson::K::Obj)
-                        return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
-                    if (!validateHardwareParamsJson(shape, curType, curSize, pView, err))
-                        return {false, err, {}, "INVALID_ARGUMENT"};
-                    std::string sv;
-                    f64 nv = 0.0;
-                    if (extractJsonStringField(pView, "type", sv)) curType = sv;
-                    if (extractJsonStringField(pView, "size", sv)) curSize = sv;
-                    if (shape == SplineShapeType::Bolt && extractJsonNumberField(pView, "length", nv)) curLen = nv;
-                }
-                const auto sizes = parametric::hardwareSizesForType(shape, curType);
-                if (std::find(sizes.begin(), sizes.end(), curSize) == sizes.end() && !sizes.empty()) {
-                    curSize = (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) ? "M6" : sizes.front();
-                }
-                std::vector<f64> lengths;
-                if (shape == SplineShapeType::Bolt) {
-                    lengths = parametric::boltLengthsMmForTypeSize(curType, curSize);
-                    if (!lengths.empty()) {
-                        f64 best = lengths.front(), bestD = std::abs(best - curLen);
-                        for (f64 l : lengths) {
-                            const f64 d = std::abs(l - curLen);
-                            if (d < bestD) { bestD = d; best = l; }
-                        }
-                        curLen = best;
+                if (args.contains("params") && (!pArg || !parseSimpleJson(*pArg, pView) || pView.k != SimpleJson::K::Obj))
+                    return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
+                parametric::HardwareSelection selection;
+                std::string err;
+                if (!validateCanonicalParams(t, pView, err) ||
+                    !validateHardwareParamsJson(shape, {}, {}, pView, err, &selection))
+                    return {false, err, {}, "INVALID_ARGUMENT"};
+                const auto array = []<typename T>(const std::vector<T>& items) {
+                    std::ostringstream out;
+                    out.precision(std::numeric_limits<f64>::max_digits10);
+                    out << '[';
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        if (i) out << ',';
+                        if constexpr (std::is_same_v<T, std::string>) out << jsonEscapeStr(items[i]);
+                        else out << items[i];
                     }
-                }
+                    out << ']';
+                    return std::move(out).str();
+                };
+                const auto sizes = array(selection.sizes);
+                const bool bolt = shape == SplineShapeType::Bolt;
+                const auto lengths = bolt ? array(selection.lengths) : std::string{};
+                f64 angle = 20.0;
+                extractJsonNumberField(pView, "angle approximation", angle);
                 std::ostringstream os;
-                os.precision(12);
+                os.precision(std::numeric_limits<f64>::max_digits10);
                 os << "{\"type\":" << jsonEscapeStr(t)
-                   << ",\"params\":{\"type\":" << jsonEscapeStr(curType) << ",\"size\":" << jsonEscapeStr(curSize);
-                if (shape == SplineShapeType::Bolt) os << ",\"length\":" << curLen;
-                os << "},\"size\":" << jsonEscapeStr(curSize) << ",\"sizes\":[";
-                for (size_t i = 0; i < sizes.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(sizes[i]); }
-                os << "]";
-                if (shape == SplineShapeType::Bolt) {
-                    os << ",\"length\":" << curLen << ",\"lengths\":[";
-                    for (size_t i = 0; i < lengths.size(); ++i) { if (i) os << ","; os << lengths[i]; }
-                    os << "]";
-                }
-                os << ",\"choices\":{\"type\":[";
-                for (size_t i = 0; i < types.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(types[i]); }
-                os << "],\"size\":[";
-                for (size_t i = 0; i < sizes.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(sizes[i]); }
-                os << "]";
-                if (shape == SplineShapeType::Bolt) {
-                    os << ",\"length\":[";
-                    for (size_t i = 0; i < lengths.size(); ++i) { if (i) os << ","; os << lengths[i]; }
-                    os << "]";
-                }
+                   << ",\"params\":{\"type\":" << jsonEscapeStr(selection.type)
+                   << ",\"size\":" << jsonEscapeStr(selection.size)
+                   << ",\"angle approximation\":" << angle;
+                if (bolt) os << ",\"length\":" << selection.lengthMm;
+                os << "},\"size\":" << jsonEscapeStr(selection.size) << ",\"sizes\":" << sizes;
+                if (bolt) os << ",\"length\":" << selection.lengthMm << ",\"lengths\":" << lengths;
+                os << ",\"choices\":{\"type\":" << array(selection.types) << ",\"size\":" << sizes;
+                if (bolt) os << ",\"length\":" << lengths;
                 os << "}}";
                 return {true, os.str()};
             }

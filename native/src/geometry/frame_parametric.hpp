@@ -138,6 +138,16 @@ bool isParamSplineType(SplineShapeType t);
 std::vector<std::string> hardwareTypesForShape(SplineShapeType shape);
 std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type);
 std::vector<f64>         boltLengthsMmForTypeSize(std::string_view type, std::string_view size);
+struct HardwareSelection {
+    std::string type, size;
+    f64 lengthMm = 0;
+    std::vector<std::string> types, sizes;
+    std::vector<f64> lengths;
+};
+// Resolve omitted or incompatible dependent values in family, size, length order.
+// Command admission separately requires that every explicit choice is exact.
+HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, std::string_view size,
+                                 f64 preferredLengthMm);
 void                     clampHardwareToCatalogue(ParamSolidDesc& desc);
 std::string              hardwareAutoName(const ParamSolidDesc& desc);
 

@@ -23762,6 +23762,25 @@ static void testU3uSharedFieldsContract() {
     editor::CommandBus bus;
     editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
+    {
+        const auto catalogue = [&](std::string type, std::string params) {
+            return bus.dispatch("scene.catalogue", {{"type", std::move(type)}, {"params", std::move(params)}});
+        };
+        const auto din = catalogue("bolt", R"({"size":"M6","length":75,"angle approximation":14.125})");
+        CHECK(din.ok && din.message.contains(R"("type":"DIN 912")") &&
+              din.message.contains(R"("length":75)") && din.message.contains(R"("angle approximation":14.125)"),
+              "F27 DIN catalogue uses the authored default family and returns the requested approximation");
+        for (const auto& rejected : {catalogue("bolt", R"({"type":"ISO 7380-1","size":"M6","length":75})"),
+                                     catalogue("nut", R"({"unknown":1})"),
+                                     catalogue("washer", R"({"angle approximation":false})"),
+                                     catalogue("bolt", R"({"length":20.000000000000004})")}) {
+            CHECK(!rejected.ok && rejected.code && std::string_view(rejected.code) == "INVALID_ARGUMENT",
+                  "F27 DIN catalogue rejects invalid choices, undeclared keys and bad scalar types");
+        }
+        CHECK(sc.count() == 0 && sc.undoDepth() == 0 && sc.redoDepth() == 0,
+              "F27 DIN catalogue is read-only");
+    }
+
     auto run = [&](const std::string& json) { return editor::executeFrameAiJson(json, bus, sc); };
     auto createObj = [&](const std::string& type, const std::string& name) -> std::string {
         const std::string resp = run("{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"" + type + "\",\"name\":\"" + name + "\"}}");
