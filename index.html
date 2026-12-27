@@ -39855,25 +39855,27 @@ const FrameWasmCore=(()=>{
       // Reuse the spline scratch for views and bounded occurrence batches. No retained camera data.
       const capacity=256,header=5*views.length,stride=17,targets=[];
       requireReady();ensureSplineScratch(header+capacity*stride);
-      let p=spTPtr>>>3;
+      let p=spTPtr>>>3,count=0;
       for(const {camPos,ortho,halfH,focal} of views){
         memF64.set(camPos,p);p+=3;
         memF64[p++]=ortho?0:halfH*focal;memF64[p++]=ortho?halfH*focal:0;
       }
       const flush=()=>{
-        const count=targets.length;
         if(ex.frame_wasm_fast_patch_levels_v1(spTPtr,views.length,count)!==count)throw Error('Invalid patch detail batch');
         for(let i=0;i<count;i++)targets[i].level=Math.max(targets[i].level,memF64[p+i*stride]);
-        targets.length=0;
+        count=0;
       };
       const add=(owner,m)=>{
-        if(!m.boundsMin||!m.boundsMax)return;
+        const lo=m.boundsMin,hi=m.boundsMax;
+        if(!lo||!hi)return;
         const fp=owner.mesh.fastPatch,w=m.frameWorld;
-        let k=p+targets.length*stride;
+        let k=p+count*stride;
         memF64[k++]=fp.fullLod;memF64[k++]=fp.avgPatchSize;
-        memF64.set(m.boundsMin,k);memF64.set(m.boundsMax,k+3);k+=6;
-        for(let i=0;i<3;i++)for(let j=0;j<3;j++)memF64[k++]=w?w[4*i+j]:+(i===j);
-        if(targets.push(owner)===capacity)flush();
+        memF64[k++]=lo[0];memF64[k++]=lo[1];memF64[k++]=lo[2];
+        memF64[k++]=hi[0];memF64[k++]=hi[1];memF64[k++]=hi[2];
+        if(w)for(let j=0;j<12;j+=4){memF64[k++]=w[j];memF64[k++]=w[j+1];memF64[k++]=w[j+2];}
+        else for(let j=0;j<9;j++)memF64[k++]=+(j%4===0);
+        targets[count++]=owner;if(count===capacity)flush();
       };
       for(const owner of owners){
         const {mesh,reps}=owner;
@@ -39886,7 +39888,7 @@ const FrameWasmCore=(()=>{
         }
         if(!visible)add(owner,mesh);
       }
-      if(targets.length)flush();
+      if(count)flush();
     },
     compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
       requireReady();stats.fastPatchPlans++;stats.fastPatchPacks++;
