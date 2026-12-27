@@ -74722,14 +74722,13 @@ return splinePipelinePromise;
     const fields = definitions[type]?.[2];
     if (!fields) fail('UNSUPPORTED', 'Unsupported object type: ' + type);
     const values = { ...defaults(fields), ...base }, hardware = ['nut', 'washer', 'bolt'].includes(type);
-    for (const [k, v] of Object.entries(params)) {
+    // The command also restricts keys and the effective type of a saved
+    // value or mixed enum. The shared validator checks the declaration.
+    for (const k of Object.keys(params)) {
       if (!Object.hasOwn(values, k))
         fail('INVALID_ARGUMENT', 'Unknown ' + type + ' parameter: ' + k);
-      const expected = values[k];
-      if (typeof v !== typeof expected || typeof v === 'number' && !Number.isFinite(v))
+      if (typeof params[k] !== typeof values[k])
         fail('INVALID_ARGUMENT', 'Invalid parameter ' + k);
-      if (Array.isArray(fields[k]) && !(hardware && k === 'size') && !fields[k].includes(v))
-        fail('INVALID_ARGUMENT', 'Invalid choice for ' + k);
     }
     if (type === 'instance') {
       try { return FramePlugins.parameterPatch(owner || {type,params:values}, params); }
@@ -74750,6 +74749,12 @@ return splinePipelinePromise;
     }
     return params;
   }
+      function commandParameterPatch(n, checked) {
+        // The FIFO owns a detached, validated input. Only presets and plugin
+        // editors need the live owner to compute a patch during publication.
+        return n.type === 'tree' || FramePlugins.owner(n)
+          ? FramePlugins.parameterPatch(n, checked) : checked;
+      }
       register('scene.catalogue',
         'Read implemented parameter choices and manufacturer dimensions for a primitive without creating geometry. Hardware size and length choices depend on family.',
         reqObj({ type: str, params: openObj }, 'type'),
@@ -75102,7 +75107,7 @@ return splinePipelinePromise;
         let n;
         commit(() => {
             n = createOwner(a.type, parent?.id || null, a.name,journal);
-            n.params = { ...n.params, ...(a.type === 'instance' ? params : FramePlugins.parameterPatch(n, params)) };
+            n.params = { ...n.params, ...commandParameterPatch(n, params) };
             if(a.type!=='group'&&a.type!=='target')n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
@@ -75779,7 +75784,7 @@ return splinePipelinePromise;
                 for (const k of ['name', 'visible', 'enabled'])
                   if (a[k] !== undefined) n[k] = a[k];
                 const prior = hardwareName(n), auto = n.name === prior;
-                Object.assign(n.params, n.type === 'instance' ? params : FramePlugins.parameterPatch(n, params));
+                Object.assign(n.params, commandParameterPatch(n, params));
                 if (n.type === 'instance' && params?.file === '') delete n.fileMount;
                 if (a.name === undefined && auto) n.name = hardwareName(n);
               },{compact});

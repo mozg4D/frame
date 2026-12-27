@@ -121,8 +121,8 @@ async function cpu() {
   let root = null;
   FrameAuthorData.attach(()=>root,v=>root=v);
   FrameAuthorData.installed();
-  const validate = Function('definitions','defaults','FramePlugins','FrameParameters','fail',
-    fragment('function parameters(',"register('scene.catalogue'")+';return parameters;')(
+  const {parameters:validate, commandParameterPatch} = Function('definitions','defaults','FramePlugins','FrameParameters','fail',
+    fragment('function parameters(',"register('scene.catalogue'")+';return {parameters,commandParameterPatch};')(
       defs,defaults,plugins,FrameParameters,(code,message)=>{throw Object.assign(Error(message),{code});});
   await checkNumbers(frameWasm,authorRuntime,FrameParameters);
   const covered = new Set();
@@ -186,6 +186,37 @@ async function cpu() {
     assert.equal(updateRef(replica,{name:'Source',params}).object,owner);
   assert.equal(updateRef(replica,{params:{object:''}}).object,'');
   assert.throws(()=>updateRef(replica,{params:{object:'Missing'}}),{code:'NOT_FOUND'});
+  // Exercise command admission and publication together. Ordinary built-in
+  // numbers cross the ABI once, live editor and preset hooks still run.
+  const originalPatch = plugins.parameterPatch, originalOwner = plugins.owner;
+  let checks = 0, hooks = 0;
+  try {
+    globalThis.frameWasm = {...frameWasm, validateFieldNumber(...args) {
+      ++checks;
+      return frameWasm.validateFieldNumber(...args);
+    }};
+    plugins.parameterPatch = (n,p) => { ++hooks; return {...p, derived:n.params.seed}; };
+    const cube = {type:'cube',params:defaults(defs.cube[2])};
+    const patch = v=>commandParameterPatch(cube,validate(cube.type,{'size x':v},cube.params,cube));
+    assert.deepEqual(patch(17),{'size x':17});
+    assert.equal(checks,1);
+    assert.equal(hooks,0);
+    for (const v of [NaN,Infinity,'17',false])
+      assert.throws(()=>patch(v),{code:'INVALID_ARGUMENT'});
+    assert.equal(hooks,0);
+    assert.throws(()=>validate('cube',{'size x':17},{'size x':'old'}),{code:'INVALID_ARGUMENT'});
+    assert.throws(()=>validate('cloner',{type:'bad'}),{code:'INVALID_ARGUMENT'});
+    assert.throws(()=>validate('cube',{constructor:1}),{code:'INVALID_ARGUMENT'});
+    plugins.owner = n => n.type==='custom' ? {} : null;
+    for (const type of ['tree','custom'])
+      assert.deepEqual(commandParameterPatch({type,params:{seed:19}},{x:1}),{x:1,derived:19});
+    assert.equal(hooks,2);
+  } finally {
+    plugins.parameterPatch = originalPatch;
+    plugins.owner = originalOwner;
+    globalThis.frameWasm = frameWasm;
+  }
+
   const fileChecks = [];
   plugins.parameterPatch = Function('FrameParameters','owner','FrameFileSources',
     fragment('function parameterPatch(n, changes = {}) {','function attributes(n) {')+';return parameterPatch;')(

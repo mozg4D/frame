@@ -357,7 +357,7 @@ function harness(html){
  const anyParamsSource=extractStatement(ai,'const anyParams=');
  const code=`${definitionSource}
  let handler,inputSchema,nodes=[],serial=0,selected,focusId,anchorId,selectedTag;const selectedTags=new Set();
- const FramePlugins={ensureType:async()=>{},owner:()=>null,dispatch:()=>{},parameterPatch:(_n,params)=>({...params})},FrameParameters={validate:()=>{}};
+ const FramePlugins={ensureType:async()=>{},owner:()=>null,dispatch:()=>{},parameterPatch:(_n,params)=>({...params})},FrameParameters=authorRuntime({definitions,FramePlugins}).FrameParameters;
  const FrameSpline={supported:['nut','bolt','washer','cube'],generators:new Set(),dependencyValid:()=>true,K:()=>kernel};
  const refs=()=>[],resolve=()=>null;
  const setViewerMode=()=>{},commit=fn=>fn(),isSplineObject=()=>false,settle=async()=>{},choose=async()=>{},describe=n=>structuredClone(n);
@@ -370,7 +370,7 @@ function harness(html){
  ${extractFunction(html,'frameGroupJournal')}\n${extractFunction(html,'frameProjectGroups')}
  ${handlerSource}
  return {call:async a=>{validate(inputSchema,a);return handler(JSON.parse(JSON.stringify(a)));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
- return Function('kernel','FrameHash','FrameFields',code)(kernel,nativeCodec,authorRuntime().FrameFields);
+ return Function('kernel','FrameHash','FrameFields','authorRuntime',code)(kernel,nativeCodec,authorRuntime().FrameFields,authorRuntime);
 }
 
 async function sceneCreateNameCPUChecks(){
