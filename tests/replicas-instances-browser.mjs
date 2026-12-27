@@ -686,14 +686,21 @@ async function navigationLodChecks(page){
     const onTransform=()=>transforms++;
     window.addEventListener('frame-engine-transform',onTransform);
     try{
-      const phases=[];
+      const phases=[],tiers=new Map();
       for(const coarse of [true,false,true,false]){
         const start=performance.now();
         await waitFor(coarse?far:near,coarse);
         await frameEngine.renderer.device.queue.onSubmittedWorkDone();
         let faces=0,ranges=true;
         for(const m of scene.meshes){ranges&&=m.faceBase===faces;faces+=m.triangleCount;}
+        const bindings=rows.map(({m})=>[m.shadingBindGroup,m.edgeBindGroup,m.nativeSurfaceLines?.group,m.nativeSurfaceLines?.counts]);
+        const last=tiers.get(coarse),other=tiers.get(!coarse);
+        const matches=(prior,k)=>bindings.every((b,i)=>b[k]&&b[k]===prior[i][k]);
+        const distinct=(prior,k)=>bindings.every((b,i)=>b[k]&&prior[i][k]&&b[k]!==prior[i][k]);
+        tiers.set(coarse,bindings);
         phases.push({coarse,level:source.fastPatch.activeLod,triangles:source.triangleCount,
+          reused:!!last&&[0,1,2,3].every(k=>matches(last,k)),
+          rebound:!!other&&[0,1,2].every(k=>distinct(other,k))&&matches(other,3),
           ms:performance.now()-start,ranges:ranges&&faces===scene.triangleCount,
           stable:rows.every(({m,pose,range})=>scene.meshes.includes(m)&&m.objectFrame===pose&&m.connected.range===range),
           bound:rows.every(({m})=>m.positions===source.positions&&m.indices===source.indices&&m.normals===source.normals&&
@@ -709,6 +716,8 @@ async function navigationLodChecks(page){
     phases.every(p=>p.coarse?p.level<8&&p.triangles<phases[1].triangles:p.level===8&&p.triangles===phases[1].triangles),phases);
   check('Camera LOD keeps occurrence identity, pose, ranges and shared geometry',
     phases.every(p=>p.stable&&p.ranges&&p.bound),phases);
+  check('Changed tiers rebind geometry and keep the occurrence line uniform',phases.slice(1).every(p=>p.rebound),phases);
+  check('Both cached tiers recover the exact shading, edge and line bindings',phases.slice(2).every(p=>p.reused),phases);
   check('Camera LOD does not publish transform edits',transforms===0,result);
   check('Camera-only occurrences do not allocate connected selection ranges',result.traversalRanges===0,result);
   const ms=Math.max(...phases.slice(1).map(p=>p.ms));
