@@ -6013,6 +6013,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                     const EntityId dragE = scene.entityIds()[sl];
                     browserDragEntity_ = dragE;
+                    browserCopyAtPress_ = input.ctrlDown;
                     browserDragRoots_.clear();
                     if ((scene.flags()[sl] & kEntitySelected) != 0u) {
                         const auto selRoots = scene.selectedRootsCached();
@@ -6376,8 +6377,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else if (input.leftDown) {
             if (!browserDragging_ && std::hypot(input.mouseX - browserDragStartX_, input.mouseY - browserDragStartY_) > 3.0f) {
                 browserDragging_ = true;
-                // Keep a live reference field available until the drop target is known.
-                if (!lastRefDropOwner_.isValid()) selectDraggedRow();
             }
             if (browserDragging_) {
                 browserDropRowOff_ = kInvalidU32;
@@ -6398,10 +6397,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
                 auto isSameOrDescOfAny = [&](EntityId cand) -> bool {
-                    const auto& roots = browserDragRoots_.empty()
-                                            ? std::vector<EntityId>{browserDragEntity_}
-                                            : browserDragRoots_;
-                    for (EntityId root : roots) {
+                    for (EntityId root : browserDragRoots_) {
                         EntityId cur = cand;
                         for (u32 guard = 0; guard < scene.count() && cur.isValid() && scene.isAlive(cur); ++guard) {
                             if (cur == root) return true;
@@ -6511,8 +6507,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         commitAttrSnapsUndo(scene, "Set Object Reference", beforeSnaps, afterSnaps);
                     }
                 } else if (browserDropRowOff_ != kInvalidU32 || browserDropToRoot_) {
-                    std::vector<EntityId> moveRoots = browserDragRoots_;
-                    if (moveRoots.empty()) moveRoots.push_back(browserDragEntity_);
+                    // Only a move selects its source before the edit. Copies
+                    // capture the pre-drag selection, even with late Ctrl.
+                    const bool copy = browserCopyAtPress_ || input.ctrlDown;
                     EntityId tgt = EntityId::invalid();
                     int zone = 2; // root bottom
                     if (browserDropRowOff_ != kInvalidU32) {
@@ -6525,10 +6522,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     }
                     if (bus.finishGesture(editor::Operation::Update, [&] {
-                        selectDraggedRow();
-                        return scene.reparentOrReorderRootsWithUndo(moveRoots, tgt, zone, input.ctrlDown);
+                        if (!copy) selectDraggedRow();
+                        return scene.reparentOrReorderRootsWithUndo(browserDragRoots_, tgt, zone, copy);
                     })) {
-                        if (input.ctrlDown && zone == 0 && tgt.isValid()) scene.setFolded(tgt, false);
+                        if (copy && zone == 0 && tgt.isValid()) scene.setFolded(tgt, false);
                         treeDirty_ = true;
                     }
                 }

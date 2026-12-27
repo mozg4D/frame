@@ -20006,19 +20006,9 @@ FrameViewWindows.onDocument('pointermove',e=>{
   }
   if(g.kind==='context'||g.kind==='fold')return;
   if(!g.moved){if(Math.hypot(e.clientX-g.x,e.clientY-g.y)<=3)return;g.moved=true;if(g.kind==='node'||g.kind==='tag')try{$('obScroll').setPointerCapture(e.pointerId);}catch{}
-    if (g.kind === 'node') {
-      if (!selected.has(g.id)) {
-        frameObjectSelectionAction();
-        selectionArea = 'objects';
-        selected = new Set([g.id]);
-        selectedTags.clear();
-        selectedTag = null;
-        focusId = anchorId = g.id;
-        refreshSelection(true);
-        frameSelectEngineObjects(false);
-      }
-      g.ids = roots(selected);
-    }
+    // Ctrl may be pressed at release. Collect drag sources without
+    // overwriting the selection that a copy must restore on Undo.
+    if (g.kind === 'node') g.ids = selected.has(g.id) ? roots(selected) : [g.id];
     else if(g.kind==='tag'){const token=tagKey(g.id,g.index);g.tokens=selectedTags.has(token)?[...selectedTags]:[token];}
     else{g.box=document.createElement('div');g.box.className='ob-marquee';document.body.append(g.box);}
   }
@@ -20046,9 +20036,21 @@ FrameViewWindows.onDocument('pointerup',e=>{
     finishTreeMarquee(g);
     const d = g.drop;
     if (g.kind === 'node' && d) {
-      if (d.link) {
-        frameSetObjectReference(d.link, g.ids[0]); } else
-        moveRows(g.ids, d.target, d.mode, g.ctrl || e.ctrlKey || e.metaKey);
+      if (d.link) frameSetObjectReference(d.link, g.ids[0]);
+      else {
+        const copy = g.ctrl || e.ctrlKey || e.metaKey;
+        if (!copy && !selected.has(g.id)) {
+          frameObjectSelectionAction();
+          selectionArea = 'objects';
+          selected = new Set([g.id]);
+          selectedTags.clear();
+          selectedTag = null;
+          focusId = anchorId = g.id;
+          refreshSelection(true);
+          frameSelectEngineObjects(false);
+        }
+        moveRows(g.ids, d.target, d.mode, copy);
+      }
     } else if (g.kind === 'tag' && d)
       moveTags(g.tokens, d.target.id, d.index, g.ctrl || e.ctrlKey || e.metaKey);
     if (g.kind === 'node' && !d) refreshSelection();

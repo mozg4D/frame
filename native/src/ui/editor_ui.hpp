@@ -927,6 +927,7 @@ private:
 
     // Objects Browser drag-and-drop reparenting / reference-drop / material-tag-drag state
     bool     browserDragging_    = false;
+    bool     browserCopyAtPress_ = false;
     EntityId browserDragEntity_  = EntityId::invalid();
     std::vector<EntityId> browserDragRoots_;
     f32      browserDragStartX_  = 0.0f;
