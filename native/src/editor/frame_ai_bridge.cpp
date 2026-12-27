@@ -562,10 +562,11 @@ bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool legacy) {
 
 // The parsed request is private to this invocation. Record disjoint leaves
 // once, then bind just those leaves without copying whole argument trees.
-struct BatchLeaf { JsonVal* value; BatchBinding binding{}; };
+struct BatchLeaf { JsonVal* value; BatchBinding binding{}; BatchLeaf* next = nullptr; };
 using BatchRefs = std::vector<BatchLeaf>;
 struct BatchStep {
     BatchRefs refs;
+    BatchLeaf* pending = nullptr;
     uint32_t lastUse = 0;
     bool ok = false;
     // Public bindings borrow the JSON in the reply by offset. The legacy
@@ -575,7 +576,7 @@ struct BatchStep {
     std::string legacyMessage;
 };
 struct BatchInput {
-    std::span<const BatchStep> previous;
+    std::span<BatchStep> previous;
     std::span<const BatchLeaf> refs;
     std::string_view reply;
 };
@@ -584,15 +585,11 @@ struct BatchInput {
 // the shared command/alias/path checks. Remember the first protocol error
 // while walking the request once, without a second token stream.
 struct BatchChecks {
-    std::span<BatchStep> plan;
-    BatchSymbols symbols{};
+    BatchSymbols symbols;
     const char* firstError = nullptr;
     const char* check(Token type, std::string_view value, uint32_t index, bool atomic, bool legacy,
                       BatchBinding* binding = nullptr) {
-        if (!firstError) {
-            firstError = symbols.validate(type, value, index, atomic, binding);
-            if (!firstError && binding) plan[binding->source].lastUse = index;
-        }
+        if (!firstError) firstError = symbols.validate(type, value, index, atomic, binding);
         return legacy ? firstError : nullptr;
     }
 };
@@ -788,6 +785,28 @@ const JsonVal* sceneInputSchema(std::string_view name) {
 }
 
 CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bool legacy) {
+    const auto lookup = [](const JsonVal& decoded, std::string_view field) -> const JsonVal* {
+        const JsonVal* ptr = &decoded;
+        size_t pos = 0;
+        while (pos < field.size() && ptr) {
+            const size_t nextDot = field.find('.', pos);
+            const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
+            if (ptr->kind == JsonVal::Kind::Object) {
+                ptr = ptr->find(seg);
+            } else if (ptr->kind == JsonVal::Kind::Array) {
+                if (seg.size() > 1 && seg.front() == '0') return nullptr;
+                size_t index = 0;
+                const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
+                if (parsed.ec == std::errc{} && parsed.ptr == seg.data() + seg.size() && index < ptr->aVal.size()) ptr = &ptr->aVal[index];
+                else ptr = nullptr;
+            } else {
+                ptr = nullptr;
+            }
+            if (nextDot == std::string_view::npos) break;
+            pos = nextDot + 1;
+        }
+        return ptr;
+    };
     const BatchStep* source = nullptr;
     JsonVal decoded;
     auto resolveSingleRef = [&](const BatchStep& prev, std::string_view field, JsonVal& outResolved) -> bool {
@@ -829,36 +848,18 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
             source = nullptr;
             return true;
         }
-        const JsonVal* ptr = &decoded;
-        size_t pos = 0;
-        while (pos < field.size() && ptr) {
-            const size_t nextDot = field.find('.', pos);
-            const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
-            if (ptr->kind == JsonVal::Kind::Object) {
-                ptr = ptr->find(seg);
-            } else if (ptr->kind == JsonVal::Kind::Array) {
-                if (seg.size() > 1 && seg.front() == '0') return false;
-                size_t index = 0;
-                const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
-                if (parsed.ec == std::errc{} && parsed.ptr == seg.data() + seg.size() && index < ptr->aVal.size()) ptr = &ptr->aVal[index];
-                else ptr = nullptr;
-            } else {
-                ptr = nullptr;
-            }
-            if (nextDot == std::string_view::npos) break;
-            pos = nextDot + 1;
-        }
-        if (ptr) {
-            outResolved = *ptr;
-            return true;
-        }
-        return false;
+        const auto* ptr = lookup(decoded, field);
+        if (!ptr) return false;
+        outResolved = *ptr;
+        return true;
     };
 
-    for (const auto& [leaf, binding] : batch.refs) {
+    for (const auto& item : batch.refs) {
+        const auto [index, length] = item.binding;
+        if (!length) continue; // already bound to a public scalar
+        auto* leaf = item.value;
         std::string_view ref;
         if (!extractRefSpec(*leaf, ref, legacy)) return {false, "Malformed batch reference", {}, "INVALID_ARGUMENT"};
-        const auto [index, length] = binding;
         if (index >= batch.previous.size() || !batch.previous[index].ok)
             return {false, "Unknown batch result: " + std::string(ref.substr(0, length)), {}, "INVALID_ARGUMENT"};
         const auto field = length < ref.size() ? ref.substr(length + 1) : std::string_view{};
@@ -866,6 +867,23 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
         if (!resolveSingleRef(batch.previous[index], field, resolved))
             return {false, "Unknown batch result path: " + std::string(ref), {}, "INVALID_ARGUMENT"};
         *leaf = std::move(resolved);
+        auto& prior = batch.previous[index];
+        if (prior.pending) {
+            // Resolve later small scalars while this tree is live. The value
+            // fits within the space released by the placeholder. Leave large
+            // values and missing paths for dispatch to preserve error order.
+            const auto& root = source == &prior ? decoded : *leaf;
+            for (auto* p = std::exchange(prior.pending, nullptr); p && p != &item; p = p->next) {
+                std::string_view path;
+                if (!extractRefSpec(*p->value, path, false) || path.size() <= p->binding.keyLength) continue;
+                const auto* value = lookup(root, path.substr(p->binding.keyLength + 1));
+                if (!value || value->kind == JsonVal::Kind::Object || value->kind == JsonVal::Kind::Array ||
+                    value->sVal.size() > sizeof(JsonVal)) continue;
+                // Move the copy so the old object's member buffer is released.
+                *p->value = JsonVal(*value);
+                p->binding.keyLength = 0;
+            }
+        }
     }
     return {true, {}};
 }
@@ -1303,11 +1321,19 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
         std::vector<BatchStep> plan(listArr.aVal.size());
         {
-            BatchChecks checks{plan};
+            BatchChecks checks;
             for (size_t i = 0; i < listArr.aVal.size(); ++i) {
                 std::string err;
                 if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, checks, plan[i].refs, atomic, op != "call", err))
                     return reject(err);
+                if (checks.firstError) continue;
+                // Link only after the step has collected its final leaf. The
+                // buffers no longer grow and each source lists later uses first.
+                for (auto& leaf : plan[i].refs) {
+                    auto& source = plan[leaf.binding.source];
+                    if (op == "call") leaf.next = std::exchange(source.pending, &leaf);
+                    else source.lastUse = static_cast<uint32_t>(i);
+                }
             }
             if (checks.firstError) return reject(checks.firstError);
         }
@@ -1337,7 +1363,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             for (const auto& leaf : step.refs) {
                 *leaf.value = JsonVal{};
                 auto& source = plan[leaf.binding.source];
-                if (source.lastUse == i && op != "call") std::string{}.swap(source.legacyMessage);
+                if (source.lastUse == i) std::string{}.swap(source.legacyMessage);
             }
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};

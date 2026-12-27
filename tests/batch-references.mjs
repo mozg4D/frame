@@ -74,6 +74,14 @@ export async function batchData(call,raw,owner) {
     {...replace,args:{...replace.args,records:ref('before.data.records')}}]);
   assert.equal(repeat.completed,3,JSON.stringify(repeat));
   assert.deepEqual(repeat.results.slice(1).map(row=>row.result),[direct,direct]);
+  // Small projections can be bound together. Their type checks and any
+  // missing paths still belong to the step that consumes them.
+  const projected = await batch([get,...['0.owner','before.data.revision','0.missing','before.owner'].map(
+    path=>({name:get.name,args:{owner:ref(path)}}))],{continueOnError:true});
+  assert.deepEqual(projected.results.map(r=>r.ok),[true,true,false,false,true]);
+  assert.deepEqual(projected.results[2].error,{code:'INVALID_ARGUMENT',message:'arguments.owner must be string'});
+  assert.deepEqual(projected.results[3].error,{code:'INVALID_ARGUMENT',message:'Unknown batch result path: 0.missing'});
+  assert.deepEqual(projected.results[4].result,direct);
   assert.deepEqual(await state(),direct);
 
   const read = {name:'fields.read',args:{owner,field:'name'},as:'field'};
