@@ -1,0 +1,2968 @@
+{
+  "stage": "U3ab",
+  "revision": "c63270a1a168eabffead238dd7c0dd0316d5c15b",
+  "coreSourceId": "37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 277,
+    "scopes": 17979,
+    "sites": {
+      "call": 131657,
+      "entry": 887,
+      "write": 59759,
+      "mutator": 32835,
+      "case": 1575,
+      "conditional": 82
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "7956a43ab8987f481665d2dd11c80c6b8a0461b1300425520b7f943b279700e9",
+    "sitesSHA256": "4f79d808ec277f1282fec655bf8d023940918d17a8e42a6da765dd59d4820210"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 184,
+      "plugin": 18
+    },
+    "shadowed": 31,
+    "hub": 14,
+    "inputRoutes": 33,
+    "differences": {
+      "schema": 120,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 0
+    }
+  },
+  "links": {
+    "nativeMap": "c4afaac81c51057a1fe8a9da63dc4ed676b50f134f997299e1a8122aabd728bc",
+    "wasmMap": "2ca277aec029fd12f6e9323ca3d13a46ae33794827d9683c80644523c918004a",
+    "commands": {
+      "desktop": [
+        "frame::editor::BatchSymbols::validate",
+        "frame::editor::CommandService::step"
+      ],
+      "wasmExports": [
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_command_close_v1"
+      ]
+    },
+    "parentAssignment": {
+      "desktop": "frame::editor::changeParent",
+      "parentStandalone": false,
+      "parentHelper": true,
+      "publication": [
+        "frame::editor::parentTarget",
+        "frame::SceneStore::installParentFrame",
+        "frame::editor::writeGroupRow",
+        "frame::editor::writeOwnerPayload",
+        "frame::SceneStore::validTargetGraph",
+        "frame::SceneStore::updateTargetPlacement",
+        "frame::SceneStore::readTargetGraph",
+        "frame::SceneStore::evaluateHierarchy",
+        "frame::SceneStore::evaluatedFrame",
+        "frame::SceneStore::deleteEntitiesWithUndo"
+      ],
+      "validatorStandalone": false,
+      "wasmValidatorStandalone": false,
+      "orderStandalone": true,
+      "wasmOrderStandalone": false,
+      "freezeStandalone": true,
+      "wasmFreezeStandalone": false,
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "writeStandalone": false,
+      "wasmWriteStandalone": false,
+      "selection": "frame::editor::orderSelection",
+      "selectionStandalone": false,
+      "selectionSortHelper": true,
+      "wasmExports": [
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_target_orient"
+      ]
+    },
+    "cameraOrientation": {
+      "desktop": "frame::SceneStore::evaluatedFrame",
+      "implementation": "frame::orientTargetWorldFrame",
+      "wasmExport": "frame_wasm_target_orient",
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "pivotPreserveStandalone": true,
+      "wasmPivotPreserveStandalone": false
+    },
+    "pointProjection": {
+      "desktop": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "implementation": "frame::projectPointMm",
+      "wasmExport": "frame_wasm_project_point_v1",
+      "projectStandalone": false,
+      "camMethodStandalone": false,
+      "wasmProjectStandalone": false
+    },
+    "patchDetail": {
+      "desktop": "frame::SceneStore::updateSplinePatchAutoLodViews",
+      "implementation": "frame::patch_lod::select",
+      "computePlan": "frame::fast_patch::compileFastPatchTopology",
+      "wasmExport": "frame_wasm_fast_patch_levels_v1",
+      "desktopStandalone": false,
+      "wasmStandalone": false
+    },
+    "tangentEdit": {
+      "implementation": "frame::spline_authoring::editTangents",
+      "desktop": "frame::spline_edit::setVertexHandles",
+      "wasmExports": [
+        "frame_wasm_spline_tangent_ends",
+        "frame_wasm_spline_set_soft"
+      ],
+      "wasmStandalone": true
+    },
+    "tangentCarry": {
+      "implementation": "frame::spline_authoring::TangentCarry::apply",
+      "desktop": "frame::spline_edit::moveSplineHandle",
+      "wasmExports": [
+        "frame_wasm_spline_carry_handles"
+      ],
+      "wasmStandalone": false
+    },
+    "splineBoundary": {
+      "implementation": "frame::validSplineBoundaries",
+      "desktop": "frame::decodeSplineBlob",
+      "wasmExports": [
+        "frame_wasm_spline_delete_elements",
+        "frame_wasm_spline_set_sequence"
+      ],
+      "wasmStandalone": false
+    },
+    "selection": {
+      "desktop": "frame::editor::orderSelection",
+      "wasmExports": [
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "focusStandalone": false,
+      "exchangeStandalone": true
+    },
+    "inspection": {
+      "desktop": "frame::editor::inspectGroups",
+      "wasmExport": "frame_wasm_inspect_groups_v1",
+      "wasmStandalone": false
+    },
+    "position": {
+      "desktop": "frame::editor::placePosition",
+      "positionStandalone": false,
+      "positionHelper": true,
+      "writeStandalone": false,
+      "wasmExports": [
+        "frame_wasm_position_v1",
+        "frame_wasm_replay_position_v1"
+      ]
+    },
+    "rescale": {
+      "desktop": "frame::SceneStore::rescaleSelectedOrScene",
+      "implementation": "frame::editor::planRescale",
+      "wasmExport": "frame_wasm_plan_rescale_v1",
+      "rescaleStandalone": true,
+      "wasmRescaleStandalone": false
+    },
+    "numericScrub": {
+      "desktop": "frame::editor::advanceNumericScrub",
+      "implementation": "frame::editor::advanceNumericScrub",
+      "wasmExport": "frame_wasm_numeric_scrub_step_v1",
+      "scrubStandalone": true,
+      "wasmScrubStandalone": false
+    },
+    "fieldsContract": {
+      "desktop": "frame::editor::ai_detail::registerCollaborationAndData",
+      "wasmExports": [
+        "frame_wasm_field_validate_text_v1",
+        "frame_wasm_field_write_preflight_v1",
+        "frame_wasm_field_native_options_v1"
+      ],
+      "classifyStandalone": false,
+      "batchStandalone": true,
+      "nameStandalone": true,
+      "wasmBatchStandalone": false
+    },
+    "authorContract": {
+      "desktop": "frame::editor::ai_detail::registerCollaborationAndData",
+      "wasmExports": [
+        "frame_wasm_author_validate_v1",
+        "frame_wasm_author_transform_v1",
+        "frame_wasm_author_plan_replace_v1"
+      ],
+      "planStandalone": true,
+      "remapStandalone": true,
+      "validateStandalone": false,
+      "wasmPlanStandalone": false
+    },
+    "docSearch": {
+      "desktop": "frame::doc::search",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false
+    },
+    "docEdit": {
+      "desktop": "frame::doc::replacement",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false,
+      "desktopStandalone": false,
+      "supportingSymbols": [
+        "frame::SceneDocStore::setText",
+        "frame::hash::utf16Units"
+      ]
+    },
+    "docRefs": {
+      "desktop": "frame::doc::references",
+      "caller": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": true
+    },
+    "docAppend": {
+      "desktop": "frame::doc::admission",
+      "caller": "frame::hash::importHashToScene",
+      "wasmExport": "frame_wasm_doc_v1",
+      "wasmStandalone": false,
+      "desktopStandalone": false,
+      "supportingSymbols": [
+        "frame::SceneDocStore::utf16CodeUnitCount",
+        "frame::hash::validSceneDocumentation"
+      ]
+    },
+    "scopedRefs": {
+      "desktop": "frame::editor::author::remapAuthorRefsArray",
+      "caller": "frame::io::FileInstanceManager::localizeFileInstance",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": true
+    },
+    "instanceLocal": {
+      "desktop": "frame::Mat4d::tryInverseAffine",
+      "caller": "frame::SceneStore::bakeGeneratorToEntities",
+      "wasmExport": "frame_wasm_instance_local_v1",
+      "wasmStandalone": true
+    },
+    "instanceSource": {
+      "desktop": "frame::InstanceParams::applySource",
+      "caller": "frame::editor::registerCanonicalFrameAiCommands",
+      "wasmExport": "frame_wasm_instance_source_v1",
+      "wasmStandalone": false
+    },
+    "authorMerge": {
+      "desktop": "frame::editor::author::mergeAuthorEnvelopes::<usage check>",
+      "caller": "frame::AuthorTransfer::prepare",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": false
+    },
+    "authorClosure": {
+      "desktop": "frame::editor::author::AuthorClosure::follow",
+      "caller": "frame::editor::author::AuthorClosure::include",
+      "wasmExport": "frame_wasm_author_transform_v1",
+      "wasmStandalone": true
+    },
+    "browserDrop": {
+      "desktop": "frame::editor::planDrop",
+      "caller": "frame::SceneStore::reparentOrReorderRootsWithUndo",
+      "wasmExport": "frame_wasm_move_rows_v1",
+      "wasmStandalone": true
+    },
+    "browserCopy": {
+      "desktop": "frame::editor::planDrop",
+      "caller": "frame::SceneStore::reparentOrReorderRootsWithUndo",
+      "wasmExport": "frame_wasm_copy_rows_v1",
+      "wasmStandalone": true
+    },
+    "rowOrder": {
+      "desktop": "frame::editor::writeRowOrder",
+      "wasmExport": "frame_wasm_write_row_order_v1",
+      "wasmStandalone": false
+    },
+    "hierarchyPlacement": {
+      "desktop": "frame::editor::placeHierarchy",
+      "wasmExport": "frame_wasm_place_hierarchy_v1",
+      "wasmStandalone": true
+    },
+    "ungroup": {
+      "desktop": "frame::editor::editHierarchy",
+      "wasmExport": "frame_wasm_edit_hierarchy_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "a5ba3b22840f20f7002e7f1ad03c87d2a226ba2a6c591acc410aed08cd4cb473",
+    "mappedText": "5cf365c52f53487fd245c30663069c0b1f97c28d57a92626e5537c96e819928e",
+    "shippedText": "5cf365c52f53487fd245c30663069c0b1f97c28d57a92626e5537c96e819928e",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 253,
+    "commonQualifiedNames": 159,
+    "editorNames": {
+      "desktop": 214,
+      "wasm": 15
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "architecture": {
+    "singleImplementation": {
+      "portable single-root position": {
+        "link": "position",
+        "callers": [
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/position.cpp",
+          "native/src/scene/scene_history.cpp"
+        ]
+      },
+      "portable rescale": {
+        "link": "rescale",
+        "callers": [
+          "edit.history"
+        ],
+        "commonUnits": [
+          "native/src/editor/rescale.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable numeric scrub": {
+        "link": "numericScrub",
+        "callers": [
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/numeric_scrub.cpp"
+        ]
+      },
+      "Point projection": {
+        "link": "pointProjection",
+        "callers": [
+          "view.project"
+        ],
+        "commonUnits": [
+          "native/src/core/pure_math.cpp",
+          "native/src/scene/viewport_camera.cpp"
+        ]
+      },
+      "portable patch detail": {
+        "link": "patchDetail",
+        "callers": [
+          "view.set"
+        ],
+        "commonUnits": [
+          "native/src/geometry/fast_patch_topology.cpp",
+          "native/src/geometry/rmf_ribbon_plan.cpp",
+          "native/src/scene/scene_evaluation.cpp"
+        ]
+      },
+      "portable tangent edits": {
+        "link": "tangentEdit",
+        "callers": [
+          "spline.tangents"
+        ],
+        "commonUnits": [
+          "native/src/geometry/spline_authoring.cpp",
+          "native/src/geometry/spline_edit.cpp"
+        ]
+      },
+      "portable tangent transport": {
+        "link": "tangentCarry",
+        "callers": [
+          "Spline handle drag"
+        ],
+        "commonUnits": [
+          "native/src/geometry/spline_authoring.cpp",
+          "native/src/geometry/spline_edit.cpp"
+        ]
+      },
+      "portable oriented boundary check": {
+        "link": "splineBoundary",
+        "callers": [
+          "spline.delete"
+        ],
+        "commonUnits": [
+          "native/src/geometry/spline_patch.cpp"
+        ]
+      },
+      "portable object selection and focus": {
+        "link": "selection",
+        "callers": [
+          "scene.select"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable Browser row order": {
+        "link": "rowOrder",
+        "callers": [
+          "edit.history"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_history.cpp"
+        ]
+      },
+      "portable Browser drop": {
+        "link": "browserDrop",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable Browser copy placement": {
+        "link": "browserCopy",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable author root merge": {
+        "link": "authorMerge",
+        "callers": [
+          "edit.paste",
+          "scene.connect",
+          "scene.convert",
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp",
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_store.cpp"
+        ]
+      },
+      "portable outgoing record traversal": {
+        "link": "authorClosure",
+        "callers": [
+          "edit.copy",
+          "scene.connect",
+          "scene.convert",
+          "scene.export"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp",
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_store.cpp"
+        ]
+      },
+      "portable scoped author references": {
+        "link": "scopedRefs",
+        "callers": [
+          "scene.connect",
+          "scene.convert"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp"
+        ]
+      },
+      "portable Instance pivot cancellation": {
+        "link": "instanceLocal",
+        "callers": [
+          "scene.connect",
+          "scene.convert"
+        ],
+        "commonUnits": [
+          "native/src/scene/scene_hierarchy.cpp",
+          "native/src/scene/scene_instances.cpp"
+        ]
+      },
+      "portable Instance source patch": {
+        "link": "instanceSource",
+        "callers": [
+          "scene.create",
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/scene/scene_instances.cpp"
+        ]
+      },
+      "portable group hierarchy edits": {
+        "link": "ungroup",
+        "callers": [
+          "scene.create",
+          "scene.group",
+          "scene.ungroup"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable parent assignment": {
+        "link": "parentAssignment",
+        "callers": [
+          "scene.update"
+        ],
+        "commonUnits": [
+          "native/src/editor/ungroup.cpp",
+          "native/src/scene/scene_hierarchy.cpp"
+        ]
+      },
+      "portable admission and transaction policy": {
+        "link": "commands",
+        "callers": [
+          "api.batch",
+          "edit.history",
+          "scene.connect",
+          "scene.convert",
+          "scene.create",
+          "scene.group",
+          "scene.inspect",
+          "scene.select",
+          "scene.ungroup",
+          "scene.update",
+          "transform.set"
+        ],
+        "commonUnits": [
+          "native/src/editor/command_service.cpp"
+        ]
+      },
+      "portable fields contract": {
+        "link": "fieldsContract",
+        "callers": [
+          "fields.write"
+        ],
+        "commonUnits": [
+          "native/src/editor/fields_contract.cpp"
+        ]
+      },
+      "portable authorData contract": {
+        "link": "authorContract",
+        "callers": [
+          "authorData.replace"
+        ],
+        "commonUnits": [
+          "native/src/editor/author_contract.cpp"
+        ]
+      },
+      "portable Scene Doc literal search": {
+        "link": "docSearch",
+        "callers": [
+          "docs.search"
+        ],
+        "commonUnits": [
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc replacement guard": {
+        "link": "docEdit",
+        "callers": [
+          "docs.replace"
+        ],
+        "commonUnits": [
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc reference scanner": {
+        "link": "docRefs",
+        "callers": [
+          "docs.inspect",
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/documentation.cpp"
+        ]
+      },
+      "portable Scene Doc append policy": {
+        "link": "docAppend",
+        "callers": [
+          "scene.merge"
+        ],
+        "commonUnits": [
+          "native/src/io/hash_codec.cpp",
+          "native/src/scene/documentation.cpp"
+        ]
+      }
+    },
+    "partial": {
+      "spline.tangents": "host tangent selection and publication",
+      "spline.delete": "separate selection mapping, topology publication and history",
+      "view.set": "host camera installation, scheduling and renderer resource publication",
+      "docs.inspect": "live reference lookup and host diagnostics",
+      "docs.search": "text access, version tokens and match result assembly",
+      "docs.replace": "host document versions and publication",
+      "authorData.replace": "host author publication and replay",
+      "fields.write": "host field classification and publication",
+      "scene.group": "group journals retained on each host",
+      "edit.history": "separate UI, resource and desktop histories",
+      "edit.copy": "separate geometry capture and clipboard storage",
+      "edit.paste": "separate owner restoration and resource installation",
+      "scene.merge": "separate geometry, material and document publication",
+      "scene.export": "separate scene dependency discovery and HASH assembly",
+      "scene.create": "separate constructors, input resolution and placement",
+      "scene.update": "separate metadata writers and dependency checks",
+      "scene.convert": "separate Instance materialization and generator conversion",
+      "scene.connect": "separate editable conversion, grouping and resource lifetimes"
+    },
+    "separate": {
+      "Spline wire boundary checks": [
+        {
+          "file": "index.html",
+          "line": 24753,
+          "via": "function frameCellLoops("
+        },
+        {
+          "file": "index.html",
+          "line": 24776,
+          "via": "Invalid authored surface boundary"
+        },
+        {
+          "file": "native/src/geometry/spline_patch.cpp",
+          "line": 1006,
+          "via": "bool validSplineBoundaries("
+        }
+      ],
+      "Cursor zoom scale and anchor": [
+        {
+          "file": "index.html",
+          "line": 55777,
+          "via": "function zoomAt("
+        },
+        {
+          "file": "index.html",
+          "line": 55814,
+          "via": "async function processWheel("
+        },
+        {
+          "file": "native/src/scene/viewport_camera.cpp",
+          "line": 220,
+          "via": "void ViewportCamera::zoomAtCursor("
+        }
+      ],
+      "Instance dependency check": [
+        {
+          "file": "index.html",
+          "line": 28422,
+          "via": "function dependencyValid("
+        },
+        {
+          "file": "native/src/scene/scene_hierarchy.cpp",
+          "line": 336,
+          "via": "bool SceneStore::isInstanceLinkValid("
+        }
+      ],
+      "Document identity ledger": [
+        {
+          "file": "index.html",
+          "line": 13926,
+          "via": "function reservationPlan("
+        },
+        {
+          "file": "native/src/editor/author_contract.cpp",
+          "line": 966,
+          "via": "AuthorStatus preflightAuthorLedger("
+        }
+      ],
+      "FrameValue wire codec": [
+        {
+          "file": "index.html",
+          "line": 8053,
+          "via": "function encode(input,replacer){"
+        },
+        {
+          "file": "index.html",
+          "line": 8152,
+          "via": "function decode(input,reviver,stringsOnly=false){"
+        },
+        {
+          "file": "native/src/core/frame_value.cpp",
+          "line": 369,
+          "via": "bool encodeFrameValue("
+        },
+        {
+          "file": "native/src/core/frame_value.cpp",
+          "line": 174,
+          "via": "bool decodeFrameValue("
+        }
+      ],
+      "Duplicate hierarchy materialization": [
+        {
+          "file": "index.html",
+          "line": 56960,
+          "via": "async function duplicateGizmoObjects("
+        },
+        {
+          "file": "native/src/scene/scene_hierarchy.cpp",
+          "line": 1551,
+          "via": "SceneStore::duplicateEntities("
+        }
+      ],
+      "Undo stack dispatch": [
+        {
+          "file": "index.html",
+          "line": 17590,
+          "via": "async function frameUndoUI("
+        },
+        {
+          "file": "native/src/scene/scene_history.cpp",
+          "line": 1097,
+          "via": "bool SceneStore::undo()"
+        }
+      ]
+    },
+    "adapters": {
+      "Browser WheelEvent units and Win32 wheel detents enter different event queues": [
+        {
+          "file": "index.html",
+          "line": 62770,
+          "via": "onNavigation('wheel',event=>{"
+        },
+        {
+          "file": "index.html",
+          "line": 62773,
+          "via": "const unit=event.deltaMode===1?16:"
+        },
+        {
+          "file": "native/src/gpu/win32_window.cpp",
+          "line": 1084,
+          "via": "GET_WHEEL_DELTA_WPARAM(wp)"
+        }
+      ],
+      "The graphics host owns resource fences, LOD installation and draw scheduling": [
+        {
+          "file": "index.html",
+          "line": 69852,
+          "via": "async function runFastPatchLodQueue("
+        },
+        {
+          "file": "index.html",
+          "line": 69231,
+          "via": "function bindFastPatchLodToMesh("
+        },
+        {
+          "file": "native/src/app_frame/main.cpp",
+          "line": 13363,
+          "via": "scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)"
+        }
+      ],
+      "WebGPU device acquisition belongs to the browser": [
+        {
+          "file": "index.html",
+          "line": 53586,
+          "via": "navigator.gpu.requestAdapter("
+        }
+      ],
+      "The browser and desktop supply different file grants and paths": [
+        {
+          "file": "index.html",
+          "line": 23085,
+          "via": "function pickerTarget("
+        },
+        {
+          "file": "native/src/app_frame/main.cpp",
+          "line": 8499,
+          "via": "case ui::EditorHostEvent::LinkExternalInstanceFile:"
+        }
+      ],
+      "JS must reject accessors before reading user values": [
+        {
+          "file": "index.html",
+          "line": 13742,
+          "via": "function copyJson(input"
+        },
+        {
+          "file": "index.html",
+          "line": 13787,
+          "via": "Author data accessors and hidden properties"
+        }
+      ],
+      "The desktop owns the window and OS pointer messages": [
+        {
+          "file": "native/src/gpu/win32_window.cpp",
+          "line": 148,
+          "via": "PeekMessageW("
+        },
+        {
+          "file": "native/src/gpu/win32_window.cpp",
+          "line": 732,
+          "via": "case WM_POINTERDOWN:"
+        }
+      ]
+    },
+    "removed": {
+      "JS tangent gathering per selected vertex": "U3ab",
+      "JS tangent equalization": "U3ab",
+      "JS tangent rotation and length ratio": "U3ab",
+      "JS coupled tangent updates": "U3ab",
+      "Separate desktop sibling rotation": "U3ab",
+      "Separate desktop Equal handle collection": "U3ab",
+      "Retopology cage conversion lambda": "U3ab",
+      "JS patch subdivision chain": "U3aa",
+      "JS patch projection and tier selection": "U3aa",
+      "Desktop diameter thresholds": "U3aa",
+      "Allocated desktop patch chain": "U3aa",
+      "Separate organic subdivision cap for compute plans": "U3aa",
+      "Browser literal document search and truncation loop": "G19-01",
+      "Native document match prefix recount": "G19-01",
+      "Browser document edit surrogate boundary test": "G12-02",
+      "Desktop document edit range walker": "G12-02",
+      "Document reference scan through all objects per mention": "G19-02",
+      "Independent desktop inspection grammar": "G19-02",
+      "Browser import reference substitution expression": "G19-02",
+      "Desktop import reference grammar": "G19-02",
+      "Second scene-wide map for imported text": "G19-02",
+      "Second desktop author copy planner": "G22-02",
+      "Placement destruction and reparenting during file localization": "G22-02",
+      "World transform round trip when unpacking an Instance": "G22-02",
+      "JSON fallback parser for stored author references": "G22-01",
+      "Second author record decoder": "G22-01",
+      "File-specific second pass over scoped references": "G22-01",
+      "Last field wins when editing an Instance": "G22-02",
+      "Conflicting Instance update check against the old source": "G22-02",
+      "Pre-engine copy of Browser nodes with duplicate native identities": "G21-01",
+      "Per-drop order replay callbacks": "G21-01",
+      "Standalone HASH reference JSON parser": "G15-04",
+      "API-only envelope decoder": "G15-04",
+      "Independent clipboard root traversal": "G7-03",
+      "Locale-dependent recursive author field sort": "G11-06",
+      "Separate ID sort in the native author getters and replace projection": "G11-06"
+    },
+    "sourceBytes": {
+      "applicationJs": 3969967,
+      "desktopCpp": 3969972,
+      "headers": 1449127,
+      "commonCpp": 5391006,
+      "wasmAdapterCpp": 516729
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 47138,
+  "byWork": {
+    "U6": 2874,
+    "U0–U2": 27,
+    "U10": 2633,
+    "U9": 2943,
+    "U4": 11692,
+    "U5": 3229,
+    "U8": 8819,
+    "U7": 4432,
+    "U2–U3": 147,
+    "U3": 9205,
+    "U2.2": 26,
+    "U2.3": 7,
+    "U2.1": 12,
+    "U2": 1092
+  },
+  "dispositions": {
+    "pending": 46972,
+    "shared": 81,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4208328,
+      "sha256": "f10b04cba0965fd52588f0d2ba04a3be9e1fa7981744c13406db087fb2327b6a"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "4aee699eead4166ef36faed04a113d29232c49dab36e5a38d13d2f206e6e30d9"
+    },
+    "Frame.html": {
+      "bytes": 8988130,
+      "sha256": "3439f44714a32f0e08f8aa1e755999b5004bd7a9aed9a718fc60403b37146731"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5561121,
+      "sha256": "bb921189f151bdddc12c2a0cf88e3b50d3d4b4add1fdba850f1496a48d0568ac"
+    },
+    "Frame.exe": {
+      "bytes": 24598812,
+      "sha256": "c78248f5a853a96f5db07c5a9853cd1e56b3602add49ed8180067326673a897c"
+    }
+  },
+  "reportSHA256": "b7598af4c1c1cade7360c9e31df5d01f201f1e957493fcfc3720156e99d9d09e",
+  "problems": [],
+  "previous": "13e41e5dd266d92f15b98fb027e7865f3e8b3065",
+  "integrationBase": "26fd05782aeb3730c1931f4a10d45c953ae5d957",
+  "coreChangesThrough": "ec72414e34fc51f65407554458e02d01926c84f3",
+  "indexSHA256": "f10b04cba0965fd52588f0d2ba04a3be9e1fa7981744c13406db087fb2327b6a",
+  "version": "2026 27 dec 22:43",
+  "scope": "Shared spline tangent edits, coupled drags and directed boundary checks. Native import, inspection and export preserve free ends and authoring metadata. Both WASM loaders exchange directed loops on topology changes. The standalone browser decoder validates its own bytes.",
+  "commitsSincePrevious": [
+    "26fd05782aeb3730c1931f4a10d45c953ae5d957",
+    "92b79ab0576095242691e94964344e56c7d501f0",
+    "e0ce3f1d1a0ffd65d024f37182b3a5b3227e0098",
+    "a7c9dd813639faf89aa670e7db6b76e3e5c20ac4",
+    "9d4f1c3fc7aa656d971740409d416f9c709cd813",
+    "7976ee99872d590278d7c3b343e883e5d32946b5",
+    "e369d5e4b121fc4a87c4b18c1be1c5aff60d1bfb",
+    "bcba6c1930a6649cc9a65509047a3e239909de52",
+    "508600136db1df9b0377bd15c9c54a41bc83f1f3",
+    "b86dcc084983fb1d208190dc0897253a202007f9",
+    "aad2d51e664ba29bd173b427c37cc9117c677a72",
+    "e32c01a995d94ba18bd68fee596bc0bf857fcc10",
+    "057b4d6984e10785bb04d3a6460e1db1083abe72",
+    "7c64e527a73712d8851859c84d9451eb4a216724",
+    "12c4ab27e2e0bb9a7aecd01e2c3608c6d2733193",
+    "f10340a748bc6055f407578060e84264a334b60b",
+    "50d3cd85e0172aad46554ca5129abb3e97c395ce",
+    "087cbceb8264c97296fedca5e1de4da3ee99cc0d",
+    "c854f8642e5fd4efb1686d1d058a057dee9632b9",
+    "4e9f93d42fb2c571f64dedd36831ce751e65b2c7",
+    "ec72414e34fc51f65407554458e02d01926c84f3",
+    "82c9a64e3fb4c9ccaa625583c3ba7e0b67b3b2eb",
+    "9f9d82a46a006a24014bf5041e57f2c65bcdeedd",
+    "c63270a1a168eabffead238dd7c0dd0316d5c15b"
+  ],
+  "sizes": {
+    "f0c7990": {
+      "index.html": {
+        "bytes": 4073244,
+        "sha256": "3f642cbc56dab5350154cbd78b4a00dcc480ce7191bd944ebe6051cf642d3bdc",
+        "gzip9": 1053278,
+        "br11": 798135
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "9af40a7917bcc003d442767f7aa48dbfd9e5767986bef4961c1f7a0fb6e0fb26",
+        "gzip9": 2274,
+        "br11": 1928
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5288039,
+        "sha256": "89340ebf53979356f4d59cc34a90c1de0110d03ec9d1f79a09a8716589024225",
+        "gzip9": 1876765,
+        "br11": 1332607,
+        "exports": 213,
+        "functionExports": 211,
+        "frameExports": 207,
+        "functions": 2072
+      },
+      "Frame.exe": {
+        "bytes": 23310504,
+        "sha256": "afcd8a90462d53f9d00509bbcfbb94b74820eac17cf47a76bc3dfce320759aa9",
+        "gzip9": 16672402
+      }
+    },
+    "13e41e5d": {
+      "index.html": {
+        "bytes": 4207088,
+        "sha256": "9eddf214b2857018f3993ef5b23a5acef87ee89dbead0ca1ac57db06428c6abd",
+        "gzip9": 1091646,
+        "br11": 827849
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "3bebcec00e42357ad2e04a394d23f88e2641b246d998e160b15f3384e445c306",
+        "gzip9": 2275,
+        "br11": 1928
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5550200,
+        "sha256": "de0b1f1f9df8c7c512e18aba9d8dbee6a77c37a57228720c1436287efaf6048e",
+        "gzip9": 1959197,
+        "br11": 1393999,
+        "exports": 256,
+        "functionExports": 254,
+        "frameExports": 251,
+        "functions": 2240
+      },
+      "Frame.exe": {
+        "bytes": 24587292,
+        "sha256": "2e939b544fe11cd0b3b672d75c1dab8129111636b37848446226b03949e9214d",
+        "gzip9": 17335976
+      },
+      "Frame.html": {
+        "bytes": 8982879,
+        "sha256": "b40125f28161d6e2da56652c4fa6a7210e57d3b0d94cdf0b6eddaff7000f8c35",
+        "gzip9": 6765294
+      }
+    },
+    "candidate": {
+      "index.html": {
+        "bytes": 4208328,
+        "sha256": "f10b04cba0965fd52588f0d2ba04a3be9e1fa7981744c13406db087fb2327b6a",
+        "gzip9": 1092483,
+        "br11": 828753
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "4aee699eead4166ef36faed04a113d29232c49dab36e5a38d13d2f206e6e30d9",
+        "gzip9": 2275,
+        "br11": 1928
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5561121,
+        "sha256": "bb921189f151bdddc12c2a0cf88e3b50d3d4b4add1fdba850f1496a48d0568ac",
+        "gzip9": 1962295,
+        "br11": 1396565,
+        "exports": 258,
+        "functionExports": 256,
+        "frameExports": 253,
+        "functions": 2246
+      },
+      "Frame.exe": {
+        "bytes": 24598812,
+        "sha256": "c78248f5a853a96f5db07c5a9853cd1e56b3602add49ed8180067326673a897c",
+        "gzip9": 17343929
+      },
+      "Frame.html": {
+        "bytes": 8988130,
+        "sha256": "3439f44714a32f0e08f8aa1e755999b5004bd7a9aed9a718fc60403b37146731",
+        "gzip9": 6769445
+      }
+    },
+    "fromAccepted": {
+      "index.html": {
+        "bytes": 1240,
+        "gzip9": 837,
+        "br11": 904
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 0,
+        "br11": 0
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 10921,
+        "gzip9": 3098,
+        "br11": 2566,
+        "exports": 2,
+        "functionExports": 2,
+        "frameExports": 2,
+        "functions": 6
+      },
+      "Frame.exe": {
+        "bytes": 11520,
+        "gzip9": 7953
+      },
+      "Frame.html": {
+        "bytes": 5251,
+        "gzip9": 4151
+      }
+    },
+    "fromOriginal": {
+      "index.html": {
+        "bytes": 135084,
+        "gzip9": 39205,
+        "br11": 30618
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 1,
+        "br11": 0
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 273082,
+        "gzip9": 85530,
+        "br11": 63958,
+        "exports": 45,
+        "functionExports": 45,
+        "frameExports": 46,
+        "functions": 174
+      },
+      "Frame.exe": {
+        "bytes": 1288308,
+        "gzip9": 671527
+      }
+    },
+    "compressionNode": "v24.19.0",
+    "columns": [
+      "before",
+      "after",
+      "delta"
+    ],
+    "codeVsPrevious": {
+      "physical": {
+        "PE .pdata": [
+          284672,
+          285184,
+          512
+        ],
+        "PE .rdata": [
+          1466880,
+          1468416,
+          1536
+        ],
+        "PE .text": [
+          11153920,
+          11158528,
+          4608
+        ],
+        "PE overlay": [
+          5926940,
+          5931804,
+          4864
+        ],
+        "WASM code": [
+          5320017,
+          5330807,
+          10790
+        ],
+        "WASM data": [
+          217340,
+          217396,
+          56
+        ],
+        "WASM export": [
+          8213,
+          8282,
+          69
+        ],
+        "WASM function": [
+          2328,
+          2334,
+          6
+        ]
+      },
+      "addedExports": [
+        "frame_wasm_spline_carry_handles",
+        "frame_wasm_spline_tangent_ends"
+      ],
+      "removedExports": [],
+      "largestDirectExportChanges": [
+        [
+          "frame_wasm_spline_set_soft",
+          [
+            14565,
+            19231,
+            4666
+          ]
+        ],
+        [
+          "frame_wasm_spline_carry_handles",
+          [
+            null,
+            2037,
+            2037
+          ]
+        ],
+        [
+          "frame_wasm_spline_tangent_ends",
+          [
+            null,
+            1464,
+            1464
+          ]
+        ],
+        [
+          "frame_wasm_batch_check_v1",
+          [
+            3593,
+            3189,
+            -404
+          ]
+        ],
+        [
+          "frame_wasm_spline_delete_elements",
+          [
+            16826,
+            16942,
+            116
+          ]
+        ],
+        [
+          "frame_wasm_param_solid_cage",
+          [
+            44141,
+            44247,
+            106
+          ]
+        ],
+        [
+          "frame_wasm_spline_set_sequence",
+          [
+            12580,
+            12493,
+            -87
+          ]
+        ]
+      ]
+    },
+    "codeVsOriginal": {
+      "physical": {
+        "PE .data": [
+          491520,
+          521216,
+          29696
+        ],
+        "PE .pdata": [
+          279552,
+          285184,
+          5632
+        ],
+        "PE .rdata": [
+          1290240,
+          1468416,
+          178176
+        ],
+        "PE .reloc": [
+          15360,
+          17408,
+          2048
+        ],
+        "PE .rsrc": [
+          5213696,
+          5214720,
+          1024
+        ],
+        "PE .text": [
+          10212352,
+          11158528,
+          946176
+        ],
+        "PE overlay": [
+          5806248,
+          5931804,
+          125556
+        ],
+        "WASM code": [
+          5076962,
+          5330807,
+          253845
+        ],
+        "WASM data": [
+          199922,
+          217396,
+          17474
+        ],
+        "WASM element": [
+          64,
+          66,
+          2
+        ],
+        "WASM export": [
+          6814,
+          8282,
+          1468
+        ],
+        "WASM function": [
+          2149,
+          2334,
+          185
+        ],
+        "WASM type": [
+          1927,
+          2035,
+          108
+        ]
+      },
+      "addedExports": [
+        "frame_wasm_author_plan_replace_v1",
+        "frame_wasm_author_transform_v1",
+        "frame_wasm_author_validate_v1",
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_boolean_finish_f64",
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_command_close_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_copy_rows_v1",
+        "frame_wasm_doc_v1",
+        "frame_wasm_edit_hierarchy_v1",
+        "frame_wasm_empty_perspective_v1",
+        "frame_wasm_fast_patch_levels_v1",
+        "frame_wasm_field_native_options_v1",
+        "frame_wasm_field_validate_text_v1",
+        "frame_wasm_field_write_preflight_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_hash_layout_v1",
+        "frame_wasm_hash_owner_fields_v2",
+        "frame_wasm_hash_owners_v1",
+        "frame_wasm_hash_records_v1",
+        "frame_wasm_hash_write_units_v1",
+        "frame_wasm_history_order_v1",
+        "frame_wasm_inspect_groups_v1",
+        "frame_wasm_instance_local_v1",
+        "frame_wasm_instance_source_v1",
+        "frame_wasm_move_rows_v1",
+        "frame_wasm_numeric_scrub_step_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_place_hierarchy_v1",
+        "frame_wasm_plan_rescale_v1",
+        "frame_wasm_position_v1",
+        "frame_wasm_project_point_v1",
+        "frame_wasm_replay_position_v1",
+        "frame_wasm_spline_carry_handles",
+        "frame_wasm_spline_tangent_ends",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_valid_camera_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_row_order_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "removedExports": [],
+      "largestDirectExportChanges": [
+        [
+          "frame_wasm_hardware_catalog_json",
+          [
+            101121,
+            169185,
+            68064
+          ]
+        ],
+        [
+          "frame_wasm_boolean_finish",
+          [
+            50824,
+            31,
+            -50793
+          ]
+        ],
+        [
+          "frame_wasm_author_transform_v1",
+          [
+            null,
+            11933,
+            11933
+          ]
+        ],
+        [
+          "frame_wasm_field_native_options_v1",
+          [
+            null,
+            11429,
+            11429
+          ]
+        ],
+        [
+          "frame_wasm_author_plan_replace_v1",
+          [
+            null,
+            10789,
+            10789
+          ]
+        ],
+        [
+          "frame_wasm_spline_bevel",
+          [
+            174133,
+            167293,
+            -6840
+          ]
+        ],
+        [
+          "frame_wasm_parse_step",
+          [
+            66571,
+            60573,
+            -5998
+          ]
+        ],
+        [
+          "frame_wasm_param_solid_cage",
+          [
+            49859,
+            44247,
+            -5612
+          ]
+        ],
+        [
+          "frame_wasm_clearance_swept",
+          [
+            11458,
+            6715,
+            -4743
+          ]
+        ],
+        [
+          "frame_wasm_mesh_delete",
+          [
+            2389,
+            6629,
+            4240
+          ]
+        ]
+      ]
+    },
+    "sourceVolumes": {
+      "13e41e5d": {
+        "desktopCpp": 3963402,
+        "headers": 1446985,
+        "commonCpp": 5390751,
+        "wasmAdapterCpp": 513458,
+        "applicationJs": 3968727
+      },
+      "candidate": {
+        "desktopCpp": 3969972,
+        "headers": 1449127,
+        "commonCpp": 5391006,
+        "wasmAdapterCpp": 516729,
+        "applicationJs": 3969967
+      }
+    }
+  },
+  "retiredChecks": [
+    {
+      "file": "index.html",
+      "needle": "function tangentStar(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "function equalTangents(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "function carryTangent(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "index.html",
+      "needle": "function coupleTangents(",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/geometry/spline_edit.cpp",
+      "needle": "auto transformSib =",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/geometry/spline_edit.cpp",
+      "needle": "std::vector<Vec3d*> nz;",
+      "before": 1,
+      "after": 0
+    },
+    {
+      "file": "native/src/geometry/spline_edit.cpp",
+      "needle": "auto scaleCageMmToM =",
+      "before": 1,
+      "after": 0
+    }
+  ],
+  "tests": {
+    "exchange": {
+      "file": "tests/spline-cage-cycle.mjs",
+      "paths": [
+        {
+          "from": "web",
+          "to": "web",
+          "checks": 383
+        },
+        {
+          "from": "web",
+          "to": "native",
+          "checks": 383
+        },
+        {
+          "from": "native",
+          "to": "web",
+          "checks": 383
+        },
+        {
+          "from": "native",
+          "to": "native",
+          "checks": 383
+        }
+      ],
+      "checks": 1552,
+      "signedZeroDiagnostics": 32,
+      "errors": [],
+      "fixtureAndAdapters": 36,
+      "cycles": 6,
+      "control": {
+        "revision": "13e41e5dd266d92f15b98fb027e7865f3e8b3065",
+        "checks": 1327,
+        "failures": 261
+      },
+      "corruptControl": "The CPU bridge at 087cbceb admitted a file with a flipped directed edge.",
+      "scope": "Compare both decoded fields and live inspection. Exercise an untouched cage, Equal, Undo, malformed replacements, Redo, replacement and a saved return. Compare oriented outer edges and holes. Reject a broken loop in both the replacement and the file and retain the live cage."
+    },
+    "tangents": {
+      "commandHosts": [
+        "WebGPU",
+        "DX12"
+      ],
+      "controls": [
+        "PWA WASM adapter",
+        "standalone WASM loader"
+      ],
+      "carryComparisons": 8192,
+      "gestures": "Synthetic control movement and native unit checks. No physical input."
+    },
+    "ciCorrections": {
+      "previous": "26fd05782aeb3730c1931f4a10d45c953ae5d957",
+      "replicas": "Exercise the real pose and connected seed allocators as well as the lazy face range. Simulate failed allocation three and assert two releases.",
+      "average": "The old endpoint-A reference lost extreme corners on 2012 of 2304 cells. Check both endpoints at 1e-12 and use an exact reversed 3-4-5 control.",
+      "before": 29.729018965978355,
+      "corrected": 30.807815948903947
+    },
+    "checks": {
+      "wasm-contract-matrix": 229,
+      "spline-surfaces-browser": 172,
+      "performance-cpu": 11,
+      "spline-surfaces-cpu": 215,
+      "syntax": 16,
+      "wasm-web-accel": 33,
+      "web-sync-contract": 5
+    },
+    "nativeCpu": {
+      "FullCoreModelingToolsAndExtraIo": 102,
+      "SplinePatchGenerator": 42,
+      "CadBooleanAndRetopology": 57
+    },
+    "nativeHardware": {
+      "Stage2MaterialsAndGpuRmfSplinePatch": 86
+    },
+    "pair": [
+      "runtime-pair",
+      "command-contract",
+      "standalone-editor",
+      "isolated Player including EXE export",
+      "packaged file identity",
+      "web-sync-contract",
+      "mapped inventory"
+    ]
+  },
+  "authorInterchange": {
+    "coreSourceId": "37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14",
+    "adapter": {
+      "vendor": "nvidia",
+      "description": "",
+      "fallback": false,
+      "dpr": 1
+    },
+    "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+    "values": [
+      {
+        "id": "G11-01-distinct",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 2922
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 2922
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 8703
+      },
+      {
+        "id": "G11-01-distinct",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 8703
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 784
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 784
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 795
+      },
+      {
+        "id": "G11-01-repeat",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 795
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 750
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 750
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 761
+      },
+      {
+        "id": "G11-01-empty",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 761
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 763
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 763
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 775
+      },
+      {
+        "id": "G11-01-unicode",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 775
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 776
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 776
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 788
+      },
+      {
+        "id": "G11-01-nested",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 788
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 809
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 809
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 822
+      },
+      {
+        "id": "G11-06-near-limit",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 822
+      }
+    ],
+    "vectors": [
+      {
+        "id": "G11-06-int-control",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4751
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4751
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 26547
+      },
+      {
+        "id": "G11-06-int-control",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 26547
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4817
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4817
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 27002
+      },
+      {
+        "id": "G11-06-int",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 27002
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 4943
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 4943
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 28157
+      },
+      {
+        "id": "G11-06-double",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 28157
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "Web",
+        "reader": "Web",
+        "bytes": 915
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "Web",
+        "reader": "EXE",
+        "bytes": 915
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "EXE",
+        "reader": "Web",
+        "bytes": 926
+      },
+      {
+        "id": "G11-06-cjk",
+        "writer": "EXE",
+        "reader": "EXE",
+        "bytes": 926
+      }
+    ],
+    "numbers": [
+      {
+        "host": "Web",
+        "mode": "metadata"
+      },
+      {
+        "host": "EXE",
+        "mode": "metadata"
+      },
+      {
+        "host": "Web",
+        "mode": "empty"
+      },
+      {
+        "host": "EXE",
+        "mode": "empty"
+      },
+      {
+        "host": "Web",
+        "mode": "json"
+      },
+      {
+        "host": "EXE",
+        "mode": "json"
+      }
+    ],
+    "stringOrder": [
+      {
+        "id": "G11-06-order-110",
+        "count": 110
+      },
+      {
+        "id": "G11-06-order-111",
+        "count": 111
+      },
+      {
+        "id": "G11-06-order-256",
+        "count": 256
+      }
+    ],
+    "dictionary": [
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194303",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-id-order-4194304",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194303",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G11-06-key-order-4194304",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "exactEdit": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "capacity": [
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4095",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-scene-4096",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4095",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-object-4096",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "budget": [
+      {
+        "id": "G21-01-index",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-index",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-text-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-wire-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items",
+        "writer": "EXE",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G21-01-items-over",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "duplicateRefusal": [
+      {
+        "host": "Web"
+      },
+      {
+        "host": "EXE"
+      }
+    ],
+    "duplicateRollback": [
+      {
+        "host": "Web"
+      },
+      {
+        "host": "EXE"
+      }
+    ],
+    "ledger": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "duplicateGroups": [
+      {
+        "host": "Web",
+        "mode": "double"
+      },
+      {
+        "host": "EXE",
+        "mode": "double"
+      },
+      {
+        "host": "Web",
+        "mode": "remove"
+      },
+      {
+        "host": "EXE",
+        "mode": "remove"
+      },
+      {
+        "host": "Web",
+        "mode": "later"
+      },
+      {
+        "host": "EXE",
+        "mode": "later"
+      },
+      {
+        "host": "Web",
+        "mode": "dormant"
+      },
+      {
+        "host": "EXE",
+        "mode": "dormant"
+      },
+      {
+        "host": "Web",
+        "mode": "commit"
+      },
+      {
+        "host": "EXE",
+        "mode": "commit"
+      }
+    ],
+    "subset": [
+      {
+        "id": "G7-03",
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "id": "G7-03",
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "id": "G7-03",
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "id": "G7-03",
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ],
+    "transfers": [
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "Web",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 510,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 512,
+        "retired": 0,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 511,
+        "retired": 0,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4094,
+        "count": 2,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 1,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4096,
+        "count": 1,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 4095,
+        "count": 2,
+        "accepted": false,
+        "readers": []
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE",
+        "live": 1,
+        "retired": 1,
+        "count": 0,
+        "accepted": true,
+        "readers": [
+          "Web",
+          "EXE"
+        ]
+      }
+    ],
+    "transferOrder": [
+      {
+        "id": "G15-03",
+        "writer": "Web"
+      },
+      {
+        "id": "G15-03",
+        "writer": "EXE"
+      },
+      {
+        "id": "G15-04",
+        "writer": "Web"
+      },
+      {
+        "id": "G15-04",
+        "writer": "EXE"
+      }
+    ],
+    "browserCopy": [
+      {
+        "label": "G21-01-Browser-copy",
+        "status": "ok"
+      },
+      {
+        "label": "G21-01-Browser-refuse",
+        "status": "LIMIT_EXCEEDED"
+      },
+      {
+        "label": "G21-01-Browser-drag-copy",
+        "status": "ok"
+      },
+      {
+        "label": "G21-01-Browser-drag-refuse",
+        "status": "Author identity reservation document limit"
+      }
+    ],
+    "linked": [
+      {
+        "writer": "Web",
+        "reader": "Web"
+      },
+      {
+        "writer": "Web",
+        "reader": "EXE"
+      },
+      {
+        "writer": "EXE",
+        "reader": "Web"
+      },
+      {
+        "writer": "EXE",
+        "reader": "EXE"
+      }
+    ]
+  },
+  "skipped": [
+    "Broad local suites and manual acceptance",
+    "Physical desktop input and WebView2",
+    "DPR 2 and plugins other than Atomic",
+    "Live Hub routing",
+    "Screen-space Line Cut and the display-only wire raster are separate follow-ups."
+  ],
+  "measuredOperations": {
+    "equal": {
+      "method": "tests/spline-tangents.mjs --bench. Node, milliseconds per edit on cloned cages. Compare U3z JS with the PWA WASM adapter. One warm-up then median and maximum of nine. Cloning excluded.",
+      "rows": [
+        {
+          "label": "U3z JS",
+          "vertices": 64,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.03170000000000073,
+          "max": 0.05000000000001137
+        },
+        {
+          "label": "U3z JS",
+          "vertices": 64,
+          "selected": 64,
+          "samples": 9,
+          "p50": 0.2307999999999879,
+          "max": 0.34029999999998495
+        },
+        {
+          "label": "U3z JS",
+          "vertices": 256,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.03300000000001546,
+          "max": 0.18670000000000186
+        },
+        {
+          "label": "U3z JS",
+          "vertices": 256,
+          "selected": 256,
+          "samples": 9,
+          "p50": 1.2805999999999926,
+          "max": 2.019599999999997
+        },
+        {
+          "label": "U3z JS",
+          "vertices": 1024,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.19479999999998654,
+          "max": 0.29539999999997235
+        },
+        {
+          "label": "U3z JS",
+          "vertices": 1024,
+          "selected": 1024,
+          "samples": 9,
+          "p50": 181.89519999999993,
+          "max": 196.24589999999995
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 64,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.010700000000269938,
+          "max": 0.0158000000001266
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 64,
+          "selected": 64,
+          "samples": 9,
+          "p50": 0.07220000000006621,
+          "max": 0.07790000000022701
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 256,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.030600000000049477,
+          "max": 0.0579000000002452
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 256,
+          "selected": 256,
+          "samples": 9,
+          "p50": 0.12800000000015643,
+          "max": 0.22800000000006548
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 1024,
+          "selected": 1,
+          "samples": 9,
+          "p50": 0.22399999999970532,
+          "max": 0.2563000000000102
+        },
+        {
+          "label": "WASM including adapter",
+          "vertices": 1024,
+          "selected": 1024,
+          "samples": 9,
+          "p50": 0.5826000000001841,
+          "max": 1.3885000000000218
+        }
+      ]
+    },
+    "carry": {
+      "method": "tests/spline-tangent-carry.mjs --bench. Node, milliseconds per move. Compare U3z JS with the current adapter. First edit then three warm-ups. Median and maximum of eleven samples. Average 1000 moves per sample for the two-edge cage.",
+      "rows": [
+        {
+          "label": "U3z JS",
+          "edges": 2,
+          "drivers": 1,
+          "first": 0.6075000000000159,
+          "p50": 0.0037422000000000254,
+          "max": 0.006306899999999984
+        },
+        {
+          "label": "U3z JS",
+          "edges": 4096,
+          "drivers": 1,
+          "first": 3.677600000000041,
+          "p50": 3.1101999999999634,
+          "max": 5.050600000000031
+        },
+        {
+          "label": "U3z JS",
+          "edges": 128,
+          "drivers": 64,
+          "first": 4.995199999999954,
+          "p50": 1.6089999999999236,
+          "max": 1.9426999999999452
+        },
+        {
+          "label": "U3z JS",
+          "edges": 512,
+          "drivers": 256,
+          "first": 22.977899999999977,
+          "p50": 17.793000000000006,
+          "max": 19.135800000000017
+        },
+        {
+          "label": "WASM including gesture adapter",
+          "edges": 2,
+          "drivers": 1,
+          "first": 0.10059999999998581,
+          "p50": 0.0013952000000000452,
+          "max": 0.0026944999999999482
+        },
+        {
+          "label": "WASM including gesture adapter",
+          "edges": 4096,
+          "drivers": 1,
+          "first": 1.1527999999999565,
+          "p50": 0.0037999999999556167,
+          "max": 0.004099999999993997
+        },
+        {
+          "label": "WASM including gesture adapter",
+          "edges": 128,
+          "drivers": 64,
+          "first": 0.324799999999982,
+          "p50": 0.20729999999991833,
+          "max": 0.31999999999993634
+        },
+        {
+          "label": "WASM including gesture adapter",
+          "edges": 512,
+          "drivers": 256,
+          "first": 0.987700000000018,
+          "p50": 0.4694000000000642,
+          "max": 0.4923999999999751
+        }
+      ]
+    },
+    "save": {
+      "method": "Two isolated runs per host and build, previous then candidate twice then previous. Each loads one straight SLP1 chain on a 125 mm grid with zero handles. Two warm-ups then twelve scene.export calls without inline bytes. Decode before and after each run. Compare every position, the sequence, object digest and file length. Milliseconds including host transport at nearest-rank p50, p95 and maximum. Excludes file transfer release and disk IO.",
+      "fixtureSHA256": "f57f33b9d4c52e309df5a936b544f95aaff60b945bdac2825d1ebbfc45f7f2c8",
+      "bytes": 87046,
+      "segments": 8192,
+      "samplesPerBuildAndHost": 24,
+      "rows": {
+        "web": {
+          "13e41e5d": [
+            29.4268,
+            34.3733,
+            36.1583
+          ],
+          "candidate": [
+            28.6375,
+            33.2462,
+            33.4739
+          ]
+        },
+        "native": {
+          "13e41e5d": [
+            14.658,
+            17.7619,
+            19.9128
+          ],
+          "candidate": [
+            12.5927,
+            15.7257,
+            16.7009
+          ]
+        }
+      }
+    },
+    "hardware": "RTX 2080 Ti, Chromium 156.0.8078.4 WebGPU DPR 1 and Windows DX12. Timings are host-specific."
+  }
+}

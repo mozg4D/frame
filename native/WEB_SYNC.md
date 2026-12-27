@@ -2,6 +2,45 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ab spline authoring
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/c63270a1a168eabffead238dd7c0dd0316d5c15b) · [Evidence](evidence/U3ab.json) · Source `ec72414e` · `2026 27 dec 22:43` · Core `37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14`
+
+**Data safety.** Use this build for authored free handles and oriented boundaries. The prior desktop import mixed millimetres and metres, which could greatly extend a handle on Equal. Replacement could discard sequence metadata and loops. The new [spline codec](src/geometry/spline_patch.cpp) converts all points and handle vectors together and inverts the import factor on inspection and save. Native HASH writes borrow the cage unless IDs need repair. An encoding error stops the save. A file already saved without its original fields needs a known good copy.
+
+[Portable C++](src/geometry/spline_authoring.cpp) computes Soft, Hard and Equal over selected tangent stars. Coupled movement rotates and scales attached and free handles from the latched edit. The Web adapter batches selected ends. Windows restores the original free ends before each absolute gizmo update. Hosts still own selection, history, validation of command inputs and display updates. Directed loops and holes now survive inspection, replacement and return to the other editor. Both WASM adapters pass oriented loops for Delete and Set Sequence. The shared check rejects disconnected edges on native import, export and replacement, and on both WASM edits. The standalone Web decoder also checks its own byte stream.
+
+**Verification.** [Four host routes](../tests/spline-cage-cycle.mjs) passed 383 comparisons each plus 20 fixture checks. Six successive saves retained the tested coordinates, sequence and free handles. Undo and Redo survived the rejected commands. A reversed edge in a damaged file was rejected with the loaded cage intact. The prior package produced 261 failures in the earlier 1,327 checks. The expanded 1,552 checks recorded 32 signed zero differences and no errors. Arbitrary millimetres can still round on the first conversion to metres.
+
+**Cost in milliseconds.** Node timings include the browser adapter. The [Equal test](../tests/spline-tangents.mjs) takes the median of nine edits on fresh inputs. The [drag test](../tests/spline-tangent-carry.mjs) compares 8,192 rotation samples and measures eleven updates after warm-up. The two-edge case averages 1,000 calls per sample. The last two rows measure a real HASH export from the previous and new packages. Each editor loaded the same chain of 8,192 straight segments on a 125 mm grid. Two sessions per build, two warm-ups and twelve timed calls per session. The timed calls omitted inline bytes. Separate inline exports before and after verified all vertices, the sequence and the same 907,177 spline bytes.
+
+| Operation | Previous p50 | U3ab p50 |
+| --- | ---: | ---: |
+| Equal, 1 of 1,024 vertices | 0.195 | 0.224 |
+| Equal, 1,024 vertices | 181.895 | 0.583 |
+| Drag, one driver among 4,096 edges | 3.110 | 0.004 |
+| Drag, 256 drivers among 512 edges | 17.793 | 0.469 |
+| Windows export, 8,192 segments | 14.658 | 12.593 |
+| Browser export, 8,192 segments | 29.427 | 28.638 |
+
+The first four controls use the JS from U3z. The single-vertex Equal case grew by 0.029 ms at 1,024 vertices. Native export p95 fell from 17.762 to 15.726 ms. Browser export p95 moved from 34.373 to 33.246 ms. These measurements exclude disk access and pointer-to-display latency.
+
+**Coverage and open issues.** The previous CI fixtures missed a corner on reversed patch edges and bypassed replica pose allocation. Test both endpoints with the existing tolerance and a reversed 3-4-5 triangle. Check eager pose storage, first-use face ranges, reuse and cleanup on failure. The desktop Line Cut command can still edit the wrong edge given screen coordinates. Avoid scripted cuts on the desktop pending the projection fix. Wire navigation on assemblies remains GPU-bound.
+
+**Inventory and size.** The [review](../tools/inventory/architecture.py) now tracks 26 shared decisions, 18 partial commands, 7 independent implementations, 6 platform adapters and 36 checked removals. The three new checks cover tangent edits, drag transport and oriented boundary validation. Seven former handlers and helpers are absent. The counts refer to reviewed decisions. They do not quantify completion of a host or command.
+
+| Bytes | U3ab | Change from U3aa |
+| --- | ---: | ---: |
+| Inline JS | 3,969,967 | +1,240 |
+| Shared C++ | 5,391,006 | +255 |
+| Desktop C++ | 3,969,972 | +6,570 |
+| WASM adapter C++ | 516,729 | +3,271 |
+| C++ headers | 1,449,127 | +2,142 |
+| `index.html` | 4,208,328 | +1,240 |
+| `wasm/frame-core.wasm` | 5,561,121 | +10,921 |
+| `Frame.exe` | 24,598,812 | +11,520 |
+| `Frame.html` | 8,988,130 | +5,251 |
+
 ## U3aa viewport
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/13e41e5dd266d92f15b98fb027e7865f3e8b3065) · [Evidence](evidence/U3aa.json) · Source `fa2928db` · `2026 27 dec 21:33` · Core `74a78874ae69e5f80ea115983d53f7ddcb1ab162a0d6a83f0659441abd99ea44`
