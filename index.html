@@ -63516,9 +63516,14 @@ state.pending = false; }
       const retired=scene.meshes.filter(m=>hashes.has(m.hashId));scene.meshes=scene.meshes.filter(m=>!hashes.has(m.hashId));for(const mesh of retired)disposeMesh(mesh);frameSyncEngineVisibility();renderTree();
     }
     async function unpackInstance(owner){
+      const space = scene;
+      const guard = () => {
+        if (!space || scene !== space) throw new DOMException('Scene changed', 'AbortError');
+      };
       await FrameFileSources.flush();
       await FrameSpline.flush();
       await replicaQueue;
+      guard();
       // A failed reload retains the last complete definition for display.
       // Do not turn that snapshot into authored objects while the link is broken.
       const editableSource = n => {
@@ -63566,9 +63571,10 @@ state.pending = false; }
         return {...o,parent:rootSet.has(o.hash)?null:o.parent,flags:o.hash===sourceHash?o.flags|1:o.flags,spline,authoring};
       });
       const records=new Map(),data=FrameAuthorData.closure(FrameAuthorData.root(),copied);if(data)records.set(FrameHash.K.parameters,{value:{authorData:data}});
-      const g={space:scene,clipboard:{objects:copied,roots,resources,records}};
+      const g={space,clipboard:{objects:copied,roots,resources,records}};
       try {
         await duplicateGizmoObjects(g);
+        guard();
         const changes = new Map(g.copySpecs.map(o => [o.hash, o]));
         for (const hash of roots) {
           const id = g.copyMapping.get(hash), o = changes.get(id);
@@ -63585,18 +63591,16 @@ state.pending = false; }
         localOwner.params = {};
         delete localOwner.fileMount;
         await restoreStructure(current, [ownerHash]);
+        guard();
         FrameSpline.request();
         await FrameSpline.flush();
+        guard();
         checkpoint(before);
         return frameNodeByHash(ownerHash);
-    } catch (error) {
-      if (g.copyBefore)
-        await restoreStructure(g.copyBefore.objects, g.copyBefore.selection);
-      const retired = new Set(g.copyCreated || []);
-      scene.meshes = scene.meshes.filter(m => !retired.has(m));
-      for (const m of retired) disposeMesh(m);
-      throw error;
-    }
+      } catch (error) {
+        if (g.copyCreated && scene === g.space) await cancelObjectCopy(g);
+        throw error;
+      }
     }
     async function bakeCloner(n){
       await FrameSpline.flush();
