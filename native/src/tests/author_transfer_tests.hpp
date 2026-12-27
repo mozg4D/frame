@@ -135,6 +135,71 @@ static void testAuthorTransfer() {
             }
         }
     }
+    {
+        // A native-only reference is valid under its original legacy record ID.
+        // It must not silently become unreadable under a newly minted 32-hex ID.
+        const std::string bare = "\"" + parent.toHex() + "\"", opaque = "{\"id\":\"src-0\"}",
+            typed = "{\"kind\":\"object\",\"owner\":\"" + parent.toHex() + "\"}";
+        for (const auto& legacy : {bare, opaque, typed, std::string{}}) {
+            SceneStore source;
+            addGroup(source, "Imported", parent);
+            AuthorEnvelope local{};
+            local.records.emplace("link8", record("link8", "Local", {bare}));
+            source.authorData().restoreEnvelope(parent, local);
+            if (!legacy.empty()) {
+                AuthorEnvelope root{};
+                root.records.emplace("ctrl-1", record("ctrl-1", "Imported", {legacy}));
+                source.authorData().restoreEnvelope({}, root);
+            }
+            hash::HashDocument doc, saved;
+            hash::HashImportResult result{};
+            std::vector<CanonicalMesh> openedMeshes;
+            SceneStore opened;
+            CHECK(snapshot(source, doc) && hash::importHashToScene(doc, opened, openedMeshes, jobs, result) &&
+                  snapshot(opened, saved), "G15-04 legacy native links survive unmodified Open and Save");
+            for (bool interactive : {false, true}) {
+                SceneStore dst;
+                std::vector<CanonicalMesh> meshes;
+                dst.setCanonicalMeshesRef(&meshes);
+                const auto old = addGroup(dst, "Resident", parent);
+                dst.selectSingle(old);
+                AuthorEnvelope existing{};
+                existing.revision = 7;
+                existing.records.emplace("ctrl-1", record("ctrl-1", "Resident", {opaque}));
+                dst.authorData().restoreEnvelope({}, existing);
+                CHECK(dst.setNameWithUndo(old, "Pending") && dst.undo(), "G15-04 seed legacy transfer Redo");
+                const auto generation = dst.authorData().globalCasGeneration(), bytes = dst.historyBytes();
+                const bool ok = hash::mergeHashToScene(saved, dst, meshes, jobs, result, 0.001, interactive);
+                if (legacy == bare || legacy == opaque) {
+                    CHECK(!ok && result.authorError.code && std::string_view(result.authorError.code) == "INVALID_ARGUMENT" &&
+                          dst.count() == 1 && dst.selectedEntity() == old && meshes.empty() &&
+                          dst.authorData().globalCasGeneration() == generation && dst.authorData().reservedIds() == 1 &&
+                          !dst.undoDepth() && dst.redoDepth() == 1 && dst.historyBytes() == bytes,
+                          "G15-04 reject incompatible root remap before publishing any objects or history");
+                    CHECK(dst.redo() && dst.names()[dst.toDense(old)] == "Pending" && dst.undo(),
+                          "G15-04 rejected legacy remap leaves Redo and Undo usable");
+                    continue;
+                }
+                Guid128 fresh{};
+                for (const auto guid : dst.orderedGuids()) if (guid != parent) fresh = guid;
+                const auto* owner = dst.authorData().get(fresh, "link8");
+                const auto* root = dst.authorData().find({});
+                CHECK(ok && fresh.isValid() && owner && !owner->refsJson.empty() &&
+                      owner->refsJson.front() == "\"" + fresh.toHex() + "\"" &&
+                      root && root->records.contains("ctrl-1") && snapshot(dst, doc),
+                      "C-79/C-81 object-local legacy links remap and remain readable");
+                if (legacy.empty()) {
+                    CHECK(root && root->revision == 7 && root->records.size() == 1,
+                          "G15-04 no incoming root leaves existing legacy links untouched");
+                } else {
+                    bool remapped = false;
+                    if (root) for (const auto& [id, rec] : root->records)
+                        if (author_rules::isValidHex32(id) && refValue(&rec, 0, "owner") == fresh.toHex()) remapped = true;
+                    CHECK(remapped, "C-147 typed legacy root links receive fresh canonical IDs");
+                }
+            }
+        }
+    }
     for (bool interactive : {false, true}) {
         SceneStore scene;
         AuthorEnvelope base{}, incoming{};

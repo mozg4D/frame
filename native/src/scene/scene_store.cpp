@@ -153,6 +153,18 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope in
         auto& after = root_.emplace(before);
         rootMap.reserve(incoming.records.size());
         for (auto& [id, record] : incoming.records) {
+            // Legacy native IDs can carry untyped links. A new 32-hex root ID
+            // cannot persist those links, even when the original file opens.
+            if (!author_rules::isValidHex32(id)) {
+                hash::FrameValue refs{};
+                if (readAuthorRefs(record, refs)) {
+                    for (const auto& ref : refs.arrayVal) {
+                        if (!validateAuthorReference(ref, error))
+                            return {statusErrorCode(AuthorStatus::InvalidArgument),
+                                    "Cannot remap legacy scene author references to a canonical record"};
+                    }
+                }
+            }
             std::string fresh;
             do {
                 fresh = scene.allocateFreshGuid().toHex();
