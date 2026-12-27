@@ -278,6 +278,28 @@ def require_patch_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=decision in pc, wasmStandalone=decision in web)
 
 
+def require_spline_links(pc, web, objects, functions, exports, refs):
+    """Separate tangent tools, coupled drags and authored boundary checks."""
+    linked = functions & set(exports) & refs
+    operations = {
+        'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
+                        ['tangent_ends', 'set_soft']),
+        'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
+                         ['carry_handles']),
+        'splineBoundary': ('validSplineBoundaries', 'decodeSplineBlob', ['delete_elements', 'set_sequence']),
+    }
+    result = {}
+    for key, (decision, caller, names) in operations.items():
+        decision, caller = 'frame::' + decision, 'frame::' + caller
+        abi = ['frame_wasm_spline_' + name for name in names]
+        if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp'} - objects or
+                {decision, caller} - pc or set(abi) - linked):
+            raise ValueError('Missing linked spline operation ' + key)
+        result[key] = dict(implementation=decision, desktop=caller, wasmExports=abi,
+                           wasmStandalone=decision in web)
+    return result
+
+
 def require_project_links(pc, web, objects, functions, exports, refs):
     """Verify shared Float64 mm point projection linkage even when LTO folds helpers."""
     impl = 'frame::projectPointMm'
@@ -582,6 +604,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
+                   **require_spline_links(pc, web, objects, functions, exports, refs),
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),

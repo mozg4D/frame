@@ -14,6 +14,9 @@ DECISIONS = {
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
     'portable patch detail': 'patchDetail',
+    'portable tangent edits': 'tangentEdit',
+    'portable tangent transport': 'tangentCarry',
+    'portable oriented boundary check': 'splineBoundary',
     'portable object selection and focus': 'selection',
     'portable Browser row order': 'rowOrder',
     'portable Browser drop': 'browserDrop',
@@ -37,6 +40,8 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'spline.tangents': 'host tangent selection and publication',
+    'spline.delete': 'separate selection mapping, topology publication and history',
     'view.set': 'host camera installation, scheduling and renderer resource publication',
     'docs.inspect': 'live reference lookup and host diagnostics',
     'docs.search': 'text access, version tokens and match result assembly',
@@ -57,6 +62,13 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ab', WEB, 'function tangentStar(', 'JS tangent gathering per selected vertex'),
+    ('U3ab', WEB, 'function equalTangents(', 'JS tangent equalization'),
+    ('U3ab', WEB, 'function carryTangent(', 'JS tangent rotation and length ratio'),
+    ('U3ab', WEB, 'function coupleTangents(', 'JS coupled tangent updates'),
+    ('U3ab', 'native/src/geometry/spline_edit.cpp', 'auto transformSib =', 'Separate desktop sibling rotation'),
+    ('U3ab', 'native/src/geometry/spline_edit.cpp', 'std::vector<Vec3d*> nz;', 'Separate desktop Equal handle collection'),
+    ('U3ab', 'native/src/geometry/spline_edit.cpp', 'auto scaleCageMmToM =', 'Retopology cage conversion lambda'),
     ('U3aa', WEB, 'function fastPatchLodChain(', 'JS patch subdivision chain'),
     ('U3aa', WEB, 'const measurePatchPx=', 'JS patch projection and tier selection'),
     ('U3aa', 'native/src/geometry/spline_patch.cpp', 'u32 computeAutoLodSubdiv(', 'Desktop diameter thresholds'),
@@ -155,6 +167,8 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
+        'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
+            + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
         'Cursor zoom scale and anchor': locate(sources, WEB, 'function zoomAt(', 'async function processWheel(')
             + locate(sources, 'scene/viewport_camera.cpp', 'void ViewportCamera::zoomAtCursor('),
         'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')

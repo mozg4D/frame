@@ -369,6 +369,39 @@ def public_rows(scan, sources, registry):
         locate(sources, APP, 'panes[0].cam.resetEmptyPerspective()'),
         'Use one exact empty document pose in world millimetres. Each host converts it to its live coordinate frame.',
         'U2.3', 'shared')
+    spline = 'geometry/spline_authoring.cpp'
+    edit = 'geometry/spline_edit.cpp'
+    wire = 'native/wasm/wasm_web_accel_api.cpp'
+    add('spline.tangents', 'portable tangent edits',
+        locate(sources, spline, 'bool editTangents(', 'bool TangentStar::add(', 'bool TangentStar::finish(') +
+        locate(sources, edit, 'return spline_authoring::editTangents(cage, vertices, mode, 0.001)') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_edit::setVertexHandles(next.cage, verts, mode)') +
+        locate(sources, APP, 'spline_edit::setVertexHandles(next.cage, verts, mode)') +
+        locate(sources, wire, 'frame_wasm_spline_tangent_ends(', 'frame::spline_authoring::editTangentsById(') +
+        locate(sources, WEB, 'FrameSpline.command(a.action, a.vertices)', 'function editSplineTangents(',
+               'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft('),
+        'Apply Hard, Equal or Soft to selected stars in cage units. Respect hidden free ends.', 'U4', 'shared')
+    add('spline.tangents', 'host tangent selection and publication',
+        locate(sources, WEB, 'function tangentVertices()', 'function menuItems(vertices = tangentVertices())') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'using Mode = spline_edit::TangentMode;'),
+        'Reconcile selection resolution, live preview and the two history journals.', 'U4')
+    add('Spline handle drag', 'portable tangent transport',
+        locate(sources, spline, 'TangentCarry::TangentCarry(', 'Vec3d TangentCarry::apply(') +
+        locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +
+        locate(sources, 'editor/transform_gizmo.cpp', 'splineHandleLatchFree_.emplace_back(',
+               'spline_edit::applySplineTransformDelta(') +
+        locate(sources, wire, 'frame_wasm_spline_carry_handles(', 'frame::spline_authoring::TangentCarry carry(') +
+        locate(sources, WEB, 'applyTangentCarry(d, tangents, t.plan', 'applyTangentCarry(d, tangents, g.plan',
+               'ex.frame_wasm_spline_carry_handles('),
+        'Rotate and scale sibling handles from the latched source. Include reversals and free ends.', 'U4', 'shared')
+    add('spline.delete', 'portable oriented boundary check',
+        locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries(', 'if (!validSplineBoundaries(cage))',
+               'if (!validSplineBoundaries(*cage))') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'if (!validSplineBoundaries(next.cage))') +
+        locate(sources, wire, 'return frame::validSplineBoundaries(c)', 'Malformed SDL1 cells', 'Malformed SSQ1 cells') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements(', 'ex.frame_wasm_spline_set_sequence('),
+        'Check directed continuity before WASM topology edits and native replacement, import and export. '
+        'The standalone Web codec still checks its own edge records.', 'U4', 'shared')
     add('view.set', 'portable patch detail',
         locate(sources, 'geometry/patch_lod.hpp', 'inline u32 tier(', 'inline u32 select(', 'f64 averageSize(') +
         locate(sources, 'geometry/fast_patch_topology.cpp', 'patch_lod::organic(', 'patch_lod::averageSize(') +

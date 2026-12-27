@@ -9,7 +9,7 @@ from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
-                   require_patch_links, require_project_links, require_rescale_links, require_transfer_links,
+                   require_patch_links, require_project_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
@@ -25,6 +25,21 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
+        pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
+              'spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
+              'validSplineBoundaries', 'decodeSplineBlob')}
+        objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp'}
+        abi = {'frame_wasm_spline_' + name for name in
+               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence')}
+        rows = require_spline_links(pc, set(), objects, abi, abi, abi)
+        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary'})
+        for name in abi:
+            with self.assertRaisesRegex(ValueError, 'Missing linked spline'):
+                require_spline_links(pc, set(), objects, abi, abi, abi - {name})
+        with self.assertRaisesRegex(ValueError, 'splineBoundary'):
+            require_spline_links(pc - {'frame::validSplineBoundaries'}, set(), objects, abi, abi, abi)
+
     def test_names_and_exports_do_not_prove_one_implementation(self):
         links = dict(summary=dict(sameCode=True, sameWasm=True, position=True), units=[])
         row = dict(operation='transform.set', route='portable single-root position', disposition='shared',
