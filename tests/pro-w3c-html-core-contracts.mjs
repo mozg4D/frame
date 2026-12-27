@@ -910,6 +910,8 @@ function historyChecks() {
       transformSequence: 0, disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
+    e.replayLimits = new Map();
+    run(e, line('function retireReplayLimits(') + '\nFrameAuthorData.retireReplayLimits=retireReplayLimits;');
     e.disposeMesh = mesh => e.disposed.push(mesh);
     e.discardRecord = record => { record.discarded = true; };
     e.window.frameEngine.uiFrames = () => structuredClone(e.frames);
@@ -947,10 +949,12 @@ function historyChecks() {
     e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(3);
     e.frameTrimUIUndo();
     assert.deepEqual(e.frameUIUndoSequence, [2, 3]);
+    e.replayLimits.set('scene',{sequence:3,prior:{sequence:2}});
     e.metaUndo = Array.from({length: desktop.steps + 3}, (_, sequence) => ({sequence}));
     e.trimMetadataHistory();
     assert.equal(e.metaUndo.length, desktop.steps);
     assert.equal(e.metaUndo[0].sequence, 3);
+    assert.deepEqual(e.replayLimits.get('scene'),{sequence:3,prior:undefined});
   });
   check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
     const e = uiFixture(), s = budget / (256 * MiB);
@@ -970,6 +974,8 @@ function historyChecks() {
     const e=uiFixture();
     e.frameHistoryGroup=e.window.frameHistoryGroup=seq=>seq>=1&&seq<=4?7:0;
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
+    e.replayLimits.set('scene',{sequence:4});
+    e.replayLimits.set('other',{sequence:6});
     const archived={sequence:3,bytes:64,ram:[{}]},gpu={sequence:4},newer={sequence:6,metadataBytes:8};
     Object.assign(e,{
       undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[1,5],
@@ -979,6 +985,7 @@ function historyChecks() {
     e.frameTrimUIUndo();
     assert.deepEqual(e.frameUIUndoSequence,[5]);
     assert.deepEqual(e.metaUndo,[newer]);
+    assert.deepEqual([...e.replayLimits.keys()],['other']);
     assert.equal(e.undoRAM.length,0);
     assert.equal(archived.ram,null);
     assert.equal(gpu.discarded,true);
