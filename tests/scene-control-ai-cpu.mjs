@@ -6,6 +6,7 @@ import {pathToFileURL, fileURLToPath} from "node:url";
 import {keySource, H as nativeCodec, codecSource} from "./hash-codec-fixture.mjs";
 import {extractBetween, extractFunction, extractStatement, replaceCode, extractScript, extractValue, hasCode, findCode, countCode, extractEntry} from "./source-extract.mjs";
 import {html, fragment, authorRuntime} from "./scene-data-runtime.mjs";
+import {checkDataWriteRoute} from "./author-field-routes.mjs";
 import vm from "node:vm";
 import {sceneDataStartupDiagnostics, sceneDataStartupStatus} from "./scene-control-ai-browser.mjs";
 import {Worker as NodeWorker} from "node:worker_threads";
@@ -344,7 +345,7 @@ const source=(id=R,text='// 😀 Привет\nthrow new Error("must stay inert"
 const envelope=records=>({version:1,revision:0,records});
 const codec=new Function(fragment('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
 const block=fragment('const FrameAuthorData=','const FrameDocumentation=');
-function environment(){
+function environment(wasm=globalThis.frameWasm){
  const body=`
  ${keySource}
  const frameChangedMaterials=new Set(),framePruneRemovedMaterials=()=>{},framePruneTextureCards=()=>{};
@@ -377,13 +378,18 @@ function environment(){
  ${extractFunction(aiSource,'call')}
  return {FrameAuthorData,FrameFields,call,tools,get nodes(){return nodes;},scene,installNativeRecords,frameUndoUI,commit,snapshot,get undo(){return undoStack;},get settles(){return settles;},block(v){nativeIOBusy=v;},restoreData(s){const value=FrameHash.openSnapshot(s);nodes.splice(0,nodes.length,...value.nodes);FrameAuthorData.reset();FrameAuthorData.setRoot(value.authorData);},setValue(owner,field,value){commit(()=>{nodes.find(n=>n.nativeHash===owner)[field]=value;},false);}};
  `;
- return new Function('input','crypto',body)({A,B,codec},webcrypto);
+ const globals=Object.create(globalThis,{frameWasm:{value:wasm}});
+ return new Function('input','crypto','globalThis',body)({A,B,codec},webcrypto,globals);
 }
 async function sceneControlDataChecks(){
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
 const results=[],timings=[];
 async function check(name,fn,budgetMs=1000){const start=performance.now();try{await fn();const elapsedMs=performance.now()-start;assert.ok(elapsedMs<budgetMs,`${name}: ${elapsedMs} >= ${budgetMs}`);results.push({name,pass:true,elapsedMs,budgetMs});}catch(e){results.push({name,pass:false,error:e.stack,elapsedMs:performance.now()-start,budgetMs});}}
 const e=environment(),D=e.FrameAuthorData,F=e.FrameFields;
+for (const operation of ['fields.write','authorData.replace']) {
+  await check('B3-01 '+operation+' consumes the WASM verdict before commit and retains Redo on no-op',
+    () => checkDataWriteRoute(environment, globalThis.frameWasm, A, source(), operation));
+}
 const get=owner=>e.call('authorData.get',{owner}),put=async(owner,records)=>{const s=await get(owner);return e.call('authorData.replace',{owner,expected:{epoch:s.epoch,revision:s.data.revision},records});};
 await check('Registry data-only reads bypass both settle calls; ordinary writes retain native settlement',async()=>{const n=e.settles;await get('scene');await e.call('fields.list',{owner:A});await e.call('authorData.inspect',{owner:A});assert.equal(e.settles,n);await put(A,[source()]);assert.equal(e.settles,n+2);assert.equal(e.undo.length,1);});
 await check('Native source CAS, independent record revision, Unicode and no-op Undo',async()=>{const s=await get(A),count=e.undo.length;await e.call('authorData.replace',{owner:A,expected:{epoch:s.epoch,revision:s.data.revision},records:s.data.records});assert.equal(e.undo.length,count);assert.deepEqual(await get(A),s);const rows=plain(s.data.records);rows[0].payload.text+='\nconst literal="'+A+'";';rows[0].revision++;const v=await put(A,rows);assert.equal(v.data.revision,2);assert.equal(v.data.records[0].revision,1);await assert.rejects(e.call('authorData.replace',{owner:A,expected:{epoch:s.epoch,revision:s.data.revision},records:s.data.records}),x=>x.code==='CONFLICT');assert.equal(e.undo.length,count+1);});

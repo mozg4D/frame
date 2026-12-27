@@ -217,19 +217,35 @@ def public_rows(scan, sources, registry):
         'Advance 6-DIP numeric scrub notches with shared precision-12 rounding, step floors, zero-crossing memory and non-finite break across both editors.',
         'U3', 'shared')
     add('fields.write', 'portable fields contract',
-        locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(', 'classifyField(') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'fields::validateWriteBatch(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(', 'frame_wasm_field_write_preflight_v1(', 'frame_wasm_field_native_options_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_field_validate_text_v1(', 'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v1('),
-        'Share native field eligibility, read-only/animated classification, UTF-16 name/field/param limits and batched write preflight across both hosts.',
+        locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::validateWriteBatch(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(', 'frame_wasm_field_write_preflight_v1(',
+               'editor::fields::validateWriteBatch(', 'frame_wasm_field_native_options_v1(') +
+        locate(sources, WEB, 'FrameFields.write(', 'globalThis.frameWasm.preflightFieldWrites(', 'ex.frame_wasm_field_validate_text_v1(',
+               'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v1('),
+        'Apply shared text limits, parameter options and write preflight to host-supplied classifications and CAS flags.',
         'U9', 'shared')
+    add('fields.write', 'host field classification and publication',
+        locate(sources, WEB, 'function descriptor(n,field,', 'function write(writes)', 'function checkpoint(before)', 'function frameUndoUI(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'applyBags(scene,', 'applyBags(self,'),
+        'Compare field availability, observed revisions, no-op detection, publication and replay. Preserve pending Redo on refusal.')
     add('authorData.replace', 'portable authorData contract',
         locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapAuthorRecordRefsInPlace(', 'planAuthorReplace(') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(', 'author::classifyReferenceStatus(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(', 'frame_wasm_author_plan_replace_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_author_validate_v1(', 'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
-        'Share AuthorData schema validation, typed ref remap/merge/closure, semantic CAS planning and reference status classification across both hosts.',
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(',
+               'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +
+        locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.authorPlanReplace(', 'ex.frame_wasm_author_validate_v1(',
+               'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
+        'Share AuthorData schema validation, typed ref remap, merge, closure and semantic CAS planning.',
         'U9', 'shared')
+    add('authorData.replace', 'host author publication and replay',
+        locate(sources, WEB, 'function replace(value, expected, records)', 'function checkpoint(before)', 'function frameUndoUI(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'commitAuthorEnvelope(guid,', 'auto commitAuthorEnvelope ='),
+        'Verify reversible admission, one edit, no-op, error propagation, epoch changes and retained identities during replay.')
+    add('authorData.inspect', 'host reference availability',
+        locate(sources, WEB, 'FrameAuthorData.inspect(', 'function availability(ref,') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::classifyReferenceStatus('),
+        'Compare unresolved, missing, ambiguous and available references using the live owners and field descriptors.')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +
