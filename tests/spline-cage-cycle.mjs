@@ -16,6 +16,9 @@ const expected={
   sequences:[{id:'q1',first:'v1',closed:false,segments:['s1']}],
   freeHandles:{v1:{in:[-2,0,0],out:[90,0,0]}}
 };
+const equal=structuredClone(expected);
+equal.segments.s1.ha=[3,0,0];
+equal.freeHandles.v1.in=[-3,0,0];
 async function seed() {
   const {K,T,address}=H;
   const rows=[
@@ -34,21 +37,21 @@ async function decode(base64) {
 }
 const errors=[];
 let checks=0;
-function verify(stage,d) {
+function verify(stage,d,want=expected) {
   const check=(key,got,want)=>{
     checks++;
     if (typeof want==='number'&&typeof got==='number'&&Math.abs(want-got)<1e-14) return;
     try {assert.deepEqual(got,want);} catch {errors.push({stage,key,got:got??null,want});}
   };
-  check('freeHandles',d?.freeHandles?.v1,expected.freeHandles.v1);
-  check('vertex precision',d?.vertices?.v1?.[0],expected.vertices.v1[0]);
+  check('freeHandles',d?.freeHandles?.v1,want.freeHandles.v1);
+  check('vertex precision',d?.vertices?.v1?.[0],want.vertices.v1[0]);
   check('angle',d?.approximation?.angle,13);
   check('next',d?.next,73);
   check('version',d?.version,2);
   const edge=d?.segments?.s1;
   for(const key of ['id','a','b','ha','hb','soft','boundary','sequence','approximation'])
-    check('segment.'+key,edge?.[key],expected.segments.s1[key]);
-  check('sequences',d?.sequences,expected.sequences);
+    check('segment.'+key,edge?.[key],want.segments.s1[key]);
+  check('sequences',d?.sequences,want.sequences);
 }
 const fixture=await seed();
 verify('fixture',await decode(fixture));
@@ -59,9 +62,9 @@ async function exercise(call) {
     await call('scene.open',{name:'spline-cycle.hash',base64});
   };
   const inspect=async()=>(await call('spline.inspect',{id})).data;
-  const save=async stage=>{
+  const save=async (stage,want=expected)=>{
     const {base64}=await call('scene.export',{format:'hash',includeData:true});
-    try {verify(stage,await decode(base64));} catch(e) {errors.push({stage,error:e.message});}
+    try {verify(stage,await decode(base64),want);} catch(e) {errors.push({stage,error:e.message});}
     return base64;
   };
   try {
@@ -70,6 +73,19 @@ async function exercise(call) {
     await open(untouched);
     verify('untouched reopen',await inspect());
   } catch(e) {errors.push({stage:'untouched',error:e.message});}
+  // An omitted conversion on both import and export cancels out until
+  // the first operation combines a segment end with a free handle.
+  try {
+    await open(fixture);
+    await call('spline.tangents',{id,vertices:['v1'],action:'equal'});
+    await save('equal bytes',equal);
+    await call('edit.history',{action:'undo'});
+    await save('undo bytes');
+    await call('edit.history',{action:'redo'});
+    const redone=await save('redo bytes',equal);
+    await open(redone);
+    verify('redo reopen',await inspect(),equal);
+  } catch(e) {errors.push({stage:'equal',error:e.message});}
   await open(fixture);
   const original=await inspect();
   verify('inspect',original);
