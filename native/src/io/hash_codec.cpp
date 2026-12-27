@@ -1663,7 +1663,13 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
     std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
     objIdxById.reserve(doc.objects.size());
-    for (size_t i = 0; i < doc.objects.size(); ++i) objIdxById[doc.objects[i].id] = i;
+    for (size_t i = 0; i < doc.objects.size(); ++i) {
+        const auto id = doc.objects[i].id;
+        // A duplicate assigned after decoding would create a fresh entity but
+        // restore its records under the first owner. Merge reports its own error.
+        const bool inserted = objIdxById.insert_or_assign(id, i).second;
+        if (!merge && !inserted && id.isValid()) return false;
+    }
 
     // Resolve identity collisions and admit all remapped author data before
     // creating even the first texture, material, mesh or object.

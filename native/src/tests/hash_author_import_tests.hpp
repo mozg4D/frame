@@ -60,6 +60,12 @@ static void testHashAuthorAdmission(frame::JobSystem& jobs) {
                          : hash::importHashToScene(input, dst, meshes, jobs, result);
         };
         CHECK(!apply(bad), "G10-05 reject a duplicate introduced after decode");
+        if (root) {
+            auto repeated = doc;
+            repeated.objects.push_back(doc.objects.front());
+            repeated.objects.back().name = "Repeated owner";
+            CHECK(!apply(repeated), "G10-05 reject duplicate object owners before Open or Merge");
+        }
         if (!merge && root) {
             // Each envelope fits alone. A nonempty scene plus 4096 new object
             // namespaces exceeds the replacement ledger by one owner.
