@@ -61,6 +61,19 @@ void frameValueRoundTrip(Check check) {
     excess.insert(excess.end(), 4096, static_cast<u8>('B'));
     for (size_t i = 2; i < 4096; ++i) excess.insert(excess.end(), {8, static_cast<u8>(i % 2)});
     check(!hash::decodeFrameValue(excess, invalid), "G11-06 retain C-172 protection across distinct tag 8 indices");
+
+    // Unsigned magnitude is n for tag 4 and -n - 1 for tag 5.
+    FrameValue integer;
+    integer.kind = Kind::Int;
+    constexpr i64 limit = 1ll << 53;
+    for (const i64 value : {limit - 1, -limit}) {
+        integer.intVal = value;
+        check(roundTrip(integer), "C-290 retain the largest readable FrameValue magnitudes");
+    }
+    for (const i64 value : {limit, -limit - 1}) {
+        integer.intVal = value;
+        check(!hash::encodeFrameValue(integer, corrupt), "C-290 never emit an unreadable FrameValue varint");
+    }
 }
 
 } // namespace frame::tests

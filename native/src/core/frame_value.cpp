@@ -145,6 +145,7 @@ void fvWtf8ToUtf16Units(std::string_view s, std::vector<u16>& outUnits) {
 // Canonical typed-array element byte widths matching index.html:8045:
 // [Uint8, Int8, Uint16, Int16, Uint32, Int32, Float32, Float64, Uint8Clamped]
 constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
+constexpr u64 kMaxSafeInt = 9007199254740991ull;
 
 } // namespace
 
@@ -173,7 +174,6 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         return true;
     };
     auto readUint = [&](u64& val) -> bool {
-        constexpr u64 kMaxSafeInt = 9007199254740991ull;
         val = 0;
         u64 factor = 1;
         for (int i = 0; i < 8; ++i) {
@@ -392,10 +392,7 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
             case FrameValue::Kind::Bool:      outBytes.push_back(v.boolVal ? 3 : 2); return true;
             case FrameValue::Kind::Int: {
                 const u64 mag = (v.intVal >= 0) ? static_cast<u64>(v.intVal) : static_cast<u64>(-(v.intVal + 1));
-                if (mag >= (1ull << 56)) {
-                    if (outError) *outError = "FrameValue integer exceeds 56-bit HASH varint range";
-                    return false;
-                }
+                if (mag > kMaxSafeInt) return false;
                 outBytes.push_back(v.intVal >= 0 ? 4 : 5);
                 writeUint(mag);
                 return true;
