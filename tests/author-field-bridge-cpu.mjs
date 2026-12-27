@@ -173,3 +173,54 @@ test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget witho
   assert.deepEqual(after, before);
   assert.deepEqual({encoded, serialized}, {encoded: 0, serialized: 0});
 });
+
+test('B2-15 inspection indexes only referenced live owners and retains ambiguity and order', () => {
+  const nodes = nodesFor(1024);
+  const id = 'f'.repeat(32), owner = nodes[0].nativeHash;
+  const duplicate = nodes[1].nativeHash, hidden = nodes[2].nativeHash;
+  nodes.at(-1).nativeHash = duplicate;
+  const refs = [
+    {kind: 'record', owner: 'scene', id},
+    {kind: 'field', owner, field: 'name'},
+    {kind: 'field', owner: duplicate, field: 'name'},
+    {kind: 'object', owner: hidden, unresolved: true},
+    {kind: 'object', owner: 'b'.repeat(32)},
+    {kind: 'record', owner, id},
+    {kind: 'field', owner, field: 'name'}
+  ];
+  const record = {id, name: 'Refs', kind: 'source', revision: 0, refs,
+    payload: {language: 'text', text: ''}};
+  let root = {version: 1, revision: 1, records: [record]};
+  const {FrameAuthorData: store, FrameFields: fields} = authorRuntime({nodes});
+  store.attach(() => root, () => {});
+  const all = store.owners();
+  assert.equal(all.size, 1023);
+  assert.deepEqual(all.get(duplicate), [nodes[1], nodes.at(-1)]);
+
+  const counted = run => {
+    const indexed = [], set = Map.prototype.set;
+    Map.prototype.set = function(key, value) {
+      if (typeof key === 'string' && Array.isArray(value) && value[0]?.nativeHash === key)
+        indexed.push(key);
+      return Reflect.apply(set, this, [key, value]);
+    };
+    try { return {result: run(), indexed}; }
+    finally { Map.prototype.set = set; }
+  };
+  const {result, indexed} = counted(() => store.inspect('scene'));
+  const statuses = ['available', 'available', 'ambiguous-owner', 'unresolved-reference',
+    'missing-owner', 'missing-record', 'available'];
+  assert.deepEqual(result.references, refs.map((ref, index) => ({record: id, index, ref, status: statuses[index]})));
+  assert.equal(indexed.length, 2);
+  assert.deepEqual(indexed, [owner, duplicate]);
+
+  const reads = [{owner: duplicate, field: 'name'}, {owner, field: 'name'}];
+  assert.deepEqual(fields.readBatch(reads).items.map(r => r.availability), ['ambiguous-owner', 'available']);
+  nodes.at(-1).nativeHash = 'b'.repeat(32);
+  assert.equal(store.inspect('scene').references[2].status, 'available');
+  assert.equal(store.inspect('scene').references[4].status, 'available');
+  root = {...root, records: [{...record, refs: [refs[0], refs[3]]}]};
+  assert.deepEqual(counted(() => store.inspect('scene')).indexed, []);
+  root = {version: 1, revision: 1, records: [{...record, refs: [{}]}]};
+  assert.throws(() => store.inspect(owner), {code: 'INVALID_ARGUMENT'});
+});

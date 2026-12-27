@@ -14074,9 +14074,12 @@ const FrameAuthorData=(()=>{
    return { status: FrameFields.descriptor(n, ref.field).availability };
  }
  function inspect(value) {
-   const state = get(value),
-     context = {
-     owners: owners(), records: new Map(),
+   const state = get(value), requested = new Set();
+   for (const {refs} of state.data.records)
+     for (const ref of refs)
+       if (!ref.unresolved && ref.owner !== 'scene') requested.add(ref.owner);
+   const context = {
+     owners: frameOwnersFor(requested), records: new Map(),
      root: new Set((value === 'scene' ? state.data : root())?.records.map(r => r.id) || [])
    };
    return {
@@ -14198,6 +14201,19 @@ const FrameAuthorData=(()=>{
      }
    });
 })();
+// Keep every match for ambiguity checks, but allocate rows only for requested owners.
+const frameOwnersFor = requested => {
+  const index = new Map();
+  if (!requested.size) return index;
+  for (const n of nodes) {
+    const id = n.nativeHash;
+    if (!requested.has(id)) continue;
+    const prior = index.get(id);
+    if (prior) prior.push(n);
+    else index.set(id, [n]);
+  }
+  return index;
+};
 const FrameParameters=(()=>{
  const own=(o,k)=>{const d=o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):null;return d&&Object.hasOwn(d,'value')&&d.enumerable?d.value:undefined;};
  function catalog(type, plugin = FramePlugins.owner({type})) {
@@ -14430,16 +14446,6 @@ const FrameFields=(()=>{
      FrameAuthorData.error('Unsupported native field', 'UNSUPPORTED');
    return bounded({ owner, field, ...state });
  }
- function ownersFor(requested) {
-   const index = new Map();
-   for (const n of nodes) {
-     if (!requested.has(n.nativeHash)) continue;
-     const prior = index.get(n.nativeHash);
-     if (prior) prior.push(n);
-     else index.set(n.nativeHash, [n]);
-   }
-   return index;
- }
  function list(owner) {
    const n = FrameAuthorData.resolveOwner(owner), observation = context(),
      fields = Object.keys(specs).map(field => ({ owner, field, ...descriptor(n, field, observation) })),
@@ -14467,7 +14473,7 @@ const FrameFields=(()=>{
    const observation = context();
    if (epoch !== undefined && epoch !== observation.epoch)
      FrameAuthorData.error('Field observation epoch changed', 'CONFLICT');
-   const index = ownersFor(requested),
+   const index = frameOwnersFor(requested),
      items = reads.map(({ owner, field }) => {
        const matches = index.get(owner) || [];
        return {
@@ -14488,7 +14494,7 @@ const FrameFields=(()=>{
    const reqOwners = new Set(), checked = new Set();
    for (const w of writes)
      if (w && typeof w === 'object' && !Array.isArray(w)) checkedText(w.owner, reqOwners, true);
-   const index = ownersFor(reqOwners), unique = new Set(), plans = new Map(), rows = [];
+   const index = frameOwnersFor(reqOwners), unique = new Set(), plans = new Map(), rows = [];
    const W_DUP=1,W_MISS=2,W_AMB=4,W_UNSUP=8,W_RW=16,W_ANIM=32,W_EPOCH=64,W_REV=128,W_AVAIL=256,
          W_META=512,W_NAME=1024,W_VAL=2048,W_TYPE=4096,W_MIN=8192,W_MAX=16384,W_INT=32768,
          W_ENUM=65536,W_PSTR=131072,W_BADOWN=262144,W_BADFLD=524288;
