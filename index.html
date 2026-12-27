@@ -52386,11 +52386,13 @@ plainSurfaceWire: plain
         m.version, m.frameWords, m.mappingWords, m.materialBindings, m.materialBindings.base,
         m.materialBindings.grouped, m.materialBindings.uv, m.faceBase, m.triangleCount, m.edgeCounts[0]
       ];
-      if (old && old.system === r.navigationPipelines && old.scene === scene &&
-          old.originRev === floatingOriginRebases && old.rows.length === list.length &&
+      const aligned = old && old.device === r.device && old.system === r.navigationPipelines &&
+        old.scene === scene && old.originRev === floatingOriginRebases && old.rows.length === list.length;
+      if (aligned && old.lodRevision === undefined &&
           list.every((m, i) => stamp(m).every((value, k) => old.rows[i][k] === value)))
         return plan.atlas = old;
-      retireNavigationAtlas(r);
+      const retained = aligned && old.lodRevision === navigationRevision &&
+        list.every((m, i) => m === old.rows[i][0]);
       const stride=76,resources=new Map(),packed=new Map(),limit=Math.min(96*1024*1024,r.device.limits.maxStorageBufferBindingSize);
       let bytes=0,faces=0;
       for(const m of list){
@@ -52399,26 +52401,51 @@ plainSurfaceWire: plain
         if(requests.some(([b,length])=>!(b.usage&GPUBufferUsage.COPY_SRC)||length>b.size))continue;
         const extra=requests.reduce((n,[b,size])=>n+(resources.has(b)?0:size),0);
         if(bytes+extra>limit||(faces+m.triangleCount)*4>limit)continue;
-        for(const [b,size]of requests)if(!resources.has(b)){resources.set(b,{offset:bytes/4,size});bytes+=size;}
+        const prior=retained&&old.stamps.get(m);
+        const changed=prior&&(prior[7]!==m.version||prior[5]!==m.wireDisplayVersion);
+        for(const [b,size]of requests){
+          let slot=resources.get(b);
+          if(!slot){resources.set(b,slot={buffer:b,offset:bytes/4,size,capacity:size});bytes+=size;}
+          if(changed)slot.changed=true;
+        }
         packed.set(m,{first:faces,count:m.triangleCount,id:packed.size,surface:!m.materialBindings.grouped&&!m.materialBindings.uv});faces+=m.triangleCount;
       }
-      if(packed.size<256)return null;
+      if(packed.size<256){retireNavigationAtlas(r);return null;}
+      // Reuse the last allocation only across a camera tier change. Smaller tiers
+      // keep each slot's capacity so returning to a larger tier needs no repack.
+      const slots=[...resources.values()],reuse=retained&&old.slots.length===slots.length&&
+        old.draws.size>=packed.size*stride*4&&old.owners.size>=faces*4&&
+        slots.every((slot,i)=>slot.size<=old.slots[i].capacity);
       const storage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,buffers=[],make=(label,size)=>{const b=makeGPUBuffer(r.device,{label,size:Math.max(16,size),usage:storage});buffers.push(b);return b;};
+      if(reuse){
+        r.navigationAtlas=null;
+        buffers.push(old.heap,old.draws,old.owners);
+        for(const b of old.lineBuffers||[])releaseGPU(b);
+      }else retireNavigationAtlas(r);
       try{
-        const heap=make('navigation geometry',bytes),draws=make('navigation frames',packed.size*stride*4),owners=make('navigation face owners',faces*4);
+        const heap=reuse?old.heap:make('navigation geometry',bytes),
+          draws=reuse?old.draws:make('navigation frames',packed.size*stride*4),
+          owners=reuse?old.owners:make('navigation face owners',faces*4);
         const table=new Uint32Array(packed.size*stride),mapping=new Uint32Array(faces),encoder=r.device.createCommandEncoder();
-        for(const [b,{offset,size}]of resources)if(size)encoder.copyBufferToBuffer(b,0,heap,offset*4,size);
+        for(let i=0;i<slots.length;i++){
+          const slot=slots[i],prev=reuse&&old.slots[i];
+          if(prev){
+            slot.offset=prev.offset;slot.capacity=prev.capacity;
+            if(!slot.changed&&slot.buffer===prev.buffer&&slot.size===prev.size)continue;
+          }
+          if(slot.size)encoder.copyBufferToBuffer(slot.buffer,0,heap,slot.offset*4,slot.size);
+        }
         for(const [m,row]of packed){const at=row.id*stride,wire=m.splineWireEdges;table.set(m.frameWords,at);table.set(m.mappingWords,at+32);
           row.mask=resources.get(wire)?.offset||0;table.set([resources.get(m.positions).offset,resources.get(m.normals).offset,resources.get(m.renderIndices).offset,row.mask,
             row.first,m.faceBase+1,m.materialBindings.base,Number(!!m.posed)|(wire?2:0),resources.get(m.lines)?.offset||0,m.edgeCounts[0],m.triangleCount,0],at+64);
           mapping.fill(row.id,row.first,row.first+row.count);
         }
         r.device.queue.writeBuffer(draws,0,table);r.device.queue.writeBuffer(owners,0,mapping);r.device.queue.submit([encoder.finish()]);
-        const system=r.navigationPipelines,group=r.device.createBindGroup({layout:system.packed,entries:[heap,draws,owners].map((buffer,binding)=>({binding,resource:{buffer}}))});
+        const system=r.navigationPipelines,group=reuse?old.group:r.device.createBindGroup({layout:system.packed,entries:[heap,draws,owners].map((buffer,binding)=>({binding,resource:{buffer}}))});
         const rows = list.map(stamp), stamps = new Map(rows.map(row => [row[0], row]));
         const atlas = r.navigationAtlas = {
           scene, originRev: floatingOriginRebases, system, packed, rows, stamps, buffers, group, heap,
-          draws, owners, faces
+          draws, owners, faces, slots, device: r.device
         };
         return plan.atlas = atlas;
       }catch(error){for(const b of buffers)releaseGPU(b);throw error;}
@@ -54596,7 +54623,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
             plan.depth=renderer.depth;plan.ready=true;navigationScene=plan;if(!plan.curves)prepareNavigationCurves(plan);
           }
           return result;
-        }finally{frameNavigation=null;renderClipCache=previous;}
+        }finally{
+          frameNavigation=null;renderClipCache=previous;
+          // A culled or interrupted frame may not have consumed the retained allocation.
+          if(renderer?.navigationAtlas?.lodRevision!==undefined)retireNavigationAtlas(renderer);
+        }
       },replay?saved.hierarchy:null);
     }
     function renderFrameNow(){
@@ -69101,9 +69132,11 @@ state.pending = false; }
       if(!gpu||!scene)return;
       // View LOD keeps the owners. Each bundle block rechecks bindings, indices and counts before replay.
       if(!lodOnly&&gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
+      if(lodOnly&&gpu.navigationAtlas&&navigationScene?.ready&&navigationScene===frameNavigation&&
+        navigationScene.atlas===gpu.navigationAtlas)gpu.navigationAtlas.lodRevision=navigationRevision;
+      else retireNavigationAtlas(gpu);
       if(navigationScene?.scene===scene)navigationScene.ready=false;
       retireOrderedReplicas(gpu);
-      retireNavigationAtlas(gpu);
       if(gpu.surfaceScene===scene){gpu.surfaceScene=null;gpu.surfaceKey=null;}
       const prevTopo=scene.topologyRevision||0;
       if(rebuildReplicas)syncReplicas();
