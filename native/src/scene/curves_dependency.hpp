@@ -61,16 +61,17 @@ CurvePlot curvesDependency(const Track& x, const Track& y, const Track* z = null
 
     CurvePlot plot;
     plot.points.reserve(frames.size());
+    std::array<size_t, 3> cursor{};
     for (const f64 f : frames) {
         CurvePoint p{f};
         bool valid = true;
         for (u32 i = 0; i < dimensions; ++i) {
             if (readOnly & (1u << i)) {
                 const auto& keys = axes[i]->keys;
-                const auto it = std::lower_bound(keys.begin(), keys.end(), f,
-                    [](const auto& key, f64 t) { return key.frame < t; });
-                if (it == keys.end() || it->frame != f) { valid = false; break; }
-                p.value[i] = it->value;
+                auto& j = cursor[i];
+                while (j < keys.size() && keys[j].frame < f) ++j;
+                if (j == keys.size() || keys[j].frame != f) { valid = false; break; }
+                p.value[i] = keys[j].value;
             } else {
                 p.value[i] = axes[i]->evaluate(f);
             }

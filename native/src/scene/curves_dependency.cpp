@@ -1,6 +1,5 @@
 #include "scene/curves_dependency.hpp"
 
-#include <unordered_map>
 #include <unordered_set>
 
 namespace frame::anim {
@@ -78,30 +77,37 @@ void triangulate(std::span<const CurvePoint> points, std::vector<CurveTriangle>&
     };
     addFace(n, n + 1, n + 2);
 
-    // The map only locates matching edges. Iterating in insertion order is
-    // essential for identical triangle indices and winding on both hosts.
-    std::vector<std::pair<u32, u32>> edges;
-    std::unordered_map<u64, size_t> boundary;
+    // Keep boundary edges in insertion order. A symmetric bucket indexes
+    // the short matching chain without allocating map nodes per face.
+    struct Edge { u32 a, b, next; };
+    std::vector<Edge> edges;
+    std::vector<u32> heads(2 * sites.size(), kInvalidU32);
     const auto toggle = [&](u32 a, u32 b) {
-        const u64 key = (u64(std::min(a, b)) << 32) | std::max(a, b);
-        const auto [it, inserted] = boundary.try_emplace(key, edges.size());
-        if (inserted) {
-            edges.emplace_back(a, b);
-        } else {
-            edges[it->second] = {0, 0};
-            boundary.erase(it);
+        auto& head = heads[a + b];
+        for (u32* link = &head; *link != kInvalidU32; ) {
+            auto& e = edges[*link];
+            if ((e.a == a && e.b == b) || (e.a == b && e.b == a)) {
+                *link = e.next;
+                e.a = e.b;
+                return;
+            }
+            link = &e.next;
         }
+        edges.push_back({a, b, head});
+        head = static_cast<u32>(edges.size() - 1);
     };
     for (u32 i = 0; i < n; ++i) {
         edges.clear();
-        boundary.clear();
         const Site& p = sites[i];
         std::erase_if(faces, [&](const Face& f) {
             if (square(p.x - f.circle.x) + square(p.y - f.circle.y) > f.circle.radius2 + 1e-12) return false;
             toggle(f.a, f.b); toggle(f.b, f.c); toggle(f.c, f.a);
             return true;
         });
-        for (const auto& [a, b] : edges) if (a != b) addFace(a, b, i);
+        for (const Edge& e : edges) if (e.a != e.b) {
+            heads[e.a + e.b] = kInvalidU32;
+            addFace(e.a, e.b, i);
+        }
     }
     output.reserve(faces.size());
     for (const auto& f : faces) {

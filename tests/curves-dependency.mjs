@@ -1,12 +1,13 @@
 // Run against a rebuilt wasm/frame-core.wasm. Optional --baseline=<git-sha>
-// compares the original JS solver on the same tracks. --hosts --binary=<exe>
-// also opens isolated hardware PWA and native editors, sequentially.
+// compares the original JS solver on the same tracks. For a prior WASM
+// implementation, also supply --baseline-wasm=<matching frame-core.wasm>.
+// --hosts --binary=<exe> opens isolated hardware PWA and EXE sequentially.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {extractFunction} from './source-extract.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {instantiateBrowserFrameWasmCore,loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {isMainModule} from './test-policy.mjs';
 import {option,repoRoot} from './native-test-harness.mjs';
 
@@ -37,17 +38,17 @@ function dependency(html,core) {
 }
 
 function benchmark(info,baseline,plot) {
-  const median=times=>times.sort((a,b)=>a-b)[times.length>>1],js=[],wasm=[];
+  const median=times=>times.sort((a,b)=>a-b)[times.length>>1],before=[],after=[];
   // Alternate order. Discard two warmup rounds, then median seven groups.
   for (let i=0;i<9;i++) {
-    const order=i%2?[[plot,wasm],[baseline,js]]:[[baseline,js],[plot,wasm]];
+    const order=i%2?[[plot,after],[baseline,before]]:[[baseline,before],[plot,after]];
     for (const [run,times] of order) {
       const start=performance.now();
       for(let j=0;j<10;j++) run();
       if(i>=2) times.push((performance.now()-start)/10);
     }
   }
-  console.log({...info,jsMedianMs:median(js),wasmMedianMs:median(wasm)});
+  console.log({...info,baselineMedianMs:median(before),candidateMedianMs:median(after)});
 }
 
 function compare(baseline,plot) {
@@ -55,7 +56,9 @@ function compare(baseline,plot) {
     ['square',channels(square)],['line',channels(line)],['repeat',channels(repeated)],
     ['sparse',channels(square,[-1.5,1.2,21,200.5])],
     ['bezier',channels(square,[0,37,154,200],false,true)],
-    ['readout',channels(square.map(v=>Float64Array.from(v)),[-2,.1,8,8.002],true)]
+    ['readout',channels(square.map(v=>Float64Array.from(v)),[-2,.1,8,8.002],true)],
+    ['sine',channels(Array.from({length:201},(_,i)=>[i,Math.sin(i*6*Math.PI/200),Math.cos(i/50)]),undefined,true)],
+    ['grid',channels(Array.from({length:256},(_,i)=>[i%16,i>>4,i]),undefined,true)]
   ];
   let seed=13579;
   const random=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/2**32);
@@ -66,13 +69,13 @@ function compare(baseline,plot) {
   for (const [name,tracks] of fixtures) {
     for (const mode of ['2d','3d']) assert.deepEqual(plot(tracks,mode),baseline(tracks,mode),name+' '+mode);
   }
-  for (const mode of ['2d','3d']) {
-    const tracks=fixtures[4][1],{points,triangles}=plot(tracks,mode);
-    benchmark({mode,samples:points.length,triangles:triangles.length},()=>baseline(tracks,mode),()=>plot(tracks,mode));
+  for (const [name,mode] of [['bezier','2d'],['bezier','3d'],['sine','3d']]) {
+    const tracks=fixtures.find(([id])=>id===name)[1],{points,triangles}=plot(tracks,mode);
+    benchmark({name,mode,samples:points.length,triangles:triangles.length},()=>baseline(tracks,mode),()=>plot(tracks,mode));
   }
 }
 
-export function checkCurvesMath(core,baselineHtml) {
+export function checkCurvesMath(core,baselineHtml,baselineCore=core) {
   const plot=dependency(readFileSync(join(repoRoot,'index.html'),'utf8'),core);
   assert.equal(plot(channels(square).slice(0,2)),null);
   const flat=plot(channels(square),'2d',[1,0]);
@@ -97,14 +100,21 @@ export function checkCurvesMath(core,baselineHtml) {
   c.t.kind='discrete';
   const mixed=[a,b,c];
   assert.deepEqual(plot(mixed).points.map(p=>[p.frame,...p.v]),[[0,0,4,4],[4,0,8,4]]);
+  assert.deepEqual(plot([c,b,a]).points.map(p=>[p.frame,...p.v]),[[0,4,4,0],[4,4,8,0]]);
+  const repeatedXY=channels(Array.from({length:2049},(_,i)=>[...square[i%4].slice(0,2),i]),undefined,true);
+  const dense=plot(repeatedXY);
+  assert.equal(dense.points.length,2049);
+  assert.deepEqual(dense.triangles,[[0,1,3],[1,2,3]]);
   const masked=channels(square,[0,.125,.375,2]);
   masked[0].t.keys.get(.125).axes=[1];
   masked[0].t.keys.get(.375).axes=[2];
   assert.deepEqual(plot(masked,'2d').points.map(p=>p.frame),[0,.125,1,2]);
   assert.deepEqual(plot(masked).points.map(p=>p.frame),[0,.125,.375,1,2]);
   if (baselineHtml) {
-    const original=dependency(baselineHtml,core);
+    const original=dependency(baselineHtml,baselineCore);
     assert.deepEqual(plot(mixed),original(mixed));
+    assert.deepEqual(plot([c,b,a]),original([c,b,a]));
+    assert.deepEqual(dense,original(repeatedXY));
     assert.deepEqual(plot(masked),original(masked));
     assert.deepEqual(plot(quantized),original(quantized));
     compare(original,plot);
@@ -119,7 +129,7 @@ function valueFit(html,core) {
   return new Function('globalThis',code+'\nreturn frameCurveValueBounds;')({frameWasm:core});
 }
 
-export function checkCurveFit(core,baselineHtml) {
+export function checkCurveFit(core,baselineHtml,baselineCore=core) {
   const fit=valueFit(readFileSync(join(repoRoot,'index.html'),'utf8'),core);
   const peak=(a,b,dt=1)=>({axis:0,t:{kind:'number',keys:new Map([
     [0,{v:[0],interp:'soft',tout:[dt],hout:[a]}],
@@ -139,7 +149,7 @@ export function checkCurveFit(core,baselineHtml) {
   const two=fit(peak(100,-100)),extent=100/Math.sqrt(12)*1.32;
   assert.ok(Math.abs(two.v0+extent)<1e-12&&Math.abs(two.v1-extent)<1e-12);
   if (baselineHtml) {
-    const old=valueFit(baselineHtml,core);
+    const old=valueFit(baselineHtml,baselineCore);
     for (const [a,b,dt] of [[100,100,1],[1,-4,1],[0,1,2],[-50,20,5],[100,-100,1]]) {
       const ch=peak(a,b,dt),expected=old(ch),actual=fit(ch);
       for (const k of ['v0','v1']) assert.ok(Math.abs(expected[k]-actual[k])<1e-11,k);
@@ -192,12 +202,17 @@ async function hosts() {
 }
 
 if (isMainModule(import.meta.url)) {
-  const baseline=option('baseline');
+  const baseline=option('baseline'),priorWasm=option('baseline-wasm');
   if (baseline) assert.match(baseline,/^[a-f0-9]{7,40}$/i);
   const old=baseline&&execFileSync('git',['show',baseline+':index.html'],{cwd:repoRoot,encoding:'utf8',maxBuffer:32<<20});
+  if (priorWasm) assert.ok(old,'--baseline-wasm requires a matching --baseline=<git-sha>');
+  if (old&&!old.includes('function frameCurvesTriangulate2D('))
+    assert.ok(priorWasm,'Supply --baseline-wasm to compare against an earlier WASM solver');
   const core=await loadActualBrowserFrameWasmCore();
-  checkCurvesMath(core,old);
-  checkCurveFit(core,old);
+  const before=priorWasm?await instantiateBrowserFrameWasmCore(old,readFileSync(priorWasm)):core;
+  if (old) console.log({baseline,isolatedBaselineWasm:before!==core});
+  checkCurvesMath(core,old,before);
+  checkCurveFit(core,old,before);
   console.log('PASS Curves embedded WASM');
   if(process.argv.includes('--hosts')) await hosts();
 }
