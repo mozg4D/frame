@@ -493,6 +493,14 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
             visitedChain.erase(key);
             return false;
         }
+        // A scoped owner GUID is longer than "scene". Check the value that
+        // would actually be saved. Undo removes this fresh owner as a unit.
+        std::string error;
+        if (editor::author::validateAuthorCapacity(env, error) != editor::author::AuthorStatus::Ok) {
+            if (outError) *outError = std::move(error);
+            visitedChain.erase(key);
+            return false;
+        }
         dstScene.authorData().restoreEnvelope(guid, std::move(env));
         return true;
     };
