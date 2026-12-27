@@ -18635,6 +18635,28 @@ static void testSharedPwaCore(JobSystem& jobs) {
               tetTopo.logicalPositions[3].z == 1.0f,
               "computeCreaseNormals preserves ascending authored logical vertex IDs");
 
+        // The unused row remains present with zero or two additional shading aliases.
+        for (const bool folded : {false, true}) {
+            hash::HashDocument model{};
+            auto& source = model.objects.emplace_back();
+            source.id = Guid128{0x3a, 0x5c};
+            source.name = "Isolated row";
+            source.positions = {0,0,0, 1000,0,0, 0,1000,0, 0,0,1000, 8000,9000,10000};
+            source.indices = {0,1,2};
+            if (folded) source.indices.insert(source.indices.end(), {1,0,3});
+            SceneStore loaded;
+            std::vector<CanonicalMesh> meshes;
+            hash::HashImportResult report{};
+            CHECK(hash::importHashToScene(model, loaded, meshes, jobs, report, .001) &&
+                  meshes.size() == 1u && meshes[0].positions.size() == (folded ? 7u : 5u) &&
+                  meshes[0].positions[4].z == 10.f, "HASH import keeps a vertex with no incident face");
+            std::vector<u8> bytes;
+            hash::HashDocument saved{};
+            CHECK(hash::exportSceneToHash(loaded, meshes, bytes, 1000., false) && hash::decodeHashBytes(bytes, saved) &&
+                  saved.objects.size() == 1u && saved.objects[0].positions == source.positions &&
+                  saved.objects[0].indices == source.indices, "HASH preserves source rows with and without shading splits");
+        }
+
         // 2. HASH export welds crease-split shading aliases back to logical vertices while keeping corner UVs intact.
         SceneStore hSc;
         hSc.ensureDefaultMaterial();
