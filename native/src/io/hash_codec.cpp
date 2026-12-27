@@ -291,24 +291,44 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 namespace {
 AuthorEnvelope decodeAuthorDataEnvelope(const FrameValue& adVal, SceneControlProgramStore* programs);
 FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env);
-} // namespace
 
-static bool validateHashAuthorData(const std::optional<FrameValue>& parameters, std::string* outError) {
-    const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
-    // FrameAuthorData.envelope treats null and undefined as absent.
-    if (!data || data->kind == FrameValue::Kind::Null || data->kind == FrameValue::Kind::Undefined) return true;
-    std::string error;
-    if (editor::author::validateHashAuthorEnvelope(*data, error)) {
+struct HashAuthorAdmission {
+    size_t owners = 0, ids = 0;
+
+    bool accept(const std::optional<FrameValue>& parameters, std::string* outError = nullptr) {
+        const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
+        // FrameAuthorData.envelope treats null and undefined as absent.
+        if (!data || data->kind == FrameValue::Kind::Null || data->kind == FrameValue::Kind::Undefined) return true;
+        std::string error;
+        if (!editor::author::validateHashAuthorEnvelope(*data, error)) {
+            if (outError) *outError = std::move(error);
+            return false;
+        }
+        // Validated live and retired IDs are unique per owner. Count them
+        // directly, without materializing another copy of every payload.
+        const auto* records = data->findKey("records");
+        const auto* retired = data->findKey("retired");
+        const bool map = records->kind == FrameValue::Kind::Object;
+        const size_t live = map ? records->objectVal.size() : records->arrayVal.size();
+        const size_t count = live + (retired ? retired->arrayVal.size() : 0u);
+        if (count) {
+            ++owners;
+            ids += count;
+            if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
+                if (outError) *outError = "Author identity reservation document limit";
+                return false;
+            }
+        }
         // Native record maps acquire typed payloads, names and refs on save.
         // Check the actual saved shape and its expanded budget before Open.
-        const auto* records = data->findKey("records");
-        if (records->kind != FrameValue::Kind::Object) return true;
+        if (!map) return true;
         const auto saved = exportAuthorDataEnvelope(decodeAuthorDataEnvelope(*data, nullptr));
         if (editor::author::validateHashAuthorEnvelope(saved, error)) return true;
+        if (outError) *outError = std::move(error);
+        return false;
     }
-    if (outError) *outError = std::move(error);
-    return false;
-}
+};
+} // namespace
 
 bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError) {
     outDoc = HashDocument{};
@@ -550,6 +570,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     };
 
     // 2. Global optional records
+    HashAuthorAdmission authorInput;
     if (index.contains(K::camera)) {
         if (!readF64Vec(K::camera, outDoc.camera, 512u)) {
             if (outError) *outError = "Invalid HASH camera record";
@@ -579,7 +600,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             return false;
         }
         outDoc.globalParameters = std::move(gv);
-        if (!validateHashAuthorData(outDoc.globalParameters, outError)) return false;
+        if (!authorInput.accept(outDoc.globalParameters, outError)) return false;
     }
 
     // 3. Materials library & texture assets (K::materials, K::assets)
@@ -847,7 +868,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
                 }
             }
             obj.parameters = std::move(pv);
-            if (!validateHashAuthorData(obj.parameters, outError)) return false;
+            if (!authorInput.accept(obj.parameters, outError)) return false;
         }
 
         // Object tags (material references with optional K::faces masks, & imported UVs)
@@ -1579,7 +1600,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
     // HashDocument is mutable. Direct import and merge must also reject edits
     // made after decoding, before any scene, mesh or history changes.
-    if (!validateHashAuthorData(doc.globalParameters, nullptr)) return false;
+    HashAuthorAdmission authorInput;
+    if (!authorInput.accept(doc.globalParameters)) return false;
     // Preflight document invariants BEFORE clearing or mutating live scene/meshes (C-31, C-14.5).
     for (f64 v : doc.camera) if (!std::isfinite(v)) return false;
     for (const HashMaterial& mat : doc.materials) {
@@ -1625,7 +1647,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
     for (const HashObject& obj : doc.objects) {
-        if (!validateHashAuthorData(obj.parameters, nullptr)) return false;
+        if (!authorInput.accept(obj.parameters)) return false;
         if (!obj.positions.empty() && !obj.indices.empty()) {
             const size_t vc = obj.positions.size() / 3u;
             for (u32 vi : obj.indices) {
