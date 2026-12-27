@@ -3,7 +3,7 @@ import {isMainModule, runBrowserSuite} from './test-policy.mjs';
 
 // Synthetic workload, independent of a user's project. Keep driver round trips,
 // fixture updates and receipt checks outside the public call measurement.
-async function measure({family, size, samples, warmup}) {
+async function measure({family, size, samples, warmup, preparedOwners, setupOnly, clean}) {
   const call = (name, args = {}) => frameAI.call(name, args);
   const check = (condition, message) => { if (!condition) throw Error(message); };
   const stats = values => {
@@ -73,18 +73,21 @@ async function measure({family, size, samples, warmup}) {
       }
     } finally { window.removeEventListener('frame-ai-call', event); }
     const memoryAfter = frameWasm.diagnostics().memoryBytes;
-    const input = prepare(), {counters, result} = await trace(name, input);
+    const input = prepare(), {counters, result} = clean ?
+      {counters: {}, result: await call(name, input)} : await trace(name, input);
     verify(result, input);
     cases.push({name: family + '-' + size + '-' + label, pass: true, cold, ms: stats(times),
       toHandlerMs: stats(dispatch), handlerThroughSettleMs: stats(completion),
       memoryBefore, memoryAfter, sampledJsHeapPeak: heapPeak || null, counters});
   }
 
-  await call('scene.new');
-  const fields = family === 'fields';
-  const owners = [];
-  for (let i = 0; i < (fields ? size : 1); ++i)
-    owners.push((await call('scene.create', {type: 'group', name: 'Probe ' + i})).hash);
+  const fields = family === 'fields', owners = preparedOwners ?? [];
+  if (!preparedOwners) {
+    await call('scene.new');
+    for (let i = 0; i < (fields ? size : 1); ++i)
+      owners.push((await call('scene.create', {type: 'group', name: 'Probe ' + i})).hash);
+  }
+  if (setupOnly) return owners;
   const owner = family === 'root' ? 'scene' : owners[0];
   if (fields) {
     const reads = owners.map(owner => ({owner, field: 'name'}));
@@ -135,6 +138,8 @@ async function measure({family, size, samples, warmup}) {
   }
   return cases;
 }
+
+export {measure as measureAuthorFields};
 
 export async function authorFieldCosts(page) {
   assert.equal(await page.evaluate(() => devicePixelRatio), 1);
