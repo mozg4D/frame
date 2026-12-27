@@ -41,14 +41,14 @@ authorValueCpuStages.push({id:'G11-06-packed',run:()=>{
   // The native validator re-encodes the payload. An extra tag per element
   // would put all three admissible vectors above the 4 MiB wire limit.
   const checks=[];
-  for(const [name,n,number,fits] of [['f64',685000,0.25,true],['negative zero',685000,-0,true],
-      ['i32',696000,0,true],['oversize',690000,0.25,false]]){
+  for(const [name,n,number,expected,suffix=''] of [['f64',685000,0.25,4190178],['negative zero',685000,-0,4190178],
+      ['i32',697354,0,4194304,'xx'],['oversize',697354,0,4194305,'xxx']]){
     const record=valueRecord({item:()=>''});
-    record.payload.data={a:'一'.repeat(n),b:'丁'.repeat(n),v:Array(10000).fill(number)};
+    record.payload.data={a:'一'.repeat(n),b:'丁'.repeat(n)+suffix,v:Array(10000).fill(number)};
     const bytes=FrameValue.encode({version:1,revision:1,records:[record]});
-    assert.equal(bytes.byteLength<=4194304,fits,name+' fixture size');
+    assert.equal(bytes.byteLength,expected,name+' fixture size');
     const error=frameWasm.authorValidate(3,bytes);
-    if(fits)assert.equal(error,'',name);
+    if(expected<=4194304)assert.equal(error,'',name);
     else assert.match(error,/encoded limit/i);
     checks.push(name);
   }

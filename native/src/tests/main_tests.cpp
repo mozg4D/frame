@@ -104,6 +104,7 @@
 #endif
 
 #include "tests/core_coverage_combinations.hpp"
+#include "tests/author_json_numbers.hpp"
 #include "tests/frame_value_roundtrip.hpp"
 #include "tests/surface_coverage.hpp"
 
@@ -22962,7 +22963,9 @@ __attribute__((noinline))
 #endif
 static void testU3vUnifiedAuthorContractAndMerge() {
     std::printf("[Test] U3v Unified AuthorData Contract, Closure, Merge & Error Codes ...\n");
-    frame::tests::frameValueRoundTrip([](bool ok, const char* message) { CHECK(ok, message); });
+    const auto check = [](bool ok, const char* message) { CHECK(ok, message); };
+    frame::tests::frameValueRoundTrip(check);
+    frame::tests::authorJsonNumbers(check);
     using namespace frame;
     auto makeBase64 = [](const std::vector<u8>& bytes) -> std::string {
         static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
