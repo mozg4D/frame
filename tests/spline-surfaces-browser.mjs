@@ -228,12 +228,21 @@ async function splineTopologyBrowserChecks(page){
     const before=await selected();
     assert.deepEqual(before,seed.edges);
     await call('diagnostics.frame',{frames:1});
-    const xy=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested);
+    // An orthographic view exposes only its projected axes. Use a real
+    // hit-tested suggestion and drag along its visible screen direction.
+    const [xy,to]=await page.evaluate(()=>{
+      const gizmo=frameEngine.gizmoState;
+      const axis=gizmo?.handles.find(h=>/^move[012]$/.test(h.part));
+      if(!axis)throw Error('Missing visible move axis: '+JSON.stringify(gizmo?.parts));
+      const [x,y]=axis.suggested,dx=x-gizmo.at[0],dy=y-gizmo.at[1],length=Math.hypot(dx,dy);
+      if(!(length>1))throw Error('Degenerate move axis');
+      return [[x,y],[x+32*dx/length,y+32*dy/length]];
+    });
     await timed('Prepare and publish a copied cycle',async()=>{
       await page.keyboard.down('Control');
       try {
         await page.mouse.move(...xy);await page.mouse.down();
-        await page.mouse.move(xy[0]+32,xy[1],{steps:6});await page.mouse.up();
+        await page.mouse.move(...to,{steps:6});await page.mouse.up();
       } finally {await page.keyboard.up('Control');}
       await page.waitForFunction(()=>!frameEngine.transforming&&!FrameSpline.isEditing());
       await call('scene.inspect');
