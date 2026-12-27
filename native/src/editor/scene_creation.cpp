@@ -297,20 +297,25 @@ CommandResult createBoolean(SceneStore& scene,
             rk == EntityKind::Instance || rk == EntityKind::Symmetry || rk == EntityKind::Cloner;
         if (isBooleanOperand) solids.push_back(r);
     }
-    if (solids.size() < 2) return {false, "Select 2 solid meshes or planar splines for Boolean"};
+    // The menu wraps a selected pair. An API owner can be populated later.
+    const bool incomplete = explicitInputs && inputs.size() < 2;
+    if (!incomplete && solids.size() < 2) return {false, "Select 2 solid meshes or planar splines for Boolean"};
 
     EntityCreateDesc d{};
     d.name = std::string("Boolean_") + cad::booleanOpLabel(cad::BooleanOp::Subtract);
     d.kind = EntityKind::Boolean;
     d.booleanParams.op = cad::BooleanOp::Subtract;
-    d.local = scene.computeLiveWorldTransform(scene.toDense(solids[0]));
-    if (parent.isValid() && scene.isAlive(parent)) {
-        const u32 pSl = scene.toDense(parent);
-        if (scene.kinds()[pSl] != EntityKind::Cloner) {
-            d.local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.computeLiveWorldTransform(pSl)), d.local.metres());
+    if (solids.size() >= 2) {
+        const u32 first = scene.toDense(solids.front());
+        d.local = scene.computeLiveWorldTransform(first);
+        if (parent.isValid() && scene.isAlive(parent)) {
+            const u32 pSl = scene.toDense(parent);
+            if (scene.kinds()[pSl] != EntityKind::Cloner) {
+                d.local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.computeLiveWorldTransform(pSl)), d.local.metres());
+            }
         }
+        d.colorRgba8 = scene.colors()[first];
     }
-    d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
     return wrapChildren(scene, d, (explicitInputs || !inputs.empty()) ? std::span<const EntityId>(roots) : std::span(solids).first(2), "Boolean", true, parent);
 }
 

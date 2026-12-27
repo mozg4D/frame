@@ -14205,12 +14205,57 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         CHECK(sawInstOcc && !sawSrcOcc,
               "W6.3 OP-08.07 Hiding Instance source root does NOT hide the Instance itself");
 
-        // Mutual exclusivity: setting file clears sourceGuid; setting object clears externalFile
-        CHECK(bus.dispatch("scene.update", {{"id", boundInst.affectedEntity}, {"params", std::string("{\"file\":\"part.hash\"}")}}).ok,
-              "W6.3 OP-08.07 assign file clears object");
-        CHECK(!sc.instanceParams(boundInst.affectedEntity)->sourceGuid.isValid() &&
+        // API source switches are checked against the final pair before metadata or file work.
+        const auto sourceGuid = sc.guids()[sc.toDense(srcCube.affectedEntity)];
+        const auto instanceGuid = sc.guids()[biSl];
+        const auto sourceJson = std::string(R"({"object":")") + sourceGuid.toHex() + R"("})";
+        auto invalid = [](const auto& reply) {
+            return !reply.ok && reply.code && std::string_view(reply.code) == "INVALID_ARGUMENT";
+        };
+        auto updateSource = [&](std::string params) {
+            return bus.dispatch("scene.update", {{"id", boundInst.affectedEntity}, {"params", std::move(params)}});
+        };
+        const auto depth = sc.undoDepth();
+        const auto count = sc.count();
+        const auto selected = sc.selectedEntity();
+        const auto cad = sc.cadGeneratorRevision();
+        CHECK(invalid(bus.dispatch("scene.create", {{"type", std::string("instance")},
+                  {"params", std::string(R"({"object":"missing"})")}})) &&
+              invalid(bus.dispatch("scene.create", {{"type", std::string("instance")},
+                  {"params", std::string(R"({"file":"part.hash","object":"MasterBox"})")}})) &&
+              invalid(bus.dispatch("scene.update", {{"id", boundInst.affectedEntity}, {"name", std::string("Rejected")},
+                  {"params", std::string(R"({"file":"part.hash","object":"MasterBox"})")}})) &&
+              invalid(updateSource(R"({"object":"missing"})")) &&
+              invalid(updateSource(std::string(R"({"object":")") + instanceGuid.toHex() + R"("})")) &&
+              sc.undoDepth() == depth && sc.count() == count && sc.selectedEntity() == selected &&
+              sc.cadGeneratorRevision() == cad && sc.names()[biSl] == "MasterBox" &&
+              sc.instanceParams(boundInst.affectedEntity)->sourceGuid == sourceGuid,
+              "F27 Instance rejects conflicting or invalid sources without scene or history changes");
+        CHECK(updateSource(R"({"file":"part.hash"})").ok &&
+              !sc.instanceParams(boundInst.affectedEntity)->sourceGuid.isValid() &&
+              sc.instanceParams(boundInst.affectedEntity)->externalFile == "part.hash" &&
+              invalid(updateSource(R"({"file":"part.hash","object":"MasterBox"})")) && sc.undoDepth() == depth + 1,
+              "W6.3 OP-08.07 File assignment clears Object and rejects conflicting sources");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
+              sc.instanceParams(boundInst.affectedEntity)->sourceGuid == sourceGuid &&
+              updateSource(sourceJson).ok && invalid(updateSource(R"({"file":"part.hash","object":"MasterBox"})")) &&
+              bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok &&
               sc.instanceParams(boundInst.affectedEntity)->externalFile == "part.hash",
-              "W6.3 OP-08.07 Instance mutual exclusivity: setting file clears sourceGuid");
+              "F27 Instance refused and unchanged updates preserve pending Redo");
+        CHECK(updateSource(std::string(R"({"file":"","object":")") + sourceGuid.toHex() + R"("})").ok &&
+              sc.instanceParams(boundInst.affectedEntity)->sourceGuid == sourceGuid &&
+              sc.instanceParams(boundInst.affectedEntity)->externalFile.empty(),
+              "F27 Instance switches back to Object with an explicit File clear");
+        CHECK(updateSource(R"({"object":"","file":"part.hash"})").ok &&
+              sc.instanceParams(boundInst.affectedEntity)->externalFile == "part.hash" &&
+              updateSource(sourceJson).ok &&
+              sc.instanceParams(boundInst.affectedEntity)->sourceGuid == sourceGuid &&
+              sc.instanceParams(boundInst.affectedEntity)->externalFile.empty(),
+              "F27 Instance accepts an explicit Object clear and automatically clears File on Object assignment");
+        sc.selectSingle(srcCube.affectedEntity);
+        const auto unbound = bus.dispatch("scene.create", {{"type", std::string("instance")}});
+        CHECK(unbound.ok && !sc.instanceParams(unbound.affectedEntity)->sourceGuid.isValid(),
+              "F27 API Instance creation ignores UI selection when no source was supplied");
 
         // External FileInstance -> save real temp .hash, sync, localize via scene.connect, Undo -> Redo preserves tags!
         {
@@ -22599,8 +22644,46 @@ static void testPortableUngroup(JobSystem& jobs) {
     const auto owner = commands.dispatch("scene.create", {{"type", std::string("cloner")}, {"inputs", inputs}}).affectedEntity;
     CHECK(families.isAlive(owner) && families.childrenOf(owner) == inputs, "Explicit input order overrides insertion order");
     const auto assembled = families.orderedGuids();
+    const auto clonerGuid = families.guids()[families.toDense(owner)];
     CHECK(families.undo() && families.orderedGuids() == start && families.redo() && families.orderedGuids() == assembled,
           "Input order and prior rows replay with the owner");
+
+    CHECK(families.undo(), "F27 prepare pending input Redo");
+    const auto depthBeforeInput = families.undoDepth();
+    const auto selectedBeforeInput = families.selectedEntity();
+    auto rejectInput = [&](std::string type, std::vector<EntityId> sources, EntityId parent = EntityId::invalid()) {
+        const auto r = commands.dispatch("scene.create", {{"type", std::move(type)}, {"inputs", std::move(sources)},
+                                                         {"parent", parent}});
+        return !r.ok && r.code && std::string_view(r.code) == "INVALID_ARGUMENT";
+    };
+    CHECK(rejectInput("cloner", {first, second, first}) && rejectInput("cube", {first}) &&
+          rejectInput("instance", {first}) && rejectInput("sweep", {first}, first) &&
+          families.undoDepth() == depthBeforeInput && families.selectedEntity() == selectedBeforeInput &&
+          families.orderedGuids() == start && families.redo() && families.orderedGuids() == assembled,
+          "F27 refused generator inputs preserve hierarchy, selection and Redo");
+    const auto cloner = families.findByGuid(clonerGuid);
+    const auto depthBeforeTarget = families.undoDepth();
+    const auto missing = commands.dispatch("scene.create", {{"type", std::string("cloner")}, {"name", std::string("Missing")},
+        {"params", std::string(R"({"type":"object","object":"Missing"})")}});
+    CHECK(!missing.ok && missing.code && std::string_view(missing.code) == "INVALID_ARGUMENT" &&
+          families.undoDepth() == depthBeforeTarget && families.orderedGuids() == assembled,
+          "F27 new Cloner cannot bind its own name as a missing source");
+    const auto surface = commands.dispatch("scene.create", {{"type", std::string("cube")},
+                                                          {"name", std::string("Surface")}}).affectedEntity;
+    const auto surfaceGuid = families.guids()[families.toDense(surface)];
+    CHECK(commands.dispatch("scene.update", {{"id", cloner}, {"name", std::string("Surface")},
+              {"params", std::string(R"({"type":"object","object":"Surface"})")}}).ok &&
+          families.clonerParams(cloner)->targetGuid == surfaceGuid && families.undo() &&
+          !families.clonerParams(cloner)->targetGuid.isValid() && families.redo() &&
+          families.clonerParams(cloner)->targetGuid == surfaceGuid,
+          "F27 Cloner reference resolves before rename and keeps its target through replay");
+    const auto emptyInstance = commands.dispatch("scene.create", {{"type", std::string("instance")}}).affectedEntity;
+    CHECK(rejectInput("lathe", {emptyInstance}) && rejectInput("spline_patch", {emptyInstance}) &&
+          rejectInput("sweep", {cloner}), "F27 shape input rejects unbound Instances and non-shape generators");
+    const auto alias = editor::createInstance(families, first).affectedEntity;
+    const auto nested = editor::createInstance(families, alias).affectedEntity;
+    CHECK(commands.dispatch("scene.create", {{"type", std::string("lathe")},
+              {"inputs", std::vector{nested}}}).ok, "F27 shape inputs follow nested native Instances");
 }
 
 static void testReplayAdmission(JobSystem& jobs) {

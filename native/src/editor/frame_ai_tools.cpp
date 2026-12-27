@@ -214,6 +214,24 @@ InspectionKind inspectionKind(EntityKind kind) {
     }
 }
 
+// FrameSpline.acceptsInput follows local Instance chains and accepts native
+// shapes or groups. A published file definition is represented by its mesh.
+bool acceptsShapeInput(const SceneStore& scene, EntityId id) {
+    // A valid chain can visit at most one entry per scene object.
+    for (u32 left = scene.count(); left > 0 && scene.isAlive(id); --left) {
+        const u32 slot = scene.toDense(id);
+        const auto kind = inspectionKind(scene.kinds()[slot]);
+        if (kind != InspectionKind::Instance)
+            return kind == InspectionKind::Shape || kind == InspectionKind::Group;
+        const auto* ip = scene.instanceParams(id);
+        if (!ip) return false;
+        if (!ip->externalFile.empty()) return scene.meshIndices()[slot] != kInvalidU32;
+        if (!ip->sourceGuid.isValid()) return false;
+        id = scene.findByGuid(ip->sourceGuid);
+    }
+    return false;
+}
+
 // Borrow each published local box. Never traverse a mesh again per ancestor.
 void addLocalBox(InspectionRow& row, const Aabb3f& box, const Mat4d& world) {
     if (box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z) return;
@@ -318,6 +336,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     if (!eid.isValid() || !scene.isAlive(eid)) return "null";
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
+    const std::string type = canonicalObjectType(scene, eid);
     const auto* branch = inspection && describesBranch(k) ? &inspection->rows[inspection->rank(sl)] : nullptr;
     const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
@@ -354,7 +373,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         << ",\"guid\":" << jsonEscapeStr(hashHex)
         << ",\"name\":" << jsonEscapeStr(scene.names()[sl])
         << ",\"kind\":" << jsonEscapeStr(entityKindBadge(k))
-        << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, eid))
+        << ",\"type\":" << jsonEscapeStr(type)
         << ",\"parent\":" << (pSlot != kInvalidU32 ? jsonEscapeStr(scene.guids()[pSlot].toHex()) : "null")
         << ",\"visible\":" << ((scene.flags()[sl] & kEntityVisible) ? "true" : "false")
         << ",\"enabled\":" << ((scene.flags()[sl] & kEntityEnabled) ? "true" : "false")
@@ -464,7 +483,8 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
                     break;
                 default: break;
                 }
-                addNum("angle approximation", ps->approxAngleDeg);
+                if (fields::findNativeParam(type, "angle approximation"))
+                    addNum("angle approximation", ps->approxAngleDeg);
             }
         } else if (k == EntityKind::ParamSpline) {
             if (const auto* ps = scene.paramSplineDesc(eid)) {
@@ -502,7 +522,8 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
                     break;
                 default: break;
                 }
-                addNum("angle approximation", ps->approxAngleDeg);
+                if (fields::findNativeParam(type, "angle approximation"))
+                    addNum("angle approximation", ps->approxAngleDeg);
             }
         } else if (k == EntityKind::Spline) {
             if (const auto* sd = scene.splineData(eid)) {
@@ -554,7 +575,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             if (const auto* cp = scene.clonerParams(eid)) {
                 const char* cmName = (cp->mode == ClonerMode::Linear) ? "linear"
                                    : (cp->mode == ClonerMode::Radial) ? "radial"
-                                   : (cp->mode == ClonerMode::Surface) ? "object" : "grid";
+                                   : (cp->mode == ClonerMode::Surface) ? "object" : "matrix";
                 addStr("type", cmName);
                 addNum("count x", static_cast<f64>(cp->countX));
                 addNum("count y", static_cast<f64>(cp->countY));
@@ -572,7 +593,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         } else if (k == EntityKind::Instance) {
             if (const auto* ip = scene.instanceParams(eid)) {
                 addStr("object", ip->sourceGuid.isValid() ? ip->sourceGuid.toHex() : "");
-                if (!ip->externalFile.empty()) addStr("file", ip->externalFile);
+                addStr("file", ip->externalFile);
             }
         } else if (k == EntityKind::Target) {
             if (const auto* tp = scene.targetParams(eid)) {
@@ -585,9 +606,9 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
                 addNum("samples", static_cast<f64>(cp->samples));
                 addStr("renderer", cp->usePathTracer ? "Path tracer" : "Viewport");
                 addStr("realtime", cp->realtime ? "on" : "off");
-                addStr("realtime during navigation", cp->realtimeDuringNav ? "on" : "off");
+                addBool("realtime during navigation", cp->realtimeDuringNav);
                 addStr("environment", cp->environment);
-                addNum("fov", cp->fovDeg);
+                addStr("environment image", cp->envImagePath);
             }
         } else if (k == EntityKind::Light) {
             if (const auto* lp = scene.lightParams(eid)) {
@@ -1141,7 +1162,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
-    auto applyCanonicalParamsJson = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](EntityId id, const SimpleJson& pj) -> bool {
+    auto applyCanonicalParamsJson = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](
+            EntityId id, const SimpleJson& pj, const std::optional<Guid128>& clonerTarget) -> bool {
         if (pj.o.empty() || !id.isValid() || !scene.isAlive(id)) return false;
         const u32 sl = scene.toDense(id);
         const EntityKind kind = scene.kinds()[sl];
@@ -1150,15 +1172,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         f64 nv = 0.0;
         std::string sv;
         bool bv = false;
-
-        auto resolveGuidRef = [&](const std::string& ref) -> Guid128 {
-            if (ref.empty() || ref == "Drop object") return Guid128{};
-            if (auto g = Guid128::fromHex(ref)) return *g;
-            for (u32 k = 0; k < scene.count(); ++k) {
-                if (scene.names()[k] == ref) return scene.guids()[k];
-            }
-            return Guid128{};
-        };
 
         auto setEq = [&](auto& dst, const auto& val) {
             if (dst != val) { dst = val; changed = true; }
@@ -1393,9 +1406,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "spacing z", nv)) setDbl(cp.spacing.z, nv * kMmToM);
                 if (extractJsonNumberField(pj, "radius", nv))    setDbl(cp.radius, nv * kMmToM);
                 if (extractJsonNumberField(pj, "angle", nv))     setDbl(cp.endAngleDeg, nv);
-                if (extractJsonStringField(pj, "object", sv)) {
-                    setEq(cp.targetGuid, (sv.empty() || sv == "Drop object") ? Guid128{} : resolveGuidRef(sv));
-                }
+                if (clonerTarget) setEq(cp.targetGuid, *clonerTarget);
                 if (extractJsonNumberField(pj, "seed", nv))      setEq(cp.seed, clonerSeed(nv));
                 if (extractJsonBoolField(pj, "uniform scale", bv)) setEq(cp.uniformScale, bv);
                 if (extractJsonNumberField(pj, "random position x", nv)) setDbl(cp.randomPos.x, std::max(0.0, nv * kMmToM));
@@ -1645,15 +1656,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool groupType = t == "group" || t == "empty";
             const bool hierarchyOwner = groupType || t == "target";
             const bool profileGenerator = t == "extrude" || t == "lathe" || t == "sweep";
+            const bool patchGenerator = t == "splinepatch" || t == "spline_patch" || t == "patch" || t == "spline patch";
             const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
             if (inputs && !inputs->empty()) {
+                const bool shapeInputs = patchGenerator || t == "lathe" || t == "sweep";
+                if (!shapeInputs && t != "extrude" && t != "unite" && t != "boolean" && t != "cloner" && t != "symmetry")
+                    return {false, "inputs require a generator", {}, "INVALID_ARGUMENT"};
+                std::unordered_set<u32> seen;
+                if (inputs->size() > 1) seen.reserve(inputs->size());
                 for (EntityId inp : *inputs) {
-                    if (!inp.isValid() || !scene.isAlive(inp)) return {false, "Input entity not alive"};
-                    if (parentArg && parentArg->isValid() && (*parentArg == inp || scene.isAncestorOf(inp, *parentArg))) {
-                        return {false, "Parent/input would create a hierarchy cycle"};
-                    }
+                    if (!inp.isValid() || !scene.isAlive(inp)) return {false, "Input entity not alive", {}, "NOT_FOUND"};
+                    if (inputs->size() > 1 && !seen.insert(inp.raw).second)
+                        return {false, "Duplicate generator input", {}, "INVALID_ARGUMENT"};
+                    if (shapeInputs && !acceptsShapeInput(scene, inp))
+                        return {false, "Generator inputs must contain native splines, spline Instances or groups", {}, "INVALID_ARGUMENT"};
+                    if (parentArg && parentArg->isValid() && (*parentArg == inp || scene.isAncestorOf(inp, *parentArg)))
+                        return {false, "Generator parent would create a hierarchy cycle", {}, "INVALID_ARGUMENT"};
                 }
-                if (hierarchyOwner) return {false, "inputs require a generator"};
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
             const bool hasExplicitInputs = (inputs != nullptr);
@@ -1672,7 +1691,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 res = createProfile(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()), text);
             } else if (t == "spline" || t == "arc" || t == "hole") {
                 res = createEditableSpline(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()));
-            } else if (t == "splinepatch" || t == "spline_patch" || t == "patch" || t == "spline patch") {
+            } else if (patchGenerator) {
                 SplinePatchParams patch{};
                 f64 sub = 0.0;
                 if (extractJsonNumberField(pView, "subdiv", sub) || extractJsonNumberField(pView, "subdivision", sub)) {
@@ -1701,10 +1720,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 } else res = createTarget(scene, parent, label, reference.value_or(Guid128{}));
             } else if (instance) {
                 InstanceParams ip;
-                if (!sources.empty() || !readInstanceSource(scene, pView, ip, true))
+                if (!readInstanceSource(scene, pView, ip, true))
                     return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
                 const auto& file = ip.externalFile;
                 if (t == "instance" && file.empty()) {
+                    // Only explicit API arguments bind a source. Selection belongs to the UI command.
                     const auto source = ip.sourceGuid.isValid() ? scene.findByGuid(ip.sourceGuid) : EntityId::invalid();
                     if (source.isValid() && explicitParent.isValid() &&
                         !scene.isInstanceLinkValid(EntityId::invalid(), source, explicitParent))
@@ -1769,6 +1789,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (t == "symmetry") {
                 res = createSymmetry(scene, 0, sources, explicitParent, hasExplicitInputs);
             } else if (t == "cloner") {
+                // Resolve before creation, so a new name cannot capture its own target.
+                if (const auto* object = pView.find("object")) {
+                    reference = resolveObjectReference(scene, object->s);
+                    if (!reference) return {false, "Object reference does not exist", {}, "INVALID_ARGUMENT"};
+                }
                 res = createCloner(scene, ClonerMode::Grid, sources, explicitParent, hasExplicitInputs);
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
                 bool isPt = (t == "pointlight" || t == "point light");
@@ -1820,7 +1845,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         scene.setName(res.affectedEntity, *nm);
                     if (!solid && parentArg && parentArg->isValid() && scene.parentOf(res.affectedEntity) != *parentArg)
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
-                    if (!instance && !pView.o.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
+                    if (!instance && !pView.o.empty()) applyCanonicalParamsJson(res.affectedEntity, pView, reference);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
                 {
@@ -2065,6 +2090,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             std::optional<Guid128> reference;
             std::optional<InstanceParams> instanceSource;
+            std::optional<Guid128> clonerTarget;
             const bool editsParams = kind != EntityKind::Target && args.contains("params");
             SimpleJson pobj{};
 
@@ -2117,23 +2143,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (current->sourceGuid != proposed.sourceGuid || current->externalFile != proposed.externalFile)
                         instanceSource = std::move(proposed);
                 } else if (kind == EntityKind::Cloner) {
-                    if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
-                        Guid128 refG{};
-                        if (auto parsedG = Guid128::fromHex(objV->s)) {
-                            refG = *parsedG;
-                        } else {
-                            for (u32 k = 0; k < scene.count(); ++k) {
-                                if (scene.names()[k] == objV->s) { refG = scene.guids()[k]; break; }
-                            }
-                        }
-                        if (refG == g) return {false, "Cloner cannot reference itself (cycle rejected)", {}, "INVALID_ARGUMENT"};
-                        const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
-                        if (!targetE.isValid() || !scene.isAlive(targetE)) {
+                    if (const auto* object = pobj.find("object"); object && object->k == SimpleJson::K::Str) {
+                        clonerTarget = resolveObjectReference(scene, object->s);
+                        if (!clonerTarget)
                             return {false, "Cloner target object not found", {}, "NOT_FOUND"};
-                        }
-                        if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
+                        if (*clonerTarget == g)
+                            return {false, "Cloner cannot reference itself (cycle rejected)", {}, "INVALID_ARGUMENT"};
+                        if (clonerTarget->isValid() && !scene.isInstanceLinkValid(id, scene.findByGuid(*clonerTarget), afterPar))
                             return {false, "Cloner target reference would create a cycle", {}, "INVALID_ARGUMENT"};
-                        }
                     }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
                     return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
@@ -2167,7 +2184,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (instanceSource) {
                     scene.setInstanceParams(id, *instanceSource, false);
                     paramsChanged = true;
-                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, pobj);
+                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, pobj, clonerTarget);
                 // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
                 afterName = scene.names()[scene.toDense(id)];
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {

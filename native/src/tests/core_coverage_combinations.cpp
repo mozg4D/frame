@@ -5,6 +5,7 @@
 #include "core/slot_map.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/scene_creation.hpp"
 #include "geometry/primitives.hpp"
 #include "io/hash_codec.hpp"
 #include "scene/scene_store.hpp"
@@ -261,6 +262,57 @@ void retainedParameterHandlerCoverage(CoverageChecks& c) {
         }
         c.expect(meshes[0].normals.size() == meshes[0].positions.size(), "crease normals cover the actual shading vertices");
         for (const auto& n : meshes[0].normals) c.expect(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z), "crease history leaves finite normals");
+    }
+
+    // The API must be able to consume its own parameter object unchanged.
+    for (const char* type : {"cube", "square", "polyhedron", "cloner", "render"}) {
+        const auto depth = scene.undoDepth();
+        const auto request = std::string(R"({"op":"call","tool":"api.batch","args":{"commands":[)"
+            R"({"name":"scene.create","as":"made","args":{"inputs":[],"type":")") + type +
+            R"("}},{"name":"scene.update","args":{"id":{"$ref":"made.hash"},"params":{"$ref":"made.params"}}}]}})";
+        const auto reply = editor::executeFrameAiJson(request, bus, scene);
+        c.expect(reply.find(R"("ok":true,"completed":2)") != std::string::npos && scene.undoDepth() == depth + 1,
+                 std::string("F27 replaying created parameters is a no-op for ") + type);
+    }
+}
+
+void booleanInputCoverage(CoverageChecks& c) {
+    for (const bool one : {false, true}) {
+        SceneStore scene;
+        editor::CommandBus bus;
+        std::vector<CanonicalMesh> meshes{primitives::makeCube(1, 1, 1)};
+        scene.setCanonicalMeshesRef(&meshes);
+        editor::registerCoreSceneCommands(bus, scene, nullptr, &meshes);
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Mesh;
+        d.meshIndex = 0;
+        d.localSphere = meshes[0].sphere;
+        d.local = Mat4d::translation({0.25, 0., 0.});
+        const auto source = scene.createEntity(d);
+        const auto selected = scene.createEntity(d);
+        scene.selectSingle(selected);
+        const auto depth = scene.undoDepth();
+        c.expect(!editor::createBoolean(scene).ok && scene.undoDepth() == depth && scene.count() == 2 &&
+                 scene.selectedEntity() == selected, "Boolean menu still requires two operands");
+        const auto before = scene.orderedGuids();
+        std::vector<EntityId> inputs;
+        if (one) inputs.push_back(source);
+        const auto made = bus.dispatch("scene.create", {{"type", std::string("boolean")}, {"inputs", inputs}});
+        if (!c.expect(made.ok && scene.isAlive(made.affectedEntity), "Boolean accepts an explicit incomplete input list")) continue;
+        const auto guid = scene.guids()[scene.toDense(made.affectedEntity)];
+        auto checkOwner = [&] {
+            const auto id = scene.findByGuid(guid);
+            return scene.isAlive(id) && scene.selectedEntity() == id && scene.selectedCount() == 1 &&
+                scene.childrenOf(id) == inputs && !scene.parentOf(selected).isValid() &&
+                scene.localFrames()[scene.toDense(id)].metres().m[12] == 0. &&
+                scene.computeLiveWorldTransform(scene.toDense(source)).m[12] == 0.25 &&
+                scene.meshIndices()[scene.toDense(id)] == kInvalidU32 && !scene.entityError(id);
+        };
+        c.expect(checkOwner() && scene.undoDepth() == depth + 1, "Boolean keeps explicit children and original placement");
+        c.expect(scene.undo() && scene.orderedGuids() == before && !scene.parentOf(source).isValid() &&
+                 scene.selectedEntity() == selected && scene.undoDepth() == depth,
+                 "Incomplete Boolean Undo restores the original hierarchy and selection");
+        c.expect(scene.redo() && checkOwner(), "Incomplete Boolean Redo restores the owner and its selection");
     }
 }
 
@@ -637,6 +689,7 @@ int runCoreCoverageCombinations(frame::JobSystem& jobs, const std::filesystem::p
     CoverageChecks checks;
     commandSchemaCoverage(checks, jobs);
     retainedParameterHandlerCoverage(checks);
+    booleanInputCoverage(checks);
     jsonBoundaryCoverage(checks);
     affineHistoryCombinations(checks, jobs);
     binaryAndStructureCoverage(checks);

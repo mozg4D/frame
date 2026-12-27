@@ -97,6 +97,60 @@ async function cpu() {
   assert.throws(()=>validate('cube',{diameter:2}),{code:'INVALID_ARGUMENT'});
   console.log('PASS PWA parameter admission and WASM fields.write',covered.size,'writable fields,',count,'values');
 
+  const checkRef = Function('nodes','fail','return a=>{'+
+    fragment("if (a.type!=='target' && a.params?.object", "setViewerMode('element', 'object');")+'}')(
+      [{id:'local',name:'Source',nativeHash:owner}],(code,message)=>{throw Object.assign(Error(message),{code});});
+  for (const type of ['cloner','instance']) {
+    for (const object of [owner,'Source','local','Drop object','']) checkRef({type,params:{object}});
+    for (const object of ['Missing','b'.repeat(32)])
+      assert.throws(()=>checkRef({type,name:object,params:{object}}),{code:'INVALID_ARGUMENT'});
+  }
+  const fileChecks = [];
+  plugins.parameterPatch = Function('FrameParameters','owner','FrameFileSources',
+    fragment('function parameterPatch(n, changes = {}) {','function attributes(n) {')+';return parameterPatch;')(
+      FrameParameters,plugins.owner,{validate:path=>fileChecks.push(path)});
+  const file = 'missing.hash', object = 'Selected source';
+  for (const base of [{},{file},{object}])
+    assert.throws(()=>validate('instance',{file,object},base),{code:'INVALID_ARGUMENT',message:'Choose either Object or File'});
+  assert.deepEqual(fileChecks,[]);
+  for (const patch of [{object},{file:'',object}])
+    assert.deepEqual(validate('instance',patch,{file}),{file:'',object});
+  for (const patch of [{file},{object:'',file}])
+    assert.deepEqual(validate('instance',patch,{object}),{file,object:''});
+  assert.deepEqual(fileChecks,[file,file]);
+  console.log('PASS instance source switches and conflict rejection before file access');
+
+  // Exercise the web predicates before the command reaches createOwner.
+  const objects = new Map(), resolve = id=>objects.get(id);
+  const shapes = Function('objectReference',
+    'const '+fragment("solids = new Set(['cube',", 'const special=new Set(') +
+    fragment("supported.add('unite')","const source=()=>document.getElementById('frame-spline-kernel')") +
+    fragment('function acceptsInput(n)', 'function profileNode(n)') +
+    ';return {generators,acceptsInput};')(resolve);
+  const inspectInputs = Function('FrameSpline','resolve','refs','descendants','fail',
+    'return a=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(', 'const pending = {')+
+    'return inputs;}')(shapes,resolve,ids=>ids.map(resolve),()=>[],(code,message)=>{throw Object.assign(Error(message),{code});});
+  for (const [id,type,object] of [
+    ['box','cube'], ['group','group'], ['empty','instance'], ['alias','instance','box'],
+    ['nested','instance','alias'], ['cycle','instance','cycle'], ['camera','render'], ['other','cloner']
+  ]) objects.set(id,{id,type,params:{object}});
+  assert.deepEqual(inspectInputs({type:'boolean'}),[]);
+  assert.deepEqual(inspectInputs({type:'boolean',inputs:[]}),[]);
+  assert.deepEqual(inspectInputs({type:'boolean',inputs:['box']}),[objects.get('box')]);
+  for (const type of ['lathe','sweep','spline_patch']) {
+    inspectInputs({type,inputs:['box','group','nested']});
+    for (const id of ['empty','cycle','camera','other'])
+      assert.throws(()=>inspectInputs({type,inputs:[id]}),{code:'INVALID_ARGUMENT'});
+  }
+  for (const type of ['cloner','symmetry','boolean','unite','extrude']) {
+    inspectInputs({type,inputs:['box','camera']});
+    assert.throws(()=>inspectInputs({type,inputs:['box','camera','box']}),{code:'INVALID_ARGUMENT'});
+    assert.throws(()=>inspectInputs({type,inputs:['box'],parent:'box'}),{code:'INVALID_ARGUMENT'});
+  }
+  for (const type of ['cube','instance','group','target'])
+    assert.throws(()=>inspectInputs({type,inputs:['box']}),{code:'INVALID_ARGUMENT'});
+  console.log('PASS generator inputs, hierarchy and instance chains');
+
   const kernel = Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
   const previous = globalThis.FrameSpline;
   let sizesTested = 0, families = 0;
@@ -220,6 +274,121 @@ async function editor(host, call) {
   assert.deepEqual((await size()).enum,current.enum);
   await history('redo');
   assert.deepEqual((await size()).enum,changed.enum);
+  await call('scene.new');
+  const source = await call('scene.create',{type:'cube',name:'Source'});
+  assert.equal((await call('scene.create',{type:'instance'})).params.object,'');
+  const inst = await call('scene.create',{type:'instance',params:{object:'Source'}});
+  assert.equal(inst.params.object,source.hash);
+  await call('scene.update',{id:inst.hash,name:'Changed',params:{object:''}});
+  await history('undo');
+  const snapshot = async()=>{
+    const {objects,selection} = await call('scene.inspect');
+    const {undoDepth,redoDepth} = await history('status');
+    const {epoch,revision} = await call('fields.read',{owner:inst.hash,field:'name'});
+    return {objects:objects.map(({hash,name,visible,params})=>({hash,name,visible,params})),
+      selection:selection.objects,undoDepth,redoDepth,epoch,revision};
+  };
+  const original = await snapshot();
+  assert.equal(original.redoDepth,1);
+  const conflict = {file:'missing.hash',object:source.hash};
+  for (const params of [conflict,{object:'missing'},{object:'b'.repeat(32)}]) {
+    await reject('scene.create',{type:'instance',params});
+    await reject('scene.update',{id:inst.hash,name:'Rejected',visible:false,params});
+  }
+  await reject('scene.update',{id:inst.hash,name:'Rejected',visible:false,params:{object:inst.hash}});
+  await call('scene.update',{id:inst.hash,params:{object:source.hash}});
+  assert.deepEqual(await snapshot(),original,host+' instance source preflight');
+  await history('redo');
+  const cleared = (await snapshot()).objects.find(row=>row.hash===inst.hash);
+  assert.equal(cleared.name,'Changed');
+  assert.equal(cleared.params.object,'');
+  await history('undo');
+  const pending = await snapshot();
+  for (const object of ['Missing','b'.repeat(32)])
+    await reject('scene.create',{type:'cloner',name:object,params:{type:'object',object}});
+  const empty = pending.objects.find(row=>row.params.object==='').hash;
+  for (const args of [
+    {type:'cube',inputs:[source.hash]}, {type:'instance',inputs:[source.hash]},
+    {type:'cloner',inputs:[source.hash,inst.hash,source.hash]},
+    {type:'sweep',inputs:[source.hash],parent:source.hash},
+    ...['spline_patch','lathe','sweep'].map(type=>({type,inputs:[empty]}))
+  ]) await reject('scene.create',args);
+  assert.deepEqual(await snapshot(),pending,host+' generator input preflight');
+  await history('redo');
+  assert.equal((await snapshot()).redoDepth,0);
+  await history('undo');
+  const checkSource = async (object,file,depth)=>{
+    const {objects,undoDepth} = await snapshot();
+    const params = objects.find(row=>row.hash===inst.hash).params;
+    assert.deepEqual([params.object,params.file,undoDepth],[object,file,depth],host+' Instance switch');
+  };
+  await call('scene.update',{id:inst.hash,params:{file:conflict.file}});
+  await checkSource('',conflict.file,pending.undoDepth+1);
+  await call('scene.update',{id:inst.hash,params:{object:source.hash}});
+  await checkSource(source.hash,'',pending.undoDepth+2);
+  await history('undo');
+  await checkSource('',conflict.file,pending.undoDepth+1);
+  await history('redo');
+  await checkSource(source.hash,'',pending.undoDepth+2);
+  if (process.argv.includes('--with-d0')) {
+    // JSON argument resolution and omitted input lists belong to the D0 bridge.
+    await call('scene.new');
+    const selected = await call('scene.create',{type:'cube'});
+    await assert.rejects(call('scene.create',{type:'symmetry',inputs:['missing']}),{code:'NOT_FOUND'});
+    await call('scene.create',{type:'symmetry'});
+    const row = (await call('scene.inspect')).objects.find(n=>n.hash===selected.hash);
+    assert.ok(!row.parent,host+' omitted inputs must leave selected objects in place');
+  }
+  // The public bridge supplies an empty list for omitted inputs. Deliberately
+  // select two operands so a fallback to menu selection cannot pass unnoticed.
+  for (const count of process.argv.includes('--with-d0') ? [0,1,-1] : [0,1]) {
+    await call('scene.new');
+    const a = await call('scene.create',{type:'cube'}), b = await call('scene.create',{type:'cube'});
+    await call('scene.select',{ids:[a.hash,b.hash]});
+    const capture = async()=>{
+      const {objects,selection} = await call('scene.inspect');
+      const {undoDepth,redoDepth} = await history('status');
+      return {rows:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),
+        selected:selection.objects,undoDepth,redoDepth};
+    };
+    const before = await capture();
+    const args = count<0 ? {type:'boolean'} : {type:'boolean',inputs:count ? [a.hash] : []};
+    const made = await call('scene.create',args);
+    const after = await capture();
+    assert.equal(after.rows[0].hash,made.hash);
+    assert.equal(after.undoDepth,before.undoDepth+1);
+    assert.deepEqual(after.selected,[made.hash]);
+    for (const old of before.rows) {
+      const row = after.rows.find(r=>r.hash===old.hash);
+      assert.equal(row.parent,count===1 && row.hash===a.hash ? made.hash : old.parent);
+      assert.deepEqual(row.worldMatrix,old.worldMatrix);
+    }
+    await history('undo');
+    assert.deepEqual(await capture(),{...before,redoDepth:1},host+' Boolean Undo '+count);
+    await history('redo');
+    assert.deepEqual(await capture(),after,host+' Boolean Redo '+count);
+  }
+  for (const type of ['cube','square','polyhedron','cloner','render']) {
+    await call('scene.new');
+    const args = {type,inputs:[],...type==='render'?{params:{realtime:'off','realtime during navigation':false}}:{}};
+    const made = await call('scene.create',args);
+    if (type==='render') {
+      assert.equal(made.params['realtime during navigation'],false);
+      assert.equal(made.params['environment image'],'');
+    } else if (type==='cloner') assert.equal(made.params.type,'matrix');
+    else assert.ok(!Object.hasOwn(made.params,'angle approximation'));
+    const status = await history('status');
+    await call('scene.update',{id:made.hash,params:made.params});
+    assert.deepEqual(await history('status'),status,host+' replay '+type);
+    if (process.argv.includes('--with-d0')) {
+      const batch = await call('api.batch',{commands:[
+        {name:'scene.create',as:'made',args},
+        {name:'scene.update',args:{id:{$ref:'made.hash'},params:{$ref:'made.params'}}}
+      ]});
+      assert.ok(batch.ok && batch.completed===2,host+' batch replay '+type);
+      assert.equal((await history('status')).undoDepth,status.undoDepth+1);
+    }
+  }
   const maxMs = Math.max(...durations);
   assert.ok(maxMs<1000,'Three rejected API calls exceeded 1 s: '+maxMs);
   console.log('PASS',host,'parameter admission, history and CAS; slowest rejection triplet ms',maxMs);
@@ -260,7 +429,7 @@ async function pair() {
     assert.equal((await bridge.call('diagnostics.frame')).coreSourceId,id);
     assert.ok(dx12 && !/warp|software/i.test(dx12),'Expected a hardware DX12 adapter');
     console.log(dx12);
-    await editor('EXE',(n,a)=>bridge.call(n,a));
+    await editor('EXE',(n,a)=>n==='api.batch'?bridge.request({op:'call',tool:n,args:a}):bridge.call(n,a));
   } finally { await bridge.close(); }
 }
 
