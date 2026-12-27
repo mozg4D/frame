@@ -7572,6 +7572,34 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         const u32 extCells = spline_edit::extrudeSplinePatchCells(cage, std::array<u32, 1>{0u}, {0.0, 0.5, 0.0}, capCells);
         CHECK(extCells >= 4 && capCells.size() == 1, "extrudeSplinePatchCells builds perimeter walls & moved cap cell");
 
+        // A rejected edit must not even advance a stale nextId. Joining a
+        // reversed pair inside a closed run keeps the seam and cell winding.
+        SplineCageData ring{};
+        ring.sequences = {{"q0", true, 0, {0, 1, 2, 3, 4, 5}}};
+        SplineCell authoredCell{};
+        auto& loop = authoredCell.loops.emplace_back();
+        for (u32 i = 0; i < 6; ++i) {
+            ring.vertices.push_back({"v" + std::to_string(i), {double(i), double(i % 2), 0}});
+            const bool flipped = i == 3;
+            ring.segments.push_back({"s" + std::to_string(i), flipped ? i + 1 : i,
+                flipped ? i : (i + 1) % 6, {7, 1, 0}, {-4, 0, 0}, "q0"});
+            loop.push_back({i, flipped});
+        }
+        ring.sourceCells.push_back(std::move(authoredCell));
+        const auto rejected = spline_authoring::setSegmentsAsSequence(ring, {"s0", "s3"});
+        CHECK(!rejected.ok && rejected.reason == "disconnected-selection" && ring.nextId == 1 &&
+              ring.sequences.size() == 1 && ring.sourceCells[0].loops[0][3].reversed,
+              "Disconnected Set Sequence leaves counters and cells unchanged");
+        const auto joined = spline_authoring::setSegmentsAsSequence(ring, {"s2", "s3", "s2"});
+        CHECK(joined.ok && !joined.closed && joined.sequence == "q0" && ring.sequences.size() == 2 &&
+              ring.sequences[0].segments == std::vector<u32>({2, 3}) && ring.sequences[0].first == 2 &&
+              ring.sequences[1].segments == std::vector<u32>({4, 5, 0, 1}) && ring.sequences[1].first == 4 &&
+              ring.segments[1].sequence == ring.sequences[1].id,
+              "Set Sequence keeps the target ID and splices the remaining tail ahead of the head");
+        CHECK(ring.segments[3].a == 3 && ring.segments[3].b == 4 && ring.segments[3].ha.x == -4 &&
+              ring.segments[3].hb.x == 7 && !ring.sourceCells[0].loops[0][3].reversed,
+              "A reversed edge swaps its handles and toggles the authored cell reference");
+
         // Degree-2 Spline vertex deletion dissolves interior vertex instead of breaking curve
         SplineCageData chain{};
         chain.version = 4;

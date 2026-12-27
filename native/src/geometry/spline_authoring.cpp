@@ -1,4 +1,5 @@
 #include "geometry/spline_authoring.hpp"
+#include "geometry/spline_id_cage.hpp"
 
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_sampling.hpp"
@@ -1141,184 +1142,345 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
     return anyChanged;
 }
 
-SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
-                                        const std::vector<std::string>& segmentIds) {
-    cage.nextId = syncSplineNextId(cage);
+IdCage::IdCage(const SplineCageData& src, bool includeCells) {
+    auto& d = *this;
+    d.version = src.version;
+    d.nextId = syncSplineNextId(src);
+    d.approxAngle = src.approxAngle > 0.0 ? src.approxAngle : 10.0;
+    d.vertOrder.reserve(src.vertices.size());
+    for (const auto& v : src.vertices) {
+        d.vertOrder.push_back(v.id);
+        d.vertices[v.id] = v.pos;
+    }
+    d.segOrder.reserve(src.segments.size());
+    for (const auto& s : src.segments) {
+        if (s.a >= src.vertices.size() || s.b >= src.vertices.size()) continue;
+        IdSegment ds{};
+        ds.id = s.id;
+        ds.a = src.vertices[s.a].id;
+        ds.b = src.vertices[s.b].id;
+        ds.ha = s.ha;
+        ds.hb = s.hb;
+        ds.sequence = s.sequence;
+        ds.hasSoft = s.hasSoft;
+        ds.soft = s.soft;
+        ds.hasBoundary = s.hasBoundary;
+        ds.boundary = s.boundary;
+        ds.approxAngle = s.approxAngle;
+        d.segOrder.push_back(s.id);
+        d.segments.emplace(s.id, std::move(ds));
+    }
+    d.sequences.reserve(src.sequences.size());
+    for (const auto& q : src.sequences) {
+        IdSequence dq{};
+        dq.id = q.id;
+        dq.closed = q.closed;
+        dq.first = (q.first != kInvalidU32 && q.first < src.vertices.size()) ? src.vertices[q.first].id : std::string{};
+        dq.segments.reserve(q.segments.size());
+        for (u32 si : q.segments) {
+            if (si < src.segments.size()) dq.segments.push_back(src.segments[si].id);
+        }
+        d.sequences.push_back(std::move(dq));
+    }
+    for (const auto& fh : src.freeHandles) {
+        if (fh.vertex < src.vertices.size()) {
+            d.freeHandles[src.vertices[fh.vertex].id] = {fh.in, fh.out};
+        }
+    }
+    if (includeCells && !src.sourceCells.empty()) {
+        d.hasSourceCells = true;
+        d.sourceCells.reserve(src.sourceCells.size());
+        for (const auto& c : src.sourceCells) {
+            IdCell dc{};
+            dc.gridKind = c.gridKind;
+            dc.hasPlanar = c.hasPlanar;
+            dc.planar = c.planar;
+            dc.loops.reserve(c.loops.size());
+            for (const auto& loop : c.loops) {
+                std::vector<IdLoopRef> dl;
+                dl.reserve(loop.size());
+                for (const auto& r : loop) {
+                    if (r.edge < src.segments.size()) dl.push_back({src.segments[r.edge].id, r.reversed});
+                }
+                dc.loops.push_back(std::move(dl));
+            }
+            d.sourceCells.push_back(std::move(dc));
+        }
+    }
+}
+
+SplineCageData IdCage::toIndexed() const {
+    const auto& d = *this;
+    SplineCageData out{};
+    out.version = d.version;
+    out.nextId = d.nextId;
+    out.approxAngle = d.approxAngle;
+
+    std::unordered_map<std::string, u32> vIdx;
+    vIdx.reserve(d.vertOrder.size() * 2u + 1u);
+    for (const auto& vid : d.vertOrder) {
+        auto it = d.vertices.find(vid);
+        if (it == d.vertices.end() || vIdx.contains(vid)) continue;
+        vIdx.emplace(vid, static_cast<u32>(out.vertices.size()));
+        out.vertices.push_back({vid, it->second});
+    }
+
+    std::unordered_map<std::string, u32> sIdx;
+    sIdx.reserve(d.segOrder.size() * 2u + 1u);
+    for (const auto& sid : d.segOrder) {
+        auto it = d.segments.find(sid);
+        if (it == d.segments.end() || sIdx.contains(sid)) continue;
+        const auto& ds = it->second;
+        auto ia = vIdx.find(ds.a);
+        auto ib = vIdx.find(ds.b);
+        if (ia == vIdx.end() || ib == vIdx.end()) continue;
+        SplineSegment s{};
+        s.id = ds.id;
+        s.a = ia->second;
+        s.b = ib->second;
+        s.ha = ds.ha;
+        s.hb = ds.hb;
+        s.sequence = ds.sequence;
+        s.hasSoft = ds.hasSoft;
+        s.soft = ds.soft;
+        s.hasBoundary = ds.hasBoundary;
+        s.boundary = ds.boundary;
+        s.approxAngle = ds.approxAngle;
+        sIdx.emplace(sid, static_cast<u32>(out.segments.size()));
+        out.segments.push_back(std::move(s));
+    }
+
+    out.sequences.reserve(d.sequences.size());
+    for (const auto& dq : d.sequences) {
+        SplineSequence q{};
+        q.id = dq.id;
+        q.closed = dq.closed;
+        auto fi = vIdx.find(dq.first);
+        q.first = (fi != vIdx.end()) ? fi->second : kInvalidU32;
+        q.segments.reserve(dq.segments.size());
+        for (const auto& sid : dq.segments) {
+            auto si = sIdx.find(sid);
+            if (si != sIdx.end()) q.segments.push_back(si->second);
+        }
+        out.sequences.push_back(std::move(q));
+    }
+
+    for (const auto& vid : d.vertOrder) {
+        auto it = d.freeHandles.find(vid);
+        auto iv = vIdx.find(vid);
+        if (it != d.freeHandles.end() && iv != vIdx.end()) {
+            out.freeHandles.push_back({iv->second, it->second.first, it->second.second});
+        }
+    }
+
+    if (d.hasSourceCells) {
+        out.sourceCells.reserve(d.sourceCells.size());
+        for (const auto& dc : d.sourceCells) {
+            SplineCell c{};
+            c.gridKind = dc.gridKind;
+            c.hasPlanar = dc.hasPlanar;
+            c.planar = dc.planar;
+            c.loops.reserve(dc.loops.size());
+            for (const auto& dl : dc.loops) {
+                std::vector<SplineCellEdgeRef> loop;
+                loop.reserve(dl.size());
+                for (const auto& r : dl) {
+                    auto si = sIdx.find(r.edge);
+                    if (si != sIdx.end()) loop.push_back({si->second, r.reversed});
+                }
+                c.loops.push_back(std::move(loop));
+            }
+            out.sourceCells.push_back(std::move(c));
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// Endpoint slots are local to the selected spans, even in a large cage.
+// Walking numeric links keeps order independent of either map's iteration.
+struct SequenceGraph {
+    struct Ends { u32 a, b; };
+    struct Incident { u32 first = kInvalidU32, second = kInvalidU32; };
+    struct Step { u32 edge; bool reversed; };
+    std::vector<Ends> edges;
+    std::vector<Incident> vertices;
+    std::vector<u8> visited;
+    bool branched = false;
+
+    void connect(u32 a, u32 b) {
+        const auto slot = static_cast<u32>(edges.size());
+        edges.push_back({a, b});
+        for (u32 v : {a, b}) {
+            auto& refs = vertices[v];
+            if (refs.first == kInvalidU32) refs.first = slot;
+            else if (refs.second == kInvalidU32) refs.second = slot;
+            else branched = true;
+        }
+    }
+
+    // The first unused incident fixes direction on closed paths, including
+    // a pair of parallel spans. A visited edge also terminates a short cycle.
+    void walk(u32 vertex, std::vector<Step>& steps) {
+        while (true) {
+            const auto [first, second] = vertices[vertex];
+            const u32 slot = !visited[first] ? first : second;
+            if (slot == kInvalidU32 || visited[slot]) return;
+            visited[slot] = 1;
+            const auto [a, b] = edges[slot];
+            const bool reverse = a != vertex;
+            steps.push_back({slot, reverse});
+            vertex = reverse ? a : b;
+        }
+    }
+
+    const char* order(std::vector<Step>& steps, bool& closed) {
+        if (edges.empty()) return "no-segments";
+        if (branched) return "branched-selection";
+        u32 ends = 0, start = edges.front().a;
+        for (u32 i = 0; i < vertices.size(); ++i) {
+            if (vertices[i].second == kInvalidU32 && ++ends == 1) start = i;
+        }
+        if (ends && ends != 2) return "disconnected-selection";
+        steps.reserve(edges.size());
+        visited.resize(edges.size());
+        walk(start, steps);
+        if (steps.size() != edges.size()) return "disconnected-selection";
+        closed = ends == 0;
+        return nullptr;
+    }
+};
+
+template<class Cage, class Key>
+SetSequenceResult applySequence(Cage& cage, const std::vector<Key>& keys, u32 nextId) {
     SetSequenceResult res;
-    std::unordered_map<std::string, u32> sById;
-    sById.reserve(cage.segments.size());
-    for (u32 i = 0; i < cage.segments.size(); ++i) sById.emplace(cage.segments[i].id, i);
-
-    std::vector<u32> n;
-    std::unordered_set<u32> r;
-    for (const auto& sid : segmentIds) {
-        auto it = sById.find(sid);
-        if (it != sById.end() && r.insert(it->second).second) n.push_back(it->second);
-    }
-    if (n.empty()) {
-        res.reason = "no-segments";
-        return res;
-    }
-
-    std::unordered_map<u32, std::vector<u32>> sMap;
-    std::vector<u32> vertOrder;
-    auto pushInc = [&](u32 v, u32 s) {
-        auto [it, ins] = sMap.try_emplace(v);
-        if (ins) vertOrder.push_back(v);
-        it->second.push_back(s);
+    std::vector<Key> picked;
+    std::unordered_set<Key> selected;
+    SequenceGraph graph;
+    using Vertex = decltype(cage.segments.at(Key{}).a);
+    std::unordered_map<Vertex, u32> slots;
+    slots.reserve(keys.size() + 1);
+    graph.edges.reserve(keys.size());
+    graph.vertices.reserve(keys.size() + 1);
+    auto slot = [&](const Vertex& v) {
+        const auto [it, inserted] = slots.try_emplace(v, static_cast<u32>(slots.size()));
+        if (inserted) graph.vertices.emplace_back();
+        return it->second;
     };
-    for (u32 si : n) {
-        pushInc(cage.segments[si].a, si);
-        pushInc(cage.segments[si].b, si);
-    }
-    for (u32 v : vertOrder) {
-        if (sMap[v].size() > 2u) {
-            res.reason = "branched-selection";
-            return res;
-        }
-    }
-    std::vector<u32> ends;
-    for (u32 v : vertOrder) {
-        if (sMap[v].size() == 1u) ends.push_back(v);
-    }
-    if (ends.size() != 0u && ends.size() != 2u) {
-        res.reason = "disconnected-selection";
-        return res;
+    for (const auto& key : keys) {
+        if (!selected.insert(key).second) continue;
+        picked.push_back(key);
+        const auto& s = cage.segments.at(key);
+        const u32 a = slot(s.a);
+        graph.connect(a, slot(s.b));
     }
 
-    const auto& firstSeg = cage.segments[n[0]];
-    const std::string targetSeqId = firstSeg.sequence;
-    u32 startVert = firstSeg.a;
-    if (!ends.empty()) {
-        if (std::find(ends.begin(), ends.end(), firstSeg.a) != ends.end()) startVert = firstSeg.a;
-        else if (std::find(ends.begin(), ends.end(), firstSeg.b) != ends.end()) startVert = firstSeg.b;
-        else startVert = ends[0];
-    }
-
-    std::vector<u32> ordered;
-    std::vector<u8> flipped;
-    std::unordered_set<u32> used;
-    u32 curV = startVert;
-    while (ordered.size() < n.size()) {
-        u32 nextS = kInvalidU32;
-        for (u32 si : sMap[curV]) {
-            if (!used.contains(si)) { nextS = si; break; }
-        }
-        if (nextS == kInvalidU32) break;
-        const auto& seg = cage.segments[nextS];
-        const bool rev = (seg.a != curV);
-        ordered.push_back(nextS);
-        flipped.push_back(rev ? 1u : 0u);
-        used.insert(nextS);
-        curV = rev ? seg.a : seg.b;
-    }
-    if (ordered.size() != n.size()) {
-        res.reason = "disconnected-selection";
+    std::vector<SequenceGraph::Step> steps;
+    bool closed = false;
+    if (const auto* reason = graph.order(steps, closed)) {
+        res.reason = reason;
         return res;
     }
-    const bool closed = (ends.empty() && curV == startVert);
-    i32 gIdx = -1;
-    for (size_t i = 0; i < cage.sequences.size(); ++i) {
-        if (cage.sequences[i].id == targetSeqId) { gIdx = static_cast<i32>(i); break; }
-    }
-    if (gIdx < 0) {
+    const auto target = cage.segments.at(picked.front()).sequence;
+    if (std::none_of(cage.sequences.begin(), cage.sequences.end(), [&](const auto& q) { return q.id == target; })) {
         res.reason = "missing-sequence";
         return res;
     }
 
-    std::unordered_set<u32> flippedSegs;
-    for (size_t i = 0; i < ordered.size(); ++i) {
-        if (flipped[i]) {
-            auto& seg = cage.segments[ordered[i]];
-            std::swap(seg.a, seg.b);
-            std::swap(seg.ha, seg.hb);
-            flippedSegs.insert(ordered[i]);
+    // Validate the whole path before consuming IDs or changing any handle.
+    cage.nextId = nextId;
+    std::unordered_set<Key> flipped;
+    std::vector<Key> ordered;
+    ordered.reserve(picked.size());
+    res.segments.reserve(picked.size());
+    for (const auto [index, reversed] : steps) {
+        const auto& key = picked[index];
+        auto& s = cage.segments.at(key);
+        ordered.push_back(key);
+        res.segments.push_back(s.id);
+        if (reversed) {
+            std::swap(s.a, s.b);
+            std::swap(s.ha, s.hb);
+            flipped.insert(key);
         }
     }
-    if (!flippedSegs.empty()) {
-        for (auto& cell : cage.sourceCells) {
-            for (auto& loop : cell.loops) {
-                for (auto& er : loop) {
-                    if (flippedSegs.contains(er.edge)) er.reversed = !er.reversed;
-                }
-            }
+    if (!flipped.empty()) {
+        for (auto& cell : cage.sourceCells) for (auto& loop : cell.loops) for (auto& ref : loop) {
+            if (flipped.contains(ref.edge)) ref.reversed = !ref.reversed;
         }
     }
 
-    auto splitRemaining = [&](const SplineSequence& seq) -> std::vector<std::vector<u32>> {
-        std::vector<std::vector<u32>> runs;
-        std::vector<u32> cur;
-        for (u32 s : seq.segments) {
-            if (r.contains(s)) {
-                if (!cur.empty()) { runs.push_back(std::move(cur)); cur.clear(); }
-            } else {
-                cur.push_back(s);
-            }
-        }
-        if (!cur.empty()) runs.push_back(std::move(cur));
-        if (seq.closed && runs.size() > 1u &&
-            !r.contains(seq.segments.front()) && !r.contains(seq.segments.back())) {
-            auto tail = std::move(runs.back());
-            runs.pop_back();
-            tail.insert(tail.end(), runs[0].begin(), runs[0].end());
-            runs[0] = std::move(tail);
-        }
-        return runs;
+    decltype(cage.sequences) result;
+    result.reserve(cage.sequences.size() + 2);
+    auto emit = [&](std::string id, std::vector<Key> chain, bool loop) {
+        auto& q = result.emplace_back();
+        q.id = std::move(id);
+        q.closed = loop;
+        q.first = cage.segments.at(chain.front()).a;
+        q.segments = std::move(chain);
+        for (const auto& key : q.segments) cage.segments.at(key).sequence = q.id;
     };
-
-    const auto oldSeqs = cage.sequences;
-    std::vector<SplineSequence> outSeqs;
-    outSeqs.reserve(oldSeqs.size() + 2u);
-    for (const auto& t : oldSeqs) {
-        bool touches = false;
-        for (u32 s : t.segments) if (r.contains(s)) { touches = true; break; }
-        if (!touches) {
-            outSeqs.push_back(t);
+    for (auto& q : cage.sequences) {
+        const auto& ids = q.segments;
+        const auto hit = std::find_if(ids.begin(), ids.end(), [&](const auto& key) { return selected.contains(key); });
+        if (hit == ids.end()) {
+            result.push_back(std::move(q));
             continue;
         }
-        auto rem = splitRemaining(t);
-        if (t.id == targetSeqId) {
-            SplineSequence g = t;
-            g.segments = ordered;
-            g.closed = closed;
-            g.first = cage.segments[ordered[0]].a;
-            for (u32 s : ordered) cage.segments[s].sequence = g.id;
-            outSeqs.push_back(std::move(g));
-            for (auto& run : rem) {
-                SplineSequence ns{};
-                ns.id = nextBase36Id(cage.nextId, 'q');
-                ns.segments = std::move(run);
-                ns.closed = false;
-                ns.first = cage.segments[ns.segments[0]].a;
-                for (u32 s : ns.segments) cage.segments[s].sequence = ns.id;
-                outSeqs.push_back(std::move(ns));
-            }
-        } else if (!rem.empty()) {
-            SplineSequence firstRem = t;
-            firstRem.segments = std::move(rem[0]);
-            firstRem.closed = false;
-            firstRem.first = cage.segments[firstRem.segments[0]].a;
-            for (u32 s : firstRem.segments) cage.segments[s].sequence = firstRem.id;
-            outSeqs.push_back(std::move(firstRem));
-            for (size_t ri = 1; ri < rem.size(); ++ri) {
-                SplineSequence ns{};
-                ns.id = nextBase36Id(cage.nextId, 'q');
-                ns.segments = std::move(rem[ri]);
-                ns.closed = false;
-                ns.first = cage.segments[ns.segments[0]].a;
-                for (u32 s : ns.segments) cage.segments[s].sequence = ns.id;
-                outSeqs.push_back(std::move(ns));
-            }
-        }
-    }
+        bool keepId = q.id != target;
+        if (!keepId) emit(target, std::move(ordered), closed);
 
-    cage.sequences = std::move(outSeqs);
+        // A surviving run crossing a closed seam owns the first remaining
+        // sequence. Read its tail first, then visit the other runs in order.
+        auto end = ids.end();
+        std::vector<Key> run;
+        if (q.closed && hit != ids.begin()) {
+            while (end != hit && !selected.contains(*(end - 1))) --end;
+            run.insert(run.end(), end, ids.end());
+        }
+        auto flush = [&] {
+            if (run.empty()) return;
+            emit(keepId ? q.id : nextBase36Id(cage.nextId, 'q'), std::move(run), false);
+            run.clear();
+            keepId = false;
+        };
+        for (auto it = ids.begin(); it != end; ++it) {
+            if (selected.contains(*it)) flush();
+            else run.push_back(*it);
+        }
+        flush();
+    }
+    cage.sequences = std::move(result);
     res.ok = true;
-    res.sequence = targetSeqId;
     res.closed = closed;
-    res.segments.reserve(ordered.size());
-    for (u32 si : ordered) res.segments.push_back(cage.segments[si].id);
+    res.sequence = target;
     return res;
+}
+
+} // namespace
+
+SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
+                                        const std::vector<std::string>& segmentIds) {
+    std::unordered_map<std::string_view, u32> byId;
+    byId.reserve(cage.segments.size());
+    for (u32 i = 0; i < cage.segments.size(); ++i) byId.emplace(cage.segments[i].id, i);
+    std::vector<u32> keys;
+    keys.reserve(segmentIds.size());
+    for (const auto& id : segmentIds) {
+        const auto it = byId.find(id);
+        if (it != byId.end()) keys.push_back(it->second);
+    }
+    return applySequence(cage, keys, syncSplineNextId(cage));
+}
+
+bool IdCage::setSegmentsAsSequence(const std::vector<std::string>& ids, std::string* reason) {
+    std::vector<std::string> keys;
+    keys.reserve(ids.size());
+    for (const auto& id : ids) if (segments.contains(id)) keys.push_back(id);
+    const auto result = applySequence(*this, keys, nextId);
+    if (!result.ok && reason) *reason = result.reason;
+    return result.ok;
 }
 
 SplineTopologyResult resolveSplineTopology(const SplineCageData& cage) {

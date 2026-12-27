@@ -7,6 +7,7 @@
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_bevel.hpp"
 #include "geometry/spline_authoring.hpp"
+#include "geometry/spline_id_cage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -288,173 +289,11 @@ std::optional<OutlinePlane> deterministicPlane(const std::vector<Vec3d>& points)
 // String-keyed mutable spline graph for exact ID & key-order parity
 // =============================================================================
 
-struct OutSeg {
-    std::string id;
-    std::string a;
-    std::string b;
-    Vec3d ha{};
-    Vec3d hb{};
-    std::string sequence;
-    bool hasSoft = false;
-    bool soft = false;
-    bool hasBoundary = false;
-    bool boundary = false;
-    std::optional<f64> approxAngle;
-};
+using OutSeg = spline_authoring::IdSegment;
+using OutSeq = spline_authoring::IdSequence;
 
-struct OutSeq {
-    std::string id;
-    bool closed = false;
-    std::string first;
-    std::vector<std::string> segments;
-};
-
-struct OutCage {
-    u16 version = 2;
-    u32 nextId = 1;
-    f64 approxAngle = 10.0;
-    std::vector<std::string> vertOrder;
-    std::unordered_map<std::string, Vec3d> vertices;
-    std::vector<std::string> segOrder;
-    std::unordered_map<std::string, OutSeg> segments;
-    std::vector<OutSeq> sequences;
-    std::unordered_map<std::string, std::pair<Vec3d, Vec3d>> freeHandles;
-
-    std::string nextIdStr(char prefix) { return spline_authoring::nextBase36Id(nextId, prefix); }
-
-    std::string addVertex(Vec3d p) {
-        const std::string id = nextIdStr('v');
-        vertOrder.push_back(id);
-        vertices[id] = p;
-        return id;
-    }
-
-    std::string addSequence(bool closed = false) {
-        OutSeq q{};
-        q.id = nextIdStr('q');
-        q.closed = closed;
-        sequences.push_back(std::move(q));
-        return sequences.back().id;
-    }
-
-    std::string addSegment(const std::string& seqId, const std::string& a, const std::string& b, Vec3d ha, Vec3d hb) {
-        OutSeq* seq = (!sequences.empty() && sequences.back().id == seqId) ? &sequences.back() : nullptr;
-        if (!seq) {
-            for (auto& q : sequences) if (q.id == seqId) { seq = &q; break; }
-        }
-        if (!seq) return {};
-        const std::string sid = nextIdStr('s');
-        OutSeg s{};
-        s.id = sid; s.a = a; s.b = b; s.ha = ha; s.hb = hb; s.sequence = seqId;
-        segOrder.push_back(sid);
-        segments.emplace(sid, std::move(s));
-        seq->segments.push_back(sid);
-        if (seq->first.empty()) seq->first = a;
-        return sid;
-    }
-
-    bool setSegmentsAsSequence(const std::vector<std::string>& idsIn, std::string* outReason = nullptr) {
-        std::vector<std::string> n;
-        std::unordered_set<std::string> seen;
-        for (const auto& id : idsIn) if (segments.contains(id) && seen.insert(id).second) n.push_back(id);
-        if (n.empty()) { if (outReason) *outReason = "no-segments"; return false; }
-        const std::unordered_set<std::string> r(n.begin(), n.end());
-        std::vector<std::string> adjKeys;
-        std::unordered_map<std::string, std::vector<std::string>> adj;
-        auto addAdj = [&](const std::string& v, const std::string& sid) {
-            if (!adj.contains(v)) adjKeys.push_back(v);
-            adj[v].push_back(sid);
-        };
-        for (const auto& sid : n) {
-            const auto& s = segments.at(sid);
-            addAdj(s.a, sid); addAdj(s.b, sid);
-        }
-        std::vector<std::string> deg1;
-        for (const auto& v : adjKeys) {
-            if (adj[v].size() > 2u) { if (outReason) *outReason = "branched-selection"; return false; }
-            if (adj[v].size() == 1u) deg1.push_back(v);
-        }
-        if (deg1.size() != 0u && deg1.size() != 2u) { if (outReason) *outReason = "disconnected-selection"; return false; }
-        const auto& firstSeg = segments.at(n[0]);
-        const std::string targetSeqId = firstSeg.sequence;
-        std::string startV;
-        if (std::find(deg1.begin(), deg1.end(), firstSeg.a) != deg1.end()) startV = firstSeg.a;
-        else if (std::find(deg1.begin(), deg1.end(), firstSeg.b) != deg1.end()) startV = firstSeg.b;
-        else if (!deg1.empty()) startV = deg1[0];
-        else startV = firstSeg.a;
-
-        std::vector<std::string> ordered;
-        std::vector<bool> flipped;
-        std::unordered_set<std::string> usedSeg;
-        std::string cur = startV;
-        while (ordered.size() < n.size()) {
-            std::string nxt;
-            for (const auto& cand : adj[cur]) if (!usedSeg.contains(cand)) { nxt = cand; break; }
-            if (nxt.empty()) break;
-            const auto& s = segments.at(nxt);
-            const bool rev = (s.a != cur);
-            ordered.push_back(nxt); flipped.push_back(rev);
-            usedSeg.insert(nxt);
-            cur = rev ? s.a : s.b;
-        }
-        if (ordered.size() != n.size()) { if (outReason) *outReason = "disconnected-selection"; return false; }
-        const bool isClosed = deg1.empty() && cur == startV;
-        bool hasSeq = false;
-        for (const auto& q : sequences) if (q.id == targetSeqId) { hasSeq = true; break; }
-        if (!hasSeq) { if (outReason) *outReason = "missing-sequence"; return false; }
-
-        for (size_t i = 0; i < ordered.size(); ++i) {
-            if (flipped[i]) {
-                auto& s = segments.at(ordered[i]);
-                std::swap(s.a, s.b); std::swap(s.ha, s.hb);
-            }
-        }
-        auto splitRem = [&](const OutSeq& q) -> std::vector<std::vector<std::string>> {
-            std::vector<std::vector<std::string>> pieces;
-            std::vector<std::string> run;
-            for (const auto& sid : q.segments) {
-                if (r.contains(sid)) { if (!run.empty()) { pieces.push_back(std::move(run)); run.clear(); } }
-                else run.push_back(sid);
-            }
-            if (!run.empty()) pieces.push_back(std::move(run));
-            if (q.closed && pieces.size() > 1u && !r.contains(q.segments.front()) && !r.contains(q.segments.back())) {
-                auto tail = std::move(pieces.back()); pieces.pop_back();
-                tail.insert(tail.end(), pieces[0].begin(), pieces[0].end());
-                pieces[0] = std::move(tail);
-            }
-            return pieces;
-        };
-        std::vector<OutSeq> nextSeqs;
-        for (auto q : sequences) {
-            bool touches = false;
-            for (const auto& sid : q.segments) if (r.contains(sid)) { touches = true; break; }
-            if (!touches) { nextSeqs.push_back(std::move(q)); continue; }
-            auto pieces = splitRem(q);
-            if (q.id == targetSeqId) {
-                q.segments = ordered; q.closed = isClosed; q.first = segments.at(ordered[0]).a;
-                for (const auto& sid : ordered) segments.at(sid).sequence = q.id;
-                nextSeqs.push_back(std::move(q));
-                for (auto& piece : pieces) {
-                    OutSeq nq{}; nq.id = nextIdStr('q'); nq.segments = std::move(piece); nq.closed = false;
-                    nq.first = segments.at(nq.segments[0]).a;
-                    for (const auto& sid : nq.segments) segments.at(sid).sequence = nq.id;
-                    nextSeqs.push_back(std::move(nq));
-                }
-            } else if (!pieces.empty()) {
-                q.segments = std::move(pieces[0]); q.closed = false; q.first = segments.at(q.segments[0]).a;
-                for (const auto& sid : q.segments) segments.at(sid).sequence = q.id;
-                nextSeqs.push_back(std::move(q));
-                for (size_t pi = 1; pi < pieces.size(); ++pi) {
-                    OutSeq nq{}; nq.id = nextIdStr('q'); nq.segments = std::move(pieces[pi]); nq.closed = false;
-                    nq.first = segments.at(nq.segments[0]).a;
-                    for (const auto& sid : nq.segments) segments.at(sid).sequence = nq.id;
-                    nextSeqs.push_back(std::move(nq));
-                }
-            }
-        }
-        sequences = std::move(nextSeqs);
-        return true;
-    }
+struct OutCage : spline_authoring::IdCage {
+    explicit OutCage(const SplineCageData& src) : IdCage(src, false) {}
 
     bool validate(std::string* outError) const {
         for (const auto& sid : segOrder) {
@@ -493,99 +332,6 @@ struct OutCage {
         return true;
     }
 };
-
-OutCage toOutCage(const SplineCageData& src) {
-    OutCage d{};
-    d.version = src.version;
-    d.nextId = syncSplineNextId(src);
-    d.approxAngle = src.approxAngle > 0.0 ? src.approxAngle : 10.0;
-    d.vertOrder.reserve(src.vertices.size());
-    for (const auto& v : src.vertices) {
-        d.vertOrder.push_back(v.id);
-        d.vertices[v.id] = v.pos;
-    }
-    d.segOrder.reserve(src.segments.size());
-    for (const auto& s : src.segments) {
-        OutSeg ds{};
-        ds.id = s.id;
-        ds.a = src.vertices[s.a].id;
-        ds.b = src.vertices[s.b].id;
-        ds.ha = s.ha;
-        ds.hb = s.hb;
-        ds.sequence = s.sequence;
-        ds.hasSoft = s.hasSoft;
-        ds.soft = s.soft;
-        ds.hasBoundary = s.hasBoundary;
-        ds.boundary = s.boundary;
-        ds.approxAngle = s.approxAngle;
-        d.segOrder.push_back(s.id);
-        d.segments.emplace(s.id, std::move(ds));
-    }
-    d.sequences.reserve(src.sequences.size());
-    for (const auto& q : src.sequences) {
-        OutSeq dq{};
-        dq.id = q.id;
-        dq.closed = q.closed;
-        dq.first = (q.first != kInvalidU32 && q.first < src.vertices.size()) ? src.vertices[q.first].id : std::string{};
-        dq.segments.reserve(q.segments.size());
-        for (u32 si : q.segments) if (si < src.segments.size()) dq.segments.push_back(src.segments[si].id);
-        d.sequences.push_back(std::move(dq));
-    }
-    for (const auto& fh : src.freeHandles) {
-        if (fh.vertex < src.vertices.size()) d.freeHandles[src.vertices[fh.vertex].id] = {fh.in, fh.out};
-    }
-    return d;
-}
-
-SplineCageData fromOutCage(const OutCage& d) {
-    SplineCageData out{};
-    out.version = d.version;
-    out.nextId = d.nextId;
-    out.approxAngle = d.approxAngle;
-    std::unordered_map<std::string, u32> vIdx;
-    for (const auto& vid : d.vertOrder) {
-        auto it = d.vertices.find(vid);
-        if (it == d.vertices.end() || vIdx.contains(vid)) continue;
-        vIdx.emplace(vid, static_cast<u32>(out.vertices.size()));
-        out.vertices.push_back({vid, it->second});
-    }
-    std::unordered_map<std::string, u32> sIdx;
-    for (const auto& sid : d.segOrder) {
-        auto it = d.segments.find(sid);
-        if (it == d.segments.end() || sIdx.contains(sid)) continue;
-        const auto& ds = it->second;
-        auto ia = vIdx.find(ds.a);
-        auto ib = vIdx.find(ds.b);
-        if (ia == vIdx.end() || ib == vIdx.end()) continue;
-        SplineSegment s{};
-        s.id = ds.id; s.a = ia->second; s.b = ib->second;
-        s.ha = ds.ha; s.hb = ds.hb; s.sequence = ds.sequence;
-        s.hasSoft = ds.hasSoft; s.soft = ds.soft;
-        s.hasBoundary = ds.hasBoundary; s.boundary = ds.boundary;
-        s.approxAngle = ds.approxAngle;
-        sIdx.emplace(sid, static_cast<u32>(out.segments.size()));
-        out.segments.push_back(std::move(s));
-    }
-    for (const auto& dq : d.sequences) {
-        SplineSequence q{};
-        q.id = dq.id; q.closed = dq.closed;
-        auto fi = vIdx.find(dq.first);
-        q.first = (fi != vIdx.end()) ? fi->second : kInvalidU32;
-        for (const auto& sid : dq.segments) {
-            auto si = sIdx.find(sid);
-            if (si != sIdx.end()) q.segments.push_back(si->second);
-        }
-        out.sequences.push_back(std::move(q));
-    }
-    for (const auto& vid : d.vertOrder) {
-        auto it = d.freeHandles.find(vid);
-        auto iv = vIdx.find(vid);
-        if (it != d.freeHandles.end() && iv != vIdx.end()) {
-            out.freeHandles.push_back({iv->second, it->second.first, it->second.second});
-        }
-    }
-    return out;
-}
 
 bool dropRedundantOutlineHandles(OutCage& data, OutSeg& e) {
     if (!spline_bevel::splineHandlesDescribeLine(data.vertices.at(e.a), data.vertices.at(e.b), e.ha, e.hb, 1e-7)) {
@@ -1124,7 +870,7 @@ bool applySplineOutline3D(const SplineCageData& data,
                           const PreparedSplineOutline& prepared,
                           OutlineApplyResult& outResult,
                           std::string* outError) {
-    OutCage out = toOutCage(data);
+    OutCage out{data};
     GeneratedInfo generated{};
     std::unordered_set<std::string> selectedIds;
     std::unordered_set<std::string> selectedVertices;
@@ -1302,7 +1048,7 @@ bool applySplineOutline3D(const SplineCageData& data,
     }
 
     outResult = OutlineApplyResult{};
-    outResult.data = fromOutCage(out);
+    outResult.data = out.toIndexed();
     outResult.generated = std::move(generated);
     outResult.hasPlane = true;
     outResult.plane = prepared.plane;
@@ -1558,7 +1304,7 @@ bool applySplineOutline(const SplineCageData& data,
     };
 
     CageLookup lk(data);
-    OutCage out = toOutCage(data);
+    OutCage out{data};
     std::unordered_set<std::string> openIds;
     std::vector<std::string> openVertOrder;
     std::unordered_set<std::string> openVertices;
@@ -1670,7 +1416,7 @@ bool applySplineOutline(const SplineCageData& data,
     }
 
     outResult = OutlineApplyResult{};
-    outResult.data = fromOutCage(out);
+    outResult.data = out.toIndexed();
     outResult.generated = std::move(generated);
     outResult.hasPlane = true;
     outResult.plane = pl;
