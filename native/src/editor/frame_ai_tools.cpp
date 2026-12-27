@@ -349,7 +349,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     std::ostringstream oss;
     // Position and affine fields must round-trip even for a distant ancestor.
     oss.precision(std::numeric_limits<f64>::max_digits10);
-    oss << "{\"id\":" << eid.raw
+    oss << "{\"id\":\"" << eid.raw << '"'
         << ",\"hash\":" << jsonEscapeStr(hashHex)
         << ",\"guid\":" << jsonEscapeStr(hashHex)
         << ",\"name\":" << jsonEscapeStr(scene.names()[sl])
@@ -796,7 +796,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             if (ki > 0) oss << ",";
             const u32 ksl = scene.toDense(kids[ki]);
             const std::string khx = scene.guids()[ksl].toHex();
-            oss << "{\"id\":" << kids[ki].raw
+            oss << "{\"id\":\"" << kids[ki].raw << '"'
                 << ",\"hash\":" << jsonEscapeStr(khx)
                 << ",\"guid\":" << jsonEscapeStr(khx)
                 << ",\"name\":" << jsonEscapeStr(scene.names()[ksl])

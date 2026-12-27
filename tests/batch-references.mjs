@@ -173,6 +173,25 @@ export async function batchCancellation(call,arm) {
   }
 }
 
+// A session-local ID is a string usable both as a scene owner and as data.
+// The desktop transport's numeric entity handle is outside the public result.
+export async function batchOwnerPaths(call) {
+  await call('scene.new');
+  const paths=['made.hash','made.id','made.entity','snap.objects.0.id','snap.objects.0.hash'];
+  const result=await call('api.batch',{continueOnError:true,commands:[
+    make,{name:'scene.inspect',as:'snap'},
+    ...paths.map((path,i)=>({name:'scene.update',args:{id:ref(path),name:i===4?ref('made.id'):'Bound'+i}}))
+  ]});
+  const [made,snap,...rows]=result.results;
+  assert.equal(typeof made.result.id,'string');
+  assert.equal(snap.result.objects[0].id,made.result.id);
+  assert.deepEqual(rows.map(r=>r.ok),[true,true,false,true,true]);
+  assert.equal(result.completed,6);
+  assert.deepEqual(rows[2].error,{code:'INVALID_ARGUMENT',message:'Unknown batch result path: made.entity'});
+  for(const {ok,result:owner} of rows)if(ok)assert.equal(owner.hash,made.result.hash);
+  assert.equal(rows.at(-1).result.name,made.result.id);
+}
+
 // A successful update returns the current object descriptor even for a
 // non-branch owner. A later change must not mutate the earlier step result.
 export async function batchObjectResults(call,raw) {
@@ -279,6 +298,7 @@ export async function batchReferences(host,call,raw) {
   await edit('undo');
   await edit('undo');
   assert.deepEqual(await snapshot(),{...after,redoDepth:2});
+  await batchOwnerPaths(call);
   await batchObjectResults(call,raw);
   await batchReplacement(call);
   console.log('PASS',host,'G20-01 WG20-01 schema data, mixed CAS, partial execution, rollback and replay');
