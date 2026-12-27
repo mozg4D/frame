@@ -16,6 +16,8 @@ import {historyBoundary} from './document-hierarchy.mjs';
 import {documentHash} from './document-hash.mjs';
 import {authorValueInterchange} from './document-author-values.mjs';
 import {authorVectorInterchange} from './document-author-vectors.mjs';
+import {authorStringOrderInterchange} from './document-author-string-order.mjs';
+import {save as saveAuthorDocument} from './document-author-checks.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -36,6 +38,8 @@ function sourceId() {
 // Read the web-exporter block in the attached FRMP directory. Checking the
 // loose files alone would let a stale standalone HTML exporter pass.
 function checkExporter(exe) {
+  for(const path of new Set([repoRoot,repoRoot.replaceAll('\\','/')]))
+    assert.ok(!exe.includes(path),'Native diagnostics must omit the build checkout path');
   const footer = exe.length-64;
   const u64 = at => Number(exe.readBigUInt64LE(at));
   const u32 = at => exe.readUInt32LE(at);
@@ -1282,9 +1286,10 @@ try {
   if(!inventory && !process.argv.includes('--history-only')) {
     const values=await authorValueInterchange(web,native);
     const vectors=await authorVectorInterchange(web,native);
+    const stringOrder=await authorStringOrderInterchange(web,native,saveAuthorDocument);
     const dir=join(repoRoot,'tests/results/unified-core');
     await mkdir(dir,{recursive:true});
-    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values,vectors},null,2));
+    await writeFile(join(dir,'author-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,values,vectors,stringOrder},null,2));
   }
   if(!inventory && !authorOnly && !process.argv.includes('--history-only')) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));

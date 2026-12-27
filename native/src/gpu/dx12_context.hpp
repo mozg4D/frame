@@ -31,7 +31,7 @@ using Microsoft::WRL::ComPtr;
 constexpr u32 kFramesInFlight = 2;
 
 void checkHr(HRESULT hr, const char* expr, const char* file, int line);
-#define DX_CHECK(expr) ::frame::gpu::checkHr((expr), #expr, __FILE__, __LINE__)
+#define DX_CHECK(expr) ::frame::gpu::checkHr((expr), #expr, ::frame::detail::diagnosticFile<__FILE__>, __LINE__)
 
 struct GpuCapabilities {
     std::string adapterName;

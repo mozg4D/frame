@@ -139,6 +139,21 @@ public:
     static f64 nowMs() { return nowSeconds() * 1000.0; }
 };
 
+namespace detail {
+// A pointer into __FILE__ can retain the full build path in the executable.
+// Store only the source name and keep the original diagnostic line number.
+template<std::size_t N>
+struct DiagnosticFile {
+    char name[N]{};
+    consteval DiagnosticFile(const char (&path)[N]) {
+        const auto first = std::string_view(path).find_last_of("/\\") + 1;
+        for (auto i = first; i < N; ++i) name[i - first] = path[i];
+    }
+};
+template<DiagnosticFile File>
+inline constexpr const char* diagnosticFile = File.name;
+} // namespace detail
+
 inline void assertFail(const char* expr, const char* file, int line, const char* msg) {
     std::fprintf(stderr, "[FRAME ASSERT] %s:%d: (%s) %s\n", file, line, expr, msg ? msg : "");
     std::fflush(stderr);
@@ -148,14 +163,14 @@ inline void assertFail(const char* expr, const char* file, int line, const char*
 #define FRAME_ASSERT(expr)                                          \
     do {                                                            \
         if (!(expr)) {                                              \
-            ::frame::assertFail(#expr, __FILE__, __LINE__, nullptr); \
+            ::frame::assertFail(#expr, ::frame::detail::diagnosticFile<__FILE__>, __LINE__, nullptr); \
         }                                                           \
     } while (0)
 
 #define FRAME_ASSERT_MSG(expr, msg)                               \
     do {                                                          \
         if (!(expr)) {                                            \
-            ::frame::assertFail(#expr, __FILE__, __LINE__, msg);  \
+            ::frame::assertFail(#expr, ::frame::detail::diagnosticFile<__FILE__>, __LINE__, msg); \
         }                                                         \
     } while (0)
 
