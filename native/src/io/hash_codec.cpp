@@ -1377,12 +1377,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
     for (const HashObject& obj : doc.objects) {
         if (!authorInput.accept(obj.parameters)) return false;
-        if (!obj.positions.empty() && !obj.indices.empty()) {
-            const size_t vc = obj.positions.size() / 3u;
-            for (u32 vi : obj.indices) {
-                if (static_cast<size_t>(vi) >= vc) return false;
-            }
-        }
+        // The normal builder consumes complete triangles. Check mutable
+        // documents before it can shorten a trailing partial index list.
+        if (obj.positions.size() % 3u || obj.indices.size() % 3u) return false;
+        const size_t vertexCount = obj.positions.size() / 3u;
+        for (u32 vi : obj.indices) if (vi >= vertexCount) return false;
         for (f64 v : obj.matrix.m) if (!std::isfinite(v)) return false;
         for (f64 v : obj.pivot.m) if (!std::isfinite(v)) return false;
         for (f64 v : obj.light) {
@@ -1716,9 +1715,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
             CanonicalMesh cm{};
             cm.name = obj.name;
             const size_t vc = obj.positions.size() / 3;
-            for (u32 vi : obj.indices) {
-                if (static_cast<size_t>(vi) >= vc) return false;
-            }
             cm.positions.resize(vc);
             for (size_t v = 0; v < vc; ++v) {
                 cm.positions[v] = {

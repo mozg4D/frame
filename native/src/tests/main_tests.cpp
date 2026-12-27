@@ -16890,6 +16890,22 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                   sc.count() == countBefore && sc.materials().size() == matsBefore && sc.undoDepth() == undoBefore,
                   "C-31 failed HASH merge with OOB K::indices rolls back atomically with zero leaks");
 
+            const size_t meshCountBefore = meshes.size();
+            const auto rejectMalformedMesh = [&] {
+                return !hash::mergeHashToScene(badDoc, sc, meshes, jobs, badRes, .001, true) &&
+                       !hash::importHashToScene(badDoc, sc, meshes, jobs, badRes, .001) &&
+                       sc.count() == countBefore && sc.materials().size() == matsBefore &&
+                       sc.undoDepth() == undoBefore && meshes.size() == meshCountBefore;
+            };
+            auto& badMesh = badDoc.objects.back();
+            badMesh.indices = {0,1,2,0};
+            CHECK(rejectMalformedMesh(), "C-31 reject an incomplete HASH triangle before import or merge");
+            badMesh.indices.pop_back();
+            badMesh.positions.push_back(1.f);
+            CHECK(rejectMalformedMesh(), "C-31 reject a partial HASH vertex before import or merge");
+            badMesh.positions.clear();
+            CHECK(rejectMalformedMesh(), "C-31 reject HASH indices without positions before import or merge");
+
             hash::HashDocument nanLightDoc{};
             hash::HashObject lo{}; lo.id = sc.allocateFreshGuid(); lo.name = "NanL"; lo.type = 2;
             lo.light = {std::numeric_limits<f64>::quiet_NaN(), 6500.0, 10.0};
