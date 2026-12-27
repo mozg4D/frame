@@ -136,51 +136,46 @@ Guid128 SceneStore::allocateFreshGuid() {
 // SceneClipboard
 // =============================================================================
 
-AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, AuthorEnvelope incoming) {
+AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue incoming) {
     using namespace editor::author;
-    if (objects.empty() && incoming.records.empty()) return {};
+    const auto* records = incoming.findKey("records");
+    if (records && records->kind == hash::FrameValue::Kind::Object) {
+        // HASH admission already checked the expanded form of this old map.
+        incoming = authorEnvelopeValue(authorEnvelopeFromValue(incoming));
+        records = incoming.findKey("records");
+    }
+    const bool append = records && !records->arrayVal.empty();
+    if (objects.empty() && !append) return {};
     StringMap ownerMap, rootMap;
     ownerMap.reserve(owners.size());
     for (const auto& [from, to] : owners) ownerMap.emplace_back(from.toHex(), to.toHex());
     sortStringMap(ownerMap);
 
     std::string error;
-    if (!incoming.records.empty()) {
+    if (append) {
         const auto* current = scene.authorData().find({});
-        const AuthorEnvelope empty{};
-        const auto& before = current ? *current : empty;
-        auto& after = root_.emplace(before);
-        if (!reindexAuthorRecords(after) || !reindexAuthorRecords(incoming, after.records.size()))
+        if (records->arrayVal.size() + (current ? current->records.size() : 0) > kMaxAuthorRecords)
             return {statusErrorCode(AuthorStatus::LimitExceeded), "Author record limit exceeded"};
-        rootMap.reserve(incoming.records.size());
-        for (auto& [id, record] : incoming.records) {
-            // Legacy native IDs can carry untyped links. A new 32-hex root ID
-            // cannot persist those links, even when the original file opens.
-            if (!author_rules::isValidHex32(id)) {
-                hash::FrameValue refs{};
-                if (readAuthorRefs(record, refs)) {
-                    for (const auto& ref : refs.arrayVal) {
-                        if (!validateAuthorReference(ref, error))
-                            return {statusErrorCode(AuthorStatus::InvalidArgument),
-                                    "Cannot remap legacy scene author references to a canonical record"};
-                    }
-                }
-            }
+        std::unordered_set<std::string_view> sourceIds;
+        sourceIds.reserve(records->arrayVal.size());
+        for (const auto& record : records->arrayVal) sourceIds.insert(record.findKey("id")->strVal);
+        rootMap.reserve(sourceIds.size());
+        for (const auto id : sourceIds) {
             std::string fresh;
             do {
                 fresh = scene.allocateFreshGuid().toHex();
-            } while (after.records.contains(fresh) || after.retired.contains(fresh) || incoming.records.contains(fresh));
-            rootMap.emplace_back(id, fresh);
-            record.id = fresh;
-            after.records.emplace(std::move(fresh), std::move(record));
+            } while (sourceIds.contains(fresh) ||
+                     (current && (current->records.contains(fresh) || current->retired.contains(fresh))));
+            rootMap.emplace_back(id, std::move(fresh));
         }
         sortStringMap(rootMap);
-        for (const auto& [_, id] : rootMap)
-            remapAuthorRecordRefsInPlace(after.records.at(id), ownerMap, rootMap, true);
-        ++after.revision;
+        hash::FrameValue before = current ? authorEnvelopeValue(*current) : hash::FrameValue{}, after;
+        bool hasRoot = false;
         inverseLimit_ = scene.authorReplayLimit({});
-        if (auto status = preflightAuthorTransition(before, after, error, inverseLimit_); status != AuthorStatus::Ok)
-            return {statusErrorCode(status), std::move(error)};
+        const auto status = mergeAuthorEnvelopes(current ? &before : nullptr, &incoming, ownerMap, rootMap,
+                                                 hasRoot, after, error, inverseLimit_, true);
+        if (status != AuthorStatus::Ok) return {statusErrorCode(status), std::move(error)};
+        if (hasRoot) root_ = authorEnvelopeFromValue(after);
     }
     std::vector<const AuthorEnvelope*> added;
     added.reserve(objects.size());
@@ -380,7 +375,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         }
     }
 
-    if (auto failure = author.prepare(scene, frozenRoot_); failure.code) {
+    if (auto failure = author.prepare(scene, editor::author::authorEnvelopeValue(frozenRoot_)); failure.code) {
         if (error) *error = std::move(failure);
         return {};
     }

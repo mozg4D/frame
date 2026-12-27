@@ -502,7 +502,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
     }
 
     if (mode == 0u) {
-        const auto* inp = req.findKey("input");
+        auto* inp = req.findKeyMut("input");
         if (!inp || inp->kind == hash::FrameValue::Kind::Null || inp->kind == hash::FrameValue::Kind::Undefined) {
             return okObj(false, {});
         }
@@ -510,10 +510,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         const auto rootMap = readMapPairs(req.findKey("rootMap"));
         const auto* hasRoot = req.findKey("hasRootMap");
         const bool hasRootMap = (hasRoot && hasRoot->kind == hash::FrameValue::Kind::Bool && hasRoot->boolVal);
-        hash::FrameValue out{};
-        const auto status = editor::author::remapAuthorEnvelope(*inp, ownerMap, rootMap, hasRootMap, out, err);
+        const auto status = editor::author::remapAuthorEnvelope(*inp, ownerMap, rootMap, hasRootMap, err);
         if (status != editor::author::AuthorStatus::Ok) return failObj(err, editor::author::statusErrorCode(status));
-        return okObj(true, std::move(out));
+        return okObj(true, std::move(*inp));
     }
     if (mode == 1u) {
         const auto ownerMap = readMapPairs(req.findKey("ownerMap"));
@@ -521,7 +520,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         bool hasOut = false;
         hash::FrameValue out{};
         u32 limit = authorReplayLimit(req);
-        const auto status = editor::author::mergeAuthorEnvelopes(req.findKey("current"), req.findKey("incoming"),
+        const auto status = editor::author::mergeAuthorEnvelopes(req.findKeyMut("current"), req.findKeyMut("incoming"),
                                                                  ownerMap, rootMap, hasOut, out, err, limit);
         if (status != editor::author::AuthorStatus::Ok) return failObj(err, editor::author::statusErrorCode(status));
         return okObj(hasOut, std::move(out), limit);

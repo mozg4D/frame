@@ -916,24 +916,21 @@ bool remapAuthorRefsArray(FV& refsArr,
     return changed;
 }
 
-AuthorStatus remapAuthorEnvelope(const FV& input,
+AuthorStatus remapAuthorEnvelope(FV& input,
                                  const StringMap& ownerMap,
                                  const StringMap& rootMap,
                                  bool hasRootMap,
-                                 FV& out,
-                                 std::string& outError,
-                                 bool standalone) {
+                                 std::string& outError) {
     if (!validateAuthorEnvelope(input, outError)) return AuthorStatus::InvalidArgument;
-    out = input;
     bool changed = false;
-    for (auto& rec : out.findKeyMut("records")->arrayVal) {
+    for (auto& rec : input.findKeyMut("records")->arrayVal) {
         if (auto* refs = rec.findKeyMut("refs"))
             changed |= remapAuthorRefsArray(*refs, ownerMap, rootMap, hasRootMap);
     }
     // An unresolved flag adds a field. Even fixed-width IDs can change string interning.
-    if (standalone && changed) {
-        if (!validateAuthorJsonValue(out, outError)) return AuthorStatus::LimitExceeded;
-        if (!validateEnvelopeCore(out, outError)) return AuthorStatus::InvalidArgument;
+    if (changed) {
+        if (!validateAuthorJsonValue(input, outError)) return AuthorStatus::LimitExceeded;
+        if (!validateEnvelopeCore(input, outError)) return AuthorStatus::InvalidArgument;
     }
     return AuthorStatus::Ok;
 }
@@ -1210,34 +1207,35 @@ void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope 
     exchangeAuthorHistory(store, owner, restored);
 }
 
-AuthorStatus mergeAuthorEnvelopes(const FV* current,
-                                  const FV* incoming,
+AuthorStatus mergeAuthorEnvelopes(FV* current,
+                                  FV* incoming,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,
                                   bool& outHasEnvelope,
                                   FV& out,
                                   std::string& outError,
-                                  u32& replayLimit) {
+                                  u32& replayLimit, bool nativeHash) {
     outHasEnvelope = false;
     out = FV{};
     const bool hasCur = current && current->kind != K::Null && current->kind != K::Undefined;
     AuthorUsage usage{};
-    if (hasCur && (!validateAuthorJsonValue(*current, outError, &usage) || !validateEnvelopeCore(*current, outError)))
-        return AuthorStatus::InvalidArgument;
-    FV remapped{};
-    if (incoming && incoming->kind != K::Null && incoming->kind != K::Undefined &&
-        remapAuthorEnvelope(*incoming, ownerMap, rootMap, true, remapped, outError, false) != AuthorStatus::Ok)
-        return AuthorStatus::InvalidArgument;
-    auto* incRecs = remapped.findKeyMut("records");
+    const auto valid = [&](const FV& input, AuthorUsage* measure) {
+        return validateAuthorJsonValue(input, outError, measure) &&
+               validateEnvelopeCore(input, outError, nativeHash) && input.findKey("records")->kind == K::Array;
+    };
+    if (hasCur && !valid(*current, &usage)) return AuthorStatus::InvalidArgument;
+    const bool hasInput = incoming && incoming->kind != K::Null && incoming->kind != K::Undefined;
+    if (hasInput && !valid(*incoming, nullptr)) return AuthorStatus::InvalidArgument;
+    auto* incRecs = hasInput ? incoming->findKeyMut("records") : nullptr;
     if (!incRecs || incRecs->arrayVal.empty()) {
         if (hasCur) {
             outHasEnvelope = true;
-            out = *current;
+            out = std::move(*current);
         }
         return AuthorStatus::Ok;
     }
-    const auto* active = hasCur ? current->findKey("records") : nullptr;
-    const auto* retired = hasCur ? current->findKey("retired") : nullptr;
+    auto* active = hasCur ? current->findKeyMut("records") : nullptr;
+    auto* retired = hasCur ? current->findKeyMut("retired") : nullptr;
     const size_t nextLive = (active ? active->arrayVal.size() : 0) + incRecs->arrayVal.size();
     const auto status = preflightReplay(hasCur ? current : nullptr, nextLive,
                                         retired ? retired->arrayVal.size() : 0, replayLimit, outError, &usage);
@@ -1247,17 +1245,18 @@ AuthorStatus mergeAuthorEnvelopes(const FV* current,
     if (hasCur) asSafeNonNegInt(*current->findKey("revision"), curRev);
     FV combinedRecs{};
     combinedRecs.kind = K::Array;
+    if (active) combinedRecs.arrayVal = std::move(active->arrayVal);
     combinedRecs.arrayVal.reserve(nextLive);
-    if (active) combinedRecs.arrayVal = active->arrayVal;
     for (auto& rec : incRecs->arrayVal) {
         auto* id = rec.findKeyMut("id");
+        remapAuthorRefsArray(*rec.findKeyMut("refs"), ownerMap, rootMap, true);
         if (const std::string* mapped = findStringMap(rootMap, id->strVal)) id->strVal = *mapped;
         combinedRecs.arrayVal.push_back(std::move(rec));
     }
     orderAuthorRecordFields(combinedRecs);
-    FV merged = envelopeFields(1u, curRev + 1u, std::move(combinedRecs), retired ? *retired : FV{});
+    FV merged = envelopeFields(1u, curRev + 1u, std::move(combinedRecs), retired ? std::move(*retired) : FV{});
     if (!validateAuthorJsonValue(merged, outError)) return AuthorStatus::LimitExceeded;
-    if (!validateEnvelopeCore(merged, outError)) return AuthorStatus::InvalidArgument;
+    if (!validateEnvelopeCore(merged, outError, nativeHash)) return AuthorStatus::InvalidArgument;
     outHasEnvelope = true;
     out = std::move(merged);
     return AuthorStatus::Ok;

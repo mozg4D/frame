@@ -89,26 +89,26 @@ bool remapAuthorRefsArray(hash::FrameValue& refsArr,
                           const StringMap& ownerMap,
                           const StringMap& rootMap,
                           bool hasRootMap);
-// Root merge validates the final destination after dropping the incoming namespace's tombstones.
-AuthorStatus remapAuthorEnvelope(const hash::FrameValue& input,
+// Operate only on owned staging values, never on the live document.
+AuthorStatus remapAuthorEnvelope(hash::FrameValue& input,
                                  const StringMap& ownerMap,
                                  const StringMap& rootMap,
                                  bool hasRootMap,
-                                 hash::FrameValue& out,
-                                 std::string& outError,
-                                 bool standalone = true);
+                                 std::string& outError);
 bool remapAuthorRecordRefsInPlace(AuthorRecord& rec,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,
                                   bool hasRootMap);
-AuthorStatus mergeAuthorEnvelopes(const hash::FrameValue* current,
-                                  const hash::FrameValue* incoming,
+// Consume staged record arrays in authored order. Only a legacy desktop
+// document can contain native IDs. New mapped IDs always use canonical refs.
+AuthorStatus mergeAuthorEnvelopes(hash::FrameValue* current,
+                                  hash::FrameValue* incoming,
                                   const StringMap& ownerMap,
                                   const StringMap& rootMap,
                                   bool& outHasEnvelope,
                                   hash::FrameValue& out,
                                   std::string& outError,
-                                  u32& replayLimit);
+                                  u32& replayLimit, bool nativeHash = false);
 bool computeAuthorClosure(const hash::FrameValue& root,
                           std::span<const hash::FrameValue> objectEnvelopes,
                           bool& outHasClosure,

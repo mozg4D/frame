@@ -211,14 +211,15 @@ static void testAuthorTransfer() {
         auto& item = incoming.records.emplace(second, record(second, "Incoming")).first->second;
         item.payload.assign(payloadBytes, 'x');
         AuthorTransfer plan;
-        if (plan.prepare(scene, incoming).code) { CHECK(false, "G15 prepare a two-ID transfer"); continue; }
+        const auto input = editor::author::authorEnvelopeValue(incoming);
+        if (plan.prepare(scene, input).code) { CHECK(false, "G15 prepare a two-ID transfer"); continue; }
         HistoryEntry history;
         plan.publishRoot(scene, interactive ? &history : nullptr);
         const auto* live = scene.authorData().find({});
         CHECK(live && live->records.size() == 2 && scene.authorReplayLimit({}) == 2,
               "G15 both publication modes retain the active replay limit");
         AuthorTransfer extra;
-        const auto excess = extra.prepare(scene, incoming);
+        const auto excess = extra.prepare(scene, input);
         CHECK(excess.code && std::string_view(excess.code) == "LIMIT_EXCEEDED",
               "G15 the prior replay limit blocks a third identity after publication");
         if (!interactive) {

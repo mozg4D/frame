@@ -38,6 +38,7 @@
 namespace frame {
 
 namespace editor { enum class HierarchyOp : uint32_t; struct ReplayOrder; }
+namespace hash { struct FrameValue; }
 
 enum EntityFlags : u8 {
     kEntityVisible           = 1u << 0,
@@ -701,7 +702,7 @@ struct AuthorTransferError {
 struct AuthorTransfer {
     std::unordered_map<Guid128, Guid128, Guid128Hash> owners;
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> objects;
-    AuthorTransferError prepare(SceneStore& scene, AuthorEnvelope incoming);
+    AuthorTransferError prepare(SceneStore& scene, hash::FrameValue incoming);
     void publishRoot(SceneStore& scene, HistoryEntry* history);
 
 private:

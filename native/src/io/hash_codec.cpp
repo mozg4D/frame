@@ -1407,7 +1407,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 author.objects.emplace(object.id, editor::author::authorEnvelopeFromValue(*data));
         }
         const auto* data = doc.globalParameters ? doc.globalParameters->findKey("authorData") : nullptr;
-        outResult.authorError = author.prepare(scene, data ? editor::author::authorEnvelopeFromValue(*data) : AuthorEnvelope{});
+        outResult.authorError = author.prepare(scene, data ? *data : FrameValue{});
         if (outResult.authorError.code) return false;
     }
 
