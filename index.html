@@ -69162,6 +69162,7 @@ state.pending = false; }
       }
       words[tableOffset]=table.length/8-1;words.set(table,tableOffset+1);
       const d=gpu.device,bytes=Math.max(16,words.byteLength);
+      const active=mesh.fastPatch?.lods.get(mesh.fastPatch.activeLod)===lod;
       let rebound=false;
       if(!lod.splineWireEdges||lod.splineWireEdges.size!==bytes){
         const old=lod.splineWireEdges;
@@ -69170,12 +69171,13 @@ state.pending = false; }
         const mi=mesh.buffers.indexOf(old);if(mi>=0)mesh.buffers[mi]=nextBuf;else mesh.buffers.push(nextBuf);
         if(old){if(splineLineStreams.get(old)===lod.splineLineStream)splineLineStreams.delete(old);releaseGPU(old);}
         lod.splineWireEdges=nextBuf;splineLineStreams.set(nextBuf,lod.splineLineStream);
-        if(mesh.fastPatch?.lods?.get(mesh.fastPatch.activeLod)===lod)mesh.splineWireEdges=nextBuf;
+        if(active)mesh.splineWireEdges=nextBuf;
         rebound=true;
       }
       writeBufferChunked(d,lod.splineWireEdges,0,words);
       lod.splineHighlightOffset=tableOffset;
-      if(mesh.fastPatch?.lods?.get(mesh.fastPatch.activeLod)===lod)mesh.splineHighlightOffset=tableOffset;
+      if(!active)return;
+      mesh.splineHighlightOffset=tableOffset;
       if(rebound){mesh.splineWireRevision=(mesh.splineWireRevision||0)+1;retireOrderedReplicas(gpu);meshRenderGroups(gpu,mesh);}
     }
     function disposeFastPatch(mesh){
@@ -69718,34 +69720,42 @@ state.pending = false; }
       const [fp,job]=nextEntry;
       fastPatchLodPending.delete(fp);
       const {gpu,mesh,level,space}=job;
-      if(!gpu||gpu.dead||scene!==space||mesh.fastPatch!==fp||!fp.autoLod||fp.pinnedFullCamKey||fp.lods.has(level)||fastPatchLodBuilding.has(fp)){
+      const {lods,controlStamp}=fp;
+      const live=()=>gpu&&gpu===renderer&&!gpu.dead&&scene===space&&mesh.fastPatch===fp&&fp.autoLod&&space.meshes.includes(mesh);
+      const current=()=>live()&&fp.lods===lods&&fp.controlStamp===controlStamp&&!lods.has(level);
+      if(!current()||fp.pinnedFullCamKey||fastPatchLodBuilding.has(fp)){
         if(fastPatchLodPending.size)scheduleFastPatchLodFlush();return;
       }
       fastPatchLodBusy=true;fastPatchLodBuilding.add(fp);
       const scale=level/Math.max(1,fp.fullLod),isCad=fp.mode==='cad';
+      let pending=null;
       try{
         const comp=compileFastPatchTopology(fp.data,fp.resolvedCells,{mode:fp.mode,subdiv:fp.subdiv,lodScale:scale,patchUV:fp.patchUV});
-        const lodGPU=await buildFastPatchLodGPU(gpu,comp,{edgeTablesBuf:fp.edgeTablesBuf,cageVertsBuf:fp.cageVertsBuf,cageEdgesBuf:fp.cageEdgesBuf},isCad,!isCad);
-        lodGPU.subdiv=level;
-        if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-        writeFastPatchInfo(gpu,lodGPU.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
-        dispatchFastPatchLod(gpu,fp,lodGPU);lodGPU.controlStamp=fp.controlStamp;
-        if(isCad){
-          const ok=await computeFastPatchNormals(gpu,mesh,lodGPU,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp);
-          if(!ok){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-        }
-        if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-        fp.lods.set(level,lodGPU);mesh.buffers.push(...lodGPU.buffers);
-        if(mesh.wireHighlightDisplay)applyFastPatchWireTable(gpu,mesh,lodGPU,mesh.wireHighlightDisplay);
-        if(fp.autoLod&&!fp.pinnedFullCamKey&&fastPatchFullLodLocks===0){
-          // Amortize the assembly's range and draw-table refresh over ready tiers.
-          if(space.meshes.length>=256&&(fastPatchLodPending.size||space.lodFrameTimer))
+        pending=await buildFastPatchLodGPU(gpu,comp,{edgeTablesBuf:fp.edgeTablesBuf,cageVertsBuf:fp.cageVertsBuf,cageEdgesBuf:fp.cageEdgesBuf},isCad,!isCad);
+        if(!current())return;
+        pending.subdiv=level;
+        writeFastPatchInfo(gpu,pending.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
+        dispatchFastPatchLod(gpu,fp,pending);pending.controlStamp=controlStamp;
+        if(isCad&&(!await computeFastPatchNormals(gpu,mesh,pending,current)||!current()))return;
+        const ready=pending;
+        lods.set(level,ready);mesh.buffers.push(...ready.buffers);pending=null;
+        if(mesh.wireHighlightDisplay)applyFastPatchWireTable(gpu,mesh,ready,mesh.wireHighlightDisplay);
+        if(!fp.pinnedFullCamKey&&fastPatchFullLodLocks===0){
+          // Retain a completed tier if motion resumed during the GPU work.
+          // The final camera decides whether to bind it.
+          if(space.meshes.length>=256&&(fastPatchLodPending.size||space.lodFrameTimer||space.lodMotionUntil>performance.now()))
             requestPatchLodFrame(gpu,space,patchLodDelay);
           else draw(true,single&&!FrameViewWindows.size,true);
         }
-      }catch(e){editError(e);}
+      }catch(e){if(live())editError(e);}
       finally{
         fastPatchLodBuilding.delete(fp);fastPatchLodBusy=false;
+        if(pending){
+          for(const b of pending.buffers)releaseGPU(b);
+          // The newer edit may have skipped an enqueue while this job was active.
+          if(live()&&(fp.lods!==lods||fp.controlStamp!==controlStamp)&&!fp.pinnedFullCamKey)
+            requestPatchLodFrame(gpu,space,patchLodDelay);
+        }
         if(fastPatchLodPending.size)scheduleFastPatchLodFlush();
       }
     }

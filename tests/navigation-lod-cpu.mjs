@@ -62,6 +62,88 @@ export async function navigationLodCPU() {
       assert.equal(space.lodMotionUntil, 220, 'A held pointer must not rearm motion');
       assert.equal(env.sceneFrameDirty, false);
     });
+  const queue = extractFunction(source, 'runFastPatchLodQueue', begin);
+  async function build(mode, interrupt, phase = 'upload') {
+    const {env, gpu, space, frames, timers} = fixture();
+    const fp = {mode, fullLod: 8, controlStamp: 7, autoLod: true, lods: new Map()};
+    const mesh = {fastPatch: fp, buffers: []}, buffer = {}, released = [], errors = [];
+    space.meshes = [mesh, ...Array(255).fill({})];
+    space.lodMotionUntil = 0;
+    const change = step => { if (step === phase) interrupt({env, gpu, space, fp, mesh}); };
+    Object.assign(env, {
+      drag: null, pendingWheel: null, heldPointers: new Set(), gizmoSession: null, editDrag: null,
+      fastPatchFullLodLocks: 0, splineLoadFinalizing: false, fastPatchLodTimer: 0, fastPatchLodBusy: false,
+      fastPatchLodBuilding: new WeakSet(), fastPatchLodPending: new Map([[fp, {gpu, space, mesh, level: 2}]]),
+      compileFastPatchTopology() { return {}; },
+      async buildFastPatchLodGPU() { change('upload'); return {buffers: [buffer]}; },
+      writeFastPatchInfo() {}, dispatchFastPatchLod() {},
+      async computeFastPatchNormals(_gpu, _mesh, _lod, current) { change('normals'); return current(); },
+      releaseGPU: b => released.push(b), editError: e => errors.push(e), scheduleFastPatchLodFlush() {}
+    });
+    vm.runInContext(queue, env);
+    await env.runFastPatchLodQueue();
+    assert.equal(env.fastPatchLodBusy, false);
+    assert.equal(env.fastPatchLodBuilding.has(fp), false);
+    return {env, space, fp, mesh, buffer, released, errors, frames, timers};
+  }
+  for (const [cause, interrupt, phase] of [
+    ['scene replacement', ({env}) => { env.scene = {}; }],
+    ['renderer replacement', ({env}) => { env.renderer = {}; }],
+    ['device retirement', ({gpu}) => { gpu.dead = true; }],
+    ['owner removal', ({space}) => { space.meshes = []; }],
+    ['topology replacement', ({fp}) => { fp.lods = new Map(); }],
+    ['control edit', ({fp}) => { fp.controlStamp++; }, 'normals'],
+    ['disabled LOD', ({fp}) => { fp.autoLod = false; }, 'normals']
+  ]) {
+    const result = await build(phase ? 'cad' : 'organic', interrupt, phase);
+    assert.deepEqual(result.errors, [], cause);
+    assert.equal(result.fp.lods.size, 0, cause);
+    assert.deepEqual(result.mesh.buffers, [], cause);
+    assert.deepEqual(result.released, [result.buffer], cause);
+    checks.push({name: 'Retire an unfinished tier after ' + cause, pass: true});
+  }
+  const resumed = await build('cad', ({env, space}) => {
+    env.drag = {navigated: true};
+    space.lodMotionUntil = 200;
+  }, 'normals');
+  assert.equal(resumed.fp.lods.get(2).controlStamp, 7);
+  assert.deepEqual(resumed.mesh.buffers, [resumed.buffer]);
+  assert.equal(resumed.frames.length, 0, 'Do not redraw for a ready tier during motion');
+  assert.equal(resumed.timers.length, 1);
+  assert.deepEqual(resumed.released, []);
+  checks.push({name: 'Continuing input reuses a ready tier after motion settles', pass: true});
+  const failed = await build('cad', () => { throw Error('Simulated normals failure'); }, 'normals');
+  assert.equal(failed.errors[0]?.message, 'Simulated normals failure');
+  assert.equal(failed.fp.lods.size, 0);
+  assert.deepEqual(failed.released, [failed.buffer]);
+  checks.push({name: 'Release staging buffers after a normals failure', pass: true});
+
+  const wire = extractFunction(source, 'applyFastPatchWireTable', begin);
+  for (const active of [false, true]) {
+    const {env, gpu} = fixture();
+    const prior = {size: 16}, next = {}, freed = [];
+    const lod = {edgeCounts: [4], triangleCount: 2, triWireFlags: [0, 0],
+      splineLineStream: {}, splineWireEdges: prior, buffers: [prior]};
+    const shown = active ? lod : {splineWireEdges: {}};
+    const mesh = {buffers: [prior], splineWireEdges: shown.splineWireEdges,
+      fastPatch: {activeLod: 8, lods: new Map([[8, shown]])}};
+    const visible = mesh.splineWireEdges;
+    let retired = 0, groups = 0;
+    Object.assign(env, {
+      splineLineStreams: new WeakMap(), makeGPUBuffer: () => next, GPUBufferUsage: {},
+      releaseGPU: b => freed.push(b), writeBufferChunked() {},
+      meshRenderGroups: () => groups++, retireOrderedReplicas: () => retired++
+    });
+    vm.runInContext(wire, env);
+    env.applyFastPatchWireTable(gpu, mesh, lod, {wireTable: new Uint32Array(8), wireSlots: []});
+    assert.equal(lod.splineWireEdges, next);
+    assert.equal(mesh.splineWireEdges, active ? next : visible);
+    assert.deepEqual(freed, [prior]);
+    assert.equal(groups, Number(active));
+    assert.equal(retired, Number(active));
+    assert.equal(mesh.splineWireRevision || 0, Number(active));
+    checks.push({name: 'Only a bound wire table invalidates occurrences, active=' + active, pass: true});
+  }
   return {pass: true, checks};
 }
 
