@@ -4421,7 +4421,7 @@ bool exportSceneToHash(const SceneStore& scene,
 
     // Export Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
     const AuthorEnvelope* rootAd = scene.authorData().find(K::zero);
-    const bool hasRootAd   = (rootAd && (!rootAd->records.empty() || !rootAd->retired.empty()));
+    const bool hasRootAd   = (rootAd && (rootAd->revision || !rootAd->records.empty() || !rootAd->retired.empty()));
     const std::string normalizedDoc = SceneDocStore::normalizeForPersistence(scene.documentation().text());
     const bool hasDoc      = !normalizedDoc.empty();
     const bool hasFields   = !scene.fields().all().empty();
@@ -5875,7 +5875,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     authoring.retired.insert(extensionId);
                     ++authoring.revision;
                 }
-                if (!authoring.records.empty() || !authoring.retired.empty()) {
+                if (authoring.revision || !authoring.records.empty() || !authoring.retired.empty()) {
                     FrameValue envelope = exportAuthorDataEnvelope(authoring);
                     std::vector<u8> encodedEnvelope;
                     if (!encodeFrameValue(envelope, encodedEnvelope) || encodedEnvelope.size() > 4u * 1024u * 1024u) return false;
