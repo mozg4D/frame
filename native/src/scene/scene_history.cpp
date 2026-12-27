@@ -495,6 +495,8 @@ void SceneStore::adjustHistoryMeshLeases(const HistoryEntry& entry, bool retain)
                         adjustHistoryMeshEntityRef(rec.meshIndex, rec.guid, retain);
                     }
                 }
+            } else if constexpr (std::is_same_v<T, HistoryLocalizeOp>) {
+                if (item.displayMesh != kInvalidU32) adjustHistoryMeshEntityRef(item.displayMesh, item.owner, retain);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
                     if (mb->before.meshIndex != kInvalidU32) {
@@ -784,6 +786,8 @@ public:
                     ++materialCount;
                 }
                 return true;
+            } else if constexpr (std::is_same_v<T, HistoryLocalizeOp>) {
+                return link(item.owner).has_value() && (!undo || selection(item.before));
             } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
                 for (const auto& key : item.keys) if (!link(key.guid)) return false;
                 return selection(undo ? item.before : item.after);
@@ -1063,6 +1067,8 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                     updateMaterial(idx, isUndo ? item.beforeMat : item.afterMat);
                 } else ok = false;
             }
+        } else if constexpr (std::is_same_v<T, HistoryLocalizeOp>) {
+            ok = applyInstanceLocalization(item, isUndo);
         } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
             ok = restoreSelection(isUndo ? item.before : item.after);
             if (ok && item.wasCustom.has_value()) writeRowKeys(item.keys, *item.wasCustom, isUndo);

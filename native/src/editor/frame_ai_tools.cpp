@@ -867,7 +867,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     auto state = std::make_shared<FrameAiSessionState>();
     state->viewport = std::move(viewport);
     bus.projectReply = [&scene, meshes, state](Operation op, CommandResult& result) {
-        const bool promoted = op == Operation::Ungroup;
+        if (op == Operation::Convert && scene.isAlive(result.affectedEntity)) {
+            result.message = formatCanonicalEntityJson(scene, meshes, result.affectedEntity, true, nullptr);
+            result.projection = ResultType::BranchObject;
+            return;
+        }
+        const bool promoted = op == Operation::Ungroup ||
+            (op == Operation::Connect && result.projection == ResultType::PromotedObjects);
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
             if (!scene.isAlive(result.affectedEntity) ||
@@ -2544,29 +2550,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return {true, oss.str()};
         });
 
+    const auto localize = [&scene, meshes, state](std::span<const EntityId> ids) -> CommandResult {
+        if (!meshes) return {false, "Mesh store unavailable"};
+        JobSystem jobs(2);
+        const auto dir = pathFromUtf8(state->currentFilePath).parent_path();
+        std::string error;
+        if (!state->fileMgr.makeInstancesEditable(scene, *meshes, jobs, dir, ids, error))
+            return {false, std::move(error)};
+        return {true, "Localized Instances", ids.front()};
+    };
     bus.registerCommand(
         {"scene.connect", "Connect specified meshes/splines/groups into one object or bake generator (1 Undo)",
          {{"ids", ArgType::EntityList, true}}},
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (list.empty()) return {false, "No entities provided to connect"};
+            if (std::all_of(list.begin(), list.end(), [&](EntityId id) {
+                return scene.isAlive(id) && scene.instanceParams(id);
+            })) {
+                auto result = localize(list);
+                if (result.ok) result.projection = ResultType::PromotedObjects;
+                return result;
+            }
             if (list.size() == 1) {
                 const EntityId single = list[0];
                 if (!single.isValid() || !scene.isAlive(single)) return {false, "Entity not alive"};
                 const u32 ssl = scene.toDense(single);
-                if (const auto* ip = scene.instanceParams(single); ip && !ip->externalFile.empty() && meshes) {
-                    JobSystem jobs(2);
-                    const std::filesystem::path baseDir = state->currentFilePath.empty()
-                                                              ? std::filesystem::path{}
-                                                              : pathFromUtf8(state->currentFilePath).parent_path();
-                    std::vector<EntityId> created;
-                    std::string locErr;
-                    if (!state->fileMgr.localizeFileInstance(scene, *meshes, jobs, baseDir, single, true, created, &locErr)) {
-                        return {false, locErr.empty() ? "Failed to localize FileInstance" : locErr};
-                    }
-                    return {true, "Localized external FileInstance (" + std::to_string(created.size()) + ")",
-                            created.empty() ? EntityId::invalid() : created[0]};
-                }
                 if (scene.kinds()[ssl] == EntityKind::Group && meshes) {
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
@@ -2933,7 +2942,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
          {{"id", ArgType::EntityId, true}}},
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 slot = scene.toDense(id);
@@ -2963,22 +2972,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     return {true, "Baked Quad Patch to editable SplinePatch", id};
                 }
             }
-            if (scene.kinds()[slot] == EntityKind::Instance) {
-                if (const auto* ip = scene.instanceParams(id); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
-                    if (!meshes) return {false, "Mesh store unavailable for FileInstance localization"};
-                    JobSystem jobs(2);
-                    const std::filesystem::path baseDir = state->currentFilePath.empty()
-                                                              ? std::filesystem::path{}
-                                                              : pathFromUtf8(state->currentFilePath).parent_path();
-                    std::vector<EntityId> created;
-                    std::string err;
-                    if (!state->fileMgr.localizeFileInstance(scene, *meshes, jobs, baseDir, id, true, created, &err)) {
-                        return {false, err.empty() ? "Failed to localize external FileInstance" : err};
-                    }
-                    return {true, "Localized " + std::to_string(created.size()) + " entity(s)",
-                            created.empty() ? EntityId::invalid() : created[0]};
-                }
-            }
+            if (scene.kinds()[slot] == EntityKind::Instance) return localize({&id, 1});
             // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
             // nested generators (e.g. Boolean(Unite(...))) have fresh meshes ready (C-142).
             {
@@ -3003,10 +2997,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 const EntityId eid = (r.affectedEntity.isValid() && scene.isAlive(r.affectedEntity)) ? r.affectedEntity
                                    : (scene.isAlive(id) ? id : EntityId::invalid());
-                if (eid.isValid() && scene.isAlive(eid)) {
-                    r.affectedEntity = eid;
-                    r.message = formatCanonicalEntityJson(scene, meshes, eid, true, nullptr);
-                }
+                r.affectedEntity = eid;
             }
             return r;
         });

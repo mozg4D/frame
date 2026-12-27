@@ -640,6 +640,23 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
 } // namespace
 
+bool FileInstanceManager::makeInstancesEditable(SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
+                                                 const std::filesystem::path& sceneBaseDir, std::span<const EntityId> ids,
+                                                 std::string& error) {
+    scene.evaluateHierarchy(jobs);
+    if (scene.hasCadGenerators()) {
+        std::vector<u32> rebuilt;
+        scene.evaluateCadGenerators(meshes, rebuilt);
+        scene.evaluateHierarchy(jobs);
+    }
+    std::vector<EntityId> created;
+    const bool ok = scene.localizeInstances(ids, [&](EntityId id) {
+        return localizeFileInstance(scene, meshes, jobs, sceneBaseDir, id, true, created, &error);
+    });
+    if (!ok && error.empty()) error = "Cannot make the selected Instances editable";
+    return ok;
+}
+
 bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
                                                std::vector<CanonicalMesh>& meshes,
                                                JobSystem& jobs,
@@ -675,35 +692,6 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
 
     HistoryEntry hist{};
     hist.label = "Make Editable (File Instance)";
-    // The placement keeps its GUID, local records and incoming references.
-    // Stage the replacement before child creation in history, but keep the
-    // live File Instance intact until all recursive reads have succeeded.
-    EntitySnapshot group = scene.snapshotEntity(instanceId);
-    if (recordUndo) {
-        HistoryEntityDeleteOp remove{group};
-        for (EntityId child : scene.childrenOf(instanceId)) {
-            const u32 cs = scene.toDense(child);
-            remove.detachedChildren.push_back(scene.guids()[cs]);
-            remove.detachedChildLocals.push_back(scene.localFrames()[cs]);
-        }
-        hist.ops.emplace_back(std::move(remove));
-    }
-    group.kind = EntityKind::Group;
-    group.hasInstance = false;
-    group.instanceParams = {};
-    group.meshIndex = kInvalidU32;
-    group.localSphere = {};
-    group.hasGroupPivot = true;
-    group.flags |= kEntitySelected;
-    if (recordUndo) {
-        hist.ops.push_back(HistoryEntityCreateOp{group});
-        for (EntityId child : scene.childrenOf(instanceId)) {
-            const u32 cs = scene.toDense(child);
-            hist.ops.push_back(HistoryReparentOp{scene.guids()[cs], {}, group.guid,
-                                                 scene.localFrames()[cs], scene.localFrames()[cs]});
-        }
-    }
-
     const size_t matsBefore   = scene.materials().size();
     const size_t meshesBefore = meshes.size();
     std::unordered_set<Guid128, Guid128Hash> texBeforeUids;
@@ -767,24 +755,9 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         hist.ops.insert(hist.ops.begin(), std::make_move_iterator(matOps.begin()), std::make_move_iterator(matOps.end()));
     }
 
-    // Destruction detaches children in world space. Preserve their authored
-    // local frames exactly, including existing children and imported roots.
-    std::vector<std::pair<EntityId, SceneFrame>> children;
-    for (EntityId child : scene.childrenOf(instanceId))
-        children.emplace_back(child, scene.localFrames()[scene.toDense(child)]);
-    const bool isolated = scene.isEntityIsolated(instanceId);
-    scene.destroyEntity(instanceId);
-    const EntityId localGroup = scene.restoreEntitySnapshot(group);
-    for (const auto& [child, local] : children) {
-        scene.reparentEntity(child, localGroup, false, false);
-        scene.setLocalTransform(child, local);
-    }
-    if (isolated && !scene.isIsolated()) scene.setIsolated({&localGroup, 1});
-    outCreated.insert(outCreated.begin(), localGroup);
-    scene.selectSingle(localGroup);
-    if (recordUndo && !hist.ops.empty()) {
-        scene.commitHistory(std::move(hist));
-    }
+    scene.finishInstanceLocalization(instanceId, recordUndo ? &hist : nullptr);
+    outCreated.insert(outCreated.begin(), instanceId);
+    if (recordUndo) scene.commitHistory(std::move(hist));
 
     scene.evaluateHierarchy(jobs);
     if (scene.hasCadGenerators()) {

@@ -1528,38 +1528,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     return creates ? 1u : static_cast<u32>(groups.size());
 }
 
-// Stage the complete author transfer before cloning any geometry or publishing a row.
-// A new namespace inherits the records and tombstones, but not the source's Undo path.
-static bool prepareAuthorCopies(const AuthorDataStore& store, std::span<EntitySnapshot> copies,
-                                const std::unordered_map<Guid128, Guid128, Guid128Hash>& remap,
-                                std::string* authorError = nullptr) {
-    using namespace editor::author;
-    if (store.empty()) return true;
-    std::vector<const AuthorEnvelope*> added;
-    for (const auto& copy : copies)
-        if (copy.hasAuthorData) added.push_back(&copy.authorEnvelope);
-    if (added.empty()) return true;
-    std::string unused;
-    auto& error = authorError ? *authorError : unused;
-    if (preflightAuthorLedger(store, {}, nullptr, added, error) != AuthorStatus::Ok) return false;
-    StringMap owners;
-    owners.reserve(remap.size());
-    for (const auto& [from, to] : remap) owners.emplace_back(from.toHex(), to.toHex());
-    sortStringMap(owners);
-    for (auto& copy : copies) {
-        if (!copy.hasAuthorData) continue;
-        if (remapStoredAuthorEnvelope(copy.authorEnvelope, owners, {}, false, error) != AuthorStatus::Ok)
-            return false;
-    }
-    return true;
-}
-
-std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo,
-                                                     std::string* authorError) {
-    if (authorError) authorError->clear();
-    std::vector<EntityId> newRoots;
-    if (rootIds.empty()) return newRoots;
-
+std::vector<EntityId> SceneStore::distinctRoots(std::span<const EntityId> rootIds) const {
     // Normalize rootIds to true subtree roots so a child never precedes its parent
     std::unordered_set<u32> requestedSet;
     for (EntityId id : rootIds) {
@@ -1576,8 +1545,15 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         }
         if (!hasSelectedAnc) normalizedRoots.push_back(id);
     }
-    if (normalizedRoots.empty()) return newRoots;
-    return duplicateRoots(normalizedRoots, recordUndo, authorError, nullptr);
+    return normalizedRoots;
+}
+
+std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo,
+                                                     std::string* authorError) {
+    if (authorError) authorError->clear();
+    const auto roots = distinctRoots(rootIds);
+    if (roots.empty()) return {};
+    return duplicateRoots(roots, recordUndo, authorError, nullptr);
 }
 
 std::vector<EntityId> SceneStore::duplicateRoots(std::span<const EntityId> normalizedRoots, bool recordUndo,
@@ -1605,10 +1581,14 @@ std::vector<EntityId> SceneStore::duplicateRoots(std::span<const EntityId> norma
     }
     if (snaps.empty()) return newRoots;
 
-    std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
+    AuthorTransfer author;
+    auto& remap = author.owners;
     remap.reserve(snaps.size());
     for (const auto& s : snaps) remap.emplace(s.guid, allocateFreshGuid());
-    if (!prepareAuthorCopies(authorData_, snaps, remap, authorError)) return newRoots;
+    if (auto failure = author.prepare(*this, {}, snaps, AuthorTransfer::Scope::Duplicate); failure.code) {
+        if (authorError) *authorError = std::move(failure.message);
+        return newRoots;
+    }
 
     std::unordered_set<Guid128, Guid128Hash> rootGuidSet;
     for (EntityId id : normalizedRoots) {
@@ -3234,11 +3214,6 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     if (k != EntityKind::Instance && k != EntityKind::Symmetry && k != EntityKind::Cloner) return baked;
 
     const EntityId genParent = parentOf(genId);
-    const u32 gpSlot = genParent.isValid() ? handles_.toDense(genParent) : kInvalidU32;
-    const bool gpIsCloner = (gpSlot != kInvalidU32 && kinds_[gpSlot] == EntityKind::Cloner);
-    const Mat4d invParentW = (gpSlot != kInvalidU32 && !gpIsCloner)
-                                 ? Mat4d::inverseAffine(worldTransforms_[gpSlot].metres())
-                                 : Mat4d::identity();
     const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
 
     // Frame contract: Unpacking an internal Instance clones the complete independent source hierarchy
@@ -3247,9 +3222,12 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (const auto* ip = instanceParams(genId); ip && ip->sourceGuid.isValid()) {
             const EntityId src = findByGuid(ip->sourceGuid);
             if (src.isValid() && src != genId && !isAncestorOf(src, genId)) {
+                Mat4d rootLocal{};
+                if (!InstanceParams::localizeFrame(localPivots_[handles_.toDense(src)].millimetres(), rootLocal)) return baked;
                 const auto srcTree = subtreeOf(src);
                 if (!srcTree.empty()) {
-                    std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
+                    AuthorTransfer author;
+                    auto& remap = author.owners;
                     remap.reserve(srcTree.size());
                     std::vector<EntitySnapshot> snaps;
                     snaps.reserve(srcTree.size());
@@ -3259,25 +3237,23 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                         snaps.push_back(std::move(sn));
                     }
 
-                    const u32 srcSlot = handles_.toDense(src);
-                    const Mat4d genWorld = worldTransforms_[gSlot].metres();
-                    const Mat4d srcPivotInv = Mat4d::inverseAffine(localPivots_[srcSlot].metres());
-                    const Mat4d clonedRootWorld = Mat4d::mulAffine(genWorld, srcPivotInv);
-                    const Mat4d clonedRootLocal = Mat4d::mulAffine(invParentW, clonedRootWorld);
+                    const auto incoming = AuthorTransfer::reachable(*this, snaps);
+                    if (author.prepare(*this, editor::author::authorEnvelopeValue(incoming), snaps).code) return baked;
+                    const auto placement = guids_[gSlot];
                     const u32 ownMat = effectiveMaterialId(genId);
 
                     HistoryEntry hist{};
                     hist.label = "Make Editable";
                     EntityId clonedRoot = EntityId::invalid();
-                    if (!prepareAuthorCopies(authorData_, snaps, remap)) return baked;
 
                     for (size_t si = 0; si < snaps.size(); ++si) {
                         auto& copy = snaps[si];
                         copy.guid = remap[copy.guid];
                         copy.siblingOrder = kInvalidSiblingOrder;
                         if (si == 0) {
-                            copy.parentGuid = (gpSlot != kInvalidU32) ? guids_[gpSlot] : Guid128{};
-                            copy.local      = clonedRootLocal;
+                            copy.parentGuid = placement;
+                            copy.local = SceneFrame::fromMm(rootLocal);
+                            copy.flags |= kEntityVisible;
                         } else if (auto it = remap.find(copy.parentGuid); it != remap.end()) {
                             copy.parentGuid = it->second;
                         }
@@ -3341,9 +3317,10 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
                     if (clonedRoot.isValid()) {
                         baked.push_back(clonedRoot);
-                        disableAndHideGenerator(hist);
-                        if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
-                        setSelection(baked);
+                        auto* history = recordUndo ? &hist : nullptr;
+                        author.publishRoot(*this, history);
+                        finishInstanceLocalization(genId, history);
+                        if (recordUndo) commitHistory(std::move(hist));
                         return baked;
                     }
                 }

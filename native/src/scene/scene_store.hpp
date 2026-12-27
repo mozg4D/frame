@@ -211,6 +211,7 @@ struct InstanceParams {
     // Source fields are independently optional. A nonempty assignment writes both.
     enum Write : u32 { Object = 1, File = 2, Conflict = 4 };
     static u32 sourceWrites(i32 object, i32 file);
+    static bool localizeFrame(const Mat4d& sourcePivotMm, Mat4d& localMm);
     bool applySource(const Guid128* object, const std::string* file);
 };
 
@@ -531,6 +532,17 @@ struct HistorySelectionOp {
     std::optional<bool> wasCustom{}; // Absent when the operation leaves row order alone.
 };
 
+// Unpacking changes the existing placement to a Group. Its GUID, children,
+// local frame, material, incoming links and metadata never leave the scene.
+struct HistoryLocalizeOp {
+    Guid128 owner;
+    InstanceParams source;
+    u32 displayMesh;
+    BoundingSphere4f sphere;
+    bool explicitPivot;
+    HistorySelection before;
+};
+
 struct HistoryReparentOp {
     editor::ParentEdit edit;
     // One exchange for an entire drop or group edit lives in HistoryRowsOp.
@@ -679,6 +691,7 @@ using HistoryOp = std::variant<
     HistoryMaterialOp,
     HistoryCustomOp,
     HistoryAuthorOp,
+    HistoryLocalizeOp,
     HistorySelectionOp>;
 
 struct HistoryEntry {
@@ -701,13 +714,16 @@ struct AuthorTransferError {
     std::string message;
 };
 
-// Paste and HASH Merge stage the same native envelopes before publishing
+// Local copies, Paste and HASH Merge stage native envelopes before publishing
 // resources, entities, the root or a history entry. Only object GUIDs belong
 // in owners. Material, asset and tag identities use separate namespaces.
 struct AuthorTransfer {
     std::unordered_map<Guid128, Guid128, Guid128Hash> owners;
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> objects;
-    AuthorTransferError prepare(SceneStore& scene, hash::FrameValue incoming);
+    enum class Scope { Transfer, Duplicate };
+    static AuthorEnvelope reachable(const SceneStore& scene, std::span<const EntitySnapshot> objects);
+    AuthorTransferError prepare(SceneStore& scene, hash::FrameValue incoming,
+                                std::span<EntitySnapshot> copies = {}, Scope scope = Scope::Transfer);
     void publishRoot(SceneStore& scene, HistoryEntry* history);
 
 private:
@@ -1166,6 +1182,8 @@ public:
                                             const Vec3d* cameraEyeWorld = nullptr,
                                             std::span<const CanonicalMesh> meshes = {});
     std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
+    void finishInstanceLocalization(EntityId owner, HistoryEntry* history);
+    bool localizeInstances(std::span<const EntityId> ids, const std::function<bool(EntityId)>& readFile);
     bool                  convertMeshEntityToSplinePatchInPlace(EntityId meshId,
                                                                 SplineCageData&& cage,
                                                                 std::vector<CanonicalMesh>& meshes,
@@ -1483,6 +1501,8 @@ private:
     void markDirtySlot(u32 denseSlot);
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
+    std::vector<EntityId> distinctRoots(std::span<const EntityId> ids) const;
+    bool applyInstanceLocalization(const HistoryLocalizeOp& op, bool undo);
     void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
     void publishHistory(HistoryEntry&& entry);
     bool exchangeSelection(HistorySelection& saved);

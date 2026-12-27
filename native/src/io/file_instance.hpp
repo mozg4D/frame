@@ -53,6 +53,10 @@ public:
                                std::string* outStatus = nullptr,
                                std::vector<SyncedPartInfo>* outChangedParts = nullptr);
 
+    bool makeInstancesEditable(SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
+                               const std::filesystem::path& sceneBaseDir, std::span<const EntityId> ids,
+                               std::string& error);
+
     // Recursively localizes an external FileInstance into real editable child entities,
     // materials, textures and parameters under a Group in ONE Undo transaction (BUG-C003).
     bool localizeFileInstance(SceneStore& scene,

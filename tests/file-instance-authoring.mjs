@@ -219,7 +219,9 @@ async function exercise(call, install) {
       links.push(added[0].hash);
     }
     const unbound = grouped ? await create('instance','No source',{params:{object:''}}) : null;
-    if (grouped) await call('scene.select',{ids:[source]});
+    const child = await create('group','Placement child',{parent:links[0]});
+    await replace(links[0],[record(localId,'Placement')]);
+    await call('scene.select',{ids:[source]});
     await call('scene.update',{id:links[0],name:'Pending rename'});
     await history('undo');
     const prior = await data('scene'), consumer = await data(source), before = await depths();
@@ -247,16 +249,70 @@ async function exercise(call, install) {
     await history('redo');
     compare('Pending Redo survived',(await objects()).find(o=>o.hash===links[0])?.name,'Pending rename');
     compare('No leaked IDs after replay',await data('scene'),prior);
-    await call('scene.convert',{id:links[0]});
+    // The refusal probe intentionally had no source. Repair it before the positive save.
+    if (grouped) await call('scene.update',{id:unbound,params:{object:source}});
+    const placement = await data(links[0]), original = grouped && await save();
+    const verifyCopy = async (owner,id) => {
+      const {objects} = await call('scene.inspect');
+      compare('Placement becomes editable',objects.find(o=>o.hash===owner)?.type,'group');
+      const fresh = objects.filter(o=>o.parent===owner && o.hash!==child);
+      compare('One cloned source',fresh.length,1);
+      const clone = await data(fresh[0].hash);
+      compare('Detached record link',clone.records[0].refs,[ref('scene',id)]);
+      compare('Preserve the old local child',objects.find(o=>o.hash===child)?.parent,links[0]);
+      compare('Keep the placement namespace',await data(links[0]),placement);
+      compare('Source unchanged',await data(source),consumer);
+      return fresh[0].hash;
+    };
+    await call('scene.select',{ids:[source]});
+    const focus = async () => (await call('scene.inspect')).selection.primary;
+    const converted = await call('scene.convert',{id:links[0]});
+    compare('Convert returns the placement',[converted.hash,converted.type],[links[0],'group']);
     const merged = await data('scene'), copied = merged.records.find(r=>r.id!==rootId);
     assert.ok(copied,'A committed localization must copy the shared root record');
     compare('Exactly one copied root',merged.records.length,2);
+    const clone = await verifyCopy(links[0],copied.id);
+    compare('Convert exposes original and cloned children',converted.children.map(o=>o.hash).sort(),[child,clone].sort());
+    compare('Focus on localized placement',await focus(),links[0]);
     await history('undo');
+    compare('Undo restores focus',await focus(),source);
+    compare('Undo restores both links',(await objects()).map(o=>o.hash).sort(),originalOwners);
     const undo = await data('scene');
     compare('Undo restores the original records',undo.records,prior.records);
     compare('Undo reserves the committed copy',[...undo.retired].sort(),[retiredId,copied.id].sort());
     await history('redo');
     compare('Redo restores the same root ID',await data('scene'),merged);
+    compare('Redo restores focus',await focus(),links[0]);
+    compare('Same localized owner',await verifyCopy(links[0],copied.id),clone);
+    const persisted = await save();
+    await call('scene.new');
+    await call('scene.open',{name:'instance-local.hash',base64:persisted});
+    compare('Reopen restores both root records',await data('scene'),merged);
+    compare('Reopen preserves localized owner',await verifyCopy(links[0],copied.id),clone);
+    if (grouped) {
+      await call('scene.new');
+      await call('scene.open',{name:'two-links.hash',base64:original});
+      await call('scene.select',{ids:[source]});
+      const connected = await call('scene.connect',{ids:links});
+      compare('Connect returns the ordered placements',connected.objects.map(o=>o.hash),links);
+      const both = await data('scene'), ids = both.records.filter(r=>r.id!==rootId).map(r=>r.id);
+      compare('Two independent root copies',new Set(ids).size,2);
+      const checkBoth = async () => {
+        compare('One Connect step',await depths(),[1,0]);
+        compare('First placement is primary',await focus(),links[0]);
+        compare('Both placements selected',(await call('scene.inspect')).selection.objects,links);
+        const hashes = [];
+        for (let i=0;i<2;i++) hashes.push(await verifyCopy(links[i],ids[i]));
+        return hashes;
+      };
+      const hashes = await checkBoth();
+      await history('undo');
+      compare('One Undo restores both',(await objects()).map(o=>o.hash).sort(),originalOwners);
+      compare('Undo grouped focus',await focus(),source);
+      compare('Keep both committed reservations',(await data('scene')).retired.slice().sort(),[retiredId,...ids].sort());
+      await history('redo');
+      compare('Redo restores both copies',await checkBoth(),hashes);
+    }
     return;
   }
   if (process.argv.includes('--unresolved')) {

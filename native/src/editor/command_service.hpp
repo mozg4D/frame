@@ -24,7 +24,7 @@ ReplayOrder replayOrder(size_t size, bool undo, std::span<const HistoryKey> keys
 // Numeric values are part of the versioned WASM ABI.
 enum class Operation : uint32_t {
     Ungroup = 1, Batch = 2, Group = 3, Create = 4, Update = 5,
-    Select = 6, Transform = 7, History = 8, Inspect = 9
+    Select = 6, Transform = 7, History = 8, Inspect = 9, Connect = 10, Convert = 11
 };
 // Admission is shared even where a descriptor still covers other kinds of
 // objects, component edits or host-specific history queries.
@@ -34,7 +34,8 @@ inline constexpr EntryPoint entryPoints[] = {
     {Operation::Group, "scene.group"}, {Operation::Create, "scene.create"},
     {Operation::Update, "scene.update"}, {Operation::Select, "scene.select"},
     {Operation::Transform, "transform.set"}, {Operation::History, "edit.history"},
-    {Operation::Inspect, "scene.inspect"}
+    {Operation::Inspect, "scene.inspect"}, {Operation::Connect, "scene.connect"},
+    {Operation::Convert, "scene.convert"}
 };
 constexpr std::optional<Operation> operationFor(std::string_view name) {
     for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;

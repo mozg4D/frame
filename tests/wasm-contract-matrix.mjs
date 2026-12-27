@@ -356,6 +356,13 @@ export async function wasmContractMatrix() {
     assert.equal(core.openCommand(9,1,false,false,true),0);
     assert.equal(core.commandStep(inspection,true),2);
     assert.deepEqual(core.closeCommand(inspection),{completed:1,failedIndex:-1});
+    for(const operation of [10,11]) {
+      assert.equal(core.openCommand(operation,1,false,false,true),0);
+      const ticket=core.openCommand(operation,1,false,false,false);
+      assert.ok(ticket);
+      assert.equal(core.commandStep(ticket,true),2);
+      assert.deepEqual(core.closeCommand(ticket),{completed:1,failedIndex:-1});
+    }
     const tx=core.openCommand(2,2,true,false,false);
     assert.ok(tx);
     assert.equal(core.openCommand(1,1,false,false,false),0);
@@ -694,6 +701,11 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports.frame_wasm_instance_source_v1(bad,-1),4);
       assert.equal(api.exports.frame_wasm_instance_source_v1(0,bad),4);
     }
+    for(const ptr of [0,end-129,end-120,0xfffffff8])assert.equal(api.exports.frame_wasm_instance_local_v1(ptr),0);
+    const sourcePivot=[-2,0,0,0, 1,2,0,0, 0,0,4,0, 14,-4,12,1];
+    assert.deepEqual(Array.from(core.instanceLocal(sourcePivot),v=>v||0),[-.5,0,0,.25,.5,0,0,0,.25,8,2,-3]);
+    for(const [word,value] of [[0,0],[1,NaN],[3,1],[12,Infinity],[15,0]])
+      assert.throws(()=>core.instanceLocal(sourcePivot.with(word,value)),/pivot/);
     const rescale=api.exports.frame_wasm_plan_rescale_v1;
     for(const [p,n,f] of [[0,1,10],[end-129,1,10],[end-124,1,10],[end-128,0,10],[end-128,0xffffffff,10],
       [end-128,1,0],[end-128,1,-10],[end-128,1,1],[end-128,1,NaN],[end-128,1,Infinity]])

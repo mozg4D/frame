@@ -6,6 +6,80 @@ namespace frame {
 
 using namespace store_detail;
 
+bool SceneStore::applyInstanceLocalization(const HistoryLocalizeOp& op, bool undo) {
+    const auto owner = findByGuid(op.owner);
+    if (!isAlive(owner)) return false;
+    const u32 slot = handles_.toDense(owner);
+    if (undo) {
+        instanceParams_[owner.raw] = op.source;
+    } else {
+        instanceParams_.erase(owner.raw);
+    }
+    kinds_[slot] = undo ? EntityKind::Instance : EntityKind::Group;
+    groupPivots_[slot] = !undo || op.explicitPivot;
+    assignMeshIndexSlot(slot, undo ? op.displayMesh : kInvalidU32);
+    localSpheres_[slot] = undo ? op.sphere : BoundingSphere4f{};
+    lastGeneratorErrors_.erase(owner.raw);
+    markDirtySlot(slot);
+    markCadDirty();
+    ++structureRevision_;
+    ++cadStructureRevision_;
+    fullGpuUploadPending_ = true;
+    if (undo) return restoreSelection(op.before);
+    selectSingle(owner);
+    return true;
+}
+
+void SceneStore::finishInstanceLocalization(EntityId owner, HistoryEntry* history) {
+    const u32 slot = handles_.toDense(owner);
+    HistoryLocalizeOp op{guids_[slot], *instanceParams(owner), meshIndices_[slot], localSpheres_[slot],
+                         bool(groupPivots_[slot]), history ? captureSelection() : HistorySelection{}};
+    applyInstanceLocalization(op, false);
+    if (history) history->ops.emplace_back(std::move(op));
+}
+
+bool SceneStore::localizeInstances(std::span<const EntityId> ids, const std::function<bool(EntityId)>& readFile) {
+    for (const EntityId id : ids)
+        if (!isAlive(id) || !instanceParams(id)) return false;
+    const auto roots = distinctRoots(ids);
+    if (roots.empty()) return false;
+    const auto unpack = [&](EntityId id) {
+        const auto* ip = instanceParams(id);
+        if (!ip) return false;
+        if (!ip->externalFile.empty()) return readFile(id);
+        return ip->sourceGuid.isValid() && !bakeGeneratorToEntities(id, true).empty();
+    };
+    if (roots.size() == 1u) return unpack(roots.front());
+
+    // Retain the pending Redo branch and all provisional identities until
+    // the last placement has succeeded. A surrounding api.batch owns rollback.
+    const bool ownBatch = !atomic_.active;
+    if (ownBatch && !beginAtomicBatch(roots.size() + 1u)) return false;
+    for (EntityId id : roots) {
+        if (!unpack(id) || atomicBatchFailed()) {
+            if (ownBatch) rollbackAtomicBatch();
+            return false;
+        }
+    }
+    auto before = captureSelection();
+    setSelectionWithPrimary(roots, roots.front());
+    HistoryEntry selection;
+    selection.ops.emplace_back(HistorySelectionOp{std::move(before), captureSelection()});
+    commitHistory(std::move(selection));
+    if (!ownBatch) return !atomicBatchFailed();
+    if (commitAtomicBatch()) return true;
+    rollbackAtomicBatch();
+    return false;
+}
+
+// The owner keeps its frame. The copied root cancels exactly its source pivot.
+// Avoid a parent/world round trip, especially below distant or mirrored parents.
+bool InstanceParams::localizeFrame(const Mat4d& sourcePivotMm, Mat4d& localMm) {
+    if (!Mat4d::tryInverseAffine(sourcePivotMm, localMm)) return false;
+    for (double value : localMm.m) if (!std::isfinite(value)) return false;
+    return true;
+}
+
 // Each input is omitted (-1), explicitly cleared (0) or supplied (1).
 // The ABI carries only presence and intent. Names and paths stay host-owned.
 u32 InstanceParams::sourceWrites(i32 object, i32 file) {

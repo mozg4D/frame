@@ -828,6 +828,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32
     return editor::moveRows(browserRows(rows, count), target, zone);
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_instance_local_v1(double* pivot) {
+    if (!positionSpan(pivot, 16)) return 0;
+    Mat4d input{}, output{};
+    std::memcpy(input.m, pivot, sizeof(input.m));
+    if (input.m[3] || input.m[7] || input.m[11] || input.m[15] != 1 ||
+        !InstanceParams::localizeFrame(input, output)) return 0;
+    const auto packed = output.packedAffine();
+    std::memcpy(pivot, packed.data(), sizeof(packed));
+    return 1;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_instance_source_v1(int32_t object, int32_t file) {
     return InstanceParams::sourceWrites(object, file);
 }

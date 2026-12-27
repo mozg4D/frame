@@ -4473,23 +4473,17 @@ int main(int argc, char** argv) {
             }
         }
         if (scene.kinds()[slot] == EntityKind::Instance) {
-            if (const auto* ip = scene.instanceParams(target); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                fileInstanceMgr.setRootScenePath(currentFilePath);
-                std::vector<EntityId> created;
-                std::string err;
-                if (!fileInstanceMgr.localizeFileInstance(scene, assets.canonical, jobs, baseDir, target, true, created, &err)) {
-                    return {false, err.empty() ? "Failed to localize File Instance" : err};
-                }
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                gpuMeshesDirty = true;
-                return {true, "Localized " + std::to_string(created.size()) + " entity(s)",
-                        created.empty() ? EntityId::invalid() : created[0]};
+            fileInstanceMgr.setRootScenePath(currentFilePath);
+            std::string error;
+            if (!fileInstanceMgr.makeInstancesEditable(scene, assets.canonical, jobs, currentFilePath.parent_path(),
+                                                       {&target, 1}, error)) return {false, std::move(error)};
+            while (assets.meshlets.size() < assets.canonical.size()) {
+                const u32 idx = static_cast<u32>(assets.meshlets.size());
+                assets.spheres.push_back(assets.canonical[idx].sphere);
+                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
             }
+            gpuMeshesDirty = true;
+            return {true, "Localized Instance", target};
         }
         // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
         // nested generators have fresh meshes ready (C-142).
@@ -4543,10 +4537,7 @@ int main(int argc, char** argv) {
                 }
                 const EntityId eid = (res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) ? res.affectedEntity
                                    : (scene.isAlive(target) ? target : EntityId::invalid());
-                if (eid.isValid() && scene.isAlive(eid)) {
-                    res.affectedEntity = eid;
-                    res.message = editor::formatCanonicalEntityJson(scene, &assets.canonical, eid, true, nullptr);
-                }
+                res.affectedEntity = eid;
             }
             return res;
         });

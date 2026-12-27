@@ -79,6 +79,8 @@ u64 HistoryEntry::approxBytes() const {
                 total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
                 if (item.selection) total += vectorHeapBytes(item.selection->ordered);
+            } else if constexpr (std::is_same_v<T, HistoryLocalizeOp>) {
+                total += stringHeapBytes(item.source.externalFile) + vectorHeapBytes(item.before.ordered);
             } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
                 total += vectorHeapBytes(item.before.ordered) + vectorHeapBytes(item.after.ordered) +
                          vectorHeapBytes(item.keys);
@@ -136,7 +138,16 @@ Guid128 SceneStore::allocateFreshGuid() {
 // SceneClipboard
 // =============================================================================
 
-AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue incoming) {
+AuthorEnvelope AuthorTransfer::reachable(const SceneStore& scene, std::span<const EntitySnapshot> objects) {
+    const auto* root = scene.authorData().find({});
+    if (!root) return {};
+    editor::author::AuthorClosure closure(root);
+    for (const auto& e : objects) if (e.hasAuthorData) closure.include(e.authorEnvelope);
+    return closure.selected();
+}
+
+AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue incoming,
+                                            std::span<EntitySnapshot> copies, Scope scope) {
     using namespace editor::author;
     const auto* records = incoming.findKey("records");
     if (records && records->kind == hash::FrameValue::Kind::Object) {
@@ -145,7 +156,8 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue 
         records = incoming.findKey("records");
     }
     const bool append = records && !records->arrayVal.empty();
-    if (objects.empty() && !append) return {};
+    if (objects.empty() && !append && std::none_of(copies.begin(), copies.end(),
+        [](const EntitySnapshot& e) { return e.hasAuthorData; })) return {};
     StringMap ownerMap, rootMap;
     ownerMap.reserve(owners.size());
     for (const auto& [from, to] : owners) ownerMap.emplace_back(from.toHex(), to.toHex());
@@ -179,14 +191,18 @@ AuthorTransferError AuthorTransfer::prepare(SceneStore& scene, hash::FrameValue 
     }
     std::vector<const AuthorEnvelope*> added;
     added.reserve(objects.size());
-    for (auto& [owner, envelope] : objects) {
-        // New object ownership starts a new replay branch. The incoming
-        // revisions, owner-local IDs and retired set remain authored data.
-        if (auto status = remapStoredAuthorEnvelope(envelope, ownerMap, rootMap, true, error);
-            status != AuthorStatus::Ok)
-            return {statusErrorCode(status), std::move(error)};
+    // Snapshot paths can remap in place without a second map of owner payloads.
+    // A Duplicate in the current scene keeps its references to the original root.
+    const auto stage = [&](AuthorEnvelope& envelope) -> AuthorTransferError {
+        const auto status = remapStoredAuthorEnvelope(envelope, ownerMap, rootMap, scope == Scope::Transfer, error);
+        if (status != AuthorStatus::Ok) return {statusErrorCode(status), std::move(error)};
         added.push_back(&envelope);
-    }
+        return {};
+    };
+    for (auto& [owner, envelope] : objects)
+        if (auto failure = stage(envelope); failure.code) return failure;
+    for (auto& e : copies) if (e.hasAuthorData)
+        if (auto failure = stage(e.authorEnvelope); failure.code) return failure;
     const auto status = preflightAuthorLedger(scene.authorData(), {}, root_ ? &*root_ : nullptr, added, error);
     if (status != AuthorStatus::Ok) return {statusErrorCode(status), std::move(error)};
     return {};
@@ -332,11 +348,7 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         for (size_t i = 0; i < entries_.size(); ++i)
             entries_[flat.empty() ? i : flat[i]].siblingOrder = static_cast<i32>(i);
     }
-    if (const auto* root = scene.authorData().find({})) {
-        editor::author::AuthorClosure closure(root);
-        for (const auto& e : entries_) if (e.hasAuthorData) closure.include(e.authorEnvelope);
-        frozenRoot_ = closure.selected();
-    }
+    frozenRoot_ = AuthorTransfer::reachable(scene, entries_);
     std::sort(frozenTextures_.begin(), frozenTextures_.end(), [&](const auto& a, const auto& b) {
         return scene.findTextureAssetByGuid(a.uid) < scene.findTextureAssetByGuid(b.uid);
     });

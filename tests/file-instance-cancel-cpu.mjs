@@ -2,8 +2,9 @@
 // Requires the A2 provisional copy contract. Simulate file reads, duplication,
 // renderer resources, structural changes and waits while using the real ledger.
 import assert from 'node:assert/strict';
-import {authorRuntime,fragment} from './scene-data-runtime.mjs';
+import {authorRuntime,fragment,frameWasm} from './scene-data-runtime.mjs';
 
+const objectPivot = () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 const cancel = fragment('    async function cancelObjectCopy(g){','    function commitObjectCopy(g){');
 const unpack = fragment('    async function unpackInstance(owner, copies){','    async function bakeCloner(n){');
 const phases = ['before copy','partial','no meshes','after copy','stale failure',
@@ -36,7 +37,7 @@ for (const phase of phases) {
     },
     replicaQueue:Promise.resolve(), snapshot:()=>before, poseObjects:()=>rows,
     objectReference:()=>source, frameNodeByHash:id=>id === 'owner' ? owner : source,
-    objectDescendants:id=>[id], objectPivot:()=>[], FM:{pack:x=>x,inv:x=>x},
+    objectDescendants:id=>[id], objectPivot,
     async duplicateGizmoObjects(g) {
       g.copyBefore = before;
       if (phase === 'before copy') throw failure;
@@ -105,12 +106,12 @@ for (const phase of batches) {
   const authorData = envelope(record(2,shared ? [{kind:'record',owner:'scene',id:id(1)}] : []));
   const source = {type:'group',nativeHash:id(4),authorData};
   const env = {
-    globalThis:{frameAtomicPending:()=>batch,frameHistorySequence:()=>commits}, FrameAuthorData:data, FrameHash:{K:{parameters:0}},
+    globalThis:{frameWasm,frameAtomicPending:()=>batch,frameHistorySequence:()=>commits}, FrameAuthorData:data, FrameHash:{K:{parameters:0}},
     FrameFileSources:{flush(){},state:()=>({})}, FrameSpline:{flush(){},request(){}},
     replicaQueue:Promise.resolve(), snapshot:()=>({}), objectReference:()=>source,
     poseObjects:()=>[{hash:id(4),type:0,authoring:{authorData}},{hash:id(5),type:0}],
     frameNodeByHash:hash=>hash === id(4) ? source : {}, objectDescendants:hash=>[hash],
-    objectPivot:()=>[], FM:{pack:x=>x,inv:x=>x}, restoreStructure(){}, checkpoint(){commits++;},
+    objectPivot, restoreStructure(){}, checkpoint(){commits++;},
     async duplicateGizmoObjects(g) {
       const hash = id(10 + commits), mapped = id(20 + commits);
       g.copyBefore = {authorData:data.root()};
