@@ -721,7 +721,7 @@ public:
         frozenMeshes_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
-        frozenRoot_.records.clear();
+        frozenRoot_ = {};
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }

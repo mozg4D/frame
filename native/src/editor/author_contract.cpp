@@ -1262,6 +1262,79 @@ AuthorStatus mergeAuthorEnvelopes(FV* current,
     return AuthorStatus::Ok;
 }
 
+AuthorClosure::AuthorClosure(const AuthorEnvelope* root, OwnerSink owner)
+    : root_(root), owner_(std::move(owner)) {
+    if (!root) return;
+    ids_.reserve(root->records.size() + root->retired.size());
+    for (const auto& [id, record] : root->records) ids_.push_back({id, &record});
+    for (const auto& id : root->retired) ids_.push_back({id});
+    sortIds();
+}
+
+void AuthorClosure::sortIds() {
+    heapSort(ids_, [](const auto& a, const auto& b) { return a.id < b.id; });
+}
+
+size_t AuthorClosure::lookup(std::string_view id) const {
+    const auto it = std::lower_bound(ids_.begin(), ids_.end(), id,
+                                     [](const auto& e, auto key) { return e.id < key; });
+    return it == ids_.end() || it->id != id ? ids_.size() : static_cast<size_t>(it - ids_.begin());
+}
+
+void AuthorClosure::follow(const FV& refs) {
+    const auto visit = [&](const FV& links) {
+        for (const auto& ref : links.arrayVal) {
+            const auto target = authorRefTarget(ref);
+            if (!target.rootRecord) {
+                if (owner_ && !target.owner.empty()) owner_(target.owner);
+                continue;
+            }
+            const auto i = lookup(*target.rootRecord);
+            if (i == ids_.size() || ids_[i].marked) continue;
+            auto& entry = ids_[i];
+            entry.marked = true;
+            if (entry.record || entry.stored) {
+                pending_.push_back(i);
+                ++live_;
+            } else ++retired_;
+        }
+    };
+    visit(refs);
+    while (!pending_.empty()) {
+        const auto& row = ids_[pending_.back()];
+        pending_.pop_back();
+        if (row.record) visit(*row.record->findKey("refs"));
+        else {
+            FV links{};
+            if (readAuthorRefs(*row.stored, links)) visit(links);
+        }
+    }
+}
+
+void AuthorClosure::include(const AuthorEnvelope& object) {
+    for (const auto& [_, record] : object.records) {
+        FV links{};
+        if (readAuthorRefs(record, links)) follow(links);
+    }
+}
+
+AuthorEnvelope AuthorClosure::selected() const {
+    AuthorEnvelope output;
+    if (!root_ || (!live_ && !retired_)) return output;
+    output.version = root_->version;
+    output.revision = root_->revision;
+    output.records.reserve(live_);
+    // A live closure carries its root namespace. A retired-only selection
+    // protects referenced addresses without unrelated reservations.
+    if (live_) output.retired = root_->retired;
+    for (const auto& e : ids_) {
+        if (!e.marked) continue;
+        if (e.stored) output.records.emplace(e.id, *e.stored);
+        else if (!live_) output.retired.emplace(e.id);
+    }
+    return output;
+}
+
 bool computeAuthorClosure(const FV& root,
                           std::span<const FV> objectEnvelopes,
                           bool& outHasClosure,
@@ -1271,115 +1344,37 @@ bool computeAuthorClosure(const FV& root,
     outClosure = FV{};
     if (root.kind == K::Null || root.kind == K::Undefined) return true;
     if (!validateAuthorEnvelope(root, outError)) return false;
-    const FV* rootRecs = root.findKey("records");
-    const FV* retired = root.findKey("retired");
-    if (rootRecs->arrayVal.empty() && (!retired || retired->arrayVal.empty())) return true;
-
-    std::vector<std::pair<std::string_view, const FV*>> byId;
-    byId.reserve(rootRecs->arrayVal.size());
-    for (const auto& r : rootRecs->arrayVal) {
-        byId.emplace_back(r.findKey("id")->strVal, &r);
+    const auto& records = root.findKey("records")->arrayVal;
+    const auto* retired = root.findKey("retired");
+    AuthorClosure graph(nullptr);
+    graph.ids_.reserve(records.size() + (retired ? retired->arrayVal.size() : 0));
+    for (const auto& r : records) graph.ids_.push_back({r.findKey("id")->strVal, nullptr, &r});
+    if (retired) for (const auto& id : retired->arrayVal) graph.ids_.push_back({id.strVal});
+    if (graph.ids_.empty()) return true;
+    graph.sortIds();
+    for (const auto& object : objectEnvelopes) {
+        if (const auto* rows = object.findKey("records")) for (const auto& row : rows->arrayVal)
+            if (const auto* links = row.findKey("refs")) graph.follow(*links);
     }
-    heapSort(byId, [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<std::string_view> keep;
-    std::vector<const FV*> stack;
-    std::vector<std::string_view> tombstones, mentioned;
-    if (retired) {
-        for (const auto& id : retired->arrayVal) tombstones.push_back(id.strVal);
-        heapSort(tombstones, [](auto a, auto b) { return a < b; });
-    }
-    auto visitRecord = [&](const FV& r) {
-        const FV* refs = r.findKey("refs");
-        if (!refs || refs->kind != K::Array) return;
-        for (const auto& ref : refs->arrayVal) {
-            const auto* target = authorRefTarget(ref).rootRecord;
-            if (!target) continue;
-            const std::string_view id = *target;
-            const auto it = std::lower_bound(byId.begin(), byId.end(), id,
-                                             [](const auto& e, std::string_view k) { return e.first < k; });
-            if (it == byId.end() || it->first != id) {
-                if (keep.empty() && std::binary_search(tombstones.begin(), tombstones.end(), id)) {
-                    const auto p = std::lower_bound(mentioned.begin(), mentioned.end(), id);
-                    if (p == mentioned.end() || *p != id) mentioned.insert(p, id);
-                }
-                continue;
-            }
-            const auto kp = std::lower_bound(keep.begin(), keep.end(), it->first);
-            if (kp == keep.end() || *kp != it->first) {
-                keep.insert(kp, it->first);
-                stack.push_back(it->second);
-            }
-        }
-    };
-    for (const auto& objEnv : objectEnvelopes) {
-        const FV* recs = objEnv.findKey("records");
-        if (!recs || recs->kind != K::Array) continue;
-        for (const auto& r : recs->arrayVal) visitRecord(r);
-    }
-    while (!stack.empty()) {
-        const FV* cur = stack.back();
-        stack.pop_back();
-        visitRecord(*cur);
-    }
-    if (keep.empty() && mentioned.empty()) return true;
-    // A live closure carries its root namespace. A retired-only selection must
-    // protect referenced addresses without exporting unrelated reservations.
+    if (!graph.live_ && !graph.retired_) return true;
     outClosure.kind = K::Object;
     for (const auto& [key, value] : root.objectVal) {
-        if (key != "records" && (key != "retired" || !keep.empty())) {
+        if (key != "records" && (key != "retired" || graph.live_)) {
             outClosure.objectVal.emplace_back(key, value);
             continue;
         }
-        const auto& selected = key == "records" ? keep : mentioned;
         FV filtered{};
         filtered.kind = K::Array;
-        filtered.arrayVal.reserve(selected.size());
+        filtered.arrayVal.reserve(key == "records" ? graph.live_ : graph.retired_);
         for (const auto& item : value.arrayVal) {
             const auto& id = key == "records" ? item.findKey("id")->strVal : item.strVal;
-            if (std::binary_search(selected.begin(), selected.end(), std::string_view(id))) filtered.arrayVal.push_back(item);
+            const auto i = graph.lookup(id);
+            if (i < graph.ids_.size() && graph.ids_[i].marked) filtered.arrayVal.push_back(item);
         }
         outClosure.objectVal.emplace_back(key, std::move(filtered));
     }
     outHasClosure = true;
     return true;
-}
-
-std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
-                                                 std::span<const AuthorEnvelope* const> objectEnvelopes) {
-    if (root.records.empty()) return {};
-    std::vector<std::string_view> keep;
-    std::vector<std::string_view> stack;
-    auto visitRecord = [&](const AuthorRecord& r) {
-        FV refsVal{};
-        if (!readAuthorRefs(r, refsVal)) return;
-        for (const auto& ref : refsVal.arrayVal) {
-            const auto* id = authorRefTarget(ref).rootRecord;
-            if (!id) continue;
-            const auto rit = root.records.find(*id);
-            if (rit == root.records.end()) continue;
-            const std::string_view key = rit->first;
-            const auto kp = std::lower_bound(keep.begin(), keep.end(), key);
-            if (kp == keep.end() || *kp != key) {
-                keep.insert(kp, key);
-                stack.push_back(key);
-            }
-        }
-    };
-    for (const AuthorEnvelope* env : objectEnvelopes) {
-        if (!env) continue;
-        for (const auto& [_, rec] : env->records) visitRecord(rec);
-    }
-    while (!stack.empty()) {
-        const std::string_view curId = stack.back();
-        stack.pop_back();
-        if (const auto it = root.records.find(std::string(curId)); it != root.records.end()) {
-            visitRecord(it->second);
-        }
-    }
-    std::vector<std::string> ordered;
-    ordered.reserve(keep.size());
-    for (std::string_view k : keep) ordered.emplace_back(k);
-    return ordered;
 }
 
 AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,

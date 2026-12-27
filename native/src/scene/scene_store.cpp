@@ -233,7 +233,7 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     frozenMeshes_.clear();
     frozenMaterials_.clear();
     frozenTextures_.clear();
-    frozenRoot_.records.clear();
+    frozenRoot_ = {};
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false;
 
@@ -333,17 +333,10 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         for (size_t i = 0; i < entries_.size(); ++i)
             entries_[flat.empty() ? i : flat[i]].siblingOrder = static_cast<i32>(i);
     }
-    // Capture outgoing transitive root authorData closure referenced by copied objects
-    // (skipping unresolved refs, matching Web FrameAuthorData.closure).
-    if (const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{})) {
-        std::vector<const AuthorEnvelope*> objEnvs;
-        objEnvs.reserve(entries_.size());
-        for (const auto& e : entries_) {
-            if (e.hasAuthorData) objEnvs.push_back(&e.authorEnvelope);
-        }
-        const std::vector<std::string> orderedIds = editor::author::computeAuthorClosureIds(*rootEnv, objEnvs);
-        frozenRoot_.records.reserve(orderedIds.size());
-        for (const auto& rid : orderedIds) frozenRoot_.records.emplace(rid, rootEnv->records.at(rid));
+    if (const auto* root = scene.authorData().find({})) {
+        editor::author::AuthorClosure closure(root);
+        for (const auto& e : entries_) if (e.hasAuthorData) closure.include(e.authorEnvelope);
+        frozenRoot_ = closure.selected();
     }
     std::sort(frozenTextures_.begin(), frozenTextures_.end(), [&](const auto& a, const auto& b) {
         return scene.findTextureAssetByGuid(a.uid) < scene.findTextureAssetByGuid(b.uid);

@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -114,8 +115,33 @@ bool computeAuthorClosure(const hash::FrameValue& root,
                           bool& outHasClosure,
                           hash::FrameValue& outClosure,
                           std::string& outError);
-std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
-                                                 std::span<const AuthorEnvelope* const> objectEnvelopes);
+// The root and its ID strings must outlive the traversal. Payloads stay in
+// their original storage. Only reached records need their links decoded.
+class AuthorClosure {
+public:
+    using OwnerSink = std::function<void(std::string_view)>;
+    explicit AuthorClosure(const AuthorEnvelope* root, OwnerSink owner = {});
+    void include(const AuthorEnvelope& object);
+    AuthorEnvelope selected() const;
+
+private:
+    friend bool computeAuthorClosure(const hash::FrameValue&, std::span<const hash::FrameValue>,
+                                     bool&, hash::FrameValue&, std::string&);
+    struct Entry {
+        std::string_view id;
+        const AuthorRecord* stored = nullptr;
+        const hash::FrameValue* record = nullptr;
+        bool marked = false;
+    };
+    const AuthorEnvelope* root_;
+    OwnerSink owner_;
+    std::vector<Entry> ids_;
+    std::vector<size_t> pending_;
+    size_t live_ = 0, retired_ = 0;
+    void sortIds();
+    size_t lookup(std::string_view id) const;
+    void follow(const hash::FrameValue& refs);
+};
 
 // Convert a validated API or HASH envelope. Only HASH admits legacy maps.
 AuthorEnvelope authorEnvelopeFromValue(const hash::FrameValue& value);
