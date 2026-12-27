@@ -342,6 +342,37 @@ export async function navigationLodCPU() {
     assert.equal(groups.length, 5);
     checks.push({name: 'An interrupted replacement keeps both valid tier groups', pass: true});
   }
+  {
+    const {gpu, mesh, render, writes, groups} = lineFixture();
+    const env = {poseUniform() {}};
+    Object.assign(gpu, {pipeline: {getBindGroupLayout: () => ({})},
+      edgePipeline: {getBindGroupLayout: () => ({})}, meshModeBuffer: {}});
+    Object.assign(mesh, {drawIds: new Map([[0, {}]]), connected: {flags: {}}});
+    vm.runInNewContext(groupSource, env);
+    const near = {positions: {}, lines: {}, count: 144}, far = {positions: {}, lines: {}, count: 36};
+    const bind = (tier, base) => {
+      Object.assign(mesh, tier, {faceBase: base});
+      env.meshRenderGroups(gpu, mesh, true);
+      return render();
+    };
+    const a = bind(near, 100), b = bind(far, 50);
+    for (const [tier, row, base] of [[near, a, 100], [far, b, 50], [near, a, 120]]) {
+      const current = bind(tier, base);
+      assert.equal(current.group, row.group);
+      assert.equal(current.counts, a.counts);
+      assert.deepEqual(writes.at(-1).data, [12, 0, 0, tier.count / 3, base + 1, 0, 0, 0]);
+    }
+    assert.equal(groups.length, 6);
+    assert.equal(writes.length, 5);
+    far.lines = {};
+    assert.notEqual(bind(far, 80).group, b.group);
+    assert.equal(groups.length, 7);
+    mesh.buffers = [];
+    assert.notEqual(bind(near, 80).group, a.group);
+    assert.notEqual(bind(far, 80).counts, b.counts);
+    assert.equal(groups.length, 9);
+    checks.push({name: 'Reuse exact native lines without replaying old face ranges or retired counts', pass: true});
+  }
   return {pass: true, checks};
 }
 
