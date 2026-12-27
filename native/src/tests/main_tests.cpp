@@ -8617,11 +8617,22 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             const auto events = bus.dispatch("collab.events").message;
             const auto mixed = call(R"({"op":"call","tool":"authorData.replace","args":{"owner":")" +
                                     owner.toHex() + R"(","id":"tag","payload":"wrong owner"}})");
-            CHECK(mixed.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos &&
-                  !sc.authorData().find(Guid128{}) && !sc.authorData().find(owner) &&
+            CHECK(mixed.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos, "Reject mixed direct data arguments");
+            const std::string prefix = R"({"op":"batch","stopOnError":false,"calls":[{"tool":"scene.create","args":{"type":"group"}},)";
+            for (const auto step : {
+                    R"({"tool":"authorData.replace","args":{"id":"tag","payload":"wrong owner","owner":"$ref:0.guid"}})",
+                    R"({"tool":"fields.list","args":{"owner":"x","entity":"$ref:0"}})",
+                    R"({"tool":"fields.read","args":{"name":"tag","owner":"x","field":"name"}})",
+                    R"({"tool":"fields.write","args":{"writes":[],"name":"tag"}})"}) {
+                const auto rejected = call(prefix + step + "]}");
+                CHECK(rejected.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos &&
+                      rejected.find(R"("results":[])") != std::string::npos && sc.count() == 1u,
+                      "Reject mixed data arguments before the first native batch step");
+            }
+            CHECK(!sc.authorData().find(Guid128{}) && !sc.authorData().find(owner) &&
                   sc.undoDepth() == depth && sc.redoDepth() == 1u && sc.historyBytes() == bytes &&
                   bus.dispatch("collab.events").message == events,
-                  "Reject mixed author forms before either owner, history or activity changes");
+                  "Reject mixed data forms before either owner, history or activity changes");
             CHECK(call(R"({"op":"call","tool":"authorData.replace","args":{"id":"tag","payload":"ok"}})").find(
                       R"("ok":true)") != std::string::npos && sc.authorData().find(Guid128{}),
                   "A native single-record write without a canonical owner remains available");

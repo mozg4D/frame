@@ -783,7 +783,11 @@ const JsonVal* sceneInputSchema(std::string_view name) {
     return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
 }
 
-// Only direct native calls expose named FrameFields and single-record writes.
+bool dataTool(std::string_view name) {
+    return name.starts_with("fields.") || name.starts_with("authorData.");
+}
+
+// Direct native calls also expose named FrameFields and single-record writes.
 // Mixed inputs must not turn an invalid canonical write into a legacy edit.
 bool nativeDataForm(const CommandSchema& command, const JsonVal& schema, const JsonVal* args) {
     const auto& name = command.name;
@@ -963,6 +967,11 @@ bool preflightBatchCall(JsonVal& callObj,
                validateArguments(*schema, argsV, outErr, true, legacy);
     }
     if (argsV) {
+        // The native batch accepts either form and its own reference syntax.
+        // Distinguish the key sets before any prefix can run.
+        const auto* data = legacy && dataTool(toolName) ? commandInputSchema(toolName, false) : nullptr;
+        const auto* keys = data ? data->find("properties") : nullptr;
+        bool canonical = false, extension = false;
         for (auto& [k, v] : argsV->oVal) {
             const CommandParamSchema* param = nullptr;
             for (const auto& p : foundSchema->params) {
@@ -971,6 +980,14 @@ bool preflightBatchCall(JsonVal& callObj,
             if (!param) {
                 outErr = "Batch item " + std::to_string(callIdx) + ": unknown parameter '" + k + "' for tool '" + toolName + "'";
                 return false;
+            }
+            if (keys) {
+                if (keys->find(k)) canonical = true;
+                else extension = true;
+                if (canonical && extension) {
+                    outErr = "Batch item " + std::to_string(callIdx) + ": mixed canonical and native arguments for '" + toolName + "'";
+                    return false;
+                }
             }
             if (!validateRefsRecursive(v, callIdx, checks, legacy, outErr, refs, batchChild(depth, k))) return false;
             // Defer only unresolved values, never direct siblings/array shape.
@@ -1071,7 +1088,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     // Unbound steps already passed the same schema during preflight.
     if (!ticket || !batch.refs.empty()) {
         const auto* schema = commandInputSchema(toolName, legacy);
-        const bool data = !ticket && schema && (toolName.starts_with("fields.") || toolName.starts_with("authorData."));
+        const bool data = !ticket && schema && dataTool(toolName);
         if (schema && !(data && nativeDataForm(*foundSchema, *schema, argsV))) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
