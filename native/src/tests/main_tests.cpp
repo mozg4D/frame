@@ -22713,8 +22713,8 @@ static void testPortableUngroup(JobSystem& jobs) {
         SceneStore doc;
         CommandBus api;
         registerCoreSceneCommands(api, doc);
-        auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
-        auto world = [&](EntityId id) { return doc.liveWorldFrame(doc.toDense(id)); };
+        auto docGuid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        auto docWorld = [&](EntityId id) { return doc.liveWorldFrame(doc.toDense(id)); };
         EntityCreateDesc d{};
         d.kind = EntityKind::Group;
         d.local = SceneFrame::fromMm(editor::PackedFrame{1,0,0, .5,1,0, .25,.5,1, 12.25,4,-2});
@@ -22722,64 +22722,64 @@ static void testPortableUngroup(JobSystem& jobs) {
         d.parent = branch;
         const auto child = doc.createEntity(d);
         d.kind = EntityKind::Instance;
-        d.instanceParams.sourceGuid = guid(child);
+        d.instanceParams.sourceGuid = docGuid(child);
         const auto ref = doc.createEntity(d);
         d.parent = EntityId::invalid();
         d.kind = kind;
-        if (kind == EntityKind::Instance) d.instanceParams.sourceGuid = guid(branch);
-        else d.clonerParams.targetGuid = guid(branch);
+        if (kind == EntityKind::Instance) d.instanceParams.sourceGuid = docGuid(branch);
+        else d.clonerParams.targetGuid = docGuid(branch);
         const auto parent = doc.createEntity(d);
         doc.selectSingle(parent);
         const auto original = doc.orderedGuids();
-        const auto a = world(child), b = world(ref);
-        const auto rows = reverse ? std::vector{ref, child} : std::vector{child, ref};
+        const auto childPose = docWorld(child), refPose = docWorld(ref);
+        const auto inputOrder = reverse ? std::vector{ref, child} : std::vector{child, ref};
         const auto made = api.dispatch("scene.create", {{"type", std::string("symmetry")}, {"parent", parent},
-                                                       {"inputs", rows}});
+                                                       {"inputs", inputOrder}});
         CHECK(made.ok && doc.isAlive(made.affectedEntity), "F27 both old parents are released before testing links");
         if (!made.ok || !doc.isAlive(made.affectedEntity)) continue;
-        const auto id = guid(made.affectedEntity);
+        const auto id = docGuid(made.affectedEntity);
         auto published = [&] {
             const auto now = doc.findByGuid(id);
-            return doc.isAlive(now) && doc.parentOf(now) == parent && doc.childrenOf(now) == rows &&
-                   doc.selectedEntity() == now && world(child) == a && world(ref) == b;
+            return doc.isAlive(now) && doc.parentOf(now) == parent && doc.childrenOf(now) == inputOrder &&
+                   doc.selectedEntity() == now && docWorld(child) == childPose && docWorld(ref) == refPose;
         };
         CHECK(published() && doc.undoDepth() == 1 && doc.historyBytes(), "F27 one ordered creation preserves shear");
         CHECK(doc.undo() && doc.orderedGuids() == original && doc.selectedEntity() == parent &&
-              doc.parentOf(child) == branch && doc.parentOf(ref) == branch && world(child) == a && world(ref) == b &&
+              doc.parentOf(child) == branch && doc.parentOf(ref) == branch && docWorld(child) == childPose && docWorld(ref) == refPose &&
               doc.redo() && published(), "F27 both generator input orders replay parents, frames and focus");
 
         // The old reference reaches the new parent. The combined edit only
         // works if admission inspects the new source and all remaining edges.
-        EntityCreateDesc other{};
-        other.kind = EntityKind::Group;
-        const auto replacement = doc.createEntity(other);
+        EntityCreateDesc replacementDesc{};
+        replacementDesc.kind = EntityKind::Group;
+        const auto replacement = doc.createEntity(replacementDesc);
         auto source = [&] {
             return kind == EntityKind::Instance ? doc.instanceParams(parent)->sourceGuid
                                                 : doc.clonerParams(parent)->targetGuid;
         };
-        auto move = [&](EntityId next) {
-            const auto hash = next.isValid() ? guid(next).toHex() : std::string{};
+        auto move = [&](EntityId candidateSource) {
+            const auto hash = candidateSource.isValid() ? docGuid(candidateSource).toHex() : std::string{};
             return api.dispatch("scene.update", {{"id", parent}, {"parent", branch}, {"name", std::string("Changed")},
                 {"params", std::string(R"({"object":")") + hash + R"("})"}});
         };
-        const auto pose = world(parent);
+        const auto pose = docWorld(parent);
         const auto focus = doc.selectedEntity();
         const auto depth = doc.undoDepth();
         CHECK(doc.setNameWithUndo(parent, "Pending") && doc.undo(), "F27 prepare source edit Redo");
         const auto retained = doc.historyBytes();
         CHECK(!move(parent).ok && !move(branch).ok && !move(child).ok &&
               !api.dispatch("scene.update", {{"id", parent}, {"parent", branch}}).ok &&
-              doc.historyBytes() == retained && !doc.parentOf(parent).isValid() && source() == guid(branch) &&
+              doc.historyBytes() == retained && !doc.parentOf(parent).isValid() && source() == docGuid(branch) &&
               doc.redo() && doc.names()[doc.toDense(parent)] == "Pending" && doc.undo(),
               "F27 stale or cyclic sources preserve parent, reference, history and Redo");
-        for (auto next : {replacement, EntityId::invalid()}) {
-            const auto target = next.isValid() ? guid(next) : Guid128{};
+        for (auto candidateSource : {replacement, EntityId::invalid()}) {
+            const auto target = candidateSource.isValid() ? docGuid(candidateSource) : Guid128{};
             auto complete = [&] {
-                return doc.parentOf(parent) == branch && source() == target && world(parent) == pose &&
+                return doc.parentOf(parent) == branch && source() == target && docWorld(parent) == pose &&
                        doc.names()[doc.toDense(parent)] == "Changed" && doc.selectedEntity() == focus;
             };
-            CHECK(move(next).ok && complete() && doc.undoDepth() == depth + 1 && doc.undo() &&
-                  !doc.parentOf(parent).isValid() && source() == guid(branch) && world(parent) == pose &&
+            CHECK(move(candidateSource).ok && complete() && doc.undoDepth() == depth + 1 && doc.undo() &&
+                  !doc.parentOf(parent).isValid() && source() == docGuid(branch) && docWorld(parent) == pose &&
                   doc.selectedEntity() == focus && doc.redo() && complete() && doc.undo(),
                   "F27 changing or clearing a source under its previous target replays in one step");
         }
@@ -23981,8 +23981,8 @@ static void testU3vUnifiedAuthorContractAndMerge() {
                   "B3-HIST-01 both name lengths commit and replay exactly");
             return cost;
         };
-        const u64 small = renameCost(1u), large = renameCost(4096u);
-        CHECK(large >= small + 2u * (4096u - 32u),
+        const u64 shortCost = renameCost(1u), longCost = renameCost(4096u);
+        CHECK(longCost >= shortCost + 2u * (4096u - 32u),
               "B3-HIST-01 history includes heap storage for both retained names");
     }
 
