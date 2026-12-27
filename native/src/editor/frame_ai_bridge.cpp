@@ -976,7 +976,8 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 return {false, "arguments.parent must be string", {}, "INVALID_ARGUMENT"};
             CommandArg converted{};
             if (!coerceJsonToArg(*useV, param->type, scene, converted)) {
-                if (parent) return {false, "Object not found: " + useV->sVal, {}, "NOT_FOUND"};
+                if (parent || (!legacy && toolName == "scene.update" && k == "id" && useV->kind == JsonVal::Kind::String))
+                    return {false, "Object not found: " + useV->sVal, {}, "NOT_FOUND"};
                 return {false, "Invalid JSON argument type for '" + k + "' in tool '" + toolName + "'"};
             }
             cargs[k] = std::move(converted);

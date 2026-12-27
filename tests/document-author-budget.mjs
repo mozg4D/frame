@@ -67,7 +67,7 @@ async function exercise(call,{original,inverse,added,allowed},label){
     await conflict(()=>replace(call,'scene',added.records,token));
     assert.deepEqual(await check(call,inverse,'Before',[0,1],label+' reserved'),token);
   }else{
-    await assert.rejects(action,e=>e.code?e.code==='LIMIT_EXCEEDED':/author.*(?:limit|capacity)/i.test(e.message));
+    await assert.rejects(action,{code:'LIMIT_EXCEEDED'});
     assert.deepEqual(await check(call,original,'Before',[0,1],label+' refused'),pending);
   }
   const file=await save(call);

@@ -1249,6 +1249,8 @@ try {
     return reply.result;
   };
   const native=(name,args={})=>api.call(name,args);
+  // Keep failed atomic batch receipts intact for the interchange checks.
+  const documentCall=(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args);
   const start=await web('diagnostics.frame');
   assert.ok(start.wasm.ready);
   assert.equal(start.coreSourceId,id,'Stale WASM source identity');
@@ -1275,14 +1277,14 @@ try {
   } else if(!authorOnly) {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
-    const interchange=await documentHash(web,(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args),session.page);
+    const interchange=await documentHash(web,documentCall,session.page);
     const resultDir=join(repoRoot,'tests/results/unified-core');
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
   if(!inventory && !process.argv.includes('--history-only')) {
     const {authorInterchange}=await import('./document-author-interchange.mjs');
     const filter=authorOnly?option('only',''):'';
-    const results=await authorInterchange(web,native,filter);
+    const results=await authorInterchange(web,documentCall,filter);
     const dir=join(repoRoot,'tests/results/unified-core');
     await mkdir(dir,{recursive:true});
     await writeFile(join(dir,filter?'author-focused.json':'author-interchange.json'),

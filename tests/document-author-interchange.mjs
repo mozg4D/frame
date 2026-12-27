@@ -6,6 +6,10 @@ import {authorStringOrderInterchange} from './document-author-string-order.mjs';
 import {authorNumberTypes} from './document-author-numbers.mjs';
 import {authorDictionaryInterchange} from './document-author-dictionary.mjs';
 import {authorExactEditInterchange} from './document-author-exact-edit.mjs';
+import {authorCapacityInterchange} from './document-author-capacity.mjs';
+import {authorBudgetInterchange} from './document-author-budget.mjs';
+import {authorDuplicateRefusal,authorDuplicateRollback,authorLedgerInterchange,
+  authorDuplicateGroups,authorFullHistoryRollback} from './document-author-ledger.mjs';
 
 // Independently authored cases use the same throwing adapters and clean scenes.
 // A focused run can use --author-only --only=dictionary,stringOrder.
@@ -15,10 +19,17 @@ const checks={
   numbers:authorNumberTypes,
   stringOrder:(web,native)=>authorStringOrderInterchange(web,native,save),
   dictionary:authorDictionaryInterchange,
-  exactEdit:authorExactEditInterchange
+  exactEdit:authorExactEditInterchange,
+  capacity:authorCapacityInterchange,
+  budget:authorBudgetInterchange,
+  duplicateRefusal:authorDuplicateRefusal,
+  duplicateRollback:authorDuplicateRollback,
+  ledger:authorLedgerInterchange,
+  duplicateGroups:authorDuplicateGroups
 };
 export async function authorInterchange(web,native,filter){
   if(filter==='cost')return {cost:{Web:await authorCost(web),EXE:await authorCost(native)}};
+  if(filter==='fullHistory')return {fullHistory:await authorFullHistoryRollback(web,native)};
   const names=filter?filter.split(','):Object.keys(checks);
   const results={};
   for(const name of names){

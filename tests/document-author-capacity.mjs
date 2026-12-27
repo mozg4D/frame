@@ -32,7 +32,7 @@ async function check(call,owner,data,name,depth,label,selection=selected){
   return {token,values};
 }
 
-const exhausted=e=>e.code?e.code==='LIMIT_EXCEEDED':/author.*(?:limit|capacity)|retired.*(?:limit|capacity)/i.test(e.message);
+const exhausted={code:'LIMIT_EXCEEDED'};
 
 async function exercise(call,input,label){
   const {owner,active,changed,first,second,original,seed}=input;
@@ -51,8 +51,7 @@ async function exercise(call,input,label){
     await check(call,owner,original,'Renamed',[1,1],label+' '+step),pending);
   await conflict(()=>replace(call,owner,[changed],before.token));
   await unchanged('stale author');
-  await assert.rejects(()=>rename(call,'Stale',before.values),
-    e=>e.code?e.code==='CONFLICT':/Native field changed/i.test(e.message));
+  await conflict(()=>rename(call,'Stale',before.values));
   await unchanged('stale field');
   await rename(call,'Renamed',pending.values);
   await unchanged('field no-op');

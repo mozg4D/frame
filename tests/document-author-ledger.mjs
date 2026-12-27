@@ -38,7 +38,7 @@ async function start(call,seed,focus,label){
 }
 
 async function limit(action){
-  await assert.rejects(action,e=>e.code?e.code==='LIMIT_EXCEEDED':/author identity reservation document limit/i.test(e.message));
+  await assert.rejects(action,{code:'LIMIT_EXCEEDED'});
 }
 
 // Unlike empty or stale requests, this one has valid input and a real source.

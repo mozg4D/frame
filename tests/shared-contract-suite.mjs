@@ -2,6 +2,7 @@
 // Chromium against window.frameAI. It does not import either implementation.
 // Small representation projections below count actual arrays/counters; exact
 // public response-shape conformance has separate, strict cases.
+import {duplicateCases} from './scene-duplicate-explicit.mjs';
 
 export const SHARED_PRIMITIVES=['square','circle','polyhedron','text','helix','gear','pulley','cube','cylinder','tube','sphere','capsule','nut','washer','bolt'];
 export const SHARED_SHADING=['solid','wireframe','solid-wire','isoparms','solid-isoparms','off','render','render-wire','render-isoparms'];
@@ -70,6 +71,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
   };
   const add=(id,family,run,{intent='behavior'}={})=>cases.push({id,family,run,intent});
   const history=action=>call('edit.history',{action});
+  duplicateCases({add,call,check,create,history,inspect,rejected});
   const roundtrip=async(mode='base64')=>{
     if(mode==='base64'){
       const exported=await call('scene.export',{includeData:true});
