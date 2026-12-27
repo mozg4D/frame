@@ -2,6 +2,46 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ad projected spline editing
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/0fd777f8c8ba66791ee8e31ecb26d6086f2f73df) · [Evidence](evidence/U3ad.json) · Source `a961eed1` · Version `2026 28 dec 00:14` · Core `953ca22050c559f7c071233db624a7ce4dd3d64939f6d4a0c7de2d0863cffe30`
+
+**Screen-space cuts.** The desktop command treated screen coordinates as local millimetres. On the [original case](../tests/spline-line-cut-interchange.mjs) a line over a 12 mm segment missed, while a line near the screen corner cut it. The new desktop command and its two-click tool use the active pane, camera and Float64 owner transform. The [portable kernel](src/geometry/spline_line_cut.cpp) projects the cubic, finds ordered hits and splits the cage for both hosts. Two cuts on a hard span keep zero handles. A connected bent path splits an explicit cell in two and retains the oriented rim. A miss or malformed request leaves the document and pending Redo intact.
+
+**Creation plane.** Desktop creation could use a cached Perspective camera after a view switch. In Right, local [7, 2, 3] became world [7, −3, 2] and a projected edge could collapse. Creation, projection, picking and cutting now read the same active pane. Tested editable splines and Square in all four views on each host.
+
+**Split and persistence.** [One C++ implementation](src/geometry/spline_authoring.cpp) handles the clamp, de Casteljau points and handle rules. The browser transfers one fixed span for a direct Split and keeps sequence insertion, cell references and ID allocation local. Desktop Split and both Line Cut paths share insertion in C++. When a browser opens a desktop HASH it now preserves an omitted per-edge angle. Merging different cage defaults records a local override only where needed.
+
+**Scope.** WebGPU supplies depth samples to the cut plan. Windows uses the current evaluated opaque geometry. Clipping, transparent materials and edge coverage need further comparisons. The hosts publish the edited cage, selection and history. The physical Windows input path and detached tools still need testing.
+
+**Cost.** The [Split probe](../tests/spline-split.mjs) exercises both WASM adapters and compares 8,192 editor splits with the previous JavaScript algorithm. Times include the host edits and show the median of nine runs per case in milliseconds.
+
+| Edges | Selected | Prior JS | Shared Split |
+| ---: | ---: | ---: | ---: |
+| 2 | 1 | 0.0017 | 0.0013 |
+| 64 | 1 | 0.0028 | 0.0024 |
+| 4096 | 1 | 0.0749 | 0.0794 |
+| 128 | 128 | 0.3177 | 0.2715 |
+| 512 | 512 | 3.07 | 2.88 |
+
+On 8,192 edges the complete Line Cut adapter took 42.58 → 19.82 ms on a miss, 55.31 → 29.93 ms for one through hit and 54.50 → 50.41 ms with a visible mask. Through cuts now cross WASM once. Depth filtering still needs the plan and apply calls. The masked path was slower for 16 edges (0.1249 → 0.1303 ms) and 2,048 edges (12.80 → 14.23 ms). The Node probe compares identical results and unchanged input against U3ac. It excludes worker transport, GPU depth reads and presentation.
+
+**Checks.** Release pair, offline editor and both isolated Players, 183 author routes including ordered 4 MiB inverse transfers, 113 native modeling checks, 114 Split contract checks, 36 exact wire checks, 243 WebGPU surface checks and 22 polygon gesture checks. PWA and EXE each produced [3, 2] vertices for the screen and local probes. Both saved versions returned through HASH. Four host combinations passed 1,552 cage checks including controls, with 32 separately reported signed-zero observations. Six isolated Windows two-click cases exercised the event handler on synthetic input. HOME used DPR 1, RTX 2080 Ti and Atomic where applicable.
+
+**Inventory and size.** The [review](../tools/inventory/architecture.py) now tracks 28 shared decisions, 20 partial commands, 7 independent implementations, 6 platform adapters and 42 checked removals. One shared decision covers span subdivision and one covers projected topology edits. Two partial routes retain host state and depth adapters. The old local-XY cutter and five other duplicate paths are gone. The new module adds one export for Split. Raw WASM fell by 432 B and Brotli 11 grew by 1,579 B. The MSVC map exposes the desktop caller and its caller, with no separate splitSpan entry. The WASM map exposes splitSpan. The inventory also requires the actual calls in the source.
+
+| Bytes | U3ad | Change from U3ac |
+| --- | ---: | ---: |
+| Inline JS | 3,973,389 | +1,192 |
+| Shared C++ | 5,384,106 | −6,900 |
+| Desktop C++ | 3,977,345 | +7,373 |
+| WASM adapter C++ | 517,662 | +933 |
+| C++ headers | 1,450,409 | +1,282 |
+| `index.html` | 4,211,750 | +1,192 |
+| `wasm/frame-core.wasm` | 5,560,689 | −432 |
+| `Frame.exe` | 24,605,934 | +6,283 |
+| `Frame.html` | 8,992,093 | +2,859 |
+
 ## U3ac Wire navigation
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/72a9b17a8f8890e52a19570020d61f816cd748fd) · [Evidence](evidence/U3ac.json) · Source `25cbb18b` · `2026 27 dec 23:49` · Core `37bbce3e2eb3bc005b56e372b7d1e937900f9bfa09152ba83d7ce28a0036ba14`

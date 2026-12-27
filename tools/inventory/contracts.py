@@ -373,7 +373,6 @@ def public_rows(scan, sources, registry):
     edit = 'geometry/spline_edit.cpp'
     wire = 'native/wasm/wasm_web_accel_api.cpp'
     cut = 'geometry/spline_line_cut.cpp'
-    commands = 'editor/frame_ai_editing.cpp'
     pane = 'editor/selection_tools.cpp'
     add('Spline Split', 'portable cubic subdivision',
         locate(sources, spline, 'bool splitSpan(', 'u32 splitSegment(', 'if (!splitSpan(') +
@@ -392,7 +391,7 @@ def public_rows(scan, sources, registry):
                'spline_authoring::splitSegment(result, current,', 'connectSplineCellPaths(result, firstBridge)') +
         locate(sources, 'geometry/spline_patch.cpp', 'void connectSplineCellPaths(', 'if (insertSplineCellPath(') +
         locate(sources, pane, 'bool cutSplineInView(', 'spline_line_cut::execute(sd->cage, std::move(options)') +
-        locate(sources, commands, 'if (!cutSplineInView(scene, id,') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'if (!cutSplineInView(scene, id,') +
         locate(sources, APP, 'if (!editor::cutSplineInView(') +
         locate(sources, wire, 'frame_wasm_spline_line_cut(', 'frame::spline_line_cut::execute(') +
         locate(sources, WEB, 'async function cutSpline(', 'await FrameSpline.cutPlan(data, options)',

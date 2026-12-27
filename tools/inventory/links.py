@@ -294,11 +294,20 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     for key, (decision, caller, names) in operations.items():
         decision, caller = 'frame::' + decision, 'frame::' + caller
         abi = ['frame_wasm_spline_' + name for name in names]
+        # MSVC folds splitSpan into splitSegment in Release. Require both native
+        # call levels plus the separate WASM decision and its live ABI. The
+        # source contract also checks the actual call in each adapter.
+        if key == 'splineSplit':
+            proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
+        else:
+            proof = {decision, caller} <= pc
         if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'} - objects or
-                {decision, caller} - pc or set(abi) - linked):
+                not proof or set(abi) - linked):
             raise ValueError('Missing linked spline operation ' + key)
         result[key] = dict(implementation=decision, desktop=caller, wasmExports=abi,
-                           wasmStandalone=decision in web)
+                           desktopStandalone=decision in pc, wasmStandalone=decision in web)
+        if key == 'splineSplit':
+            result[key]['desktopEntry'] = 'frame::spline_edit::subdivideSegmentAt'
     return result
 
 
