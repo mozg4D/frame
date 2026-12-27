@@ -256,3 +256,92 @@ test('B2-08 dense arrays use their own length descriptor and keep index order', 
   assert.throws(() => data.json(fakeLength), invalid);
   assert.equal(gets, 0);
 });
+
+test('B2-09 repeated key order never reuses a value, a descriptor or a collation tie', () => {
+  const first = {z: 1, é: 'composed', ['e\u0301']: 'combining', a: 2};
+  const reversed = Object.fromEntries(Object.entries(first).reverse());
+  const rows = [first, first, {...first, z: 3}, reversed, {...reversed, z: 4},
+    {z: 5, b: 'same size', a: 6, c: 'new keys'}, {...first, a: 7}];
+  const copy = data.json(rows);
+  assert.deepEqual(copy, rows);
+  assert.deepEqual(FrameValue.encode(copy), FrameValue.encode(rows));
+  assert.notEqual(copy[0], copy[1]);
+  let reads = 0;
+  const accessor = Object.defineProperty({...first}, 'a', {get() { reads++; return 4; }});
+  assert.throws(() => data.json([first, first, first, accessor]), invalid);
+  assert.equal(reads, 0);
+  assert.throws(() => data.json([first, first, {...first, constructor: 0}]), invalid);
+});
+
+test('B2-09 opaque keys never depend on locale', () => {
+  const records = Array.from({length: 512}, (_, i) => row(i));
+  const compare = String.prototype.localeCompare;
+  let calls = 0;
+  String.prototype.localeCompare = function(...args) {
+    calls++;
+    return Reflect.apply(compare, this, args);
+  };
+  let copy;
+  try { copy = data.json(records); }
+  finally { String.prototype.localeCompare = compare; }
+  assert.deepEqual(copy, records);
+  assert.equal(calls, 0);
+});
+
+test('G13-04 independent UTF-8, UTF-16 and interned reference bytes agree', () => {
+  // Build these two spellings independently of the production encoder.
+  const literal = (text, wide = false) => {
+    const bytes = Buffer.from(text, wide ? 'utf16le' : 'utf8');
+    const n = wide ? text.length : bytes.length;
+    const count = n < 128 ? [n] : [128 | (n & 127), n >> 7];
+    return [wide ? 12 : 7, ...count, ...bytes];
+  };
+  const wire = (field, wide, key = 1) => Uint8Array.from([
+    10, 3, ...literal('kind'), ...literal('field'),
+    ...literal('owner'), ...literal(owner),
+    8, key, ...literal(field, wide)
+  ]);
+  const boundary = 'param:' + 'x'.repeat(120) + '📐';
+  for (const wide of [false, true]) {
+    for (const field of ['param:"Ω"\\📐', boundary]) {
+      const input = wire(field, wide), expected = {kind: 'field', owner, field};
+      assert.equal(frameWasm.authorValidate(1, input), '');
+      const ref = data.reference(FrameValue.decode(input));
+      input.fill(0);
+      assert.deepEqual(ref, expected);
+      assert.deepEqual(FrameValue.encode(expected), wire(field, false));
+    }
+    for (const invalidBytes of [wire('', wide), wire(boundary + 'x', wide),
+      wire('name', wide, 0), wire('name', wide, 9)]) {
+      assert.notEqual(frameWasm.authorValidate(1, invalidBytes), '');
+      assert.throws(() => data.reference(FrameValue.decode(invalidBytes)));
+    }
+  }
+  const malformed = wire('bad\udfff', true);
+  assert.notEqual(frameWasm.authorValidate(1, malformed), '');
+  assert.throws(() => data.reference(FrameValue.decode(malformed)), invalid);
+});
+
+test('B2-10 WASM checks canonical bytes when UTF-16 input expands near the limit', () => {
+  // Both lengths use three varint bytes in tag 12. A canonical UTF-8
+  // representation expands the CJK text and may intern repeated strings.
+  const wide = text => {
+    const n = text.length;
+    assert.ok(n >= 16384 && n < 2097152);
+    return Buffer.concat([Buffer.from([12, 128 | (n & 127), 128 | ((n >> 7) & 127), n >> 14]),
+      Buffer.from(text, 'utf16le')]);
+  };
+  const prefix = '測'.repeat(1000000), start = wide(prefix);
+  for (const suffix of ['x', 'xy', 'xyz']) {
+    const tail = '量'.repeat(398097) + suffix;
+    const wire = Buffer.concat([Buffer.from([9, 2]), start, wide(tail)]);
+    assert.ok(wire.byteLength < data.limits.bytes);
+    const canonical = FrameValue.encode([prefix, tail]);
+    assert.equal(canonical.byteLength, data.limits.bytes - 2 + suffix.length);
+    const result = frameWasm.authorValidate(0, wire);
+    if (suffix === 'xyz') assert.match(result, /encoded limit/);
+    else assert.equal(result, '');
+  }
+  const interned = Buffer.concat([Buffer.from([9, 2]), start, Buffer.from([8, 0])]);
+  assert.equal(frameWasm.authorValidate(0, interned), '');
+});
