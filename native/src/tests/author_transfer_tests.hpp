@@ -193,8 +193,8 @@ static void testAuthorTransfer() {
                           "G15-04 no incoming root leaves existing legacy links untouched");
                 } else {
                     bool remapped = false;
-                    if (root) for (const auto& [id, rec] : root->records)
-                        if (author_rules::isValidHex32(id) && refValue(&rec, 0, "owner") == fresh.toHex()) remapped = true;
+                    if (root) for (const auto& [mappedId, rec] : root->records)
+                        if (author_rules::isValidHex32(mappedId) && refValue(&rec, 0, "owner") == fresh.toHex()) remapped = true;
                     CHECK(remapped, "C-147 typed legacy root links receive fresh canonical IDs");
                 }
             }

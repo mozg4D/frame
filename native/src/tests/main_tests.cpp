@@ -24726,8 +24726,20 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         clSc.setSelection(std::array<EntityId, 1>{hero});
                         SceneClipboard clip; clip.copySelected(clSc);
                         const u64 clHb0 = clSc.historyBytes();
-                        CHECK(!clip.paste(clSc, true).empty() && (clSc.historyBytes() - clHb0) >= 400000ull,
-                              "C-151 SceneClipboard::paste accounts root authorEnvelopeHeapBytes");
+                        // A typed exchange retains the displaced root only. Paste
+                        // displaces one payload. Undo displaces both live copies.
+                        const auto oneRoot = [&] {
+                            return clSc.historyBytes() >= clHb0 + bigR.payload.size() &&
+                                   clSc.historyBytes() < clHb0 + 2 * bigR.payload.size();
+                        };
+                        CHECK(!clip.paste(clSc, true).empty() && oneRoot(),
+                              "C-151 Paste retains one displaced root without duplicating the live payload");
+                        const u64 pastedBytes = clSc.historyBytes();
+                        CHECK(clSc.undo() && clSc.historyBytes() >= pastedBytes + bigR.payload.size() &&
+                              clSc.historyBytes() >= clHb0 + 2 * bigR.payload.size(),
+                              "C-151 Redo accounts both payloads in the displaced merged root");
+                        CHECK(clSc.redo() && oneRoot(),
+                              "C-151 Redo returns the merged root to the scene and releases its history charge");
 
                         // C-201: palette compaction removes ghost Default chip
                         SceneStore mSc; std::vector<CanonicalMesh> mMs; mSc.setCanonicalMeshesRef(&mMs); mSc.ensureDefaultMaterial();
