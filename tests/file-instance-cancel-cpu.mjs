@@ -87,4 +87,71 @@ for (const phase of phases) {
     assert.deepEqual(root,envelope,phase);
   }
 }
-console.log('PASS file instance cancellation (' + phases.length + ' CPU cases)');
+
+// A successful localization uses checkpoint, not commitObjectCopy. Simulate
+// the grouped Undo followed by A2's reverse-order callbacks on full rollback.
+const batches = ['file','shared root','ordinary Undo','new document'];
+for (const phase of batches) {
+  const nodes = [], {FrameAuthorData:data} = authorRuntime({nodes});
+  const id = n => n.toString(16).padStart(32,'0');
+  const record = (n,refs=[]) => ({id:id(n),kind:'source',revision:0,name:'Test',
+    payload:{language:'text',text:'Test'},refs});
+  const envelope = (...records) => ({version:1,revision:1,records,retired:[id(3)]});
+  const shared = phase !== 'file', batch = {}, copies = [];
+  const original = shared ? envelope(record(1)) : null;
+  let root = original, commits = 0;
+  data.attach(() => root, value => root = value);
+  data.installed();
+  const authorData = envelope(record(2,shared ? [{kind:'record',owner:'scene',id:id(1)}] : []));
+  const source = {type:'group',nativeHash:id(4),authorData};
+  const env = {
+    globalThis:{frameAtomicPending:()=>batch}, FrameAuthorData:data, FrameHash:{K:{parameters:0}},
+    FrameFileSources:{flush(){},state:()=>({})}, FrameSpline:{flush(){},request(){}},
+    replicaQueue:Promise.resolve(), snapshot:()=>({}), objectReference:()=>source,
+    poseObjects:()=>[{hash:id(4),type:0,authoring:{authorData}},{hash:id(5),type:0}],
+    frameNodeByHash:hash=>hash === id(4) ? source : {}, objectDescendants:hash=>[hash],
+    objectPivot:()=>[], FM:{pack:x=>x,inv:x=>x}, restoreStructure(){}, checkpoint(){commits++;},
+    async duplicateGizmoObjects(g) {
+      const hash = id(10 + commits), mapped = id(20 + commits);
+      g.copyBefore = {authorData:data.root()};
+      g.copyCreated = [];
+      g.copySpecs = [{hash,authoring:{authorData}}];
+      g.copyMapping = new Map([[id(4),hash]]);
+      g.rollbackAuthor = data.provisionalCopies(g.copySpecs);
+      const incoming = g.clipboard.records.get(0)?.value.authorData;
+      assert.equal(!!incoming,shared,phase);
+      const merged = incoming ? data.merge(data.root(),incoming,g.copyMapping,new Map([[id(1),mapped]])) : data.root();
+      data.reserveObjects(g.copySpecs,merged)();
+      nodes.push({nativeHash:hash,authorData});
+      data.setRoot(merged);
+      g.authorPublished = true;
+      copies.push(hash);
+    }
+  };
+  const run = Function(...Object.keys(env),'const scene={};\n' + unpack + '\nreturn unpackInstance;')(...Object.values(env));
+  const count = shared ? 2 : 1;
+  for (let i=0;i<count;i++)
+    await run({nativeHash:id(5),params:shared ? {object:id(4)} : {file:'part.hash'}});
+  assert.equal(commits,count,phase);
+  assert.equal(batch.authorRollbacks?.length,count,phase);
+  nodes.length = 0;
+  data.setRoot(data.history(original,data.root()));
+  for (const hash of copies) assert.ok(data.history(null,null,hash),phase);
+  if (shared) assert.ok(root.retired.includes(id(20)) && root.retired.includes(id(21)),phase);
+  if (phase === 'ordinary Undo') continue;
+  if (phase === 'new document') {
+    data.invalidateDocument();
+    root = envelope(record(30));
+    data.installed();
+    data.reserveObjects([{hash:copies[0],authoring:{authorData:envelope(record(31))}}])();
+  }
+  for (const discard of batch.authorRollbacks.reverse()) discard();
+  for (const hash of copies) {
+    const retained = data.history(null,null,hash);
+    if (phase === 'new document' && hash === copies[0]) assert.deepEqual(retained.retired,[id(3),id(31)],phase);
+    else assert.equal(retained,null,phase);
+  }
+  assert.deepEqual(root,phase === 'new document' ? envelope(record(30)) : original,phase);
+  assert.deepEqual(data.history(root,null),root,phase);
+}
+console.log('PASS file instance cancellation (' + (phases.length + batches.length) + ' CPU cases)');
