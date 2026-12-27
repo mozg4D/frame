@@ -1345,7 +1345,7 @@ static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& sh
         };
         cad::UniteParams up{};
         up.resolution = 64u;
-        up.smoothing  = 0.0;
+        up.smoothingMm  = 0.0;
         up.optimize   = 0u;
         up.fast       = true;
         CanonicalMesh cpuM{}, gpuM{};
@@ -1386,7 +1386,7 @@ static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& sh
         };
         cad::UniteParams up{};
         up.resolution = 64u;
-        up.smoothing  = 0.0;
+        up.smoothingMm  = 0.0;
         up.optimize   = 75u;
         up.fast       = false;
         CanonicalMesh cpuM{}, gpuM{};
@@ -1408,7 +1408,7 @@ static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& sh
         };
         cad::UniteParams up{};
         up.resolution = 96u;
-        up.smoothing  = 0.022; // 22 mm -> radius/cellSize ~13.6 > 8 -> step=2 -> exercises filter + restore + relax!
+        up.smoothingMm  = 22.0; // 22 mm -> radius/cellSize ~13.6 > 8 -> step=2 -> exercises filter + restore + relax!
         up.optimize   = 25u;
         up.fast       = false;
         CanonicalMesh cpuM{}, gpuM{};
@@ -1430,7 +1430,7 @@ static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& sh
         };
         cad::UniteParams up{};
         up.resolution = 512u;
-        up.smoothing  = 0.0;
+        up.smoothingMm  = 0.0;
         up.optimize   = 0u;
         up.fast       = true;
 
@@ -1461,7 +1461,7 @@ static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& sh
         // Smoothed 256 fillet benchmark (highlights Eikonal + slit-protected blur + restore on DX12 Compute vs CPU)
         cad::UniteParams upSm{};
         upSm.resolution = 256u;
-        upSm.smoothing  = 0.008; // 8 mm fillet -> ~13 cells -> step=2 filter + restore!
+        upSm.smoothingMm  = 8.0; // 8 mm fillet -> ~13 cells -> step=2 filter + restore!
         upSm.optimize   = 25u;
         upSm.fast       = false;
         CanonicalMesh gpuSm{}, cpuSm{};
@@ -5604,7 +5604,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         };
         cad::UniteParams up{};
         up.resolution = 28;
-        up.smoothing  = 0.12;
+        up.smoothingMm  = 120.0;
         up.optimize   = 0;
         CanonicalMesh united{};
         CHECK(cad::computeMeshUnite(ops, up, united), "Volumetric SDF Unite succeeds");
@@ -7478,7 +7478,7 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         CanonicalMesh uB = primitives::makeSphere(0.6f, 16, 12);
         std::vector<cad::UniteOperand> ops = {{&uA, Mat4d::identity()}, {&uB, Mat4d::translation({0.45, 0.45, 0.45})}};
         CanonicalMesh uOut{};
-        cad::UniteParams up{}; up.resolution = 28; up.smoothing = 0.04; up.fast = false;
+        cad::UniteParams up{}; up.resolution = 28; up.smoothingMm = 40.0; up.fast = false;
         CHECK(cad::computeMeshUnite(ops, up, uOut) && uOut.indices.size() >= 300,
               "Hermite QEF Dual Contouring Unite produces solid smooth union");
 
@@ -14106,7 +14106,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         sc.setLocalTransform(s2.affectedEntity, Mat4d::translation({0.055, 0.0, 0.0}));
         const EntityId uPair[2] = {s1.affectedEntity, s2.affectedEntity};
         sc.setSelection(uPair);
-        const auto un = editor::createUnite(sc, {.resolution = 512, .smoothing = 0.004, .fast = false});
+        const auto un = editor::createUnite(sc, {.resolution = 512, .smoothingMm = 4.0, .fast = false});
         CHECK(un.ok && sc.uniteParams(un.affectedEntity) && sc.uniteParams(un.affectedEntity)->resolution == 512u &&
               sc.parentOf(s1.affectedEntity) == un.affectedEntity && sc.parentOf(s2.affectedEntity) == un.affectedEntity,
               "W6.3 OP-08.06 Unite wraps spheres & supports resolution up to 512");
@@ -19219,7 +19219,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 {&cA, Mat4d::translation({0.05, 0.0, 0.0}), 0u},
             };
             cad::UniteParams upCubes{};
-            upCubes.resolution = 32u; upCubes.smoothing = 0.0; upCubes.optimize = 0u; upCubes.fast = true;
+            upCubes.resolution = 32u; upCubes.smoothingMm = 0.0; upCubes.optimize = 0u; upCubes.fast = true;
             CanonicalMesh outCubes{};
             CHECK(cad::computeMeshUnite(cubeOps, upCubes, outCubes, &jobs) &&
                   outCubes.indices.size() == 744u * 3u &&
@@ -19236,7 +19236,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 {&mCav, Mat4d::identity(), 0u}, {&mIsl, Mat4d::identity(), 0u},
             };
             cad::UniteParams upCav{};
-            upCav.resolution = 64u; upCav.smoothing = 0.0; upCav.optimize = 75u; upCav.fast = false;
+            upCav.resolution = 64u; upCav.smoothingMm = 0.0; upCav.optimize = 75u; upCav.fast = false;
             CanonicalMesh outCav{};
             const f64 analyticMm3 = 1000.0 + 5.0 * 8.2 * 8.9 - 2.0 * 6.0 * 6.0 + 1.0 * 2.0 * 2.0;
             const bool cavOk = cad::computeMeshUnite(cavOps, upCav, outCav, &jobs);
@@ -19251,14 +19251,14 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 {&dustA, Mat4d::identity(), 0u}, {&dustB, Mat4d::identity(), 0u},
             };
             cad::UniteParams upDust{};
-            upDust.resolution = 8u; upDust.smoothing = 0.0; upDust.optimize = 0u; upDust.fast = true;
+            upDust.resolution = 8u; upDust.smoothingMm = 0.0; upDust.optimize = 0u; upDust.fast = true;
             CanonicalMesh outDust{};
             CHECK(cad::computeMeshUnite(dustOps, upDust, outDust, &jobs) && outDust.indices.empty(),
                   "Phase 2b Unite drops sub-cell solid debris to empty valid mesh");
 
             // Coarse-step (step > 1) smoothing + detail restoration + Quality SDF relaxation
             cad::UniteParams upCoarse{};
-            upCoarse.resolution = 64u; upCoarse.smoothing = 0.025; upCoarse.optimize = 50u; upCoarse.fast = false;
+            upCoarse.resolution = 64u; upCoarse.smoothingMm = 25.0; upCoarse.optimize = 50u; upCoarse.fast = false;
             CanonicalMesh outCoarse{};
             CHECK(cad::computeMeshUnite(cubeOps, upCoarse, outCoarse, &jobs) &&
                   outCoarse.indices.size() >= 300u && cad::computeSignedMeshVolume(outCoarse) > 0.001,
@@ -26568,7 +26568,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                         CHECK(st[1] == 0u, "C-258 finish_surface safely handles OOB/NaN pitch");
 
                                         // C-260 / C90-03: Floating Origin localOrigin preserves 0.4 mm & 2 mm cubes at 1 km & +/-10 km (X & Y)
-                                        cad::UniteParams up{}; up.resolution = 32u; up.smoothing = 0.0; up.optimize = 0u; up.fast = true;
+                                        cad::UniteParams up{}; up.resolution = 32u; up.smoothingMm = 0.0; up.optimize = 0u; up.fast = true;
                                         auto checkMeshQualityMm = [](const CanonicalMesh& m, const Vec3d& expectedCenterM,
                                                                      f64& outSpanX, f64& outSpanY, f64& outSpanZ,
                                                                      Vec3d& outCenterMm, f64& outVolMm3, u32& outDeg) {

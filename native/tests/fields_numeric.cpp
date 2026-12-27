@@ -17,6 +17,11 @@ int main() {
         assert(plant.creaseAngleDeg == degrees);
         assert(stock.creaseAngleDeg == degrees);
     }
+    cad::UniteParams unite;
+    for (const double mm : {0.03, std::nextafter(0.03, 1.), 0., 8.}) {
+        unite.smoothingMm = mm;
+        assert(unite.smoothingMm == mm);
+    }
     std::cout << "sizeof mesh, plant, stock, unite: " << sizeof(mesh) << ' ' << sizeof(plant)
               << ' ' << sizeof(stock) << ' ' << sizeof(cad::UniteParams) << '\n';
 }

@@ -2740,7 +2740,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (const auto* up = scene.uniteParams(sel)) {
                             const bool fMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.uniteParams(e); return p ? p->fast : false; });
                             emitAttrNumRow("resolution",   kUniteRes,    static_cast<f64>(up->resolution), 0);
-                            emitAttrNumRow("smoothing mm", kUniteSmooth, up->smoothing * 1000.0, 6);
+                            emitAttrNumRow("smoothing mm", kUniteSmooth, up->smoothingMm, 6);
                             emitAttrNumRow("optimize %",   kUniteOpt,    static_cast<f64>(up->optimize), 0);
                             BoxStyle fr{}; fr.dir = FlexDir::Row; fr.align = Align::Center; fr.justify = Justify::SpaceBetween; fr.heightDip = 20.0f;
                             yoga.beginBox(fr);

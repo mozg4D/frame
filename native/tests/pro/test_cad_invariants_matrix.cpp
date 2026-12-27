@@ -962,7 +962,7 @@ void runBooleanCase(CaseContext& t,int localIndex) {
         t.check(ok&&meshExact(outputs[0],repeated),"Boolean repeat has exact deterministic output");
     }
     t.step("Unite "+std::string(mode==0?"fast":"qef")+" fixture="+r.name+" scale="+value(scale)+" resolution=24 smoothing=0 optimize=0");
-    cad::UniteParams p;p.resolution=24;p.smoothing=0;p.optimize=0;p.fast=mode==0;
+    cad::UniteParams p;p.resolution=24;p.smoothingMm=0;p.optimize=0;p.fast=mode==0;
     const std::array<cad::UniteOperand,2> operands{{{&r.a,input.xformA,3},{&r.b,input.xformB,7}}};
     CanonicalMesh united;const bool ok=cad::computeMeshUnite(operands,p,united);t.hit(mode==0?"unite.fast":"unite.qef",ok);
     t.check(ok,"valid closed operands accepted by Unite");

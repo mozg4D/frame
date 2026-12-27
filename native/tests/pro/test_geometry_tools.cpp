@@ -2300,7 +2300,7 @@ void addRetopoUniteTests(Suite& suite) {
                 }
                 std::vector<cad::UniteOperand> ops={{&a,Mat4d::identity()}};
                 if(scenario!=3) ops.push_back({&b,Mat4d::identity()});
-                cad::UniteParams p;p.resolution=24;p.smoothing=0;p.fast=fast;p.optimize=0;
+                cad::UniteParams p;p.resolution=24;p.smoothingMm=0;p.fast=fast;p.optimize=0;
                 CanonicalMesh out;
                 REQUIRE(cad::computeMeshUnite(ops,p,out));
                 assertClosed(t,out,components);
@@ -2336,7 +2336,7 @@ void addRetopoUniteTests(Suite& suite) {
                 }
                 std::vector<cad::UniteOperand> ops={{&a,Mat4d::identity()}};
                 if(scenario!=3) ops.push_back({&b,Mat4d::identity()});
-                cad::UniteParams p;p.resolution=48;p.smoothing=0.05;p.fast=fast;p.optimize=0;
+                cad::UniteParams p;p.resolution=48;p.smoothingMm=50.0;p.fast=fast;p.optimize=0;
                 CanonicalMesh out;
                 REQUIRE(cad::computeMeshUnite(ops,p,out));
                 assertClosed(t,out,components);
@@ -2364,7 +2364,7 @@ void addRetopoUniteTests(Suite& suite) {
             // opposing-wall contract should not delete or collapse this plate.
             const auto input=boxMesh({-1,-1,0},{1,1,0.01f});
             const cad::UniteOperand op{&input,Mat4d::identity()};
-            cad::UniteParams p;p.resolution=24;p.smoothing=0.002;p.fast=fast;p.optimize=0;
+            cad::UniteParams p;p.resolution=24;p.smoothingMm=2.0;p.fast=fast;p.optimize=0;
             CanonicalMesh out;
             const bool ok=cad::computeMeshUnite(std::span<const cad::UniteOperand>(&op,1),p,out);
             CHECK(ok);

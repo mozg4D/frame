@@ -1125,12 +1125,11 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                       UniteGpuBackend* gpu) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
-    if (operands.empty() || !std::isfinite(params.smoothing)) return false;
+    if (operands.empty() || !std::isfinite(params.smoothingMm)) return false;
 
     const u32 resolution = std::clamp<u32>(params.resolution, 8u, 2048u);
     const u32 optimize   = std::min<u32>(params.optimize, 100u);
-    const f64 smoothingMm = std::max(0.0, params.smoothing * kMetersToMm);
-    if (!std::isfinite(smoothingMm)) return false;
+    const f64 smoothingMm = std::max(0.0, params.smoothingMm);
 
     // 1. Collect & transform operand triangles into Float64 millimeters, then rebase to local
     //    Floating Origin before narrowing to float32 so distant parts keep full sub-mm precision (C-260).

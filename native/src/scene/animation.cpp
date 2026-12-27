@@ -196,8 +196,8 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
     if (path == "extrude.bevel")
         return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams,
                                       &cad::ExtrudeParams::bevelSize, &cad::ExtrudeParams::startBevelSize, &cad::ExtrudeParams::endBevelSize);
-    if (path == "unite.smoothing")
-        return captureParameterFields(scene, target, &SceneStore::uniteParams, &SceneStore::setUniteParams, &cad::UniteParams::smoothing);
+    if (path == "unite.smoothing" || path == "param:smoothing")
+        return captureParameterFields(scene, target, &SceneStore::uniteParams, &SceneStore::setUniteParams, &cad::UniteParams::smoothingMm);
     if (path == "cloner.radius")
         return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::radius);
     if (path == "cloner.angle")
@@ -981,9 +981,11 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                     scene.setExtrudeParams(eid, next, false);
                     anyMutated = true;
                 }
-            } else if (p == "unite.smoothing") {
+            } else if (p == "unite.smoothing" || p == "param:smoothing") {
                 if (const cad::UniteParams* up = scene.uniteParams(eid)) {
-                    cad::UniteParams next = *up; next.smoothing = std::max(0.0, val);
+                    const f64 mm = p == "unite.smoothing" ? val * 1000.0 : val;
+                    if (!std::isfinite(mm)) continue;
+                    cad::UniteParams next = *up; next.smoothingMm = std::max(0.0, mm);
                     scene.setUniteParams(eid, next, false);
                     anyMutated = true;
                 }

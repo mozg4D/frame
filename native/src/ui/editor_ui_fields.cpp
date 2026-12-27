@@ -131,8 +131,10 @@ bool EditorUi::resolveFieldAnimChannel(const SceneStore& scene,
         }
     } else if (fid == kUniteSmooth) {
         if (const auto* up = scene.uniteParams(selE)) {
-            outCh = AnimChannelKind::CustomProperty; outPropPath = "unite.smoothing";
-            if (outRawVal) *outRawVal = up->smoothing;
+            outCh = AnimChannelKind::CustomProperty;
+            const bool metres = scene.animation().findTrack(outGuid, outCh, "unite.smoothing") != nullptr;
+            outPropPath = metres ? "unite.smoothing" : "param:smoothing";
+            if (outRawVal) *outRawVal = metres ? up->smoothingMm * 0.001 : up->smoothingMm;
             if (outLabel) *outLabel = truncStr(eName, 8) + ".smooth";
             return true;
         }
@@ -1378,7 +1380,7 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             if (const cad::UniteParams* up = scene.uniteParams(tgt)) {
                 cad::UniteParams next = *up;
                 if (fieldId == kUniteRes)         next.resolution = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 2048l));
-                else if (fieldId == kUniteSmooth) next.smoothing  = std::clamp(newValue * 0.001, 0.0, 100.0);
+                else if (fieldId == kUniteSmooth) next.smoothingMm = std::clamp(newValue, 0.0, 100000.0);
                 else                              next.optimize   = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 100l));
                 scene.setUniteParams(tgt, next, perItemUndo);
             }
@@ -1715,7 +1717,7 @@ f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u3
     if (const cad::LatheParams* lp = scene.latheParams(sel); lp && fieldId == kLatAngle) return lp->angleDeg;
     if (const cad::UniteParams* up = scene.uniteParams(sel)) {
         if (fieldId == kUniteRes)    return static_cast<f64>(up->resolution);
-        if (fieldId == kUniteSmooth) return up->smoothing * 1000.0;
+        if (fieldId == kUniteSmooth) return up->smoothingMm;
         if (fieldId == kUniteOpt)    return static_cast<f64>(up->optimize);
     }
     if (const plants::PlantParams* pp = scene.plantParams(sel)) {

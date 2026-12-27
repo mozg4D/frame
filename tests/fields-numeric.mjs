@@ -5,6 +5,8 @@ import {pathToFileURL} from 'node:url';
 const next44 = 44.00000000000001;
 const owner = 'a'.repeat(32), missing = 'f'.repeat(32);
 const angle = 'param:crease angle';
+const smoothing = 'param:smoothing', next03 = 0.030000000000000002;
+const unite = 'b'.repeat(32);
 const row = ({owner, field, epoch, revision}, value) => ({owner, field, epoch, revision, value});
 
 async function cpuFields() {
@@ -13,6 +15,8 @@ async function cpuFields() {
     fragment('const approximation =', 'const generatorTypes =') + ';return definitions;')();
   const params = {'crease angle': 44};
   const nodes = [{id: 'mesh', nativeHash: owner, type: 'mesh', name: 'Fold', visible: true, params}];
+  nodes.push({id: 'unite', nativeHash: unite, type: 'unite', name: 'Fillet', visible: true,
+    params: {resolution: 8, smoothing: 0, optimize: 0, fast: true}});
   let commits = 0;
   const rt = authorRuntime({nodes, definitions,
     FramePlugins: {owner: () => null, referenceField: () => false, parameterPatch: (_, p) => p},
@@ -33,7 +37,23 @@ async function cpuFields() {
     assert.deepEqual(fields.read(owner, angle), after);
   }
   assert.equal(commits, 5);
-  console.log('PASS G16-02/03, PWA field adapter, shipped WASM, exact repeats and CAS');
+  for (const value of [.03, next03, 0]) {
+    const before = fields.read(unite, smoothing);
+    const [after] = fields.write([row(before, value)]);
+    assert.equal(after.value, value);
+    assert.equal(after.revision, before.revision + 1);
+    assert.deepEqual(fields.write([row(after, value)]), [after]);
+    assert.throws(() => fields.write([row(before, value)]), {code: 'CONFLICT'});
+    const res = fields.read(unite, 'param:resolution');
+    for (const bad of [7, 8.5, 2049, 1e100]) {
+      assert.throws(() => fields.write([row(after, 8), row(res, bad)]), {code: 'INVALID_ARGUMENT'});
+    }
+    assert.throws(() => fields.write([row(after, -1)]), {code: 'INVALID_ARGUMENT'});
+    assert.deepEqual(fields.read(unite, smoothing), after);
+    assert.deepEqual(fields.write([row(res, 8)]), [res]);
+  }
+  assert.equal(commits, 8);
+  console.log('PASS G16-02/03 and G12-03, PWA field adapter, shipped WASM, exact repeats and CAS');
 }
 
 async function checkHistory(call, undo, redo) {
@@ -99,6 +119,62 @@ async function angleCases(call) {
   return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
 }
 
+async function checkSmoothing(call, id, mm) {
+  const field = await call('fields.read', {owner: id, field: smoothing});
+  assert.equal(field.value, mm);
+  const scene = await call('scene.inspect');
+  assert.equal(scene.objects.find(o => o.hash === id).params.smoothing, mm);
+  return field;
+}
+
+async function smoothingCases(call) {
+  await call('scene.new');
+  const a = await call('scene.create', {type: 'cube'});
+  const b = await call('scene.create', {type: 'cube'});
+  await call('transform.apply', {ids: [b.hash], position: [50, 0, 0]});
+  const {hash: id} = await call('scene.create', {type: 'unite', inputs: [a.hash, b.hash],
+    params: {resolution: 32, smoothing: .03, optimize: 0, fast: true}});
+  const history = action => call('edit.history', {action});
+  const write = (...writes) => call('fields.write', {writes});
+  await history('clear');
+  const initial = await checkSmoothing(call, id, .03);
+  const [changed] = await write(row(initial, next03));
+  assert.equal(changed.value, next03);
+  assert.equal(changed.revision, initial.revision + 1);
+  await checkSmoothing(call, id, next03);
+  await history('undo');
+  const fresh = await checkSmoothing(call, id, .03);
+  await assert.rejects(write(row(initial, 8)), {code: 'CONFLICT'});
+  for (const bad of [7, 8.5, 2049, 1e100]) {
+    await assert.rejects(write(row(fresh, 8), row({...fresh, field: 'param:resolution'}, bad)),
+      {code: 'INVALID_ARGUMENT'});
+  }
+  await assert.rejects(write(row(fresh, -1)), {code: 'INVALID_ARGUMENT'});
+  assert.deepEqual(await write(row(fresh, .03)), [fresh]);
+  await call('scene.update', {id, params: {smoothing: .03}});
+  assert.deepEqual(await checkSmoothing(call, id, .03), fresh);
+  await checkHistory(call, 0, 1);
+  await history('redo');
+  const adjacent = await checkSmoothing(call, id, next03);
+  await write(row(adjacent, 0));
+  await checkSmoothing(call, id, 0);
+  const mesh = () => call('diagnostics.mesh', {id, geometry: true});
+  const sharp = await mesh();
+  await call('scene.update', {id, params: {smoothing: 8}});
+  await checkSmoothing(call, id, 8);
+  const rounded = await mesh();
+  assert.ok(sharp.triangles && rounded.triangles);
+  assert.ok(Math.abs(sharp.signedVolume - rounded.signedVolume) > .001, '8 mm must affect the actual solid');
+  await history('undo');
+  await checkSmoothing(call, id, 0);
+  await history('redo');
+  await checkSmoothing(call, id, 8);
+  await call('scene.update', {id, params: {resolution: 8, smoothing: .03}});
+  await checkSmoothing(call, id, .03);
+  assert.equal((await call('fields.read', {owner: id, field: 'param:resolution'})).value, 8);
+  return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
+}
+
 export async function fieldsNumeric(web, native) {
   const hosts = [['Web', web], ['Native', native]];
   for (const [from, call] of hosts) {
@@ -115,6 +191,20 @@ export async function fieldsNumeric(web, native) {
       await open('edit.history', {action: 'redo'});
       await checkAngle(open, id, 180);
       console.log('PASS G16-02/03', from, 'to', to);
+    }
+    const fillet = await smoothingCases(call);
+    assert.ok(fillet.file);
+    for (const [to, open] of hosts) {
+      await open('scene.new');
+      await open('scene.open', {name: 'fillet.hash', base64: fillet.file});
+      const f = await checkSmoothing(open, fillet.id, .03);
+      await open('fields.write', {writes: [row(f, next03)]});
+      await checkSmoothing(open, fillet.id, next03);
+      await open('edit.history', {action: 'undo'});
+      await checkSmoothing(open, fillet.id, .03);
+      await open('edit.history', {action: 'redo'});
+      await checkSmoothing(open, fillet.id, next03);
+      console.log('PASS G12-03', from, 'to', to);
     }
   }
 }

@@ -862,7 +862,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         if (const auto* up = scene.uniteParams(eid)) {
             if (key == "resolution") return setNum(static_cast<f64>(up->resolution));
-            if (key == "smoothing")  return setNum(up->smoothing * 1000.0);
+            if (key == "smoothing")  return setNum(up->smoothingMm);
             if (key == "optimize")   return setNum(static_cast<f64>(up->optimize));
             if (key == "fast")       return setBool(up->fast);
             return false;
@@ -1585,8 +1585,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                             const u32 r = static_cast<u32>(vl->nVal);
                                             if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
                                         } else if (pName == "smoothing" && vl->kind == MiniJson::Kind::Number) {
-                                            const f64 sm = vl->nVal * 0.001;
-                                            if (nu.smoothing != sm) { nu.smoothing = sm; bag.touchedParams = true; }
+                                            if (nu.smoothingMm != vl->nVal) { nu.smoothingMm = vl->nVal; bag.touchedParams = true; }
                                         } else if (pName == "optimize" && vl->kind == MiniJson::Kind::Number) {
                                             const u32 op = static_cast<u32>(vl->nVal);
                                             if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }

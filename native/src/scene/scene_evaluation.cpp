@@ -1208,7 +1208,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (a.uniteParams.resolution != b.uniteParams.resolution ||
                 a.uniteParams.optimize != b.uniteParams.optimize ||
                 a.uniteParams.fast != b.uniteParams.fast ||
-                std::abs(a.uniteParams.smoothing - b.uniteParams.smoothing) > 1e-12) {
+                a.uniteParams.smoothingMm != b.uniteParams.smoothingMm) {
                 return false;
             }
         }

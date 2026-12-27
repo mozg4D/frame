@@ -818,7 +818,7 @@ void runUniteStress(Reporter& report) {
         {&sphere, Mat4d::identity(), 0}, {&sphere, Mat4d::translation({0.7, 0, 0}), 1}}};
     cad::UniteParams params;
     params.resolution = 64;
-    params.smoothing = 0;
+    params.smoothingMm = 0;
     params.fast = false; // Real Hermite QEF path; spheres bypass rectilinear shortcut.
     params.optimize = 0;
     CanonicalMesh united;

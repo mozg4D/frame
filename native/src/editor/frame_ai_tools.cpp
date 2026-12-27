@@ -539,7 +539,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         } else if (k == EntityKind::Unite) {
             if (const auto* up = scene.uniteParams(eid)) {
                 addNum("resolution", static_cast<f64>(up->resolution));
-                addNum("smoothing", up->smoothing * 1000.0);
+                addNum("smoothing", up->smoothingMm);
                 addNum("optimize", static_cast<f64>(up->optimize));
                 addBool("fast", up->fast);
             }
@@ -1305,7 +1305,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* cur = scene.uniteParams(id)) {
                 auto up = *cur;
                 if (extractJsonNumberField(pj, "resolution", nv)) setEq(up.resolution, clampRoundU32(nv, 8u, 2048u));
-                if (extractJsonNumberField(pj, "smoothing", nv))  setDbl(up.smoothing, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "smoothing", nv))  setEq(up.smoothingMm, std::max(0.0, nv));
                 if (extractJsonNumberField(pj, "optimize", nv))   setEq(up.optimize, clampRoundU32(nv, 0u, 100u));
                 if (extractJsonBoolField(pj, "fast", bv))         setEq(up.fast, bv);
                 if (changed) { scene.setUniteParams(id, up, false); scene.markCadDirty(); }

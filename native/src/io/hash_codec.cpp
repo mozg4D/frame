@@ -2111,7 +2111,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Unite) {
             desc.kind = EntityKind::Unite;
             if (auto v = obj.spline->findNumberParam("resolution")) desc.uniteParams.resolution = static_cast<u32>(std::clamp(std::lround(*v), 8l, 2048l));
-            if (auto v = obj.spline->findNumberParam("smoothing"))  desc.uniteParams.smoothing  = (*v) * mmToSceneScale;
+            // Combine scale factors first so the normal mm-to-metre load is exact.
+            if (auto v = obj.spline->findNumberParam("smoothing"))  desc.uniteParams.smoothingMm = *v * (mmToSceneScale * 1000.0);
             if (auto v = obj.spline->findNumberParam("optimize"))   desc.uniteParams.optimize   = static_cast<u32>(std::clamp(std::lround(*v), 0l, 100l));
             if (auto v = obj.spline->findBoolParam("fast"))         desc.uniteParams.fast       = *v;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Instance) {
@@ -4782,7 +4783,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Unite;
                 sb.params.push_back({"resolution", static_cast<f64>(up->resolution)});
-                sb.params.push_back({"smoothing", up->smoothing * sceneToMmScale});
+                sb.params.push_back({"smoothing", up->smoothingMm * (sceneToMmScale / 1000.0)});
                 sb.params.push_back({"optimize", static_cast<f64>(up->optimize)});
                 sb.params.push_back({"fast", up->fast});
                 writeSplineBlob(sb);
