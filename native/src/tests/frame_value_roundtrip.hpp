@@ -98,6 +98,24 @@ void frameValueRoundTrip(Check check) {
           "FrameValue keeps short and wide-integer arrays unpacked");
     check(sameWire({9, 3, 4, 0, 5, 0, 6, 0, 0, 0, 0, 0, 0, 0, 128}),
           "FrameValue preserves element kinds in mixed numeric arrays");
+
+    std::vector<u8> impossible{10, 128, 1};
+    impossible.resize(impossible.size() + 128);
+    check(!hash::decodeFrameValue(impossible, invalid) && invalid.kind == Kind::Null,
+          "FrameValue rejects impossible object counts without a partial tree");
+    std::vector<u8> deep;
+    for (int i = 0; i < 128; ++i) deep.insert(deep.end(), {9, 1});
+    deep.insert(deep.end(), {9, 0});
+    check(sameWire(deep), "FrameValue allows an empty container at maximum depth");
+    deep.back() = 1;
+    deep.push_back(0);
+    check(!hash::decodeFrameValue(deep, invalid) && invalid.kind == Kind::Null,
+          "FrameValue rejects children beyond maximum depth without a partial tree");
+    FrameValue bad;
+    bad.kind = Kind::Array;
+    integer.intVal = limit;
+    bad.arrayVal = {FrameValue{}, integer};
+    check(!hash::encodeFrameValue(bad, corrupt) && corrupt.empty(), "FrameValue discards incomplete output bytes");
 }
 
 } // namespace frame::tests

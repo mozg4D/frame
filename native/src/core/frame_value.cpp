@@ -146,6 +146,7 @@ void fvWtf8ToUtf16Units(std::string_view s, std::vector<u16>& outUnits) {
 // [Uint8, Int8, Uint16, Int16, Uint32, Int32, Float32, Float64, Uint8Clamped]
 constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
 constexpr u64 kMaxSafeInt = 9007199254740991ull;
+constexpr int kMaxDepth = 128;
 
 } // namespace
 
@@ -223,10 +224,8 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         return &dst;
     };
     auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
-        if (depth > 128) return false;
         u8 tag = 0;
         if (!readByte(tag)) return false;
-        dst = FrameValue{};
         switch (tag) {
             case 0: dst.kind = FrameValue::Kind::Null; return true;
             case 1: dst.kind = FrameValue::Kind::Undefined; return true;
@@ -247,7 +246,7 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 return true;
             }
             case 6: {
-                if (at + 8 > bytes.size()) return false;
+                if (bytes.size() - at < 8) return false;
                 dst.kind = FrameValue::Kind::Double;
                 dst.dblVal = fvReadF64LE(bytes.data() + at);
                 at += 8;
@@ -260,7 +259,7 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 return readText(tag, dst.strVal) != nullptr;
             case 9: {
                 u64 n = 0;
-                if (!readUint(n) || n > bytes.size() - at) return false;
+                if (!readUint(n) || n > bytes.size() - at || (n && depth >= kMaxDepth)) return false;
                 if (!chargeCount(n, sizeof(void*))) return false;
                 dst.kind = FrameValue::Kind::Array;
                 dst.arrayVal.resize(static_cast<size_t>(n));
@@ -271,7 +270,8 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
             }
             case 10: {
                 u64 n = 0;
-                if (!readUint(n) || n > bytes.size() - at) return false;
+                // Each entry needs at least a string tag, a length or index, and a value tag.
+                if (!readUint(n) || n > (bytes.size() - at) / 3 || (n && depth >= kMaxDepth)) return false;
                 if (!chargeCount(n, 2u * sizeof(void*))) return false;
                 dst.kind = FrameValue::Kind::Object;
                 dst.objectVal.reserve(static_cast<size_t>(n));
@@ -334,11 +334,14 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         }
     };
 
-    if (!visit(visit, out, 0) || at != bytes.size()) {
+    FrameValue decoded;
+    if (!visit(visit, decoded, 0) || at != bytes.size()) {
+        out = FrameValue{};
         if (outError) *outError = "Failed to decode FrameValue binary tree";
         return false;
     }
     for (const auto& [dest, text] : deferred) *dest = *text;
+    out = std::move(decoded);
     return true;
 }
 
@@ -381,7 +384,7 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
     };
 
     auto visit = [&](auto& self, const FrameValue& v, int depth) -> bool {
-        if (depth > 128) return false;
+        if (depth > kMaxDepth) return false;
         switch (v.kind) {
             case FrameValue::Kind::Null:      outBytes.push_back(0); return true;
             case FrameValue::Kind::Undefined: outBytes.push_back(1); return true;
@@ -448,6 +451,7 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
     };
 
     if (!visit(visit, value, 0)) {
+        outBytes.clear();
         if (outError) *outError = "Failed to encode FrameValue binary tree";
         return false;
     }
