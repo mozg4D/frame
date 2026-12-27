@@ -543,6 +543,59 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
     return constrainedW;
 }
 
+bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
+                     f64 focal, f64 depth, CursorZoom& result) {
+    if (!(size.x > 0 && size.y > 0 && zoom > 0 && requested > 0) ||
+        !std::isfinite(size.x) || !std::isfinite(size.y) ||
+        !std::isfinite(zoom) || !std::isfinite(requested)) return false;
+    const f64 x = (pixel.x / size.x * 2 - 1) * (size.x / size.y);
+    const f64 y = 1 - pixel.y / size.y * 2;
+    CursorZoom step{};
+    if (ortho) {
+        const f64 delta = zoom / requested - 1;
+        step.pan = {x / zoom * delta, y / zoom * delta};
+    } else {
+        if (!(focal > 0 && depth > 0) || !std::isfinite(focal)) return false;
+        const f64 next = depth / (requested / zoom);
+        if (!(next > 0) || !std::isfinite(next)) return false;
+        // Use the ray through the cursor even if the picked spline sits several pixels away.
+        const f64 dx = x / focal, dy = y / focal;
+        step.pan = {dx * (next - depth), dy * (next - depth)};
+        step.cursor = {dx * next, dy * next};
+        step.depth = next;
+    }
+    if (!std::isfinite(step.pan.x) || !std::isfinite(step.pan.y) ||
+        !std::isfinite(step.cursor.x) || !std::isfinite(step.cursor.y)) return false;
+    result = step;
+    return true;
+}
+
+bool navigationPlaneMm(Vec3d origin, Vec3d direction, Vec3d normal, const Vec3d* remembered,
+                       f64 unitsPerMm, Vec3d& point) {
+    const auto valid = [](Vec3d p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+    if (!(unitsPerMm > 0) || !std::isfinite(unitsPerMm) || !valid(origin) || !valid(direction) ||
+        (remembered && (!valid(normal) || !valid(*remembered)))) return false;
+    if (remembered) {
+        const Vec3d dir = direction * (1.0 / unitsPerMm);
+        const f64 den = dot(dir, normal);
+        if (std::abs(den) >= 1e-16) {
+            const f64 t = dot(*remembered - origin, normal) / den;
+            const Vec3d hit = origin + dir * t;
+            if (t > 1e-4 && valid(hit)) {
+                point = hit;
+                return true;
+            }
+        }
+    }
+    if (std::abs(direction.y) < 1e-12) return false;
+    const f64 t = -origin.y / direction.y;
+    if (!(t > 0)) return false;
+    const f64 x = origin.x + direction.x * t, z = origin.z + direction.z * t;
+    if (!(std::abs(x) <= 1000 && std::abs(z) <= 1000)) return false;
+    point = {x, 0.0, z};
+    return true;
+}
+
 ProjectedPoint projectPointMm(const f64* world12,
                               Vec3d pointMm,
                               bool isOrtho,

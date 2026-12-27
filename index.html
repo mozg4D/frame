@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-RdrfEghkxZOAo/6z77ZkHAHLCtm/18gy3BGQd2d49bU=">
-<meta name="frame-version" content="2026 28 dec 00:14">
+<meta name="frame-wasm" content="sha256-dFIT+7WMMFAueUKI8kgUxRUfAbpmftI/lUl+TS9NWjI=">
+<meta name="frame-version" content="2026 28 dec 01:25">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -40336,6 +40336,21 @@ const FrameWasmCore=(()=>{
       if(!ex.frame_wasm_target_orient(paWorldPtr,pivot16?paPivotPtr:0,goal3?1:0,goal3?+goal3[0]:0,goal3?+goal3[1]:0,goal3?+goal3[2]:0,isCamera?1:0,paOutMatPtr))throw Error('orientTargetWorldFrame failed');
       return new Float64Array(mem.buffer,paOutMatPtr,16).slice();
     },
+    cursorZoom(ortho,x,y,w,h,zoom,requested,focal,depth){
+      requireReady();stats.pureAnimOps++;ensurePureAnimScratch(0,0,0);
+      if(!ex.frame_wasm_cursor_zoom_v1(ortho?1:0,x,y,w,h,zoom,requested,focal,depth,paCtrlPtr))return null;
+      const i=paCtrlPtr>>>3;
+      return [memF64[i],memF64[i+1],memF64[i+2],memF64[i+3],memF64[i+4]];
+    },
+    navigationPlane(origin,direction,normal,memory,scale){
+      requireReady();stats.pureAnimOps++;ensurePureAnimScratch(0,0,0);
+      if(origin?.length!==3||direction?.length!==3||memory&&(normal?.length!==3||memory.length!==3))return null;
+      const i=paProjPtr>>>3,o=paCtrlPtr>>>3;
+      memF64.set(origin,i);memF64.set(direction,i+3);
+      if(memory){memF64.set(normal,i+6);memF64.set(memory,i+9);}
+      if(!ex.frame_wasm_navigation_plane_v1(paProjPtr,memory?1:0,scale,paCtrlPtr))return null;
+      return [memF64[o],memF64[o+1],memF64[o+2]];
+    },
     projectPoint(world,point3,isOrtho,eye3,right3,up3,forward3,param,rect4){
       requireReady();stats.pureAnimOps++;
       ensurePureAnimScratch(0,0,0);
@@ -41571,7 +41586,7 @@ window.frameEngine=(()=>{
     }
     // A one-shot rAF coalesces input events. It never reschedules itself.
     let navigationScene=null,frameNavigation=null,navigationRevision=0,cameraFrameRequested=false;
-    function draw(full=true,local=false,cameraOnly=false){
+    function draw(full=true,local=false,cameraOnly=false,frame){
       if(full&&surfaceProbeUI.cursor)refreshSurfaceProbe();
       if(full&&!cameraOnly){navigationScene=null;navigationRevision++;}
       if(splineLoadBatch){sceneFrameDirty=true;return Promise.resolve();}
@@ -41597,7 +41612,7 @@ window.frameEngine=(()=>{
             resolve();
           }catch(error){reject(error);fileOperationError(error);}
         }
-        FrameViewWindows.frame(present);
+        if(frame)frame.then(present);else FrameViewWindows.frame(present);
       });
       return pendingFrame;
     }
@@ -55782,28 +55797,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }};
     }
     const navigationSurfaces=new Map();
-    function navigationMiss(x, y) {
-      const navigationSurface = navigationSurfaces.get(viewIndex);
-      if (!frameViewKind(viewIndex) && navigationSurface && poseObjects().some(
-          o => o.type === 1 || splineDisplays.has(o.hash)
-        ))
-        return pointerWorld({ clientX: x, clientY: y }, navigationSurface,
-        FM.unit(inverseView([0, 0, 1]))
-      );
-      return emptyGridPoint(x, y);
+    function navigationMiss(x,y){
+      if(!scene||frameViewKind(viewIndex))return null;
+      const surface=navigationSurfaces.get(viewIndex),ray=cameraRay(x,y);
+      const memory=surface&&poseObjects().some(o=>o.type===1||splineDisplays.has(o.hash))?surface:null;
+      return FrameWasmCore.navigationPlane(ray.origin.map((n,i)=>n/scene.scale+scene.center[i]),
+        ray.direction,memory&&FM.unit(inverseView([0,0,1])),memory,scene.scale);
     }
     function navigationHit(point){if(!frameViewKind(viewIndex))navigationSurfaces.set(viewIndex,point.slice());return point;}
-    function emptyGridPoint(x, y) {
-      if (!scene || frameViewKind(viewIndex)) return null;
-      const ray = cameraRay(x, y),
-        origin = ray.origin.map((n, i) => n / scene.scale + scene.center[i]),
-        direction = ray.direction, den = direction[1];
-      if (Math.abs(den) < 1e-12) return null;
-      const t = -origin[1] / den;
-      if (!(t > 0)) return null;
-      const p = origin.map((v, i) => v + direction[i] * t);
-      return Math.abs(p[0]) <= 1000 && Math.abs(p[2]) <= 1000 ? [p[0], 0, p[2]] : null;
-    }
     async function pickWorldPoint(x,y,valid=()=>true){
       if (!renderer || !scene || frameReplicaViewportStale())
         return null;
@@ -55854,25 +55855,19 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return ray.origin.map((v,i)=>(v+ray.direction[i]*depth)/scene.scale+scene.center[i]);
     }
 
-    function zoomAt(point,x,y,value) {
+    function zoomAt(point,x,y,value,frame) {
       if(cameraNavigationOwned()){cancelCameraNavigation();return;}
-      if(frameViewKind(viewIndex)){
-        const next=Math.max(1e-9/scene.scale,Math.min(1e9/scene.scale,value)),factor=zoom/next,rect=canvas.getBoundingClientRect();
-        panX+=((x-rect.left)/rect.width*2-1)*(rect.width/rect.height)/zoom*(factor-1);
-        panY+=(1-(y-rect.top)/rect.height*2)/zoom*(factor-1);zoom=next;drawCameraMotion();return;
-      }
-      const factor=value/zoom;if(!(factor>0)||!Number.isFinite(factor))return;
-      const rect=canvas.getBoundingClientRect(),p=point.map((v,i)=>(v-scene.center[i])*scene.scale),r=rotatePoint(p);
-      const depth=3.2-r[2]-orbitOffset[2];if(!(depth>0))return;
-      const next=depth/factor;if(!(next>0)||!Number.isFinite(next))return;
-      orbitOffset[2]+=depth-next;
-      // A spline hit can be several pixels off the cursor. Use its depth only.
-      const dx=((x-rect.left)/rect.width*2-1)*(rect.width/rect.height)/cameraFocal(),
-        dy=(1-(y-rect.top)/rect.height*2)/cameraFocal();
-      panX+=dx*(next-depth);
-      panY+=dy*(next-depth);
-      const anchor=inverseView([dx*next-panX-orbitOffset[0],dy*next-panY-orbitOffset[1],r[2]]);
-      zoom=value;orbitPivot=anchor;orbitDepth=next;drawCameraMotion();
+      const ortho=!!frameViewKind(viewIndex),rect=canvas.getBoundingClientRect();
+      const z=ortho?0:rotatePoint(point.map((v,i)=>(v-scene.center[i])*scene.scale))[2];
+      if(ortho)value=Math.max(1e-9/scene.scale,Math.min(1e9/scene.scale,value));
+      const move=FrameWasmCore.cursorZoom(ortho,x-rect.left,y-rect.top,rect.width,rect.height,
+        zoom,value,ortho?1:cameraFocal(),3.2-z-orbitOffset[2]);
+      if(!move)return;
+      panX+=move[0];panY+=move[1];zoom=value;
+      if(ortho){drawCameraMotion();return;}
+      orbitOffset[2]+=3.2-z-orbitOffset[2]-move[4];
+      const anchor=inverseView([move[2]-panX-orbitOffset[0],move[3]-panY-orbitOffset[1],z]);
+      orbitPivot=anchor;orbitDepth=move[4];drawCameraMotion(frame);
       canvas.dataset.zoomWorld=JSON.stringify(anchor.map((v,i)=>v/scene.scale+scene.center[i]));
       canvas.dataset.zoomAnchor=JSON.stringify([x,y]);canvas.dataset.zoomScreen=JSON.stringify(projectOrbitPoint(anchor));
       canvas.dataset.camera=JSON.stringify({yaw,pitch,fov:45,offset:orbitOffset,pan:[panX,panY]});
@@ -55897,7 +55892,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         while(pendingWheel&&renderer===session&&!navigation.cancelled){
           const job=pendingWheel;pendingWheel=null;
           const mesh=scene,generation=orbitGeneration;
-          const point=frameViewKind(viewIndex)?null:await wheelSurfacePoint(job.x,job.y);
+          // Reserve the frame while the GPU picks the depth under the cursor.
+          const frame=frameViewKind(viewIndex)?null:new Promise(resolve=>FrameViewWindows.frame(resolve));
+          const point=frame?await wheelSurfacePoint(job.x,job.y):null;
           if(scene!==mesh||generation!==orbitGeneration||!frameViewVisible(viewIndex)||drag||navigation.cancelled)continue;
           if(cameraNavigationOwned()){cancelCameraNavigation();break;}
           // Wheel ticks at the same anchor share the first surface readback.
@@ -55905,7 +55902,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if(pendingWheel&&pendingWheel.x===job.x&&pendingWheel.y===job.y){delta+=pendingWheel.delta;pendingWheel=null;}
           if(!delta)continue;
           if(isPathTracedView(viewIndex)){lastWheelView=viewIndex;lastWheelActivityAt=performance.now();pathTracerPreemptForInput(viewIndex);}else lastWheelView=viewIndex;
-          zoomAt(point||fallbackZoomPoint(job.x,job.y),job.x,job.y,zoom*Math.exp(-delta*(frameViewKind(viewIndex)?.004:.0015)));navigation.changed=true;
+          zoomAt(point||fallbackZoomPoint(job.x,job.y),job.x,job.y,zoom*Math.exp(-delta*(frameViewKind(viewIndex)?.004:.0015)),frame);navigation.changed=true;
           if(isPathTracedView(viewIndex))schedulePathTracerSettle(200);
         }
       }catch(error){canvas.dataset.zoomError=error.message;}
@@ -62434,9 +62431,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
     // Only input advances the deadline. Shader completion and a ready LOD
     // may also request a camera draw while a pointer is held stationary.
     const patchLodDelay=120;
-    function drawCameraMotion(){
+    function drawCameraMotion(frame){
       if(scene)scene.lodMotionUntil=performance.now()+patchLodDelay;
-      deferHoverMaps();draw(true,true,true);
+      deferHoverMaps();draw(true,true,true,frame);
     }
     function markDragNavigated(state){
       if(!state||state.navigated)return;

@@ -80,7 +80,12 @@ target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
 
 # Shared Emscripten standalone WASM linker options (pure .wasm, zero JS runtime bloat)
 function(frame_configure_standalone_wasm TARGET_NAME EXPORT_LIST)
-    list(JOIN EXPORT_LIST "," EXPORT_LIST)
+    # Keep the growing export list outside the Windows command line. Emscripten
+    # accepts one symbol per line. Changes to that list must relink the module.
+    set(exports "${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}.exports")
+    list(JOIN EXPORT_LIST "\n" symbols)
+    file(CONFIGURE OUTPUT "${exports}" CONTENT "@symbols@\n" @ONLY NEWLINE_STYLE LF)
+    set_property(TARGET ${TARGET_NAME} APPEND PROPERTY LINK_DEPENDS "${exports}")
     set_target_properties(${TARGET_NAME} PROPERTIES SUFFIX ".wasm")
     target_link_options(${TARGET_NAME} PRIVATE
         ${FRAME_OPT_FLAG}
@@ -93,7 +98,7 @@ function(frame_configure_standalone_wasm TARGET_NAME EXPORT_LIST)
         -sINITIAL_MEMORY=16777216
         -sSTACK_SIZE=2097152
         -sERROR_ON_UNDEFINED_SYMBOLS=1
-        "-sEXPORTED_FUNCTIONS=${EXPORT_LIST}"
+        "-sEXPORTED_FUNCTIONS=@${exports}"
     )
     if(FRAME_WASM_SIMD)
         target_link_options(${TARGET_NAME} PRIVATE -msimd128)
@@ -355,6 +360,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_decode_gltf
     _frame_wasm_eval_expr
     _frame_wasm_target_orient
+    _frame_wasm_cursor_zoom_v1
+    _frame_wasm_navigation_plane_v1
     _frame_wasm_project_point_v1
     _frame_wasm_anim_auto_slope
     _frame_wasm_anim_segment_control

@@ -9,7 +9,7 @@ from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
-                   require_patch_links, require_project_links, require_rescale_links, require_spline_links, require_transfer_links,
+                   require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
@@ -268,6 +268,19 @@ class InventoryTests(unittest.TestCase):
             for name in names:
                 with self.assertRaises(ValueError):
                     require_patch_links(*args[:i], names - {name}, *args[i+1:])
+
+    def test_zoom_links(self):
+        pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor'}
+        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1'}
+        objects = {'pure_math.cpp', 'viewport_camera.cpp'}
+        proof = require_zoom_links(pc, set(), objects, abi, list(abi), abi)
+        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane'})
+        for missing in abi:
+            with self.assertRaises(ValueError):
+                require_zoom_links(pc, set(), objects, abi, list(abi), abi - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_zoom_links(pc - {missing}, set(), objects, abi, list(abi), abi)
 
     def test_project_link_proof_requires_objects_symbol_and_wasm_export(self):
         pc = {'frame::editor::ai_detail::registerViewAndDiagnostics'}

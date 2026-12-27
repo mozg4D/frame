@@ -13,6 +13,8 @@ DECISIONS = {
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
+    'portable cursor zoom': 'cursorZoom',
+    'portable navigation plane': 'navigationPlane',
     'portable patch detail': 'patchDetail',
     'portable cubic subdivision': 'splineSplit',
     'portable projected spline cut': 'splineCut',
@@ -42,6 +44,7 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'Cursor zoom': 'host input, depth sampling and publication',
     'Spline Split': 'host split insertion and history',
     'spline.lineCut': 'host cut visibility and publication',
     'spline.tangents': 'host tangent selection and publication',
@@ -66,6 +69,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ae', WEB, 'const next=depth/factor', 'JS perspective cursor shift'),
+    ('U3ae', WEB, 'function emptyGridPoint(', 'JS guide intersection'),
+    ('U3ae', 'native/src/scene/viewport_camera.cpp', 'oldHalfH - newHalfH', 'Native independent Ortho translation'),
+    ('U3ae', 'native/src/scene/viewport_camera.cpp', 'anchor + toEye * scale', 'Native drift toward a nearby sample'),
+    ('U3ae', 'native/src/scene/viewport_camera.cpp', 'std::abs(gHit.x) <= 1000.0', 'Native 1000 metre guide'),
     ('U3ad', WEB, 'return [[e[0], n, o, i], [i, a, s, e[3]]]', 'JS cubic split computation'),
     ('U3ad', 'native/src/geometry/spline_edit.cpp', 'const Vec3d q0 = lerp3(p0, p1, t)', 'Standalone desktop de Casteljau'),
     ('U3ad', 'native/src/geometry/spline_line_cut.cpp', 'bool splitSplineSegmentExact(', 'Private cut subdivision and loop rewrite'),
@@ -179,8 +187,6 @@ def architecture(rows, links, sources, index):
     separate = {
         'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
             + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
-        'Cursor zoom scale and anchor': locate(sources, WEB, 'function zoomAt(', 'async function processWheel(')
-            + locate(sources, 'scene/viewport_camera.cpp', 'void ViewportCamera::zoomAtCursor('),
         'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')
             + locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::isInstanceLinkValid('),
         'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')

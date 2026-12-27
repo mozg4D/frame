@@ -581,6 +581,25 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/parent_edit.cpp', 'preservePivotTranslation(frozen, local,'),
         'Resolve the new translation from the change of basis during evaluation and Target removal.',
         'U3', 'shared')
+    math = 'core/pure_math.cpp'
+    camera = 'scene/viewport_camera.cpp'
+    adapter = 'native/wasm/wasm_pure_anim_api.cpp'
+    add('Cursor zoom', 'portable cursor zoom',
+        locate(sources, math, 'bool solveCursorZoom(') +
+        locate(sources, camera, 'void ViewportCamera::zoomAtCursor(', 'if (!solveCursorZoom(') +
+        locate(sources, adapter, 'frame_wasm_cursor_zoom_v1(', 'frame::solveCursorZoom(') +
+        locate(sources, WEB, 'function zoomAt(', 'FrameWasmCore.cursorZoom(', 'ex.frame_wasm_cursor_zoom_v1('),
+        'Apply perspective or orthographic zoom about cursor depth even for a nearby spline sample.', 'U3', 'shared')
+    add('Cursor zoom', 'portable navigation plane',
+        locate(sources, math, 'bool navigationPlaneMm(') +
+        locate(sources, camera, 'Vec3d ViewportCamera::resolveNavigationAnchor(', 'if (navigationPlaneMm(') +
+        locate(sources, adapter, 'frame_wasm_navigation_plane_v1(', 'frame::navigationPlaneMm(') +
+        locate(sources, WEB, 'function navigationMiss(', 'FrameWasmCore.navigationPlane(', 'ex.frame_wasm_navigation_plane_v1('),
+        'Resolve a miss against the remembered surface plane or a finite ground guide in mm.', 'U3', 'shared')
+    add('Cursor zoom', 'host input, depth sampling and publication',
+        locate(sources, APP, 'activeCam.zoomAtCursor(', 'dCam.zoomAtCursor(') +
+        locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(', 'drawCameraMotion(frame)'),
+        'Normalize inputs, sample the current viewport, enforce camera limits and schedule a draw.', 'U3')
     add('view.project', 'Point projection',
         locate(sources, 'core/pure_math.cpp', 'ProjectedPoint projectPointMm(') +
         locate(sources, 'scene/viewport_camera.cpp', 'ProjectedPoint ViewportCamera::projectWorldMmToScreen(', 'return projectPointMm(') +

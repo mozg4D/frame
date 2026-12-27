@@ -148,7 +148,7 @@ OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSu
         rememberSurfacePoint(pivotWorld);
     }
     Vec3d r0{}, u0{}, f0{};
-    computePerspBasisFloat64(yaw_, pitch_, roll_, r0, u0, f0);
+    basisFloat64(r0, u0, f0);
     const Vec3d v0 = positionWorld_ - pivotWorld;
 
     anchor.pivotWorld = pivotWorld;
@@ -197,8 +197,8 @@ void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, 
         const f64 depth = (std::isfinite(overrideDepth) && overrideDepth > 1e-4) ? overrideDepth : distance_;
         worldPerPx = (2.0 * depth * std::tan(static_cast<f64>(fovYRad_) * 0.5)) / h;
     }
-    const Vec3d r{right_.x, right_.y, right_.z};
-    const Vec3d u{up_.x, up_.y, up_.z};
+    const Vec3d r = right_;
+    const Vec3d u = up_;
     target_ = target_ - r * (deltaRightPx * worldPerPx) + u * (deltaUpPx * worldPerPx);
     recomputePose();
 }
@@ -232,63 +232,40 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     const f64 factor = std::pow(0.87, wheelSteps);
     if (!std::isfinite(factor) || !(factor > 0.0)) return;
     const Vec3d* safeAnchor = (anchorWorld && finiteVec3(*anchorWorld)) ? anchorWorld : nullptr;
-    const f64 w = static_cast<f64>(viewW);
-    const f64 h = static_cast<f64>(viewH);
-    const f64 ndcX = (static_cast<f64>(px) / w) * 2.0 - 1.0;
-    const f64 ndcY = 1.0 - (static_cast<f64>(py) / h) * 2.0;
-    const f64 aspect = w / h;
-
-    const Vec3d r{right_.x, right_.y, right_.z};
-    const Vec3d u{up_.x, up_.y, up_.z};
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
-
-    if (isOrtho()) {
-        const f64 oldHalfH = orthoHalfHeight_;
-        const f64 newHalfH = std::clamp(oldHalfH * factor, 1e-4, 5e5);
-        const f64 dHalfH   = oldHalfH - newHalfH;
-        // Keep the world point directly under the cursor stationary on screen!
-        target_ = target_ + r * (ndcX * aspect * dHalfH) + u * (ndcY * dHalfH);
-        orthoHalfHeight_ = newHalfH;
-        distance_ = std::clamp(orthoHalfHeight_ / std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 1e6);
-        recomputePose();
-        return;
-    }
-
-    // Perspective cursor-anchored zoom:
-    // Prefer exact visible mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide.
+    Vec3d r{}, u{}, f{};
+    basisFloat64(r, u, f);
+    const bool ortho = isOrtho();
+    const f64 tanHalf = std::tan(fovYRad_ * 0.5);
+    Vec3d anchor{};
     bool fromSurface = false;
-    const Vec3d anchor = resolveNavigationAnchor(px, py, viewW, viewH, safeAnchor, true, &fromSurface);
-    if (fromSurface && rememberAnchorSurface) {
-        rememberSurfacePoint(anchor);
+    f64 depth = 0.0, current = 1.0, requested;
+    if (ortho) {
+        current = 1.0 / orthoHalfHeight_;
+        requested = 1.0 / std::clamp(orthoHalfHeight_ * factor, 1e-4, 5e5);
+    } else {
+        anchor = resolveNavigationAnchor(px, py, viewW, viewH, safeAnchor, true, &fromSurface);
+        const auto offset = anchor - positionWorld_;
+        depth = dot(offset, f);
+        const f64 radius = length(offset);
+        if (!(radius > 0 && depth > 0)) return;
+        const f64 scale = std::clamp(radius * factor, 1e-4, 1e6) / radius;
+        requested = depth / std::clamp(depth * scale, 1e-4, 1e6);
     }
 
-    // Move both eye and target radially about `anchor` so the pixel under the cursor stays locked!
-    // Scale by distance to `anchor` (not stale `distance_`) so zooming works smoothly at any depth!
-    const Vec3d toEye = positionWorld_ - anchor;
-    const f64 distToAnchor = length(toEye);
-    if (distToAnchor > 1e-6) {
-        const f64 newAnchorDist = std::clamp(distToAnchor * factor, 1e-4, 1e6);
-        const f64 scale = newAnchorDist / distToAnchor;
-        const Vec3d newPos = anchor + toEye * scale;
-        const f64 newDepth = std::clamp(dot(anchor - newPos, f), 1e-4, 1e6);
-        distance_        = newDepth;
-        target_          = newPos + f * distance_;
-        orthoHalfHeight_ = std::clamp(distance_ * std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 5e5);
-        rememberedDepth_ = newDepth;
-        recomputePose();
-        return;
+    CursorZoom step{};
+    if (!solveCursorZoom(ortho, {px, py}, {f64(viewW), f64(viewH)}, current, requested,
+                         1.0 / tanHalf, depth, step)) return;
+    const Vec3d shift = r * step.pan.x + u * step.pan.y;
+    if (ortho) {
+        target_ = target_ - shift;
+        orthoHalfHeight_ = 1.0 / requested;
+        distance_ = std::clamp(orthoHalfHeight_ / tanHalf, 1e-4, 1e6);
+    } else {
+        if (fromSurface && rememberAnchorSurface) rememberSurfacePoint(anchor);
+        target_ = positionWorld_ + f * depth - shift;
+        distance_ = rememberedDepth_ = step.depth;
+        orthoHalfHeight_ = std::clamp(distance_ * tanHalf, 1e-4, 5e5);
     }
-
-    const f64 oldDist = distance_;
-    const f64 newDist = std::clamp(oldDist * factor, 1e-4, 1e6);
-    const f64 scale   = newDist / std::max(oldDist, 1e-6);
-
-    const Vec3d newPos    = anchor + (positionWorld_ - anchor) * scale;
-    const Vec3d newTarget = newPos + f * newDist;
-    target_          = newTarget;
-    distance_        = newDist;
-    orthoHalfHeight_ = std::clamp(distance_ * std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 5e5);
-    rememberedDepth_ = std::clamp(dot(anchor - newPos, f), 1e-4, 1e6);
     recomputePose();
 }
 
@@ -314,7 +291,7 @@ void ViewportCamera::rememberSurfacePoint(Vec3d worldPos) {
     if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z)) return;
     rememberedSurface_    = worldPos;
     hasRememberedSurface_ = true;
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const Vec3d f = forward_;
     const f64 d = dot(worldPos - positionWorld_, f);
     if (std::isfinite(d) && d > 1e-5 && d < 1e6) {
         rememberedDepth_ = d;
@@ -335,7 +312,7 @@ Vec3d ViewportCamera::resolveNavigationAnchor(f32 px,
                                               bool sceneHasGeometry,
                                               bool* outFromSurface) const {
     if (outFromSurface) *outFromSurface = false;
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const Vec3d f = forward_;
 
     if (surfaceHitWorld &&
         std::isfinite(surfaceHitWorld->x) && std::isfinite(surfaceHitWorld->y) && std::isfinite(surfaceHitWorld->z)) {
@@ -352,27 +329,11 @@ Vec3d ViewportCamera::resolveNavigationAnchor(f32 px,
         return rayO + f * distance_;
     }
 
-    // 1. On miss, intersect camera-normal plane through the remembered surface (if scene has visible geometry)
-    if (hasRememberedSurface_ && sceneHasGeometry) {
-        const f64 num = dot(rememberedSurface_ - rayO, f);
-        const f64 den = dot(rayD, f);
-        if (den > 1e-4 && num > 1e-5 && num < 1e7) {
-            return rayO + rayD * (num / den);
-        }
-    }
+    Vec3d point{}, memoryMm = rememberedSurface_ * 1000.0;
+    const Vec3d* memory = hasRememberedSurface_ && sceneHasGeometry ? &memoryMm : nullptr;
+    if (navigationPlaneMm(rayO * 1000.0, rayD, f, memory, 0.001, point))
+        return point * 0.001;
 
-    // 2. Otherwise fall back to the finite XZ ground guide ([-1000, 1000] meters; never replaces surface memory!)
-    if (std::abs(rayD.y) > 1e-8) {
-        const f64 tGnd = -rayO.y / rayD.y;
-        if (tGnd > 1e-4 && tGnd < 1e6) {
-            const Vec3d gHit = rayO + rayD * tGnd;
-            if (std::abs(gHit.x) <= 1000.0 && std::abs(gHit.z) <= 1000.0) {
-                return gHit;
-            }
-        }
-    }
-
-    // 3. Final fallback: ray at remembered depth / camera distance
     const f64 fallbackDepth = (rememberedDepth_ > 1e-5 && rememberedDepth_ < 1e6) ? rememberedDepth_ : distance_;
     const f64 cosRay = std::max(dot(rayD, f), 0.1);
     return rayO + rayD * (fallbackDepth / cosRay);
@@ -537,55 +498,30 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
     return true;
 }
 
-void ViewportCamera::basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForward) const {
-    switch (viewKind_) {
-    case ViewKind::Top:
-        outForward = {0.0, -1.0,  0.0};
-        outRight   = {1.0,  0.0,  0.0};
-        outUp      = {0.0,  0.0,  1.0};
-        break;
-    case ViewKind::Front:
-        outForward = {1.0,  0.0,  0.0};
-        outRight   = {0.0,  0.0,  1.0};
-        outUp      = {0.0,  1.0,  0.0};
-        break;
-    case ViewKind::Right:
-        outForward = {0.0,  0.0, -1.0};
-        outRight   = {1.0,  0.0,  0.0};
-        outUp      = {0.0,  1.0,  0.0};
-        break;
-    case ViewKind::Perspective:
-    default:
-        computePerspBasisFloat64(yaw_, pitch_, roll_, outRight, outUp, outForward);
-        break;
-    }
-}
-
 void ViewportCamera::recomputePose() {
     perspective_.mmToSceneScale = 0.0;
     hasOrthoMm_ = false;
-    Vec3d fwdD{}, rightD{}, upD{};
 
     switch (viewKind_) {
     case ViewKind::Top:
-        fwdD   = {0.0, -1.0,  0.0};
-        rightD = {1.0,  0.0,  0.0};
-        upD    = {0.0,  0.0,  1.0};
+        forward_ = {0.0, -1.0,  0.0};
+        right_   = {1.0,  0.0,  0.0};
+        up_      = {0.0,  0.0,  1.0};
         break;
     case ViewKind::Front:
-        fwdD   = {1.0,  0.0,  0.0};
-        rightD = {0.0,  0.0,  1.0};
-        upD    = {0.0,  1.0,  0.0};
+        forward_ = {1.0,  0.0,  0.0};
+        right_   = {0.0,  0.0,  1.0};
+        up_      = {0.0,  1.0,  0.0};
         break;
     case ViewKind::Right:
-        fwdD   = {0.0,  0.0, -1.0};
-        rightD = {1.0,  0.0,  0.0};
-        upD    = {0.0,  1.0,  0.0};
+        forward_ = {0.0,  0.0, -1.0};
+        right_   = {1.0,  0.0,  0.0};
+        up_      = {0.0,  1.0,  0.0};
         break;
     case ViewKind::Perspective:
     default: {
-        computePerspBasisFloat64(yaw_, pitch_, roll_, rightD, upD, fwdD);
-        positionWorld_ = target_ - fwdD * distance_;
+        computePerspBasisFloat64(yaw_, pitch_, roll_, right_, up_, forward_);
+        positionWorld_ = target_ - forward_ * distance_;
         break;
     }
     }
@@ -593,7 +529,7 @@ void ViewportCamera::recomputePose() {
     if (isOrtho()) {
         // Back off ortho camera well behind target so geometry on both sides of target maps cleanly to z_ndc in (0, 1)
         const f64 backOff = std::max(orthoHalfHeight_ * 12.0, 1000.0);
-        positionWorld_ = target_ - fwdD * backOff;
+        positionWorld_ = target_ - forward_ * backOff;
         nearPlane_     = 0.1f;
         farPlane_      = static_cast<f32>(backOff * 4.0);
     } else {
@@ -601,10 +537,6 @@ void ViewportCamera::recomputePose() {
         nearPlane_ = static_cast<f32>(std::clamp(distance_ * 0.002, 1e-5, 0.5));
         farPlane_  = 1e7f;
     }
-
-    forward_ = fwdD.toFloat();
-    right_   = rightD.toFloat();
-    up_      = upD.toFloat();
 }
 
 void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
@@ -618,7 +550,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
     }
 
     cameraOffsetGpuOrigin_ = (positionWorld_ - gpuOrigin).toFloat();
-    viewCameraRel_         = Mat4f::lookBasis(right_, up_, forward_);
+    viewCameraRel_         = Mat4f::lookBasis(right(), up(), forward());
     if (isOrtho()) {
         const f32 halfH = static_cast<f32>(orthoHalfHeight_);
         const f32 halfW = halfH * lastAspect_;
@@ -680,9 +612,9 @@ void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3
     const f64 ndcY = 1.0 - (static_cast<f64>(py) / h) * 2.0;
     const f64 aspect = w / h;
 
-    const Vec3d r{right_.x, right_.y, right_.z};
-    const Vec3d u{up_.x, up_.y, up_.z};
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const Vec3d r = right_;
+    const Vec3d u = up_;
+    const Vec3d f = forward_;
 
     if (isOrtho()) {
         const f64 halfH = orthoHalfHeight_;
@@ -751,7 +683,7 @@ f64 ViewportCamera::worldPerPixelAt(Vec3d worldPos, u32 viewH) const {
         return (2.0 * orthoHalfHeight_) / h;
     }
     const Vec3d rel = worldPos - positionWorld_;
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const Vec3d f = forward_;
     const f64 depth = std::max(dot(rel, f), static_cast<f64>(nearPlane_));
     return (2.0 * depth * std::tan(static_cast<f64>(fovYRad_) * 0.5)) / h;
 }

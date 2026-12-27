@@ -4525,14 +4525,46 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
             cam.updateMatrices(1280.0f / 720.0f, {});
             Vec2f pxAfter{};
             CHECK(cam.projectWorldToScreen(pt, 1280, 720, pxAfter), "projectWorldToScreen after zoomAtCursor");
-            CHECK(std::abs(pxAfter.x - px.x) < 1.5f && std::abs(pxAfter.y - px.y) < 1.5f,
+            CHECK(std::abs(pxAfter.x - px.x) < 0.001f && std::abs(pxAfter.y - px.y) < 0.001f,
                   "zoomAtCursor pinned world anchor under exact cursor pixel");
+            if (vk == ViewKind::Perspective) {
+                cam.restorePose(poseBefore);
+                Vec3d r{}, u{}, f{};
+                cam.basisFloat64(r,u,f);
+                const auto nearSpline = pt + r * 0.05;
+                cam.zoomAtCursor(3.0, px.x, px.y, 1280, 720, &nearSpline);
+                CHECK(cam.projectWorldToScreen(pt, 1280, 720, pxAfter) &&
+                      std::abs(pxAfter.x - px.x) < 0.001f && std::abs(pxAfter.y - px.y) < 0.001f &&
+                      length(cam.rememberedSurfacePoint() - nearSpline) < 1e-10,
+                      "An off-axis spline reports depth without pulling the cursor towards its sample");
+            }
 
             cam.restorePose(poseBefore);
             CHECK(std::abs(cam.orthoHalfHeight() - poseBefore.orthoHalfHeight) < 1e-9 &&
                       std::abs(cam.distance() - poseBefore.distance) < 1e-9,
                   "capturePose / restorePose exact");
         }
+    }
+
+    {
+        ViewportCamera cam;
+        cam.setTargetAndAngles({1, 0, 0}, 0.5, 0.3, 10000);
+        Vec3d origin{}, direction{};
+        cam.screenToWorldRay(640, 360, 1280, 720, origin, direction);
+        CHECK(length(origin + direction * 10000.0 - cam.targetWorld()) < 1e-8,
+              "Cursor ray through pane center reaches the target at 10 km without Float32 drift");
+        cam.setTargetAndAngles({2.0, 0.3, 0}, 0.0, kPiD/4, 2.0);
+        const auto outside = cam.resolveNavigationAnchor(640, 360, 1280, 720, nullptr, false);
+        CHECK(length(outside - cam.targetWorld()) < 1e-5 && !cam.hasRememberedSurface(),
+              "An empty ray outside the 1000 mm guide uses remembered depth");
+        cam.setTargetAndAngles({1.0, 0.3, 0}, 0.0, kPiD/4, 2.0);
+        const auto edge = cam.resolveNavigationAnchor(640, 360, 1280, 720, nullptr, false);
+        CHECK(edge.x == 1 && edge.y == 0 && !cam.hasRememberedSurface(),
+              "A ray on the 1000 mm guide still meets its ground plane");
+        cam.rememberSurfacePoint({1.0,0.3,0});
+        const auto surface = cam.resolveNavigationAnchor(640,360,1280,720,nullptr,true);
+        CHECK(length(surface - cam.targetWorld()) < 1e-5,
+              "Current geometry and a remembered plane take precedence over the guide");
     }
 
     // 7. Gizmo Q/S mutual exclusion, Hold-vs-Toggle P, Ctrl-Drag Duplicate (+ Cancel & Commit Undo!)
@@ -8200,7 +8232,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.55, 20.0);
         cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
         const Vec3d aGnd = cam.resolveNavigationAnchor(kW * 0.5f, kH * 0.5f, kW, kH, nullptr, false, &fromSurf);
-        CHECK(!fromSurf && std::abs(aGnd.y) < 1e-4 && std::abs(aGnd.x) <= 1000.0 && std::abs(aGnd.z) <= 1000.0 &&
+        CHECK(!fromSurf && std::abs(aGnd.y) < 1e-4 && std::abs(aGnd.x) <= 1.0 && std::abs(aGnd.z) <= 1.0 &&
               !cam.hasRememberedSurface(),
               "Unremembered downward miss falls back to finite XZ ground guide without setting surface memory");
 

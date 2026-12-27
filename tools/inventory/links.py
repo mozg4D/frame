@@ -311,6 +311,22 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     return result
 
 
+def require_zoom_links(pc, web, objects, functions, exports, refs):
+    linked = functions & set(exports) & refs
+    result = {}
+    for key, impl, caller, abi in [
+        ('cursorZoom', 'solveCursorZoom', 'zoomAtCursor', 'cursor_zoom'),
+        ('navigationPlane', 'navigationPlaneMm', 'resolveNavigationAnchor', 'navigation_plane'),
+    ]:
+        impl, caller = 'frame::' + impl, 'frame::ViewportCamera::' + caller
+        abi = 'frame_wasm_' + abi + '_v1'
+        if {'pure_math.cpp', 'viewport_camera.cpp'} - objects or caller not in pc or abi not in linked:
+            raise ValueError('Missing linked viewport operation ' + key)
+        result[key] = dict(implementation=impl, desktop=caller, wasmExport=abi,
+                           desktopStandalone=impl in pc, wasmStandalone=impl in web)
+    return result
+
+
 def require_project_links(pc, web, objects, functions, exports, refs):
     """Verify shared Float64 mm point projection linkage even when LTO folds helpers."""
     impl = 'frame::projectPointMm'
@@ -614,6 +630,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
+                   **require_zoom_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    **require_spline_links(pc, web, objects, functions, exports, refs),
                    selection=dict(desktop=selection, wasmExports=selection_abi,

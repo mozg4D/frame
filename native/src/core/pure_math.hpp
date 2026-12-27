@@ -29,6 +29,20 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
                              Vec3d goal,
                              bool isCamera);
 
+// Pixel origin is the pane top-left. Pan is the translation applied in view
+// space. The host supplies its absolute zoom scale and clipping limits.
+struct CursorZoom {
+    Vec2d pan{}, cursor{};
+    f64 depth = 0.0;
+};
+bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
+                     f64 focal, f64 depth, CursorZoom& result);
+
+// A remembered surface contributes its depth only. A miss on the finite XZ
+// guide leaves the caller's orbit pivot and surface memory untouched.
+bool navigationPlaneMm(Vec3d origin, Vec3d direction, Vec3d normal, const Vec3d* remembered,
+                       f64 unitsPerMm, Vec3d& point);
+
 struct ProjectedPoint {
     Vec3d worldMm{};
     Vec2d screen{};

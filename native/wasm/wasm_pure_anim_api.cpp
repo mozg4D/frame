@@ -71,6 +71,35 @@ FRAME_WASM_EXPORT int32_t frame_wasm_target_orient(const double* world16,
     return 1;
 }
 
+FRAME_WASM_EXPORT int32_t frame_wasm_cursor_zoom_v1(int32_t ortho, double x, double y,
+                                                   double width, double height, double zoom, double requested,
+                                                   double focal, double depth, double* out5) {
+    if (!writableRange(out5, 5u, sizeof(double), alignof(double))) return 0;
+    frame::CursorZoom step{};
+    if (!frame::solveCursorZoom(ortho != 0, {x, y}, {width, height}, zoom, requested, focal, depth, step)) return 0;
+    out5[0] = step.pan.x;
+    out5[1] = step.pan.y;
+    out5[2] = step.cursor.x;
+    out5[3] = step.cursor.y;
+    out5[4] = step.depth;
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_navigation_plane_v1(const double* ray, int32_t memory,
+                                                        double scale, double* out3) {
+    if (!readableRange(ray, memory ? 12u : 6u, sizeof(double), alignof(double)) ||
+        !writableRange(out3, 3u, sizeof(double), alignof(double))) return 0;
+    const auto vec = [&](int i) -> frame::Vec3d { return {ray[i], ray[i+1], ray[i+2]}; };
+    const auto previous = memory ? vec(9) : frame::Vec3d{};
+    frame::Vec3d hit{};
+    if (!frame::navigationPlaneMm(vec(0), vec(3), memory ? vec(6) : frame::Vec3d{},
+                                  memory ? &previous : nullptr, scale, hit)) return 0;
+    out3[0] = hit.x;
+    out3[1] = hit.y;
+    out3[2] = hit.z;
+    return 1;
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_project_point_v1(const double* world12,
                                                       const double* params21,
                                                       double* out6) {

@@ -207,6 +207,31 @@ export async function wasmContractMatrix() {
     }finally{api.exports.frame_wasm_free(ptr);}
   });
 
+  await check('Cursor zoom and navigation plane keep scalar inputs finite and results within scratch',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),raw=api.exports.frame_wasm_alloc(128);
+    try {
+      const p=(raw+7)&~7, end=api.memory.buffer.byteLength;
+      const zoom=api.exports.frame_wasm_cursor_zoom_v1, plane=api.exports.frame_wasm_navigation_plane_v1;
+      const out=new Float64Array(api.memory.buffer,p,12);
+      out.fill(17);
+      for(const addr of [0,p+2,end-8]){
+        assert.equal(zoom(0,20,50,100,100,1,2,2,1,addr),0);
+        assert.equal(plane(addr,1,1,p),0);assert.equal(plane(p,1,1,addr),0);
+      }
+      for(const bad of [0,-1,Infinity,NaN])assert.equal(zoom(0,20,50,100,100,1,bad,2,1,p),0);
+      assert.ok(out.every(v=>v===17));
+      for (const x of [-1000,1000,1000.001,-1000.001]) {
+        const hit=core.navigationPlane([x,10,25],[0,-1,0],null,null,.001);
+        assert.deepEqual(hit,Math.abs(x)<=1000?[x,0,25]:null);
+      }
+      assert.deepEqual(core.navigationPlane([5,100,25],[0,-1,0],[0,1,0],[0,50,0],.001),[5,50,25]);
+      assert.equal(core.navigationPlane([5,100,25],[1,0,0],null,null,.001),null);
+      assert.equal(core.cursorZoom(false,0,0,100,100,1,2,2,-1),null);
+      assert.deepEqual(core.cursorZoom(false,75,25,100,100,1,2,2,4),[-.5,-.5,.5,.5,2]);
+      assert.deepEqual(core.cursorZoom(true,75,25,100,100,1,2,1,0),[-.25,-.25,0,0,0]);
+    } finally {api.exports.frame_wasm_free(raw);}
+  });
+
   await check('Point projection ABI validates pointers, alignment, finiteness and exact Float64 mm',async()=>{
     const call=api.exports.frame_wasm_project_point_v1;
     const pParams=api.exports.frame_wasm_alloc(21*8+16),pOut=api.exports.frame_wasm_alloc(6*8+16),pWorld=api.exports.frame_wasm_alloc(12*8+16);

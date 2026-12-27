@@ -151,7 +151,7 @@ public:
     Vec3d targetWorld() const { return target_; }
     Vec3d projectionOriginMm() const;
     f64   orthoHalfHeightMm() const { return hasOrthoMm_ ? orthoHalfHeightMm_ : orthoHalfHeight_ * 1000.0; }
-    void  basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForward) const;
+    void basisFloat64(Vec3d& r, Vec3d& u, Vec3d& f) const { r = right_; u = up_; f = forward_; }
     f64   yawRad() const { return yaw_; }
     f64   pitchRad() const { return pitch_; }
     f64   distance() const { return distance_; }
@@ -162,9 +162,9 @@ public:
     f64   fovYRad64() const { return fovYRad_; }
     f32   lastAspect() const { return lastAspect_; }
 
-    Vec3f right() const { return right_; }
-    Vec3f up() const { return up_; }
-    Vec3f forward() const { return forward_; }
+    Vec3f right() const { return right_.toFloat(); }
+    Vec3f up() const { return up_.toFloat(); }
+    Vec3f forward() const { return forward_.toFloat(); }
 
     const Mat4f& viewCameraRel() const { return viewCameraRel_; }
     const Mat4f& prevViewCameraRel() const { return prevViewCameraRel_; }
@@ -215,9 +215,9 @@ private:
     f32 farPlane_   = 10000.0f;
     f32 lastAspect_ = 16.0f / 9.0f;
 
-    Vec3f right_{1, 0, 0};
-    Vec3f up_{0, 1, 0};
-    Vec3f forward_{0, 0, -1};
+    Vec3d right_{1, 0, 0};
+    Vec3d up_{0, 1, 0};
+    Vec3d forward_{0, 0, -1};
 
     Mat4f viewCameraRel_{};
     Mat4f prevViewCameraRel_{};
