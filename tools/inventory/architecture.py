@@ -191,7 +191,8 @@ def architecture(rows, links, sources, index):
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')
             + locate(sources, 'app_frame/main.cpp', 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)')
             + locate(sources, WEB, 'function encodeWireRaster(', 'fn shortRow(', 'fn rasterEdge(',
-                     'batch.draw(3,Math.ceil(row.edges/16))')
+                     'batch.draw(3,Math.ceil(row.edges/16))', 'fn wirePair(',
+                     'function topologyGroups(', 'edgeKinds: edgeAdjacency', 'fn emitsEdge(')
             + locate(sources, 'render/visbuf_renderer.cpp', 'const bool isPureWireOrIso ='),
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
         'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')

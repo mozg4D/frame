@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-u5IRifFRvd3BLCoM+I47UNPUtK3R/bqFDxSWpI0FaKw=">
-<meta name="frame-version" content="2026 27 dec 23:22">
+<meta name="frame-version" content="2026 27 dec 23:49">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -42027,6 +42027,21 @@ window.frameEngine=(()=>{
         ${paged?'putR(outIndices,n,a);putR(outIndices,n+1u,b);putR(outIndices,n+2u,c);':'outIndices[n]=a;outIndices[n+1u]=b;outIndices[n+2u]=c;'}
       }
     `;
+    // A paired corner stores the opposite zero-based corner. These sentinels are
+    // outside the hashable range (at least 1.5 table entries per corner).
+    const edgeAdjacency = computeCommon + `
+      const MULTIPLE=0xfffffffdu;
+      const BORDER=0xfffffffeu;
+      const OMIT=0xffffffffu;
+      fn emitsEdge(c:u32,mate:u32)->bool { return c<mate && mate!=OMIT; }
+    `;
+    // The triangle that wins an atomic insertion can change on every rebuild.
+    // Diamond-exit clipping needs a stable direction. Preserve authored borders.
+    const wirePairWGSL = `
+      fn wirePair(a:u32,b:u32,flag:u32)->vec2u{
+        return select(vec2u(min(a,b),max(a,b)),vec2u(a,b),(flag&2u)!=0u);
+      }
+    `;
     const computeSources = {
       bounds: boundsWGSL(false),
       faces: facesWGSL(false),
@@ -42064,18 +42079,15 @@ window.frameEngine=(()=>{
           if (rep != c) { atomicStore(&other[rep],c+1u); }
         }
       `,
-      links: computeCommon + `
+      links: edgeAdjacency + `
         @group(0) @binding(0) var<storage,read> indices:array<u32>;
-        @group(0) @binding(1) var<storage,read> representatives:array<u32>;
-        @group(0) @binding(2) var<storage,read> other:array<u32>;
-        @group(0) @binding(3) var<storage,read> flags:array<u32>;
-        @group(0) @binding(4) var<storage,read_write> links:array<vec2u>;
-        @group(0) @binding(5) var<uniform> counts:Counts;
+        @group(0) @binding(1) var<storage,read> mates:array<u32>;
+        @group(0) @binding(2) var<storage,read> flags:array<u32>;
+        @group(0) @binding(3) var<storage,read_write> links:array<vec2u>;
+        @group(0) @binding(4) var<uniform> counts:Counts;
         fn neighbor(edge:u32,v:u32)->u32 {
-          let rep=representatives[edge];
-          if(rep==0xffffffffu){return 0xffffffffu;}
-          if(flags[rep]!=0u){return 0xffffffffu;}
-          let mate=select(rep,other[rep]-1u,edge==rep);
+          let mate=mates[edge];
+          if(mate>=counts.corners||flags[min(edge,mate)]!=0u){return OMIT;}
           return select(mate/3u*3u+(mate+1u)%3u,mate,indices[mate]==v);
         }
         @compute @workgroup_size(128)
@@ -42086,39 +42098,40 @@ window.frameEngine=(()=>{
         }
       `,
       smooth: smoothWGSL(false),
-      edgeKinds: computeCommon + `
-        @group(0) @binding(0) var<storage,read> representatives:array<u32>;
+      edgeKinds: edgeAdjacency + `
+        @group(0) @binding(0) var<storage,read_write> mates:array<u32>;
         @group(0) @binding(1) var<storage,read> degree:array<u32>;
-        @group(0) @binding(2) var<storage,read_write> flags:array<u32>;
+        @group(0) @binding(2) var<storage,read> other:array<u32>;
         @group(0) @binding(3) var<uniform> counts:Counts;
         @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
-          let c=linear(id,groups);if(c>=counts.corners||representatives[c]!=c){return;}
-          flags[c]=select(select(4u,0u,degree[c]==2u),2u,degree[c]==1u);
+          let c=linear(id,groups);if(c>=counts.corners){return;}
+          // Each lane consumes only its own representative, then replaces it in place.
+          let rep=mates[c];if(rep==OMIT){return;}
+          let n=degree[rep];
+          if(n==2u){mates[c]=select(rep,other[rep]-1u,c==rep);}
+          else if(n==1u){mates[c]=BORDER;}
+          else{mates[c]=select(OMIT,MULTIPLE,c==rep);}
         }
       `,
-      creases: computeCommon + `
+      creases: edgeAdjacency + `
         @group(0) @binding(0) var<storage, read> faces: array<vec4f>;
-        @group(0) @binding(1) var<storage, read> representatives: array<u32>;
-        @group(0) @binding(2) var<storage, read> other: array<u32>;
-        @group(0) @binding(3) var<storage, read_write> flags: array<u32>;
-        @group(0) @binding(4) var<uniform> counts: Counts;
-        @group(0) @binding(5) var<uniform> creaseSettings: vec4f;
-        @group(0) @binding(6) var<storage,read> patchHardEdges:array<vec2u>;
-        @group(0) @binding(7) var<storage,read> indices:array<u32>;
+        @group(0) @binding(1) var<storage, read> mates: array<u32>;
+        @group(0) @binding(2) var<storage, read_write> flags: array<u32>;
+        @group(0) @binding(3) var<uniform> counts: Counts;
+        @group(0) @binding(4) var<uniform> creaseSettings: vec4f;
+        @group(0) @binding(5) var<storage,read> patchHardEdges:array<vec2u>;
+        @group(0) @binding(6) var<storage,read> indices:array<u32>;
         ${PATCH_HARD_WGSL}
-
         @compute @workgroup_size(128)
         fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
-          let c = linear(id,groups); if (c >= counts.corners || representatives[c] != c) { return; }
-          var flag = flags[c] & 6u;
-          if (flag == 0u) {
-            flag = classifyEdgeCrease(faces[c/3u], faces[(other[c]-1u)/3u], indices[c], indices[c/3u*3u+(c+1u)%3u]);
-          }
-          flags[c] = flag;
+          let c=linear(id,groups);if(c>=counts.corners){return;}
+          let mate=mates[c];if(!emitsEdge(c,mate)){return;}
+          if(mate>=counts.corners){flags[c]=select(4u,2u,mate==BORDER);return;}
+          flags[c]=classifyEdgeCrease(faces[c/3u],faces[mate/3u],indices[c],indices[c/3u*3u+(c+1u)%3u]);
         }
       `,
-      stats: computeCommon + `
-        @group(0) @binding(0) var<storage, read> representatives: array<u32>;
+      stats: edgeAdjacency + wirePairWGSL + `
+        @group(0) @binding(0) var<storage, read> mates: array<u32>;
         @group(0) @binding(1) var<storage, read> flags: array<u32>;
         @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
         @group(0) @binding(3) var<storage, read> indices: array<u32>;
@@ -42131,7 +42144,7 @@ window.frameEngine=(()=>{
         fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(num_workgroups) groups: vec3u) {
           if (lane < 5u) { atomicStore(&local[lane],0u); } workgroupBarrier();
           let c = linear(id,groups); var emit = false; var rank = 0u;
-          if (c < counts.corners && representatives[c] == c) {
+          if (c < counts.corners && emitsEdge(c,mates[c])) {
             emit=true;rank=atomicAdd(&local[0],1u); let flag = flags[c];
             if ((flag&1u) != 0u) { atomicAdd(&local[1],1u); }
             if ((flag&2u) != 0u) { atomicAdd(&local[2],1u); }
@@ -42142,7 +42155,10 @@ window.frameEngine=(()=>{
           if (lane == 0u) { base = atomicAdd(&indirect[0],atomicLoad(&local[0])*2u); }
           if (lane < 5u) { atomicAdd(&stats[lane],atomicLoad(&local[lane])); }
           workgroupBarrier();
-          if (emit) { lines[base+rank*2u] = indices[c]; lines[base+rank*2u+1u] = indices[c/3u*3u+(c+1u)%3u]; }
+          if (emit) {
+            let ab=wirePair(indices[c],indices[c/3u*3u+(c+1u)%3u],flags[c]);
+            lines[base+rank*2u]=ab.x; lines[base+rank*2u+1u]=ab.y;
+          }
         }
       `,
     };
@@ -42157,17 +42173,14 @@ window.frameEngine=(()=>{
         topology: [
           'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'uniform'
         ],
-        links: [
-          'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
-          'uniform'
-        ],
+        links: ['read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'uniform'],
         smooth: [
           'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
           'storage', 'storage', 'uniform'
         ],
-        edgeKinds: ['read-only-storage', 'read-only-storage', 'storage', 'uniform'],
+        edgeKinds: ['storage', 'read-only-storage', 'read-only-storage', 'uniform'],
         creases: [
-          'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'uniform', 'uniform',
+          'read-only-storage', 'read-only-storage', 'storage', 'uniform', 'uniform',
           'read-only-storage', 'read-only-storage'
         ],
         stats: [
@@ -42292,12 +42305,21 @@ window.frameEngine=(()=>{
       if(sameLegacy)return true;
       mesh.version=(mesh.version||0)+1;if(scene)scene.deformRevision=(scene.deformRevision||0)+1;creasePolicyJobs.add(mesh);invalidateCreases(mesh);return true;
     }
+    function topologyGroups(gpu,m,table,degree,other){
+      const {indices,mates,heads,next,counts}=m;
+      return {
+        topology:computeGroup(gpu,gpu.compute.topology,[indices,table,mates,other,degree,heads,next,counts]),
+        edgeKinds:computeGroup(gpu,gpu.compute.edgeKinds,[mates,degree,other,counts])
+      };
+    }
     function meshComputeGroups(gpu,mesh){
       const w=normalWorkspace(gpu,mesh.triangleCount,mesh.count),m=mesh;
       return {
         faces:computeGroup(gpu,gpu.compute.faces,[m.positions,m.indices,m.info,w.faces,m.counts]),
-        creases:computeGroup(gpu,gpu.compute.creases,[w.faces,m.rep,m.other,m.flags,m.counts,m.creaseSettings,m.patchHardEdgeBuffer,m.indices]),
-        links:computeGroup(gpu,gpu.compute.links,[m.indices,m.rep,m.other,m.flags,w.links,m.counts]),
+        // No face keeps an edge flag. Under the normal workspace lease, crease
+        // flags feed links and import statistics before smooth writes its normals.
+        creases:computeGroup(gpu,gpu.compute.creases,[w.faces,m.mates,w.sparseNormals,m.counts,m.creaseSettings,m.patchHardEdgeBuffer,m.indices]),
+        links:computeGroup(gpu,gpu.compute.links,[m.indices,m.mates,w.sparseNormals,w.links,m.counts]),
         smooth:computeGroup(gpu,gpu.compute.smooth,[w.faces,m.heads,m.next,w.links,m.renderIndices,w.sparseNormals,m.stats,m.counts])
       };
     }
@@ -43108,7 +43130,7 @@ window.frameEngine=(()=>{
     }
 
     async function packPagedParts(gpu,mesh,options={},pending=false){
-      const code=`
+      const code=wirePairWGSL+`
         struct Entry{key:atomic<u32>,dense:u32}
         @group(0) @binding(0) var indices:texture_2d_array<u32>;
         @group(0) @binding(1) var shading:texture_2d_array<u32>;
@@ -43123,7 +43145,7 @@ window.frameEngine=(()=>{
         @compute @workgroup_size(128) fn build(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=linear(id,groups);if(c>=range.y*3u){return;}let tag=scalar(shading,(range.x*3u+c)*2u);var slot=hash(tag)&range.z;loop{let r=atomicCompareExchangeWeak(&table[slot].key,0u,tag);if(r.exchanged){return;}if(r.old_value==0u){continue;}if(r.old_value==tag){return;}slot=(slot+1u)&range.z;}}
         @compute @workgroup_size(128) fn pack(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let slot=linear(id,groups);if(slot>range.z){return;}let tag=atomicLoad(&table[slot].key);if(tag==0u){return;}let n=atomicAdd(&counters[0],1u);table[slot].dense=n;records[n]=vec2u(scalar(indices,tag-1u),scalar(shading,(tag-1u)*2u+1u));}
         @compute @workgroup_size(128) fn remap(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=linear(id,groups);if(c>=range.y*3u){return;}let tag=scalar(shading,(range.x*3u+c)*2u);var slot=hash(tag)&range.z;loop{if(atomicLoad(&table[slot].key)==tag){aliases[c]=table[slot].dense;return;}slot=(slot+1u)&range.z;}}
-        @compute @workgroup_size(128) fn wire(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=range.x*3u+linear(id,groups);if(c>=(range.x+range.y)*3u||scalar(corners,c*4u+3u)!=c+1u){return;}let n=atomicAdd(&counters[1],1u)*2u;lines[n]=scalar(indices,c);lines[n+1u]=scalar(indices,c/3u*3u+(c+1u)%3u);}
+        @compute @workgroup_size(128) fn wire(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=range.x*3u+linear(id,groups);if(c>=(range.x+range.y)*3u||scalar(corners,c*4u+3u)!=c+1u){return;}let n=atomicAdd(&counters[1],1u)*2u;let ab=wirePair(scalar(indices,c),scalar(indices,c/3u*3u+(c+1u)%3u),scalar(corners,c*4u+2u));lines[n]=ab.x;lines[n+1u]=ab.y;}
       `,pipelines={};for(const entry of ['build','pack','remap','wire'])pipelines[entry]=await pagedPipeline(gpu,'paged draw blocks',code,entry);
       const d = gpu.device, limit = d.limits.maxStorageBufferBindingSize,
         maxTriangles = Math.max(1, Math.min(options.partTriangles || Infinity, Math.floor(limit / 128))),
@@ -43415,11 +43437,12 @@ window.frameEngine=(()=>{
 
     const profileImports=location.search.includes('profile-import');
     async function profileSourceStages(gpu,mesh,profile){
-      const groups={bounds:['boundsPart','boundsFinal'],topology:['topology','edgeKinds'],normalsCreases:['faces','creases','links','smooth'],wireIndices:['stats']};
-      for(const [name,stages]of Object.entries(groups)){
+      const groups=[['bounds',['boundsPart','boundsFinal']],['topology',['topology','edgeKinds']],
+        ['normalsCreases',['faces','creases','links']],['wireIndices',['stats']],['normalsCreases',['smooth']]];
+      for(const [name,stages]of groups){
         const start=performance.now(),encoder=gpu.device.createCommandEncoder();
         for(const stage of stages)dispatchCompute(encoder,gpu,mesh,stage);
-        gpu.device.queue.submit([encoder.finish()]);await gpu.device.queue.onSubmittedWorkDone();profile[name]=performance.now()-start;
+        gpu.device.queue.submit([encoder.finish()]);await gpu.device.queue.onSubmittedWorkDone();profile[name]=(profile[name]||0)+(performance.now()-start);
       }
     }
 
@@ -43446,25 +43469,25 @@ window.frameEngine=(()=>{
         let slots=1;while(slots<c*1.5)slots*=2;
         mesh.renderIndices=make('render aliases',Math.max(16,c*4),GPUBufferUsage.STORAGE|GPUBufferUsage.INDEX|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST);
         mesh.counts=upload('counts',new Uint32Array([v,t,c,slots-1]),GPUBufferUsage.UNIFORM);
-        mesh.info=storage('bounds metadata',48);mesh.rep=storage('edge representatives',c*4);mesh.other=storage('adjacent corners',c*4);
-        mesh.heads=storage('vertex corner heads',v*4);mesh.next=storage('vertex corner links',c*4);mesh.flags=storage('edge kinds and crease flags',c*4);mesh.stats=storage('edge and normal counts',24);
+        mesh.info=storage('bounds metadata',48);mesh.mates=storage('adjacent corners',c*4);
+        mesh.heads=storage('vertex corner heads',v*4);mesh.next=storage('vertex corner links',c*4);mesh.stats=storage('edge and normal counts',24);
         const partial=storage('temporary bounds reduction',Math.max(1,Math.ceil(v/128))*32),table=storage('temporary edge hash',slots*4),degree=storage('temporary edge degree',c*4);
         const lines=storage('temporary edge indices',c*8),indirect=storage('temporary edge count',16);
         mesh.connected=createConnectedState(gpu,mesh,mesh.heads,mesh.next,make);
         mesh.computeGroups=meshComputeGroups(gpu,mesh);
+        const w=gpu.normalWorkspace;
         Object.assign(mesh.computeGroups,{
           boundsPart:computeGroup(gpu,gpu.compute.boundsPart,[mesh.positions,mesh.info,partial,mesh.counts,mesh.connected.flags,gpu.boundsAll]),
           boundsFinal:computeGroup(gpu,gpu.compute.boundsFinal,[mesh.positions,mesh.info,partial,mesh.counts,mesh.connected.flags,gpu.boundsAll]),
-          topology:computeGroup(gpu,gpu.compute.topology,[mesh.indices,table,mesh.rep,mesh.other,degree,mesh.heads,mesh.next,mesh.counts]),
-          edgeKinds:computeGroup(gpu,gpu.compute.edgeKinds,[mesh.rep,degree,mesh.flags,mesh.counts]),
-          stats:computeGroup(gpu,gpu.compute.stats,[mesh.rep,mesh.flags,mesh.stats,mesh.indices,lines,indirect,mesh.counts])
+          ...topologyGroups(gpu,mesh,table,degree,w.links),
+          stats:computeGroup(gpu,gpu.compute.stats,[mesh.mates,w.sparseNormals,mesh.stats,mesh.indices,lines,indirect,mesh.counts])
         });
         const encoder=device.createCommandEncoder();
         if (profileImports) await profileSourceStages(gpu, mesh, profile);
         else
           for (const stage of [
-            'boundsPart', 'boundsFinal', 'topology', 'edgeKinds', 'faces', 'creases', 'links', 'smooth',
-            'stats'
+            'boundsPart', 'boundsFinal', 'topology', 'edgeKinds', 'faces', 'creases', 'links', 'stats',
+            'smooth'
           ])
           dispatchCompute(encoder, gpu, mesh, stage);
         const metadata=make('temporary metadata readback',80,GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
@@ -58924,9 +58947,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           @group(0) @binding(3) var links:texture_storage_2d_array<r32uint,read_write>;@group(0) @binding(4) var mates:texture_storage_2d_array<r32uint,read_write>;@group(0) @binding(5) var<uniform> n:vec4u;
           @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=linear(id,groups);if(c<n.x){let v=vector(corners,c);putR(links,c,v.y);putR(mates,c,v.x);}}
         `:`
-          @group(0) @binding(0) var<storage,read> next:array<u32>;@group(0) @binding(1) var<storage,read> rep:array<u32>;@group(0) @binding(2) var<storage,read> other:array<u32>;@group(0) @binding(6) var<storage,read> flags:array<u32>;
+          @group(0) @binding(0) var<storage,read> next:array<u32>;@group(0) @binding(1) var<storage,read> adjacent:array<u32>;
           @group(0) @binding(3) var links:texture_storage_2d_array<r32uint,read_write>;@group(0) @binding(4) var mates:texture_storage_2d_array<r32uint,read_write>;@group(0) @binding(5) var<uniform> n:vec4u;
-          @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=linear(id,groups);if(c<n.x){let r=rep[c];var mate=0u;if(other[r]!=0u&&(flags[r]&6u)==0u){mate=select(r+1u,other[r],c==r);}putR(links,c,next[c]);putR(mates,c,mate);}}
+          @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let c=linear(id,groups);if(c<n.x){let a=adjacent[c];putR(links,c,next[c]);putR(mates,c,select(0u,a+1u,a<n.x));}}
         `,'main',background);
     }
     function scalarPagesPipeline(gpu, background = false) {
@@ -59045,9 +59068,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         dispatchOn(gpu, e, adjacency,
           pagedGroup(gpu, adjacency,
             mesh.paged ? { 0: mesh.corners, 3: links, 4: mates, 5: n }:
-              {
-              0: mesh.next, 1: mesh.rep, 2: mesh.other, 3: links, 4: mates, 5: n, 6: mesh.flags
-            }
+              { 0: mesh.next, 1: mesh.mates, 3: links, 4: mates, 5: n }
           ),
           mesh.count
         );
@@ -68970,23 +68991,24 @@ state.pending = false; }
         let slots=1;while(slots<c*1.5)slots*=2;
         const counts=up('fast patch counts',new Uint32Array([v,t,c,slots-1]),GPUBufferUsage.UNIFORM);
         const info=mk('fast patch info',48,st);
-        const rep = mk('fast patch rep', c * 4, st), other = mk('fast patch other', c * 4, st),
+        const mates = mk('fast patch adjacency', c * 4, st),
           heads = mk('fast patch heads', v * 4, st), next = mk('fast patch next', c * 4, st),
-          flags = mk('fast patch flags', c * 4, st), stats = mk('fast patch stats', 24, st);
+          stats = mk('fast patch stats', 24, st);
         const connected=createConnectedState(gpu,{vertexCount:v,triangleCount:t,indices},heads,next,(label,size,usage)=>mk(label,size,usage));
         const validHard=validatePatchHardEdges(compiled.patchHardEdges||new Uint32Array(0),v);
         const patchHardEdgeBuffer=validHard.length?up('patch hard seam pairs',validHard,GPUBufferUsage.STORAGE):gpu.dummyReadBuffer;
         if(runTopology){
           const table=makeGPUBuffer(d,{label:'fast patch temp edge hash',size:Math.max(16,slots*4),usage:st});
-          const degree=makeGPUBuffer(d,{label:'fast patch temp edge degree',size:Math.max(16,c*4),usage:st});
+          let degree,other;
           try{
+            degree=makeGPUBuffer(d,{label:'fast patch temp edge degree',size:Math.max(16,c*4),usage:st});
+            other=makeGPUBuffer(d,{label:'fast patch temp second corner',size:Math.max(16,c*4),usage:st});
             const enc=d.createCommandEncoder();
-            const gTop=computeGroup(gpu,gpu.compute.topology,[indices,table,rep,other,degree,heads,next,counts]);
-            const gKind=computeGroup(gpu,gpu.compute.edgeKinds,[rep,degree,flags,counts]);
-            dispatchOn(gpu,enc,gpu.compute.topology,gTop,c);
-            dispatchOn(gpu,enc,gpu.compute.edgeKinds,gKind,c);
+            const groups=topologyGroups(gpu,{indices,mates,heads,next,counts},table,degree,other);
+            dispatchOn(gpu,enc,gpu.compute.topology,groups.topology,c);
+            dispatchOn(gpu,enc,gpu.compute.edgeKinds,groups.edgeKinds,c);
             d.queue.submit([enc.finish()]);
-          }finally{releaseGPU(table);releaseGPU(degree);}
+          }finally{releaseGPU(table);releaseGPU(degree);releaseGPU(other);}
         }
         let uvResource=null;
         if(compiled.uv){uvResource=up('fast patch UV corners',compiled.uv,st);}
@@ -68999,7 +69021,7 @@ state.pending = false; }
           patchHardEdges:validHard,patchHardEdgeBuffer,
           positions,indices,renderIndices,normals,lines,splineWireEdges,splineLineStream,splineHighlightOffset:0,
           triWireFlags:compiled.triWireFlags,cageSubEdgeRefs:compiled.cageSubEdgeRefs,
-          counts,info,rep,other,heads,next,flags,stats,connected,
+          counts,info,mates,heads,next,stats,connected,
           cellDefs,cellPackets,aliasTasks,prepParams,evalParams,prepGroup,evalGroup,orgGroup,
           incidence:compiled.incidence,gpuCellCount:compiled.gpuCellCount,aliasCount:a,uvResource,uvCount:compiled.uv?.length||0,
           controlStamp:-1,buffers:bufs
@@ -69064,11 +69086,9 @@ state.pending = false; }
           positions: lod.positions,
           indices: lod.indices,
           renderIndices: aliases,
-          rep: lod.rep,
-          other: lod.other,
+          mates: lod.mates,
           heads: lod.heads,
           next: lod.next,
-          flags: lod.flags,
           stats: lod.stats,
           counts: lod.counts,
           info: lod.info,
@@ -69274,7 +69294,7 @@ state.pending = false; }
       mesh.edgeCounts=lod.edgeCounts.slice();mesh.splineFaceRanges=lod.faceRanges;mesh.splineCells=lod.cellRanges;
       mesh.positions=lod.positions;mesh.indices=lod.indices;mesh.renderIndices=lod.renderIndices;mesh.normals=lod.normals;
       mesh.lines=lod.lines;mesh.splineWireEdges=lod.splineWireEdges;mesh.splineLineStream=lod.splineLineStream;mesh.splineHighlightOffset=lod.splineHighlightOffset||0;
-      mesh.counts=lod.counts;mesh.info=lod.info;mesh.rep=lod.rep;mesh.other=lod.other;mesh.heads=lod.heads;mesh.next=lod.next;mesh.flags=lod.flags;mesh.stats=lod.stats;
+      mesh.counts=lod.counts;mesh.info=lod.info;mesh.mates=lod.mates;mesh.heads=lod.heads;mesh.next=lod.next;mesh.stats=lod.stats;
       mesh.connected=source?{...lod.connected,flags:source.replicaFlags,range:mesh.connected.range,_tc:prevTri}:lod.connected;
       if(!source&&mesh.replicaFlags){
         const neededFlags=Math.max(16,Math.ceil(lod.vertexCount/32)*4);
@@ -70398,12 +70418,11 @@ return splinePipelinePromise;
           mesh.renderIndices=buffer('patch aliases',4*c,GPUBufferUsage.INDEX);
           let slots=1;while(slots<1.5*c)slots*=2;
           mesh.counts=upload('patch counts',new Uint32Array([v,t,c,slots-1]),GPUBufferUsage.UNIFORM);
-          mesh.rep=buffer('patch representatives',4*c);mesh.other=buffer('patch adjacency',4*c);mesh.flags=buffer('patch crease flags',4*c);
+          mesh.mates=buffer('patch adjacency',4*c);
           mesh.heads=buffer('patch corner heads',4*v);mesh.next=buffer('patch corner links',4*c);mesh.stats=buffer('patch normal counts',24);
           const table=buffer('patch edge table',4*slots),degree=buffer('patch edge degrees',4*c);
           mesh.computeGroups=meshComputeGroups(r,mesh);
-          mesh.computeGroups.topology=computeGroup(r,r.compute.topology,[mesh.indices,table,mesh.rep,mesh.other,degree,mesh.heads,mesh.next,mesh.counts]);
-          mesh.computeGroups.edgeKinds=computeGroup(r,r.compute.edgeKinds,[mesh.rep,degree,mesh.flags,mesh.counts]);
+          Object.assign(mesh.computeGroups,topologyGroups(r,mesh,table,degree,r.normalWorkspace.links));
           const encoder=d.createCommandEncoder();for(const stage of ['topology','edgeKinds','faces','creases','links','smooth'])dispatchCompute(encoder,r,mesh,stage);d.queue.submit([encoder.finish()]);
           // A corner is an upper bound on the number of shading aliases. The
           // small transient draw can keep that capacity without a GPU readback.

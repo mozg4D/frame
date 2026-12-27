@@ -311,7 +311,65 @@ async function wireNavigation(page) {
   return {checks, timings};
 }
 
+async function cornerAdjacency(page) {
+  const {checks, timings, check, call} = await navigationHost(page);
+  // One right-angle seam and a separate edge incident on three triangles.
+  const vertices = [0,0,0, 10,0,0, 0,10,0, 0,0,10, 22,0,0, 32,0,0, 22,10,0, 22,-10,0, 22,0,10];
+  const indices = [0,1,2, 1,0,3, 4,5,6, 5,4,7, 4,5,8];
+  async function inspect(id) {
+    return page.evaluate(async id => {
+      const {renderer,scene} = frameEngine, d = renderer.device, m = scene.meshes.find(m => m.hashId === id);
+      async function words(src, n) {
+        const buf = d.createBuffer({size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+        try {
+          const e = d.createCommandEncoder();
+          e.copyBufferToBuffer(src, 0, buf, 0, n * 4);
+          d.queue.submit([e.finish()]);
+          await buf.mapAsync(GPUMapMode.READ);
+          return Array.from(new Uint32Array(buf.getMappedRange()));
+        } finally { buf.destroy(); }
+      }
+      const edges = [];
+      for (const p of m.parts || [m]) {
+        const lines = await words(p.lines, (p.edgeCount ?? m.edgeCounts[0]) * 2);
+        for (let i = 0; i < lines.length; i += 2) edges.push(lines[i] + '>' + lines[i+1]);
+      }
+      const mates = m.paged ? null : await words(m.mates, m.count);
+      return {edges: edges.sort(), mates, paged: !!m.paged};
+    }, id);
+  }
+  const expected = ['0>1','1>2','2>0','0>3','3>1','4>5','5>6','6>4','4>7','7>5','5>8','8>4'].sort();
+  await call('scene.new');
+  for (const storage of ['auto','texture']) {
+    // Reverse which face is submitted first for each shared edge.
+    for (const order of [indices, [...indices.slice(9), ...indices.slice(3,9), ...indices.slice(0,3)]]) {
+      const {hash} = await call('mesh.create', {vertices, indices: order, storage});
+      const result = await inspect(hash);
+      check(storage + ' stable internal Wire and directed borders',
+        result.paged === (storage === 'texture') && result.edges.join() === expected.join(), result);
+      if (result.mates) {
+        const pair = result.mates.flatMap((m,c) => m < order.length ? [[c,m]] : []);
+        check('Only two-sided edges have reciprocal corner indices', pair.length === 2 &&
+          pair.every(([c,m]) => result.mates[m] === c && c !== m && order[c] + order[m] === 1), pair);
+      }
+      if (order !== indices) continue;
+      const normals = () => call('diagnostics.normals', {id:hash, corners:[0,4]});
+      for (const step of ['initial','soften','undo','redo']) {
+        if (step === 'soften') await call('scene.update', {id:hash, params:{'crease angle':100}});
+        if (step === 'undo' || step === 'redo') await call('edit.history', {action:step});
+        const n = await normals(), [a,b] = n.samples;
+        const dot = a.normal.reduce((s,x,i) => s + x * b.normal[i], 0);
+        const soft = step === 'soften' || step === 'redo';
+        check(storage + ' crease after ' + step, !n.invalidAliases && !n.logicalVertexMismatches &&
+          a.vertex === b.vertex && (soft ? dot > .9999 : Math.abs(dot) < .0001), {dot,n});
+      }
+    }
+  }
+  return {checks, timings};
+}
+
 export const navigationInputBrowserStages = [
+  {id: 'cornerAdjacency', run: cornerAdjacency, isolated: true},
   {id: 'navigationInput', run: navigationInput, isolated: true},
   {id: 'wireNavigation', run: wireNavigation, isolated: true}
 ];
