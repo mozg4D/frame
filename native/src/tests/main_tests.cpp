@@ -5754,6 +5754,31 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
 static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
     std::printf("[Test] Full Core: Advanced Polygon/Spline Tools & Extended 3D/Vector I/O (PLY/VTK/3MF/SVG/DXF/glTF) ...\n");
 
+    // U4. Carry all incident branches, including off-axis and free handles.
+    {
+        SplineCageData cage;
+        cage.vertices.resize(3);
+        cage.segments.resize(2);
+        auto& driver = cage.segments[0];
+        auto& sibling = cage.segments[1];
+        driver.a = 0; driver.b = 1; driver.ha = {0, 0, 0.001};
+        sibling.a = 2; sibling.b = 0; sibling.hb = {0, 0.001, 0};
+        cage.freeHandles = {{0, {0.003, 0, 0}, {0, 1e-13, 0}}};
+        auto& free = cage.freeHandles.front();
+        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, -0.002}, true) &&
+              std::abs(sibling.hb.y - 0.002) < 1e-15 && std::abs(free.in.x + 0.006) < 1e-15 &&
+              std::abs(free.out.y - 2e-13) < 1e-26, "U4 180-degree reversal preserves the Web branch convention");
+        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, 0}, true) &&
+              spline_edit::moveSplineHandle(cage, 0, true, {0.001, 0, 0}, true) &&
+              std::abs(sibling.hb.y - 0.002) < 1e-15, "U4 a degenerate driver does not reorient siblings");
+        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0.001, 0}, false) &&
+              std::abs(free.in.x + 0.006) < 1e-15 && std::abs(sibling.hb.y - 0.002) < 1e-15,
+              "U4 independent motion leaves all siblings alone");
+        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, 0.003}, true) &&
+              std::abs(sibling.hb.z - 0.006) < 1e-15 && std::abs(free.in.x + 0.018) < 1e-15,
+              "U4 quarter turn scales free and segment handles together");
+    }
+
     // U4. A segment masks the free handle on its own side, including a hard segment.
     {
         using Mode = spline_edit::TangentMode;
