@@ -43622,11 +43622,21 @@ window.frameEngine=(()=>{
       u[28]=(mesh.posed?1:0)|2;u[29]=mesh.splineGenerated?1:0;u[31]=mesh.splineHighlightActive?1:0;
       if(mesh.objectFrame)mesh.gpu.device.queue.writeBuffer(mesh.objectFrame,0,u);
     }
-    function repackFloatingOriginMeshes(){
+    function repackFloatingOriginMeshes(rebase=false){
       const c=scene?.center;if(!c||!scene?.meshes)return;
       for(const mesh of scene.meshes){
         const o=mesh.frameOrigin;
-        if(!o||o[0]!==c[0]||o[1]!==c[1]||o[2]!==c[2])writePoseUniform(mesh,mesh.frameWorld||FM.I());
+        if(o&&o[0]===c[0]&&o[1]===c[1]&&o[2]===c[2])continue;
+        const m=mesh.frameWorld,f=mesh.frameFloats;
+        if(!rebase||!o||!m||!f||!mesh.frameWords||mesh.frameGenerated!==!!mesh.splineGenerated||
+            mesh.frameWords[31]!==Number(!!mesh.splineHighlightActive)){
+          writePoseUniform(mesh,m||FM.I());
+          continue;
+        }
+        // Rebase the translation from Float64. The affine, inverse and material mapping stay valid.
+        mesh.frameOrigin=c.slice();
+        for(let k=0;k<3;k++)f[12+k]=m[12+k]-c[k];
+        if(mesh.objectFrame)mesh.gpu.device.queue.writeBuffer(mesh.objectFrame,48,f,12,3);
       }
     }
     function rebaseFloatingOrigin(newCenter){
@@ -43653,7 +43663,7 @@ window.frameEngine=(()=>{
         if(viewIndex===0)restoreCamera(viewStates[0]);
       }
       floatingOriginRebases++;
-      repackFloatingOriginMeshes();
+      repackFloatingOriginMeshes(true);
       navigationScene=null;
       if(renderer){retireOrderedReplicas(renderer);retireNavigationAtlas(renderer);clearTransformBackgrounds(renderer);renderer.cageNavigation=null;}
       renderClipCache?.clear();sceneFrameDirty=true;

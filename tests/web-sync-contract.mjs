@@ -51,6 +51,7 @@ export async function webSyncContractChecks(options = {}) {
     const camUniSrc = extractBetween(html, 'function cameraUniform(', 'function orthoGridData(');
 
     let writes = 0;
+    const uniform = new Uint32Array(32), spans = [];
     const ctx = {
       scene: {
         center: [0, 0, 0],
@@ -90,12 +91,18 @@ export async function webSyncContractChecks(options = {}) {
 
     const mesh = {
       objectFrame: {},
-      gpu: {device: {queue: {writeBuffer: () => { writes++; }}}},
+      gpu: {device: {queue: {writeBuffer: (_, offset, data, first = 0, length = data.length - first) => {
+        writes++;
+        spans.push([offset, length]);
+        uniform.set(new Uint32Array(data.buffer, data.byteOffset + first * 4, length), offset / 4);
+      }}}},
       splineGenerated: false,
       splineHighlightActive: false
     };
     const farWorld = ctx.__FM.translation([10000000.1234, 250000.5678, -9999999.8766]);
     ctx.writePoseUniform(mesh, farWorld);
+    const world = mesh.frameWorld, inverse = mesh.frameInverse;
+    const before = uniform.slice();
     ctx.scene.meshes.push(mesh);
 
     // 1. Within 128m radius -> 0 rebases!
@@ -123,6 +130,13 @@ export async function webSyncContractChecks(options = {}) {
     // Second call at same position (or orbiting 50 m within sector) -> 0 additional rebases!
     assert.equal(ctx.syncFloatingOriginSector(), false);
     assert.equal(ctx.__readRebases(), 1);
+
+    assert.equal(mesh.frameWorld, world, 'Camera origin must not replace the authored frame');
+    assert.equal(mesh.frameInverse, inverse, 'Rebase does not change the inverse or mapping');
+    assert.deepEqual(spans, [[0, 32], [48, 3]]);
+    assert.deepEqual([...uniform], [...mesh.frameWords]);
+    assert.deepEqual(uniform.slice(0, 12), before.slice(0, 12));
+    assert.deepEqual(uniform.slice(15), before.slice(15));
 
     // Verify exact camera world pose invariance across rebase!
     const camAfter = ctx.cameraFrame();
@@ -154,6 +168,28 @@ export async function webSyncContractChecks(options = {}) {
     // Contrast against naive Float32 world subtraction (which loses ~0.12-0.5 mm at 10km)
     const naiveErrX = Math.abs(f32(f32(farWorld[12]) - f32(ctx.scene.center[0])) - expectedRel[0]);
     assert.ok(naiveErrX > 0.1, `Expected naive Float32 world error > 0.1mm, got ${naiveErrX}`);
+    const reflected = ctx.__FM.translation([10000000.9, 1.5, -9000001.123]);
+    reflected[0] = -1.25;
+    reflected[4] = 0.375;
+    const replica = {splineGenerated: true};
+    ctx.writePoseUniform(replica, reflected);
+    ctx.scene.meshes.push(replica);
+    for (const x of [123456.75, -7654321.625, 10000000.875]) {
+      ctx.scene.center = [x, 123, -2 * x];
+      ctx.repackFloatingOriginMeshes(true);
+      for (const m of [mesh, replica]) {
+        const reference = {splineGenerated: m.splineGenerated};
+        ctx.writePoseUniform(reference, m === mesh ? farWorld : reflected);
+        assert.deepEqual([...m.frameWords], [...reference.frameWords]);
+      }
+      assert.deepEqual([...uniform], [...mesh.frameWords]);
+      assert.deepEqual(spans.at(-1), [48, 3]);
+    }
+    mesh.splineHighlightActive = true;
+    ctx.scene.center = [0, 0, 0];
+    ctx.repackFloatingOriginMeshes(true);
+    assert.deepEqual(spans.at(-1), [0, 32], 'A changed display flag still requires a complete frame');
+    assert.equal(uniform[31], 1);
     return {maxErrMm, naiveErrX, rebases: ctx.__readRebases(), uniformWrites: writes};
   });
 
