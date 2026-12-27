@@ -26,6 +26,12 @@ int main() {
         const auto repeat = unite;
         assert(unite == repeat);
     }
+    for (const u32 samples : {1u, 2147483647u, 2147483648u, UINT32_MAX}) {
+        assert(CameraParams::clampSamples(static_cast<double>(samples)) == samples);
+    }
+    assert(CameraParams::clampSamples(1.5) == 2u);
+    assert(CameraParams::clampSamples(-1e100) == 1u);
+    assert(CameraParams::clampSamples(1e100) == UINT32_MAX);
     std::cout << "sizeof mesh, plant, stock, unite: " << sizeof(mesh) << ' ' << sizeof(plant)
               << ' ' << sizeof(stock) << ' ' << sizeof(cad::UniteParams) << '\n';
 }

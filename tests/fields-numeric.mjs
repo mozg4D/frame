@@ -6,7 +6,8 @@ const next44 = 44.00000000000001;
 const owner = 'a'.repeat(32), missing = 'f'.repeat(32);
 const angle = 'param:crease angle';
 const smoothing = 'param:smoothing', next03 = 0.030000000000000002;
-const unite = 'b'.repeat(32);
+const unite = 'b'.repeat(32), camera = 'c'.repeat(32);
+const samples = 'param:samples', maxSamples = 0xffffffff;
 const row = ({owner, field, epoch, revision}, value) => ({owner, field, epoch, revision, value});
 
 function readErrors(id) {
@@ -22,13 +23,18 @@ function readErrors(id) {
 }
 
 async function cpuFields() {
-  const {authorRuntime, fragment} = await import('./scene-data-runtime.mjs');
+  const {authorRuntime, fragment, frameWasm} = await import('./scene-data-runtime.mjs');
   const definitions = new Function(fragment('const boltLabels =') +
     fragment('const approximation =', 'const generatorTypes =') + ';return definitions;')();
+  // Mirror the editor's boot-time installation of shared field metadata.
+  for (const [type, options] of Object.entries(frameWasm.nativeFieldOptions())) {
+    if (definitions[type]) definitions[type][3] = options;
+  }
   const params = {'crease angle': 44};
   const nodes = [{id: 'mesh', nativeHash: owner, type: 'mesh', name: 'Fold', visible: true, params}];
   nodes.push({id: 'unite', nativeHash: unite, type: 'unite', name: 'Fillet', visible: true,
     params: {resolution: 8, smoothing: 0, optimize: 0, fast: true}});
+  nodes.push({id: 'camera', nativeHash: camera, type: 'render', name: 'Camera', visible: true, params: {samples: 64}});
   let commits = 0;
   const rt = authorRuntime({nodes, definitions,
     FramePlugins: {owner: () => null, referenceField: () => false, parameterPatch: (_, p) => p},
@@ -82,8 +88,16 @@ async function cpuFields() {
     assert.ok(!Object.hasOwn(field, 'value'));
     assert.throws(() => fields.write([row(field, 44)]), {code: 'NOT_READY'});
   }
-  assert.equal(commits, 8);
-  console.log('PASS G16-01/02/03 and G12-03, PWA field adapter, shipped WASM, exact repeats and CAS');
+  for (const value of [1, 0x7fffffff, 0x80000000, maxSamples]) {
+    const before = fields.read(camera, samples);
+    assert.equal(before.maximum, maxSamples);
+    const [after] = fields.write([row(before, value)]);
+    assert.equal(after.value, value);
+    assert.deepEqual(fields.write([row(after, value)]), [after]);
+    assert.throws(() => fields.write([row(after, maxSamples + 1)]), {code: 'INVALID_ARGUMENT'});
+  }
+  assert.equal(commits, 12);
+  console.log('PASS G16-01/02/03, G12-03 and G9-01, PWA field adapter, shipped WASM, exact repeats and CAS');
 }
 
 async function checkHistory(call, undo, redo) {
@@ -217,6 +231,29 @@ async function smoothingCases(call) {
   return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
 }
 
+async function sampleCases(call) {
+  await call('scene.new');
+  // The boundary values are authoring data only. Never start a render.
+  const {hash: id} = await call('scene.create', {type: 'render', params: {renderer: 'Viewport', realtime: 'off'}});
+  const read = () => call('fields.read', {owner: id, field: samples});
+  const write = (field, value) => call('fields.write', {writes: [row(field, value)]});
+  await call('edit.history', {action: 'clear'});
+  for (const value of [1, 0x7fffffff, 0x80000000, maxSamples]) {
+    const [after] = await write(await read(), value);
+    assert.equal(after.value, value);
+    assert.equal((await read()).value, value);
+  }
+  await call('edit.history', {action: 'undo'});
+  const pending = await read();
+  assert.equal(pending.value, 0x80000000);
+  await assert.rejects(write(pending, maxSamples + 1), {code: 'INVALID_ARGUMENT'});
+  assert.deepEqual(await write(pending, pending.value), [pending]);
+  await checkHistory(call, 3, 1);
+  await call('edit.history', {action: 'redo'});
+  assert.equal((await read()).value, maxSamples);
+  return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
+}
+
 export async function fieldsNumeric(web, native) {
   const hosts = [['Web', web], ['Native', native]];
   for (const [from, call] of hosts) {
@@ -247,6 +284,19 @@ export async function fieldsNumeric(web, native) {
       await open('edit.history', {action: 'redo'});
       await checkSmoothing(open, fillet.id, next03);
       console.log('PASS G12-03', from, 'to', to);
+    }
+    const cam = await sampleCases(call);
+    assert.ok(cam.file);
+    for (const [to, open] of hosts) {
+      await open('scene.new');
+      await open('scene.open', {name: 'samples.hash', base64: cam.file});
+      const field = await open('fields.read', {owner: cam.id, field: samples});
+      assert.equal(field.value, maxSamples);
+      assert.equal((await open('scene.inspect')).objects.find(o => o.hash === cam.id).params.samples, maxSamples);
+      await open('fields.write', {writes: [row(field, 1)]});
+      await open('edit.history', {action: 'undo'});
+      assert.equal((await open('fields.read', {owner: cam.id, field: samples})).value, maxSamples);
+      console.log('PASS G9-01 sample count', from, 'to', to);
     }
   }
 }

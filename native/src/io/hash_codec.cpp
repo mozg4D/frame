@@ -2186,7 +2186,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.cameraParams.environment = "off"; // Omitted SPL1 Web default.
             if (auto v = obj.spline->findNumberParam("resolution x")) desc.cameraParams.resX = static_cast<u32>(std::clamp<i64>(std::llround(*v), 8ll, 8192ll));
             if (auto v = obj.spline->findNumberParam("resolution y")) desc.cameraParams.resY = static_cast<u32>(std::clamp<i64>(std::llround(*v), 8ll, 8192ll));
-            if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = static_cast<u32>(std::clamp<i64>(std::llround(*v), 1ll, static_cast<i64>(INT32_MAX)));
+            if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = CameraParams::clampSamples(*v);
             if (auto s = obj.spline->findStringParam("renderer"))     desc.cameraParams.usePathTracer = (*s != "Viewport");
             if (auto s = obj.spline->findStringParam("realtime"))     desc.cameraParams.realtime = (*s != "off");
             else if (auto b = obj.spline->findBoolParam("realtime"))  desc.cameraParams.realtime = *b;

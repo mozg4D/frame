@@ -127,6 +127,14 @@ struct TargetParams {
 };
 
 struct CameraParams {
+    // Fields accept the full unsigned domain. Bound UI, HASH and animation
+    // inputs in floating point before rounding or narrowing to a sample count.
+    static u32 clampSamples(f64 value) {
+        if (!std::isfinite(value)) return 1u;
+        return static_cast<u32>(std::round(std::clamp(value, 1.0, static_cast<f64>(UINT32_MAX))));
+    }
+    bool operator==(const CameraParams&) const = default;
+
     u32         resX              = 1920;
     u32         resY              = 1080;
     u32         samples           = 64;

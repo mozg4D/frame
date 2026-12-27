@@ -1136,9 +1136,11 @@ void EditorUi::commitAttrSnapsUndo(SceneStore& scene,
                                    const std::vector<AttrEntitySnap>& before,
                                    const std::vector<AttrEntitySnap>& after) {
     if (before.empty() || after.empty()) return;
-    if (before.front().kind == EntityKind::Unite &&
+    if ((before.front().kind == EntityKind::Unite || before.front().kind == EntityKind::Camera) &&
         std::equal(before.begin(), before.end(), after.begin(), after.end(), [](const auto& a, const auto& b) {
-            return a.kind == EntityKind::Unite && b.kind == a.kind && a.guid == b.guid && a.name == b.name && a.unite == b.unite;
+            if (a.kind != b.kind || a.guid != b.guid || a.name != b.name) return false;
+            if (a.kind == EntityKind::Unite) return a.unite == b.unite;
+            return a.kind == EntityKind::Camera && a.cam == b.cam;
         })) return;
     HistoryEntry he{};
     he.label = label ? label : "Edit Attributes";
@@ -1403,8 +1405,8 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 if (fieldId == kCamFov)          next.fovDeg  = std::clamp(newValue, 10.0, 140.0);
                 else if (fieldId == kCamResX)    next.resX    = static_cast<u32>(std::clamp<i64>(std::llround(newValue), 8ll, 8192ll));
                 else if (fieldId == kCamResY)    next.resY    = static_cast<u32>(std::clamp<i64>(std::llround(newValue), 8ll, 8192ll));
-                else if (fieldId == kCamSamples) next.samples = static_cast<u32>(std::clamp<i64>(std::llround(newValue), 1ll, static_cast<i64>(INT32_MAX)));
-                scene.setCameraParams(tgt, next, perItemUndo);
+                else if (fieldId == kCamSamples) next.samples = CameraParams::clampSamples(newValue);
+                if (next != *cp) scene.setCameraParams(tgt, next, perItemUndo);
             }
         } else if (fieldId == kSplineSubdiv) {
             const u32 sub = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 256l));
@@ -1594,7 +1596,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kCamFov:        spec.minVal = 10.0; spec.maxVal = 140.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kCamResX:
     case kCamResY:       spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 8192.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kCamSamples:    spec.isInt = true; spec.minVal = 1.0; spec.maxVal = static_cast<f64>(INT32_MAX); spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kCamSamples:    spec.isInt = true; spec.minVal = 1.0; spec.maxVal = static_cast<f64>(UINT32_MAX); spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kSplineSubdiv:  spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 256.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kSplineApproxDeg: spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kQuadPatchCells:  spec.isInt = true; spec.minVal = 6.0; spec.maxVal = 6000.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
@@ -1838,7 +1840,7 @@ bool EditorUi::isAttrFieldMixed(const SceneStore& scene, u32 fieldId, const Edit
     const f64 v0 = readAttrNumericForEntity(scene, targets[0], fieldId, state);
     for (size_t i = 1; i < targets.size(); ++i) {
         const f64 vi = readAttrNumericForEntity(scene, targets[i], fieldId, state);
-        if (fieldId == kUniteSmooth ? vi != v0 :
+        if ((fieldId == kUniteSmooth || fieldId == kCamSamples) ? vi != v0 :
             std::abs(vi - v0) > 1e-7 * std::max({1.0, std::abs(v0), std::abs(vi)})) return true;
     }
     return false;

@@ -23356,6 +23356,26 @@ static void testU3uSharedFieldsContract() {
           sc2.names()[sc2.toDense(sc2.findByGuid(*Guid128::fromHex(cubeId)))] == astral1025,
           "HASH round-trip preserves 1025 astral name verbatim");
 
+    {
+        SceneStore cameras, reopened;
+        EntityCreateDesc desc{};
+        desc.name = "Unsigned samples";
+        desc.kind = EntityKind::Camera;
+        desc.cameraParams.samples = UINT32_MAX;
+        desc.cameraParams.realtime = false;
+        desc.cameraParams.usePathTracer = false;
+        const auto camera = cameras.createEntity(desc);
+        const auto guid = cameras.guids()[cameras.toDense(camera)];
+        std::vector<u8> bytes;
+        std::vector<CanonicalMesh> empty;
+        hash::HashDocument doc{};
+        hash::HashImportResult imported{};
+        CHECK(hash::exportSceneToHash(cameras, empty, bytes, 1000.0, true) && hash::decodeHashBytes(bytes, doc) &&
+              hash::importHashToScene(doc, reopened, empty, jobs, imported, 0.001), "G9-01 HASH round trip with no render");
+        const auto* cameraParams = reopened.cameraParams(reopened.findByGuid(guid));
+        CHECK(cameraParams && cameraParams->samples == UINT32_MAX, "G9-01 HASH preserves all 32 bits of the camera sample count");
+    }
+
     CHECK(run("{\"op\":\"call\",\"tool\":\"animation.key\",\"args\":{\"id\":\"" + cubeId + "\",\"path\":\"param:size x\",\"frame\":0,\"value\":125,\"interpolation\":\"hard\"}}").find("\"ok\":true") != std::string::npos &&
           run("{\"op\":\"call\",\"tool\":\"animation.key\",\"args\":{\"id\":\"" + cubeId + "\",\"path\":\"param:size x\",\"frame\":10,\"value\":150,\"interpolation\":\"hard\"}}").find("\"ok\":true") != std::string::npos &&
           run("{\"op\":\"call\",\"tool\":\"animation.seek\",\"args\":{\"frame\":10}}").find("\"ok\":true") != std::string::npos,

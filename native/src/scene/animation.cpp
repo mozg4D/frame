@@ -921,7 +921,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                 }
             } else if (p == "camera.samples" || p == "param:samples") {
                 if (const CameraParams* cp = scene.cameraParams(eid)) {
-                    CameraParams next = *cp; next.samples = static_cast<u32>(std::max(1.0, std::round(val)));
+                    CameraParams next = *cp; next.samples = CameraParams::clampSamples(val);
                     scene.setCameraParams(eid, next, false);
                     anyMutated = true;
                 }
