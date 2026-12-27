@@ -63548,8 +63548,8 @@ state.pending = false; }
           }
           for (const record of n?.authorData?.records || [])
             for (const ref of record.refs || [])
-            if (ref.owner && ref.owner !== 'scene' && !wanted.has(ref.owner))
-            queue.push(ref.owner);
+              if (!ref.unresolved && ref.owner && ref.owner !== 'scene' && !wanted.has(ref.owner))
+                queue.push(ref.owner);
         }
       }
       const roots=[...wanted].filter(h=>!wanted.has(byHash.get(h)?.parent)),rootSet=new Set(roots),resources=new Map(),copied=objects.filter(o=>wanted.has(o.hash)).map(o=>{
