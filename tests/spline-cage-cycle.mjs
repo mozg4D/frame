@@ -84,7 +84,46 @@ const fixture=await seed();
 verify('fixture',await decode(fixture));
 assert.deepEqual(errors,[]);
 const cells=pair||process.argv.includes('--cells')?cellCage():null;
-if(cells) assert.deepEqual((await decode(await seed(cells))).sourceCells,cells.sourceCells);
+if(cells) {
+  const typed=await decode(await seed(cells));
+  const prepare=Function('n',extractBetween(html,"if(n.type==='spline'&&n.splineData){",
+    'const editingNow = isEditing(), version = liveVersions.get(n)'));
+  const run=data=>prepare({type:'spline',splineData:data,params:{'angle approximation':13}});
+  run(typed);
+  assert.deepEqual(typed.sourceCells,cells.sourceCells);
+  const generated=cellCage(),legacy=cellCage();
+  generated.sourceCells[0].id=1;
+  legacy.version=2;
+  for(const derived of [generated,legacy]) {
+    run(derived);
+    assert.equal(derived.sourceCells,undefined);
+    assert.equal(derived.version,2);
+  }
+  checks+=5;
+}
+// Run with --fixture --wire on a freshly built module. Reordering the rim
+// reverses a segment. Deleting it must not leave a stale reference or lose
+// the second, independent cell.
+function checkCellWire(core) {
+  const input=cellCage();
+  input.sourceCells=input.sourceCells[0].loops.map(loop=>({loops:[loop]}));
+  const ordered=core.splineSetSegmentsAsSequence(input,['ea0','ea1','ea2']);
+  assert.equal(ordered.ok,true);
+  const d=ordered.data;
+  assert.equal(d.sourceCells.length,2);
+  assert.notDeepEqual(d.sourceCells[0],input.sourceCells[0]);
+  assert.deepEqual(d.sourceCells[1],input.sourceCells[1]);
+  const reparse=data=>codec.decode(codec.encode({type:'spline',params:{},data}).slice()).data;
+  assert.deepEqual(reparse(d).sourceCells,d.sourceCells);
+  const cut=core.splineDeleteElements(d,{segments:['ea1']}).data;
+  assert.equal(Object.hasOwn(cut.segments,'ea1'),false);
+  assert.deepEqual(reparse(cut).sourceCells,[input.sourceCells[1]]);
+  checks+=7;
+}
+if(process.argv.includes('--wire')) {
+  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  checkCellWire(await loadActualBrowserFrameWasmCore());
+}
 async function exercise(write,read=write) {
   let call;
   const open=async (base64,target=write)=>{

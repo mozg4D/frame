@@ -1587,11 +1587,14 @@ function primitivePivot(type,params){
   }
 function applyCageInPlace(dst,src,withCells=false){
   dst.next=src.next;dst.vertices=src.vertices;dst.segments=src.segments;dst.sequences=src.sequences;dst.freeHandles=src.freeHandles;
-  if(withCells&&src.sourceCells)dst.sourceCells=src.sourceCells;
+  if(withCells){
+    if(src.sourceCells)dst.sourceCells=src.sourceCells;
+    else if(dst.sourceCells){delete dst.sourceCells;dst.version=2;}
+  }
 }
 function deleteSplineElements(data,opts={}){
   const r=requireSplineWasm().splineDeleteElements(data,opts);
-  applyCageInPlace(data,r.data);
+  applyCageInPlace(data,r.data,data.version===4);
   return {vertices:r.vertices,segments:r.segments};
 }
 function weldSplineVertices(data,target,source){
@@ -1618,7 +1621,7 @@ function weldSplineVertices(data,target,source){
     splitSplineSegment: Q,
 deleteSplineElements,weldSplineVertices,
 setSplineSoft:function(e,t,n=!0,r=null){applyCageInPlace(e,requireSplineWasm().splineSetSoft(e,t,!!n,r));},
-setSegmentsAsSequence:function(e,t){const r=requireSplineWasm().splineSetSegmentsAsSequence(e,t);if(!r.ok)return {ok:!1,reason:r.reason};applyCageInPlace(e,r.data);return {ok:!0,sequence:r.sequence,segments:r.segments,closed:r.closed};}, resolveSplineTopology: se, validateSpline: ae, createParametricSplineData: et,
+setSegmentsAsSequence:function(e,t){const r=requireSplineWasm().splineSetSegmentsAsSequence(e,t);if(!r.ok)return {ok:!1,reason:r.reason};applyCageInPlace(e,r.data,e.version===4);return {ok:!0,sequence:r.sequence,segments:r.segments,closed:r.closed};}, resolveSplineTopology: se, validateSpline: ae, createParametricSplineData: et,
   buildExtrudeSplineCage: he,
   buildExtrudeFilletSplineCage: nt, buildOpenExtrudeSplineCage: tt, buildLatheSplineCage: lt,
   buildSweepSplineCage: xt, createSplineSurfaceBuilder: f,
@@ -28079,7 +28082,12 @@ window.FrameSpline=(()=>{
       }
         if(n.type==='spline'&&n.splineData){
           const data=n.splineData,angle=Math.max(1,+n.params['angle approximation']||10),changed=data.approximation?.angle!==angle;
-          delete data.sourceCells;data.version=2;data.approximation={angle};
+          // Only SLP1 v4 carries authored, oriented loops. Derived fills stay ephemeral.
+          const cells=data.sourceCells;
+          if(data.version!==4||!Array.isArray(cells)||(cells.length&&(!Array.isArray(cells[0]?.loops)||cells[0].id!=null))){
+            delete data.sourceCells;data.version=2;
+          }
+          data.approximation={angle};
           for(const edge of Object.values(data.segments))if(changed||!edge.approximation)edge.approximation={angle};
         }
         const editingNow = isEditing(), version = liveVersions.get(n) || 0, old = states.get(n.id);
@@ -29523,6 +29531,8 @@ if (drawing) {
         K0.setSegmentsAsSequence(d, group);
       }
       if (kind === 'extrude') {
+        // The cap topology is replaced here, before deletion reaches the WASM kernel.
+        delete d.sourceCells;d.version=2;
         const cells = FrameSpline.cells(base),
           chosen = new Set([...keys, ...inferredCells].filter(k => k.startsWith('cell:')).map(
             k => +k.slice(5)
@@ -37004,6 +37014,12 @@ const FrameWasmCore=(()=>{
       const fc=r32(),freeHandles={};for(let i=0;i<fc;i++){const vi=r32();freeHandles[vIds[vi]]={in:[r64(),r64(),r64()],out:[r64(),r64(),r64()]};}
       return {cage:{version,approximation:{angle},next,vertices,segments,sequences,freeHandles},sIds};
     }
+    const encCells=(d,sIdx)=>{const sc=d?.sourceCells;if(!Array.isArray(sc)||!sc.length)return {m:0,sz:1};if(Array.isArray(sc[0])){const e=sc.map(t=>[te.encode(String(t[0]??'')),te.encode(String(t[1]??'')),te.encode(String(t[2]??''))]);let sz=5;for(const t of e)sz+=12+t[0].byteLength+t[1].byteLength+t[2].byteLength;return {m:2,sz,e};}let sz=5;for(const c of sc){sz+=4;for(const lp of (c?.loops||[]))sz+=4+lp.length*5;}return {m:1,sz,sc,sIdx};};
+    const wrCells=(buf,dv,o,ci)=>{buf[o++]=ci.m;if(!ci.m)return o;if(ci.m===2){dv.setUint32(o,ci.e.length,true);o+=4;for(const t of ci.e)for(let k=0;k<3;k++){dv.setUint32(o,t[k].byteLength,true);o+=4;buf.set(t[k],o);o+=t[k].byteLength;}return o;}dv.setUint32(o,ci.sc.length,true);o+=4;for(const c of ci.sc){const lps=c?.loops||[];dv.setUint32(o,lps.length,true);o+=4;for(const lp of lps){dv.setUint32(o,lp.length,true);o+=4;for(const r of lp){if(!ci.sIdx.has(r.edge))throw Error('Unknown spline boundary edge');dv.setUint32(o,ci.sIdx.get(r.edge),true);o+=4;buf[o++]=r.reversed?1:0;}}}return o;};
+    const rdCells=(b,dv,ref,cage,sIds)=>{
+      const m=b[ref.o++];
+      if(m!==0&&m!==1&&m!==2)throw Error('Invalid spline cells response');
+      const r32=()=>{const v=dv.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(b.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};if(m===1){const cc=r32(),cs=new Array(cc);for(let i=0;i<cc;i++){const lc=r32(),lps=new Array(lc);for(let j=0;j<lc;j++){const rc=r32(),lp=new Array(rc);for(let k=0;k<rc;k++){const ei=r32();lp[k]={edge:sIds[ei],reversed:b[ref.o++]!==0};}lps[j]=lp;}cs[i]={loops:lps};}cage.sourceCells=cs;}else if(m===2){const tc=r32(),ts=new Array(tc);for(let i=0;i<tc;i++)ts[i]=[rStr(),rStr(),rStr()];cage.sourceCells=ts;}};
     function packSgi1(type,inputs,params,axis,direct,mode){
       const kind=type==='spline_patch'?0:type==='extrude'?1:type==='lathe'?2:type==='sweep'?3:-1;if(kind<0)throw Error('Unsupported generator type: '+type);
       const p=params||{},hasAxis=kind===2&&axis&&axis.length===16;
@@ -37212,9 +37228,6 @@ const FrameWasmCore=(()=>{
         finally{if(pPath)ex.frame_wasm_free(pPath);ex.frame_wasm_free(pImg);}
       },
       splineLineCut(ex,mem,err,alloc,takeBytes,data,options={}){
-        const encCells=(d,sIdx)=>{const sc=d?.sourceCells;if(!Array.isArray(sc)||!sc.length)return {m:0,sz:1};if(Array.isArray(sc[0])){const e=sc.map(t=>[te.encode(String(t[0]??'')),te.encode(String(t[1]??'')),te.encode(String(t[2]??''))]);let sz=5;for(const t of e)sz+=12+t[0].byteLength+t[1].byteLength+t[2].byteLength;return {m:2,sz,e};}let sz=5;for(const c of sc){sz+=4;for(const lp of (c?.loops||[]))sz+=4+lp.length*5;}return {m:1,sz,sc,sIdx};};
-        const wrCells=(buf,dv,o,ci)=>{buf[o++]=ci.m;if(!ci.m)return o;if(ci.m===2){dv.setUint32(o,ci.e.length,true);o+=4;for(const t of ci.e)for(let k=0;k<3;k++){dv.setUint32(o,t[k].byteLength,true);o+=4;buf.set(t[k],o);o+=t[k].byteLength;}return o;}dv.setUint32(o,ci.sc.length,true);o+=4;for(const c of ci.sc){const lps=c?.loops||[];dv.setUint32(o,lps.length,true);o+=4;for(const lp of lps){dv.setUint32(o,lp.length,true);o+=4;for(const r of lp){dv.setUint32(o,ci.sIdx.has(r.edge)?ci.sIdx.get(r.edge):0,true);o+=4;buf[o++]=r.reversed?1:0;}}}return o;};
-        const rdCells=(b,dv,ref,cage,sIds)=>{const m=b[ref.o++],r32=()=>{const v=dv.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(b.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};if(m===1){const cc=r32(),cs=new Array(cc);for(let i=0;i<cc;i++){const lc=r32(),lps=new Array(lc);for(let j=0;j<lc;j++){const rc=r32(),lp=new Array(rc);for(let k=0;k<rc;k++){const ei=r32();lp[k]={edge:sIds[ei],reversed:b[ref.o++]!==0};}lps[j]=lp;}cs[i]={loops:lps};}cage.sourceCells=cs;}else if(m===2){const tc=r32(),ts=new Array(tc);for(let i=0;i<tc;i++)ts[i]=[rStr(),rStr(),rStr()];cage.sourceCells=ts;}};
         const rec=encCage(data),ci=encCells(data,rec.sIdx),hasP=!!options.projection&&!options.plan,hasS=Array.isArray(options.segments),hasC=Array.isArray(options.cells),po=!!options.planOnly,hasPl=!!options.plan,hasV=!!options.visible,hasM=!!data?.motionFrames;
         const fl=(hasP?1:0)|(hasS?2:0)|(hasC?4:0)|(po?8:0)|(hasPl?16:0)|(hasV?32:0)|(hasM?64:0);
         const segB=hasS?options.segments.map(s=>te.encode(String(s??''))):[],ln=hasP?(options.line||[]):[];
@@ -37631,37 +37644,35 @@ const FrameWasmCore=(()=>{
       },
       splineDeleteElements(ex,mem,err,alloc,takeBytes,data,opts={}){
         const rec=encCage(data),vB=(opts.vertices||[]).map(s=>te.encode(String(s))),sB=(opts.segments||[]).map(s=>te.encode(String(s)));
-        let sz=13+rec.size;for(const b of vB)sz+=4+b.byteLength;for(const b of sB)sz+=4+b.byteLength;
+        const ci=data.version===4&&data.sourceCells?.length?encCells(data,rec.sIdx):null;
+        let sz=13+rec.size+(ci?.sz||0);for(const b of vB)sz+=4+b.byteLength;for(const b of sB)sz+=4+b.byteLength;
         const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
         const wS=b=>{d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;};
         buf[o++]=0x53;buf[o++]=0x44;buf[o++]=0x4c;buf[o++]=0x31;buf[o++]=opts.dissolveDegree2===false?0:1;
         o=wrCage(buf,d,o,rec);d.setUint32(o,vB.length>>>0,true);o+=4;for(const b of vB)wS(b);d.setUint32(o,sB.length>>>0,true);o+=4;for(const b of sB)wS(b);
+        if(ci)wrCells(buf,d,o,ci);
         const pIn=alloc(buf);let bytes;
         try{const h=ex.frame_wasm_spline_delete_elements(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
         const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<8||d2.getUint32(0,true)!==0x4f4c4453)throw Error('Invalid SDLO response');
         const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
         const c=rdCage(bytes,d2,ref),vc=r32(),vertices=new Array(vc);for(let i=0;i<vc;i++)vertices[i]=rStr();
         const sc=r32(),segments=new Array(sc);for(let i=0;i<sc;i++)segments[i]=rStr();
+        if(ci)rdCells(bytes,d2,ref,c.cage,c.sIds);
         return {data:c.cage,vertices,segments};
       },
       splineWeldVertices(ex,mem,err,alloc,takeBytes,data,target,source){
-        const rec=encCage(data),sc=data?.sourceCells,cM=!Array.isArray(sc)||!sc.length?0:(Array.isArray(sc[0])?2:1);
-        const cE=cM===2?sc.map(t=>[te.encode(String(t[0]??'')),te.encode(String(t[1]??'')),te.encode(String(t[2]??''))]):null;
-        let cSz=1;if(cM===2){cSz+=4;for(const t of cE)cSz+=12+t[0].byteLength+t[1].byteLength+t[2].byteLength;}else if(cM===1){cSz+=4;for(const c of sc){cSz+=4;for(const lp of (c?.loops||[]))cSz+=4+lp.length*5;}}
+        const rec=encCage(data),ci=encCells(data,rec.sIdx);
         const tB=te.encode(String(target??'')),sB=te.encode(String(source??''));
-        const buf=new Uint8Array(13+tB.byteLength+sB.byteLength+rec.size+cSz),d=new DataView(buf.buffer);let o=0;
+        const buf=new Uint8Array(13+tB.byteLength+sB.byteLength+rec.size+ci.sz),d=new DataView(buf.buffer);let o=0;
         buf[o++]=0x53;buf[o++]=0x57;buf[o++]=0x4c;buf[o++]=0x31;buf[o++]=data?.motionFrames?1:0;
         d.setUint32(o,tB.byteLength,true);o+=4;buf.set(tB,o);o+=tB.byteLength;d.setUint32(o,sB.byteLength,true);o+=4;buf.set(sB,o);o+=sB.byteLength;
-        o=wrCage(buf,d,o,rec);buf[o++]=cM;
-        if(cM===2){d.setUint32(o,cE.length,true);o+=4;for(const t of cE)for(let k=0;k<3;k++){d.setUint32(o,t[k].byteLength,true);o+=4;buf.set(t[k],o);o+=t[k].byteLength;}}
-        else if(cM===1){d.setUint32(o,sc.length,true);o+=4;for(const c of sc){const lps=c?.loops||[];d.setUint32(o,lps.length,true);o+=4;for(const lp of lps){d.setUint32(o,lp.length,true);o+=4;for(const r of lp){d.setUint32(o,rec.sIdx.has(r.edge)?rec.sIdx.get(r.edge):0,true);o+=4;buf[o++]=r.reversed?1:0;}}}}
+        wrCells(buf,d,wrCage(buf,d,o,rec),ci);
         const pIn=alloc(buf);let bytes;
         try{const h=ex.frame_wasm_spline_weld_vertices(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
         const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<8||d2.getUint32(0,true)!==0x4f4c5753)throw Error('Invalid SWLO response');
         const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
-        const ret=rStr(),c=rdCage(bytes,d2,ref),cm=bytes[ref.o++];
-        if(cm===1){const cc=r32(),cs=new Array(cc);for(let i=0;i<cc;i++){const lc=r32(),lps=new Array(lc);for(let j=0;j<lc;j++){const rc=r32(),lp=new Array(rc);for(let k=0;k<rc;k++){const ei=r32();lp[k]={edge:c.sIds[ei],reversed:bytes[ref.o++]!==0};}lps[j]=lp;}cs[i]={loops:lps};}c.cage.sourceCells=cs;}
-        else if(cm===2){const tc=r32(),ts=new Array(tc);for(let i=0;i<tc;i++)ts[i]=[rStr(),rStr(),rStr()];c.cage.sourceCells=ts;}
+        const ret=rStr(),c=rdCage(bytes,d2,ref);
+        rdCells(bytes,d2,ref,c.cage,c.sIds);
         return {target:ret,data:c.cage};
       },
       splineTangents(ex,mem,err,alloc,takeBytes,data,vertices,action,anchor=null){
@@ -37680,11 +37691,13 @@ const FrameWasmCore=(()=>{
       },
       splineSetSegmentsAsSequence(ex,mem,err,alloc,takeBytes,data,segments){
         const rec=encCage(data),sB=(segments||[]).map(s=>te.encode(String(s)));
-        let sz=8+rec.size;for(const b of sB)sz+=4+b.byteLength;
+        const ci=data.version===4&&data.sourceCells?.length?encCells(data,rec.sIdx):null;
+        let sz=8+rec.size+(ci?.sz||0);for(const b of sB)sz+=4+b.byteLength;
         const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
         buf[o++]=0x53;buf[o++]=0x53;buf[o++]=0x51;buf[o++]=0x31;d.setUint32(o,sB.length>>>0,true);o+=4;
         for(const b of sB){d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;}
         o=wrCage(buf,d,o,rec);
+        if(ci)wrCells(buf,d,o,ci);
         const pIn=alloc(buf);let bytes;
         try{const h=ex.frame_wasm_spline_set_sequence(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
         const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<6||d2.getUint32(0,true)!==0x4f515353)throw Error('Invalid SSQO response');
@@ -37692,7 +37705,9 @@ const FrameWasmCore=(()=>{
         const fl=bytes[ref.o++],ok=(fl&1)!==0,closed=(fl&2)!==0,reason=rStr(),sequence=rStr(),sc=r32(),segs=new Array(sc);
         for(let i=0;i<sc;i++)segs[i]=rStr();
         if(!ok)return {ok:false,reason};
-        return {ok:true,sequence,segments:segs,closed,data:rdCage(bytes,d2,ref).cage};
+        const c=rdCage(bytes,d2,ref);
+        if(ci)rdCells(bytes,d2,ref,c.cage,c.sIds);
+        return {ok:true,sequence,segments:segs,closed,data:c.cage};
       },
       splineResolveTopology(ex,mem,err,alloc,takeBytes,data){
         const rec=encCage(data),buf=new Uint8Array(4+rec.size),d=new DataView(buf.buffer);

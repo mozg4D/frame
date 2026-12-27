@@ -7076,6 +7076,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_delete_elements(const uint8_t* inPt
     req.segments.resize(sc);
     for (uint32_t i = 0; i < sc; ++i) if (!r.str(req.segments[i])) { setLastError("Truncated SDL1 segments"); return 0u; }
 
+    // Only authored v4 cages append the existing oriented-cell payload.
+    const bool withCells = r.pos < r.len;
+    if (withCells && (!readCageCells(r, cage) || r.pos != r.len)) {
+        setLastError("Malformed SDL1 cells");
+        return 0u;
+    }
     const auto res = frame::spline_authoring::deleteSplineElements(cage, req);
     WireBufWriter w;
     w.tag("SDLO");
@@ -7084,6 +7090,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_delete_elements(const uint8_t* inPt
     for (const auto& v : res.vertices) w.str(v);
     w.u32v(static_cast<uint32_t>(res.segments.size()));
     for (const auto& s : res.segments) w.str(s);
+    if (withCells) writeCageCells(w, cage);
     return storeBytesResult(std::move(w.data));
 }
 
@@ -7160,6 +7167,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_sequence(const uint8_t* inPtr, 
     for (uint32_t i = 0; i < sc; ++i) if (!r.str(sids[i])) { setLastError("Truncated SSQ1 segments"); return 0u; }
     frame::SplineCageData cage;
     if (!readCage(r, cage)) { setLastError("Malformed SSQ1 cage"); return 0u; }
+    const bool withCells = r.pos < r.len;
+    if (withCells && (!readCageCells(r, cage) || r.pos != r.len)) {
+        setLastError("Malformed SSQ1 cells");
+        return 0u;
+    }
     const auto res = frame::spline_authoring::setSegmentsAsSequence(cage, sids);
     WireBufWriter w;
     w.tag("SSQO");
@@ -7169,6 +7181,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_sequence(const uint8_t* inPtr, 
     w.u32v(static_cast<uint32_t>(res.segments.size()));
     for (const auto& s : res.segments) w.str(s);
     if (res.ok) writeCage(w, cage);
+    if (res.ok && withCells) writeCageCells(w, cage);
     return storeBytesResult(std::move(w.data));
 }
 

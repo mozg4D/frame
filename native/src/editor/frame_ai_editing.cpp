@@ -3014,7 +3014,29 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 oss << ",\"out\":"; writeMm(h.out);
                 oss << "}";
             }
-            oss << "}}}";
+            oss << "}";
+            if (editable && cage.version == 4) {
+                oss << ",\"sourceCells\":[";
+                for (size_t c = 0; c < cage.sourceCells.size(); ++c) {
+                    if (c) oss << ",";
+                    oss << "{\"loops\":[";
+                    const auto& loops = cage.sourceCells[c].loops;
+                    for (size_t j = 0; j < loops.size(); ++j) {
+                        if (j) oss << ",";
+                        oss << "[";
+                        for (size_t k = 0; k < loops[j].size(); ++k) {
+                            if (k) oss << ",";
+                            const auto& ref = loops[j][k];
+                            oss << "{\"edge\":" << jsonEscapeStr(segKey(ref.edge))
+                                << ",\"reversed\":" << (ref.reversed ? "true" : "false") << "}";
+                        }
+                        oss << "]";
+                    }
+                    oss << "]}";
+                }
+                oss << "]";
+            }
+            oss << "}}";
             return {true, oss.str(), id};
         });
 
@@ -3486,6 +3508,38 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                         }
                         next.cage.sequences.push_back(std::move(seq));
+                    }
+                }
+                if (const auto* cells = root.find("sourceCells")) {
+                    if (cells->k != SimpleJson::K::Arr) return {false, "Invalid spline source cells"};
+                    next.cage.version = 4;
+                    for (const auto& cell : cells->a) {
+                        const auto* loops = cell.find("loops");
+                        if (!loops || loops->k != SimpleJson::K::Arr || loops->a.empty())
+                            return {false, "Invalid authored surface cell"};
+                        auto& out = next.cage.sourceCells.emplace_back();
+                        for (const auto& refs : loops->a) {
+                            if (refs.k != SimpleJson::K::Arr || refs.a.size() < 2)
+                                return {false, "Invalid authored surface boundary"};
+                            auto& loop = out.loops.emplace_back();
+                            u32 first = kInvalidU32, last = kInvalidU32;
+                            for (const auto& ref : refs.a) {
+                                const auto* edge = ref.find("edge");
+                                const auto* reverse = ref.find("reversed");
+                                if (!edge || edge->k != SimpleJson::K::Str || (reverse && reverse->k != SimpleJson::K::Bool))
+                                    return {false, "Invalid authored surface edge"};
+                                const auto it = segIdxById.find(edge->s);
+                                if (it == segIdxById.end()) return {false, "Unknown authored surface edge"};
+                                const auto& s = next.cage.segments[it->second];
+                                const bool reversed = reverse && reverse->b;
+                                const u32 start = reversed ? s.b : s.a;
+                                if (loop.empty()) first = start;
+                                else if (last != start) return {false, "Disconnected authored surface boundary"};
+                                last = reversed ? s.a : s.b;
+                                loop.push_back({it->second, reversed});
+                            }
+                            if (last != first) return {false, "Open authored surface boundary"};
+                        }
                     }
                 }
                 if (const auto* counter = root.find("next")) {
