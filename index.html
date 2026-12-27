@@ -13899,6 +13899,29 @@ const FrameAuthorData=(()=>{
  function reserveNodes(target,current=[],rootValue=root()){return reservationPlan([['scene',rootValue],...entriesNodes(current),...entriesNodes(target)]);}
  function reserveObjects(target,rootValue=root()){return reservationPlan([['scene',rootValue],...documentReady?entriesNodes(nodes):[],...entriesObjects(target)]);}
  function preflightDocument(objects,rootValue){reservationPlan([['scene',rootValue],...entriesObjects(objects)],new Map());}
+ function discardReservations(namespace) {
+   allocations.delete(namespace);
+   replayLimits.delete(namespace);
+ }
+ // Only unpublished copies can release allocations. Undo keeps the entire ledger.
+ function provisionalCopies(copies) {
+   const token = documentToken, rootIds = allocations.get('scene'), rootLimit = replayLimits.get('scene');
+   if (allocations.size) for (const {hash} of copies)
+     if (allocations.has(hash)) error('Copy owner is already reserved', 'CONFLICT');
+   return rootPublished => {
+     if (!copies || documentToken !== token) return;
+     const discarded = new Set();
+     for (const {hash} of copies) if (allocations.has(hash)) discarded.add(hash);
+     copies = null;
+     if (discarded.size) for (const n of nodes) discarded.delete(n.nativeHash);
+     for (const hash of discarded) discardReservations(hash);
+     if (rootPublished) {
+       discardReservations('scene');
+       if (rootIds) allocations.set('scene', rootIds);
+       if (rootLimit) replayLimits.set('scene', rootLimit);
+     }
+   };
+ }
  function history(value, current, namespace = 'scene') {
    const target = envelope(value), previous = envelope(current),
      live = new Set(target?.records.map(r => r.id) || []),
@@ -14054,6 +14077,7 @@ const FrameAuthorData=(()=>{
      reserveNodes,
      reserveObjects,
      preflightDocument,
+     provisionalCopies,
      restoreRoot(value) {
        setRoot(history(value, root())); },
      preflightObjects(value, current) {
@@ -14071,10 +14095,7 @@ const FrameAuthorData=(()=>{
      retireFileOwners(owners) {
        const live = new Set(nodes);
        for (const n of owners)
-         if (n.fileSource && live.has(n)) {
-           allocations.delete(n.nativeHash);
-           replayLimits.delete(n.nativeHash);
-         }
+         if (n.fileSource && live.has(n)) discardReservations(n.nativeHash);
      },
      get ready() {
        return documentReady; },
@@ -56784,6 +56805,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           } else g.copyOrder = [...specs, ...objects];
         }
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
+        g.rollbackAuthor = FrameAuthorData.provisionalCopies(specs);
         scene.meshes.push(...created);
         g.copyCreated = created;
         g.copySpecs = specs;
@@ -56801,7 +56823,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
         g.before = snapshotFrames();
         g.frame = selectionFrame();
         g.scope = 'objects';
-        if (g.clipboard) FrameAuthorData.setRoot(mergedAuthorData);
+        if (g.clipboard) {
+          FrameAuthorData.setRoot(mergedAuthorData);
+          g.authorPublished = true;
+        }
         return true;
       }catch(error){for(const mesh of created)if(!scene?.meshes.includes(mesh)){disposeMesh(mesh);releaseMorphState(mesh.hashId);}throw error;}
       }finally{finishAuthoring();}
@@ -57188,8 +57213,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         disposeMesh(mesh);
         releaseMorphState(mesh.hashId);
       }
-      FrameAuthorData.restoreRoot(g.copyBefore.authorData || null);
+      if (g.authorPublished) FrameAuthorData.setRoot(g.copyBefore.authorData || null);
       await restoreStructure(g.copyBefore.objects, g.copyBefore.selection);
+      g.rollbackAuthor?.(g.authorPublished);
       restoreFrames(g.copyBefore.frames);
     }
     function commitObjectCopy(g){

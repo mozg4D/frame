@@ -134,6 +134,44 @@ export function authorHistoryCapacityChecks() {
       assert.equal(plan.code, spare === 2 ? '' : 'LIMIT_EXCEEDED');
     }
   });
+  check('A cancelled copy drops only its own IDs and leaves pending Redo intact', () => {
+    const f = fixture(envelope(4095)), updated = source(10000, 1, 'edited');
+    f.replace([updated]);
+    f.undo();
+    const before = f.current(), data = f.data;
+    const prior = {hash: id(20000), authoring: {authorData: envelope(0)}};
+    const copy = {hash: id(20001), authoring: {authorData: envelope(0)}};
+    const reserved = row => data.history(null, null, row.hash)?.retired;
+    data.reserveObjects([prior])();
+    assert.throws(() => data.provisionalCopies([prior]), {code: 'CONFLICT'});
+    const rollback = data.provisionalCopies([copy]);
+    data.reserveObjects([copy])();
+    const merge = () => data.merge(before, envelope(0, [source(10001)]), new Map(), new Map());
+    data.setRoot(merge());
+    data.setRoot(before);
+    rollback(true);
+    assert.deepEqual(reserved(prior), [id(10000)]);
+    assert.equal(reserved(copy), undefined);
+    assert.deepEqual(f.current(), before);
+    assert.equal(merge().records.length, 2);
+    data.reserveObjects([copy])();
+    rollback(true);
+    assert.deepEqual(reserved(copy), [id(10000)]);
+    f.redo();
+    assert.deepEqual(f.current().records, [updated]);
+    assert.equal(f.current().retired.length, 4095);
+  });
+  check('Delayed copy cleanup cannot release IDs in the replacement document', () => {
+    const {data} = fixture(envelope(0));
+    const copy = {hash: id(20002), authoring: {authorData: envelope(0)}};
+    const rollback = data.provisionalCopies([copy]);
+    data.invalidateDocument();
+    data.installed();
+    data.reserveObjects([copy])();
+    rollback(true);
+    assert.deepEqual(data.history(null, null, copy.hash).retired, [id(10000)]);
+    assert.deepEqual(data.history(null, null).retired, [id(10000)]);
+  });
   check('G15-03 remap charges unresolved only in the destination envelope', () => {
     const {data} = fixture(envelope(0));
     // The envelope, one opaque record and its outbound reference use 18 values.
