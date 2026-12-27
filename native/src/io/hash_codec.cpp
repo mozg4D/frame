@@ -1222,6 +1222,60 @@ u64 meshTopologySignature(const CanonicalMesh& mesh) {
     return meshTopologySignature(mesh.positions.size(), mesh.indices);
 }
 
+// Keep one row per authored index, including unreferenced vertices. Only
+// extra shading rows need a source ID in the returned list.
+std::vector<u32> restoreImportedMeshRows(CanonicalMesh& cm,
+                                         const std::vector<u32>& authoredIndices,
+                                         std::vector<Vec3f> orderedPositions) {
+    const size_t vc = orderedPositions.size();
+    if (cm.positions.size() == vc && cm.indices == authoredIndices) return {};
+    std::vector<u32> splitSources;
+    // Visit corners in authored order for each source. A high-valence
+    // vertex can have a separate shading row at every incident face.
+    std::vector<u32> first(vc, kInvalidU32), next(cm.indices.size());
+    for (size_t i = cm.indices.size(); i-- > 0;) {
+        auto& head = first[authoredIndices[i]];
+        next[i] = head;
+        head = static_cast<u32>(i);
+    }
+    std::vector<u32> remap(cm.positions.size(), kInvalidU32);
+    const size_t rowCount = std::max(vc, cm.positions.size());
+    orderedPositions.reserve(rowCount);
+    std::vector<Vec3f> orderedNormals;
+    orderedNormals.reserve(rowCount);
+    orderedNormals.resize(vc, Vec3f{0.0f, 1.0f, 0.0f});
+    std::vector<Vec2f> orderedUvs;
+    if (!cm.uvs.empty()) {
+        orderedUvs.reserve(rowCount);
+        orderedUvs.resize(vc);
+    }
+    splitSources.reserve(rowCount - vc);
+    for (u32 source = 0; source < vc; ++source) {
+        for (u32 i = first[source]; i != kInvalidU32; i = next[i]) {
+            const u32 old = cm.indices[i];
+            u32& mapped = remap[old];
+            // The mapping itself identifies rows already seen for this source.
+            if (mapped != kInvalidU32 && (mapped < vc ? mapped : splitSources[mapped - vc]) == source) continue;
+            if (i == first[source]) {
+                mapped = source;
+                orderedNormals[source] = cm.normals[old];
+                if (!orderedUvs.empty()) orderedUvs[source] = cm.uvs[old];
+            } else {
+                mapped = static_cast<u32>(orderedPositions.size());
+                orderedPositions.push_back(cm.positions[old]);
+                orderedNormals.push_back(cm.normals[old]);
+                if (!orderedUvs.empty()) orderedUvs.push_back(cm.uvs[old]);
+                splitSources.push_back(source);
+            }
+        }
+    }
+    for (u32& index : cm.indices) index = remap[index];
+    cm.positions = std::move(orderedPositions);
+    cm.normals = std::move(orderedNormals);
+    if (!orderedUvs.empty()) cm.uvs = std::move(orderedUvs);
+    return splitSources;
+}
+
 FrameValue* unwrapOpaqueAuthoring(FrameValue& value) {
     for (auto& [key, child] : value.objectVal) {
         if (key == kOpaqueAuthoring && child.kind == FrameValue::Kind::Object && value.findKey(kImportLayout)) return &child;
@@ -1749,52 +1803,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 // Reuse this snapshot for the ordered output, including unreferenced vertices.
                 std::vector<Vec3f> orderedPositions = cm.positions;
                 cm.computeCreaseNormals(cornerUvs);
-                // Preserve encounter order and uniqueness per source without
-                // allocating an individual vector for every vertex.
-                struct Row { u32 alias = kInvalidU32, next = kInvalidU32; };
-                std::vector<Row> primary(vc), extra;
-                if (cm.positions.size() > vc) extra.reserve(cm.positions.size() - vc);
-                for (size_t corner = 0; corner < obj.indices.size(); ++corner) {
-                    const u32 source = obj.indices[corner], alias = cm.indices[corner];
-                    if (source >= vc) continue;
-                    auto* row = &primary[source];
-                    while (row->alias != alias && row->next != kInvalidU32) row = &extra[row->next];
-                    if (row->alias == kInvalidU32) row->alias = alias;
-                    else if (row->alias != alias) {
-                        row->next = static_cast<u32>(extra.size());
-                        extra.push_back({alias});
-                    }
-                }
-                // Keep the first shading alias at the authored vertex index.
-                // This also retains unused authored vertices, which a shading
-                // pass must not silently delete from a HASH source mesh.
-                std::vector<u32> remap(cm.positions.size(), kInvalidU32);
-                const size_t rowCount = vc + extra.size();
-                orderedPositions.reserve(rowCount);
-                std::vector<Vec3f> orderedNormals(rowCount, Vec3f{0.0f, 1.0f, 0.0f});
-                std::vector<Vec2f> orderedUvs;
-                if (!cm.uvs.empty()) orderedUvs.resize(rowCount);
-                splitSources.reserve(extra.size());
-                for (u32 source = 0; source < vc; ++source) {
-                    const u32 first = primary[source].alias;
-                    if (first == kInvalidU32) continue;
-                    remap[first] = source;
-                    orderedNormals[source] = cm.normals[first];
-                    if (!orderedUvs.empty()) orderedUvs[source] = cm.uvs[first];
-                    for (u32 i = primary[source].next; i != kInvalidU32; i = extra[i].next) {
-                        const u32 old = extra[i].alias;
-                        const u32 alias = static_cast<u32>(orderedPositions.size());
-                        remap[old] = alias;
-                        orderedPositions.push_back(cm.positions[old]);
-                        orderedNormals[alias] = cm.normals[old];
-                        if (!orderedUvs.empty()) orderedUvs[alias] = cm.uvs[old];
-                        splitSources.push_back(source);
-                    }
-                }
-                for (u32& index : cm.indices) index = remap[index];
-                cm.positions = std::move(orderedPositions);
-                cm.normals = std::move(orderedNormals);
-                if (!orderedUvs.empty()) cm.uvs = std::move(orderedUvs);
+                splitSources = restoreImportedMeshRows(cm, obj.indices, std::move(orderedPositions));
             }
             // Canonical web K::projection (12 Float64s in mm): local Cubic UV projection box matrix!
             // Keep hasAuthoredUv untouched so non-unwrapped meshes stay in GPU cubic projection mode.

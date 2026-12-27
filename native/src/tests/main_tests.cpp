@@ -18673,6 +18673,32 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   saved.objects[0].indices == source.indices, "HASH preserves source rows with and without shading splits");
         }
 
+        // Each pair of triangles shares the hub twice, with one alias per fan.
+        {
+            hash::HashDocument model{};
+            auto& hub = model.objects.emplace_back();
+            hub.id = Guid128{0x2a, 0x68};
+            hub.positions = {0,0,0};
+            constexpr u32 fanCount = 64;
+            for (u32 f = 0; f < fanCount; ++f) {
+                const f32 x = static_cast<f32>(f + 1);
+                const u32 a = 1 + 3 * f;
+                hub.positions.insert(hub.positions.end(), {x,0,0, x,x,0, 0,x,0});
+                hub.indices.insert(hub.indices.end(), {0,a,a+1, 0,a+1,a+2});
+            }
+            SceneStore loaded;
+            std::vector<CanonicalMesh> meshes;
+            hash::HashImportResult report{};
+            bool ordered = hash::importHashToScene(model, loaded, meshes, jobs, report, .001) &&
+                           meshes.size() == 1u && meshes[0].positions.size() == 4 * fanCount &&
+                           meshes[0].indices.size() == hub.indices.size();
+            for (u32 f = 0; ordered && f < fanCount; ++f) {
+                const u32 alias = f ? 3 * fanCount + f : 0;
+                ordered = meshes[0].indices[6 * f] == alias && meshes[0].indices[6 * f + 3] == alias;
+            }
+            CHECK(ordered, "HASH retains each hub alias once in first-corner order");
+        }
+
         // 2. HASH export welds crease-split shading aliases back to logical vertices while keeping corner UVs intact.
         SceneStore hSc;
         hSc.ensureDefaultMaterial();
