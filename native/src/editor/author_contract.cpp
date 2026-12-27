@@ -946,7 +946,7 @@ bool readAuthorRefs(const AuthorRecord& rec, FV& refs) {
     refs.arrayVal.reserve(rec.refsJson.size());
     for (const auto& text : rec.refsJson) {
         FV value{};
-        if (!parseJsonToFrameValue(text, value)) value = makeStrFv(text);
+        if (author_rules::isValidHex32(text) || !parseJsonToFrameValue(text, value)) value = makeStrFv(text);
         refs.arrayVal.push_back(std::move(value));
     }
     return !refs.arrayVal.empty();
@@ -1045,35 +1045,82 @@ AuthorStatus preflightReplay(const FV* before, size_t nextLive, size_t nextRetir
 
 } // namespace
 
+AuthorEnvelope authorEnvelopeFromValue(const FV& value) {
+    AuthorEnvelope env;
+    if (const auto* revision = value.findKey("revision")) env.revision = static_cast<u64>(revision->asNumber(0));
+    if (const auto* retired = value.findKey("retired"))
+        for (const auto& id : retired->arrayVal) env.retired.insert(id.strVal);
+    const auto* records = value.findKey("records");
+    if (!records) return env;
+    if (records->kind == K::Object) {
+        // Earlier native maps had no record order. Keep the ID tie-break.
+        env.records.reserve(records->objectVal.size());
+        for (const auto& [id, data] : records->objectVal) {
+            auto& r = env.records[id];
+            r.id = id;
+            if (const auto* kind = data.findKey("kind")) r.kind = kind->strVal;
+            if (const auto* format = data.findKey("format")) r.format = format->strVal;
+            const auto* payload = data.findKey("data");
+            r.payload = (payload ? payload : data.findKey("source"))->strVal;
+        }
+        return env;
+    }
+    env.records.reserve(records->arrayVal.size());
+    for (const auto& row : records->arrayVal) {
+        const auto& id = row.findKey("id")->strVal;
+        auto& r = env.records[id];
+        r.id = id;
+        r.ordinal = static_cast<u16>(env.records.size() - 1);
+        r.revision = static_cast<u64>(row.findKey("revision")->asNumber(0));
+        r.name = row.findKey("name")->strVal;
+        r.kind = row.findKey("kind")->strVal;
+        const auto& refs = *row.findKey("refs");
+        hash::encodeFrameValue(refs, r.rawRefsValue);
+        r.refsJson.reserve(refs.arrayVal.size());
+        for (const auto& ref : refs.arrayVal) {
+            std::string text;
+            if (appendFrameValueJson(ref, text)) r.refsJson.push_back(std::move(text));
+        }
+        const auto& payload = *row.findKey("payload");
+        if (r.kind == "source") {
+            r.format = payload.findKey("language")->strVal;
+            r.payload = payload.findKey("text")->strVal;
+        } else if (r.kind == "opaque") {
+            r.format = payload.findKey("format")->strVal;
+            r.payloadVersion = payload.findKey("version")->asNumber(1);
+            const auto& data = *payload.findKey("data");
+            hash::encodeFrameValue(data, r.rawDataValue);
+            if (data.kind == K::String) r.payload = data.strVal;
+        } else {
+            if (r.kind == "schema") r.format = "json-schema";
+            hash::encodeFrameValue(payload, r.rawDataValue);
+        }
+    }
+    return env;
+}
+
 FV authorEnvelopeValue(const AuthorEnvelope& env) {
     FV recs{}; recs.kind = K::Array;
     recs.arrayVal.reserve(env.records.size());
     for (const AuthorRecord* r : orderedAuthorRecords(env)) {
-        FV refs{}; refs.kind = K::Array;
-        if (!r->rawRefsValue.empty()) {
-            hash::FrameValue decoded{};
-            if (hash::decodeFrameValue(r->rawRefsValue, decoded) && decoded.kind == K::Array) refs = std::move(decoded);
-        } else {
-            for (const auto& rj : r->refsJson) {
-                hash::FrameValue elem{};
-                refs.arrayVal.push_back(parseJsonToFrameValue(rj, elem) ? std::move(elem) : makeStrFv(rj));
-            }
-        }
+        FV refs{};
+        readAuthorRefs(*r, refs);
+        const auto kind = r->kind == "source" || r->kind == "schema" || r->kind == "binding" ? r->kind : "opaque";
         FV pv{}; pv.kind = K::Object;
-        if (r->kind == "source") {
-            pv.objectVal.emplace_back("language", makeStrFv(r->format));
+        if (kind == "source") {
+            const auto& lang = r->format;
+            pv.objectVal.emplace_back("language", makeStrFv(lang == "javascript" || lang == "html" ||
+                lang == "css" ? lang : "text"));
             pv.objectVal.emplace_back("text", makeStrFv(r->payload));
-        } else if (r->kind != "schema" && r->kind != "binding") {
+        } else {
             FV data{};
             if (r->rawDataValue.empty() || !hash::decodeFrameValue(r->rawDataValue, data))
                 data = makeStrFv(r->payload);
-            pv = opaquePayloadFields(r->format.empty() ? "frame.data" : r->format,
-                                     r->payloadVersion, std::move(data));
-        } else if (!r->rawDataValue.empty()) {
-            hash::FrameValue data{};
-            if (hash::decodeFrameValue(r->rawDataValue, data)) pv = std::move(data);
+            if (kind != "opaque" && data.kind == K::Object) pv = std::move(data);
+            else pv = opaquePayloadFields(r->format.empty() ? "frame.data" : r->format,
+                                          r->payloadVersion > 0 ? r->payloadVersion : 1., std::move(data));
         }
-        recs.arrayVal.push_back(authorRecordFields(*r, r->id, r->kind, std::move(pv), std::move(refs)));
+        recs.arrayVal.push_back(authorRecordFields(*r, r->id, kind, std::move(pv), std::move(refs)));
     }
     return authorEnvelopeFields(env, std::move(recs));
 }

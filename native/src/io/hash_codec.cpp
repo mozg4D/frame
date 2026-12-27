@@ -289,9 +289,6 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 // ============================================================================
 
 namespace {
-AuthorEnvelope decodeAuthorDataEnvelope(const FrameValue& adVal, SceneControlProgramStore* programs);
-FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env);
-
 struct HashAuthorAdmission {
     size_t owners = 0, ids = 0;
 
@@ -322,7 +319,7 @@ struct HashAuthorAdmission {
         // Native record maps acquire typed payloads, names and refs on save.
         // Check the actual saved shape and its expanded budget before Open.
         if (!map) return true;
-        const auto saved = exportAuthorDataEnvelope(decodeAuthorDataEnvelope(*data, nullptr));
+        const auto saved = editor::author::authorEnvelopeValue(editor::author::authorEnvelopeFromValue(*data));
         if (editor::author::validateHashAuthorEnvelope(saved, error)) return true;
         if (outError) *outError = std::move(error);
         return false;
@@ -1140,341 +1137,61 @@ u8 webShadingIndexToNative(u8 webIdx) {
 
 namespace {
 
-std::string jsonEscapeAuthorStr(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b";  break;
-        case '\f': out += "\\f";  break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:
-            if (c < 0x20u) {
-                char hexBuf[8];
-                std::snprintf(hexBuf, sizeof(hexBuf), "\\u%04x", static_cast<unsigned>(c));
-                out += hexBuf;
-            } else {
-                out.push_back(static_cast<char>(c));
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
+void importAuthorDataEnvelope(const FrameValue& value, Guid128 owner, SceneStore& scene) {
+    auto env = editor::author::authorEnvelopeFromValue(value);
+    if (!env.records.empty() || !env.retired.empty() || env.revision)
+        scene.authorData().restoreEnvelope(owner, std::move(env));
 
-bool parseJsonAuthorStr(std::string_view sv, size_t& p, size_t end, std::string& out) {
-    while (p < end && std::isspace(static_cast<unsigned char>(sv[p]))) ++p;
-    if (p >= end || sv[p] != '"') return false;
-    ++p;
-    out.clear();
-    while (p < end && sv[p] != '"') {
-        if (sv[p] == '\\') {
-            if (p + 1u >= end) return false;
-            const char esc = sv[++p];
-            ++p;
-            switch (esc) {
-            case '"':  out.push_back('"');  break;
-            case '\\': out.push_back('\\'); break;
-            case '/':  out.push_back('/');  break;
-            case 'b':  out.push_back('\b'); break;
-            case 'f':  out.push_back('\f'); break;
-            case 'n':  out.push_back('\n'); break;
-            case 'r':  out.push_back('\r'); break;
-            case 't':  out.push_back('\t'); break;
-            case 'u': {
-                if (p + 4u > end) return false;
-                u32 cp = 0u;
-                for (int k = 0; k < 4; ++k) {
-                    const char h = sv[p++];
-                    cp <<= 4u;
-                    if (h >= '0' && h <= '9') cp |= static_cast<u32>(h - '0');
-                    else if (h >= 'a' && h <= 'f') cp |= static_cast<u32>(10 + (h - 'a'));
-                    else if (h >= 'A' && h <= 'F') cp |= static_cast<u32>(10 + (h - 'A'));
-                    else return false;
+    // Only native declarative programs store source text in this field.
+    // The Web format stores a reference index and remains inert here.
+    const auto* records = value.findKey("records");
+    if (!records) return;
+    for (const auto& record : records->arrayVal) {
+        const auto* payload = record.findKey("payload");
+        const auto* format = payload->findKey("format");
+        if (!format || format->strVal != "frame.scene-control") continue;
+        const auto* d = payload->findKey("data");
+        const auto* source = d ? d->findKey("source") : nullptr;
+        if (!source || source->kind != FrameValue::Kind::String) continue;
+        SceneControlProgram prog{};
+        prog.id = record.findKey("id")->strVal;
+        prog.title = record.findKey("name")->strVal;
+        if (prog.title.empty()) prog.title = prog.id;
+        if (const FrameValue* tv = d->findKey("title"); tv && tv->kind == FrameValue::Kind::String) prog.title = tv->strVal;
+        prog.source = source->strVal;
+        if (const FrameValue* ev = d->findKey("enabled"); ev && ev->kind == FrameValue::Kind::Bool) prog.enabled = ev->boolVal;
+        if (const FrameValue* wArr = d->findKey("widgets"); wArr && wArr->kind == FrameValue::Kind::Array) {
+            for (const auto& wv : wArr->arrayVal) {
+                if (wv.kind != FrameValue::Kind::Object) continue;
+                SceneControlWidget w{};
+                if (const FrameValue* v = wv.findKey("id"); v && v->kind == FrameValue::Kind::String) w.id = v->strVal;
+                if (const FrameValue* v = wv.findKey("label"); v && v->kind == FrameValue::Kind::String) w.label = v->strVal;
+                if (const FrameValue* v = wv.findKey("kind"); v && v->kind == FrameValue::Kind::String) w.kind = v->strVal;
+                if (const FrameValue* v = wv.findKey("min")) {
+                    const f64 n = v->asNumber(0.0);
+                    w.minVal = std::isfinite(n) ? n : 0.0;
                 }
-                if (cp < 0x80u) out.push_back(static_cast<char>(cp));
-                else if (cp < 0x800u) {
-                    out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
-                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                } else {
-                    out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
-                    out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
-                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                if (const FrameValue* v = wv.findKey("max")) {
+                    const f64 n = v->asNumber(100.0);
+                    w.maxVal = std::isfinite(n) ? n : 100.0;
                 }
-                break;
-            }
-            default: out.push_back(esc); break;
-            }
-        } else {
-            out.push_back(sv[p++]);
-        }
-    }
-    if (p >= end || sv[p] != '"') return false;
-    ++p;
-    return true;
-}
-
-// Parse FrameAuthorData envelope (supports BOTH canonical web array-of-records + retired AND legacy native object-map!)
-AuthorEnvelope decodeAuthorDataEnvelope(const FrameValue& adVal, SceneControlProgramStore* programs) {
-    if (adVal.kind != FrameValue::Kind::Object) return {};
-    AuthorEnvelope env{};
-    if (const FrameValue* vv = adVal.findKey("version")) env.version = static_cast<u32>(std::max<i64>(1, std::llround(vv->asNumber(1.0))));
-    if (const FrameValue* rv = adVal.findKey("revision")) env.revision = static_cast<u64>(std::max<i64>(0, std::llround(rv->asNumber(0.0))));
-    if (const FrameValue* retArr = adVal.findKey("retired"); retArr && retArr->kind == FrameValue::Kind::Array) {
-        for (const auto& item : retArr->arrayVal) {
-            if (item.kind == FrameValue::Kind::String && !item.strVal.empty()) env.retired.insert(item.strVal);
-        }
-    }
-    if (const FrameValue* recsVal = adVal.findKey("records")) {
-        if (recsVal->kind == FrameValue::Kind::Array) {
-            for (const auto& rval : recsVal->arrayVal) {
-                if (rval.kind != FrameValue::Kind::Object) continue;
-                AuthorRecord ar{};
-                if (const FrameValue* v = rval.findKey("id"); v && v->kind == FrameValue::Kind::String) ar.id = v->strVal;
-                if (ar.id.empty()) continue;
-                if (const FrameValue* v = rval.findKey("name"); v && v->kind == FrameValue::Kind::String) ar.name = v->strVal;
-                if (const FrameValue* v = rval.findKey("kind"); v && v->kind == FrameValue::Kind::String) ar.kind = v->strVal;
-                if (const FrameValue* v = rval.findKey("revision")) ar.revision = static_cast<u64>(std::max<i64>(0, std::llround(v->asNumber(0.0))));
-                if (const FrameValue* pv = rval.findKey("payload"); pv && pv->kind == FrameValue::Kind::Object) {
-                    if (const FrameValue* pvVer = pv->findKey("version")) ar.payloadVersion = pvVer->asNumber(1.0);
-                    if (ar.kind == "source") {
-                        if (const FrameValue* l = pv->findKey("language"); l && l->kind == FrameValue::Kind::String) ar.format = l->strVal;
-                        if (const FrameValue* t = pv->findKey("text"); t && t->kind == FrameValue::Kind::String) ar.payload = t->strVal;
-                    } else if (ar.kind == "opaque") {
-                        if (const FrameValue* f = pv->findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
-                        if (const FrameValue* d = pv->findKey("data")) {
-                            encodeFrameValue(*d, ar.rawDataValue);
-                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
-                            else if (d->kind == FrameValue::Kind::Object) {
-                                // Hydrate frame.scene-control opaque payload into SceneControlProgramStore if present!
-                                if (programs && ar.format == "frame.scene-control") {
-                                    SceneControlProgram prog{};
-                                    prog.id = ar.id;
-                                    prog.title = ar.name.empty() ? ar.id : ar.name;
-                                    if (const FrameValue* tv = d->findKey("title"); tv && tv->kind == FrameValue::Kind::String) prog.title = tv->strVal;
-                                    if (const FrameValue* sv = d->findKey("source"); sv && sv->kind == FrameValue::Kind::String) prog.source = sv->strVal;
-                                    if (const FrameValue* ev = d->findKey("enabled"); ev && ev->kind == FrameValue::Kind::Bool) prog.enabled = ev->boolVal;
-                                    if (const FrameValue* wArr = d->findKey("widgets"); wArr && wArr->kind == FrameValue::Kind::Array) {
-                                        for (const auto& wv : wArr->arrayVal) {
-                                            if (wv.kind != FrameValue::Kind::Object) continue;
-                                            SceneControlWidget w{};
-                                            if (const FrameValue* v = wv.findKey("id"); v && v->kind == FrameValue::Kind::String) w.id = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("label"); v && v->kind == FrameValue::Kind::String) w.label = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("kind"); v && v->kind == FrameValue::Kind::String) w.kind = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("min")) {
-                                                const f64 n = v->asNumber(0.0);
-                                                w.minVal = std::isfinite(n) ? n : 0.0;
-                                            }
-                                            if (const FrameValue* v = wv.findKey("max")) {
-                                                const f64 n = v->asNumber(100.0);
-                                                w.maxVal = std::isfinite(n) ? n : 100.0;
-                                            }
-                                            if (const FrameValue* v = wv.findKey("step")) {
-                                                const f64 n = v->asNumber(1.0);
-                                                w.step = (std::isfinite(n) && n > 0.0) ? n : 1.0;
-                                            }
-                                            if (const FrameValue* v = wv.findKey("value")) {
-                                                const f64 n = v->asNumber(0.0);
-                                                w.value = std::isfinite(n) ? n : 0.0;
-                                            }
-                                            if (const FrameValue* v = wv.findKey("boolVal"); v && v->kind == FrameValue::Kind::Bool) w.boolVal = v->boolVal;
-                                            if (const FrameValue* v = wv.findKey("target"); v && v->kind == FrameValue::Kind::String) w.targetEntity = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("property"); v && v->kind == FrameValue::Kind::String) w.propertyPath = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("command"); v && v->kind == FrameValue::Kind::String) w.command = v->strVal;
-                                            prog.widgets.push_back(std::move(w));
-                                        }
-                                    }
-                                    // Canonical Web source is an index into refs, not a
-                                    // Native declarative program. Keep that opaque record
-                                    // without inventing a second empty program.
-                                    const FrameValue* source = d->findKey("source");
-                                    if (!prog.id.empty() && source && source->kind == FrameValue::Kind::String) {
-                                        programs->set(std::move(prog));
-                                    }
-                                }
-                            }
-                        }
-                    } else if (ar.kind == "schema") {
-                        if (const FrameValue* f = pv->findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
-                        else ar.format = "json-schema";
-                        if (pv->findKey("definition")) {
-                            encodeFrameValue(*pv, ar.rawDataValue);
-                        } else if (const FrameValue* d = pv->findKey("data")) {
-                            encodeFrameValue(*d, ar.rawDataValue);
-                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
-                        }
-                    } else if (ar.kind == "binding") {
-                        if (pv->findKey("target")) {
-                            encodeFrameValue(*pv, ar.rawDataValue);
-                        } else if (const FrameValue* d = pv->findKey("data")) {
-                            encodeFrameValue(*d, ar.rawDataValue);
-                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
-                        }
-                    } else {
-                        if (const FrameValue* f = pv->findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
-                        if (const FrameValue* t = pv->findKey("text"); t && t->kind == FrameValue::Kind::String) ar.payload = t->strVal;
-                        else if (const FrameValue* d = pv->findKey("data")) {
-                            encodeFrameValue(*d, ar.rawDataValue);
-                            if (d->kind == FrameValue::Kind::String) ar.payload = d->strVal;
-                        }
-                    }
+                if (const FrameValue* v = wv.findKey("step")) {
+                    const f64 n = v->asNumber(1.0);
+                    w.step = (std::isfinite(n) && n > 0.0) ? n : 1.0;
                 }
-                if (const FrameValue* refs = rval.findKey("refs"); refs && refs->kind == FrameValue::Kind::Array) {
-                    encodeFrameValue(*refs, ar.rawRefsValue);
-                    for (const auto& rf : refs->arrayVal) {
-                        if (rf.kind == FrameValue::Kind::String) {
-                            ar.refsJson.push_back(jsonEscapeAuthorStr(rf.strVal));
-                        } else if (rf.kind == FrameValue::Kind::Object) {
-                            std::string s = "{";
-                            for (size_t ri = 0; ri < rf.objectVal.size(); ++ri) {
-                                if (ri > 0) s += ",";
-                                s += jsonEscapeAuthorStr(rf.objectVal[ri].first);
-                                s += ":";
-                                const auto& fv = rf.objectVal[ri].second;
-                                if (fv.kind == FrameValue::Kind::String) s += jsonEscapeAuthorStr(fv.strVal);
-                                else if (fv.kind == FrameValue::Kind::Bool) s += (fv.boolVal ? "true" : "false");
-                                else if (fv.kind == FrameValue::Kind::Null) s += "null";
-                                else s += std::to_string(fv.asNumber(0.0));
-                            }
-                            s += "}";
-                            ar.refsJson.push_back(std::move(s));
-                        }
-                    }
+                if (const FrameValue* v = wv.findKey("value")) {
+                    const f64 n = v->asNumber(0.0);
+                    w.value = std::isfinite(n) ? n : 0.0;
                 }
-                if (env.records.size() < author_rules::kMaxRecordsPerOwner)
-                    ar.ordinal = static_cast<u16>(env.records.size());
-                env.records[ar.id] = std::move(ar);
-            }
-        } else if (recsVal->kind == FrameValue::Kind::Object) {
-            // Legacy native object-map format
-            for (const auto& [rid, rval] : recsVal->objectVal) {
-                AuthorRecord ar{};
-                ar.id = rid;
-                if (rval.kind == FrameValue::Kind::Object) {
-                    if (const FrameValue* k = rval.findKey("kind"); k && k->kind == FrameValue::Kind::String) ar.kind = k->strVal;
-                    if (const FrameValue* f = rval.findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
-                    if (const FrameValue* p = rval.findKey("data"); p && p->kind == FrameValue::Kind::String) ar.payload = p->strVal;
-                    else if (const FrameValue* s = rval.findKey("source"); s && s->kind == FrameValue::Kind::String) ar.payload = s->strVal;
-                }
-                env.records[ar.id] = std::move(ar);
+                if (const FrameValue* v = wv.findKey("boolVal"); v && v->kind == FrameValue::Kind::Bool) w.boolVal = v->boolVal;
+                if (const FrameValue* v = wv.findKey("target"); v && v->kind == FrameValue::Kind::String) w.targetEntity = v->strVal;
+                if (const FrameValue* v = wv.findKey("property"); v && v->kind == FrameValue::Kind::String) w.propertyPath = v->strVal;
+                if (const FrameValue* v = wv.findKey("command"); v && v->kind == FrameValue::Kind::String) w.command = v->strVal;
+                prog.widgets.push_back(std::move(w));
             }
         }
+        scene.programs().set(std::move(prog));
     }
-    return env;
-}
-
-void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneStore& scene) {
-    auto env = decodeAuthorDataEnvelope(adVal, &scene.programs());
-    if (!env.records.empty() || !env.retired.empty() || env.revision > 0) {
-        scene.authorData().restoreEnvelope(ownerGuid, std::move(env));
-    }
-}
-
-FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
-    auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
-
-    FrameValue recsArr{}; recsArr.kind = FrameValue::Kind::Array;
-    recsArr.arrayVal.reserve(env.records.size());
-    for (const auto* arPtr : editor::author::orderedAuthorRecords(env)) {
-        const AuthorRecord& ar = *arPtr;
-        std::string kindStr = (ar.kind == "source" || ar.kind == "schema" || ar.kind == "binding" || ar.kind == "opaque")
-                                  ? ar.kind : std::string("opaque");
-        FrameValue refsArr{}; refsArr.kind = FrameValue::Kind::Array;
-        if (!ar.rawRefsValue.empty()) {
-            FrameValue decodedRefs{};
-            if (decodeFrameValue(ar.rawRefsValue, decodedRefs) && decodedRefs.kind == FrameValue::Kind::Array) {
-                refsArr = std::move(decodedRefs);
-            }
-        } else if (!ar.refsJson.empty()) {
-            for (const std::string& rj : ar.refsJson) {
-                std::string_view sv(rj);
-                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
-                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
-                if (sv.size() >= 2u && sv.front() == '"' && sv.back() == '"') {
-                    size_t sp = 0u;
-                    std::string parsed;
-                    if (parseJsonAuthorStr(sv, sp, sv.size(), parsed) && sp == sv.size()) {
-                        refsArr.arrayVal.push_back(makeStr(std::move(parsed)));
-                    } else {
-                        refsArr.arrayVal.push_back(makeStr(std::string(sv.substr(1, sv.size() - 2u))));
-                    }
-                } else if (sv.size() >= 2u && sv.front() == '{' && sv.back() == '}') {
-                    FrameValue obj{}; obj.kind = FrameValue::Kind::Object;
-                    size_t p = 1u;
-                    const size_t end = sv.size() - 1u;
-                    auto skipWs = [&]() { while (p < end && std::isspace(static_cast<unsigned char>(sv[p]))) ++p; };
-                    bool okObj = true;
-                    while (p < end) {
-                        skipWs();
-                        if (p >= end) break;
-                        std::string k;
-                        if (!parseJsonAuthorStr(sv, p, end, k)) { okObj = false; break; }
-                        skipWs();
-                        if (p >= end || sv[p] != ':') { okObj = false; break; }
-                        ++p;
-                        skipWs();
-                        if (p < end && sv[p] == '"') {
-                            std::string v;
-                            if (!parseJsonAuthorStr(sv, p, end, v)) { okObj = false; break; }
-                            obj.objectVal.emplace_back(std::move(k), makeStr(std::move(v)));
-                        } else if (sv.substr(p).starts_with("true")) {
-                            FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = true;
-                            obj.objectVal.emplace_back(std::move(k), std::move(bv));
-                            p += 4u;
-                        } else if (sv.substr(p).starts_with("false")) {
-                            FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = false;
-                            obj.objectVal.emplace_back(std::move(k), std::move(bv));
-                            p += 5u;
-                        } else if (sv.substr(p).starts_with("null")) {
-                            FrameValue nv{}; nv.kind = FrameValue::Kind::Null;
-                            obj.objectVal.emplace_back(std::move(k), std::move(nv));
-                            p += 4u;
-                        } else {
-                            const std::string numBuf(sv.substr(p, end - p));
-                            char* ne = nullptr;
-                            const f64 nv = std::strtod(numBuf.c_str(), &ne);
-                            if (!ne || ne == numBuf.c_str()) { okObj = false; break; }
-                            obj.objectVal.emplace_back(std::move(k), frameJsonNumber(nv));
-                            p += static_cast<size_t>(ne - numBuf.c_str());
-                        }
-                        skipWs();
-                        if (p < end && sv[p] == ',') ++p;
-                    }
-                    if (okObj && !obj.objectVal.empty()) refsArr.arrayVal.push_back(std::move(obj));
-                    else refsArr.arrayVal.push_back(makeStr(std::string(sv)));
-                } else {
-                    refsArr.arrayVal.push_back(makeStr(std::string(sv)));
-                }
-            }
-        }
-        FrameValue pv{}; pv.kind = FrameValue::Kind::Object;
-        if (kindStr == "source") {
-            const std::string lang = (ar.format == "javascript" || ar.format == "html" || ar.format == "css" || ar.format == "text")
-                                         ? ar.format : std::string("text");
-            pv.objectVal.emplace_back("language", makeStr(lang));
-            pv.objectVal.emplace_back("text", makeStr(ar.payload));
-        } else {
-            FrameValue dataVal{};
-            if (ar.rawDataValue.empty() || !decodeFrameValue(ar.rawDataValue, dataVal))
-                dataVal = makeStr(ar.payload);
-            if ((kindStr == "schema" || kindStr == "binding") && dataVal.kind == FrameValue::Kind::Object) {
-                pv = std::move(dataVal);
-            } else {
-                pv = editor::author::opaquePayloadFields(ar.format.empty() ? "frame.data" : ar.format,
-                                                         ar.payloadVersion > 0.0 ? ar.payloadVersion : 1.0,
-                                                         std::move(dataVal));
-            }
-        }
-        recsArr.arrayVal.push_back(editor::author::authorRecordFields(ar, ar.id, std::move(kindStr),
-                                                                      std::move(pv), std::move(refsArr)));
-    }
-    return editor::author::authorEnvelopeFields(env, std::move(recsArr));
 }
 
 // Transient import layout lives beside opaque authoring, never in exported
@@ -1687,10 +1404,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             const auto* data = object.parameters ? object.parameters->findKey("authorData") : nullptr;
             if (data && data->kind == FrameValue::Kind::Object)
-                author.objects.emplace(object.id, decodeAuthorDataEnvelope(*data, nullptr));
+                author.objects.emplace(object.id, editor::author::authorEnvelopeFromValue(*data));
         }
         const auto* data = doc.globalParameters ? doc.globalParameters->findKey("authorData") : nullptr;
-        outResult.authorError = author.prepare(scene, data ? decodeAuthorDataEnvelope(*data, nullptr) : AuthorEnvelope{});
+        outResult.authorError = author.prepare(scene, data ? editor::author::authorEnvelopeFromValue(*data) : AuthorEnvelope{});
         if (outResult.authorError.code) return false;
     }
 
@@ -4514,7 +4231,7 @@ bool exportSceneToHash(const SceneStore& scene,
             // Native declarative programs already persist in global.programs.
             // They are not canonical Web source/ref SceneControl records;
             // saving must not append a second authored representation.
-            rootParams.objectVal.emplace_back("authorData", exportAuthorDataEnvelope(*rootAd));
+            rootParams.objectVal.emplace_back("authorData", editor::author::authorEnvelopeValue(*rootAd));
         }
 
         if (scene.animation().hasTracks() || hasTimelineMeta) {
@@ -5822,7 +5539,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     ++authoring.revision;
                 }
                 if (authoring.revision || !authoring.records.empty() || !authoring.retired.empty()) {
-                    FrameValue envelope = exportAuthorDataEnvelope(authoring);
+                    FrameValue envelope = editor::author::authorEnvelopeValue(authoring);
                     std::vector<u8> encodedEnvelope;
                     if (!encodeFrameValue(envelope, encodedEnvelope) || encodedEnvelope.size() > 4u * 1024u * 1024u) return false;
                     objParams.objectVal.push_back({"authorData", std::move(envelope)});

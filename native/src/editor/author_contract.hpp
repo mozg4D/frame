@@ -117,10 +117,12 @@ bool computeAuthorClosure(const hash::FrameValue& root,
 std::vector<std::string> computeAuthorClosureIds(const AuthorEnvelope& root,
                                                  std::span<const AuthorEnvelope* const> objectEnvelopes);
 
-// The caller supplies the tightest retained Undo constraint. On success the
-// limit belongs to this step alone, so eviction releases exactly that bound.
+// Convert a validated API or HASH envelope. Only HASH admits legacy maps.
+AuthorEnvelope authorEnvelopeFromValue(const hash::FrameValue& value);
 hash::FrameValue authorEnvelopeValue(const AuthorEnvelope& envelope);
 AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error);
+// The caller supplies the tightest retained Undo constraint. On success the
+// limit belongs to this step alone, so eviction releases exactly that bound.
 AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const AuthorEnvelope& after,
                                        std::string& error, u32& replayLimit);
 void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& snapshot);

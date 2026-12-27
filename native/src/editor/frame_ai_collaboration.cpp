@@ -1973,57 +1973,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return {true, oss.str()};
     };
 
-    auto frameValueToAuthorEnvelope = [](const hash::FrameValue& envFv) -> AuthorEnvelope {
-        AuthorEnvelope env{};
-        if (const auto* v = envFv.findKey("version")) env.version = static_cast<u32>(std::max<f64>(1.0, v->asNumber(1.0)));
-        if (const auto* rv = envFv.findKey("revision")) env.revision = static_cast<u64>(std::max<f64>(0.0, rv->asNumber(0.0)));
-        if (const auto* recs = envFv.findKey("records"); recs && recs->kind == hash::FrameValue::Kind::Array) {
-            for (const auto& rf : recs->arrayVal) {
-                AuthorRecord rec{};
-                rec.id = rf.findKey("id")->strVal;
-                rec.revision = static_cast<u64>(std::max<f64>(0.0, rf.findKey("revision")->asNumber(0.0)));
-                rec.name = rf.findKey("name")->strVal;
-                rec.kind = rf.findKey("kind")->strVal;
-                const auto* refs = rf.findKey("refs");
-                if (refs && refs->kind == hash::FrameValue::Kind::Array) {
-                    hash::encodeFrameValue(*refs, rec.rawRefsValue);
-                    for (const auto& el : refs->arrayVal) {
-                        std::string s;
-                        if (author::appendFrameValueJson(el, s)) rec.refsJson.push_back(std::move(s));
-                    }
-                }
-                const auto* payload = rf.findKey("payload");
-                if (payload && payload->kind == hash::FrameValue::Kind::Object) {
-                    if (rec.kind == "source") {
-                        rec.format = payload->findKey("language")->strVal;
-                        rec.payload = payload->findKey("text")->strVal;
-                    } else if (rec.kind == "opaque") {
-                        rec.format = payload->findKey("format")->strVal;
-                        rec.payloadVersion = payload->findKey("version")->asNumber(1.0);
-                        const auto* data = payload->findKey("data");
-                        if (data) {
-                            hash::encodeFrameValue(*data, rec.rawDataValue);
-                            if (data->kind == hash::FrameValue::Kind::String) rec.payload = data->strVal;
-                        }
-                    } else if (rec.kind == "schema") {
-                        rec.format = "json-schema";
-                        hash::encodeFrameValue(*payload, rec.rawDataValue);
-                    } else if (rec.kind == "binding") {
-                        hash::encodeFrameValue(*payload, rec.rawDataValue);
-                    }
-                }
-                rec.ordinal = static_cast<u16>(env.records.size());
-                env.records.emplace(rec.id, std::move(rec));
-            }
-        }
-        if (const auto* ret = envFv.findKey("retired"); ret && ret->kind == hash::FrameValue::Kind::Array) {
-            for (const auto& item : ret->arrayVal) {
-                if (item.kind == hash::FrameValue::Kind::String) env.retired.insert(item.strVal);
-            }
-        }
-        return env;
-    };
-
     auto resolveAuthorOwnerStrict = [resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
         if (!author_rules::isValidOwnerRef(ow)) {
             return {false, "Invalid author owner", {}, "INVALID_ARGUMENT"};
@@ -2147,7 +2096,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
         [&scene, state, syncCollab, parseMiniJson, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
-         frameValueToAuthorEnvelope, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+         commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const AuthorEnvelope emptyEnvelope{};
             const auto* owStr   = CommandBus::getArg<std::string>(args, "owner");
@@ -2183,7 +2132,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
                 }
                 if (!plan.changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
-                AuthorEnvelope afterEnv = frameValueToAuthorEnvelope(plan.nextEnvelope);
+                AuthorEnvelope afterEnv = author::authorEnvelopeFromValue(plan.nextEnvelope);
                 std::string validationError;
                 if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
                     status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
