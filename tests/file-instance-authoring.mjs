@@ -1,6 +1,7 @@
 // G22-01 / G22-02. Run with --headless (PWA), --desktop --binary=Frame.exe
 // or --binary=<frame_core_bridge>. --save=<new file> and --read=<file> exchange
 // a synthetic standalone document and its oracle between isolated hosts.
+// --save-edited=<new file> writes the second save after an edit, Undo and Redo.
 // --lifecycle runs the nested file, missing dependency and rollback controls.
 // --stale removes a previously loaded source, then restores it.
 // --capacity checks growth after scoping using the shared hash-author-import fixture.
@@ -147,8 +148,8 @@ async function exercise(call, install) {
     compare(label + ' active owner cloned', live !== source, true);
     compare(label + ' authored parent', row(tomb)?.parent, live);
     compare(label + ' retired-only envelope', await data(tomb), empty);
-    const state = await call('authorData.inspect',{owner:live}), item = state.data.records[0];
-    compare(label + ' envelope revision', state.data.revision, active.revision);
+    const state = await call('authorData.inspect',{owner:live}), item = state.data.records.find(r => r.id === source);
+    compare(label + ' envelope revision', state.data.revision, expected.edited?.revision ?? active.revision);
     compare(label + ' active record revision', item?.revision, active.records[0].revision);
     compare(label + ' tombstones', state.data.retired, active.retired);
     compare(label + ' payload is literal', item?.payload, active.records[0].payload);
@@ -164,12 +165,9 @@ async function exercise(call, install) {
       compare(label + ' root tombstone', root.retired, [retiredId]);
     }
   }
-  async function reopen({base64, expected, origin}) {
-    await call('scene.new');
-    await call('scene.open', {name:'g22-local.hash',base64});
-    await verify(origin + ' to ' + host, expected);
-    const owner = expected.live, previous = await data(owner);
-    const next = [...previous.records, record(localId,'after reopen')];
+  async function persistEdit(owner) {
+    const previous = await data(owner);
+    const next = [...previous.records, record('f'.repeat(32),'after reopen')];
     await replace(owner, next);
     const written = await data(owner);
     compare('next edit', written.records.length, previous.records.length + 1);
@@ -177,6 +175,25 @@ async function exercise(call, install) {
     compare('next edit Undo', (await data(owner)).records, previous.records);
     await history('redo');
     compare('next edit Redo', await data(owner), written);
+    const base64 = await save();
+    await call('scene.new');
+    await call('scene.open',{name:'g22-edited.hash',base64});
+    compare('next edit persisted after replay',await data(owner),written);
+    return {base64,written};
+  }
+  async function reopen({base64, expected, origin}) {
+    await call('scene.new');
+    await call('scene.open', {name:'g22-local.hash',base64});
+    await verify(origin + ' to ' + host, expected);
+    if (expected.edited) {
+      compare('transferred late edit',await data(expected.live),expected.edited);
+      return;
+    }
+    const edited = await persistEdit(expected.live);
+    const after = {...expected,edited:edited.written};
+    await verify('Edited reopen',after);
+    if (option('save-edited')) await writeFile(option('save-edited'),
+      JSON.stringify({base64:edited.base64,expected:after,origin:host}),{flag:'wx'});
   }
   if (option('read')) return reopen(JSON.parse(await readFile(option('read'),'utf8')));
   await call('scene.new');
@@ -200,6 +217,7 @@ async function exercise(call, install) {
       compare(label + ' inert status',state.references[0]?.status,'unresolved-reference');
       compare(label + ' original placement',rows.find(o => o.hash === link)?.type,'group');
       compare(label + ' host object data',(await data(foreign)).records[0]?.name,'Host only');
+      return live.hash;
     };
     await call('scene.convert',{id:link});
     await current('Localized');
@@ -217,7 +235,8 @@ async function exercise(call, install) {
     }
     compare('No copy of foreign object in saved HASH',duplicates,[foreign]);
     await call('scene.open',{name:'g22-isolated.hash',base64:standalone});
-    await current('Reopen');
+    await persistEdit(await current('Reopen'));
+    await current('Edited reopen');
     return;
   }
   const source = await create('group','G22 authored');
@@ -361,15 +380,15 @@ async function exercise(call, install) {
     compare('Redo after rollback', (await row(owner)).name, 'Rollback probe');
     await call('scene.connect',{ids:[link]});
     await checkLocal('After replacement','group');
-    const capture = async () => {
+    const capture = async edited => {
       const rows = await objects();
       const ids = rows.filter(o => o.name === 'G22 authored').map(o => o.hash).sort();
       // Web can share a local definition. Native can expand each placement.
       assert.ok(ids.length > 0);
       for (const id of ids) {
         const s = await call('authorData.inspect',{owner:id});
-        compare('Nested owner revision', s.data.revision, active.revision);
-        compare('Nested self edge', s.data.records[0]?.refs[0], ref(id,source));
+        compare('Nested owner revision', s.data.revision, id === edited?.owner ? edited.revision : active.revision);
+        compare('Nested self edge', s.data.records.find(r => r.id === source)?.refs[0], ref(id,source));
         compare('Nested root and related owners', s.references.map(r => r.status), ['available','available','available']);
       }
       const rowsByName = rows.filter(o => ['First nested','Second nested'].includes(o.name));
@@ -388,6 +407,10 @@ async function exercise(call, install) {
     await call('scene.open',{base64:unpacked,name:'g22-unpacked.hash'});
     await checkLocal('Standalone reopen','group');
     compare('Reopen preserves cloned identities', await capture(), localized);
+    const {written} = await persistEdit(localized[0]);
+    await checkLocal('Edited reopen','group');
+    compare('Late edit preserves other occurrences',
+      await capture({owner:localized[0],revision:written.revision}),localized);
     return;
   }
   const occurrence = await create('instance','G22 selected',{params:{file}});
