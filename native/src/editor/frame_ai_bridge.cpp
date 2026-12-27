@@ -1283,10 +1283,13 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     }
 
     CommandResult batchStatus{false, {}, {}, "INVALID_ARGUMENT"};
-    const auto reject = [local, &batchStatus](std::string_view error, const char* code = "INVALID_ARGUMENT") {
+    const auto reject = [local, &batchStatus](std::string_view error, const char* code = "INVALID_ARGUMENT",
+                                              bool reservationFailed = false) {
         batchStatus.code = code;
         if (local) { local->errorCode = code; local->errorMessage = error; }
-        return "{\"ok\":false,\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
+        std::string out = R"({"ok":false)";
+        if (reservationFailed) out += R"(,"atomic":true,"rolledBack":false,"completed":0)";
+        return out + ",\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
     };
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
         std::vector<BatchStep> plan(listArr.aVal.size());
@@ -1310,9 +1313,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         Decision decision{};
         JobSystem batchJobs(1);
         std::ostringstream oss;
-        if (atomic && !scene.beginAtomicBatch(listArr.aVal.size())) {
-            return R"({"ok":false,"atomic":true,"rolledBack":false,"completed":0,"message":"Cannot reserve atomic history","results":[]})";
-        }
+        if (atomic && !scene.beginAtomicBatch(listArr.aVal.size()))
+            return reject("Cannot reserve atomic history", "COMMAND_FAILED", true);
         oss << "{\"results\":[";
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";

@@ -8579,6 +8579,28 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
               "Create named cube");
         CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok && sc.count() == 0u,
               "BUG-P005: single Undo removes newly created named cube");
+        {
+            // Hold a private reservation to exercise a failed admission without
+            // exhausting the history budget or disturbing the pending Redo.
+            const auto mark = sc.undoMark().seq, revision = sc.structureRevision(), replay = sc.historyReplayRevision();
+            const auto undo = sc.undoDepth(), redo = sc.redoDepth();
+            CHECK(sc.beginAtomicBatch(1), "Reserve history outside the command service");
+            constexpr auto request = R"({"op":"call","tool":"api.batch","args":{"atomic":true,"commands":[{"name":"scene.create","args":{"type":"group"}}]}})";
+            const auto reply = editor::executeFrameAiJson(request, bus, sc);
+            editor::LocalCallStatus local;
+            editor::executeFrameAiJson(request, bus, sc, &local);
+            CHECK(reply.find(R"("code":"COMMAND_FAILED")") != std::string::npos &&
+                  reply.find(R"("message":"Cannot reserve atomic history")") != std::string::npos &&
+                  reply.find(R"("completed":0)") != std::string::npos && reply.find(R"("results":[])") != std::string::npos &&
+                  !local.completed && local.errorCode && std::string_view(local.errorCode) == "COMMAND_FAILED" &&
+                  local.errorMessage == "Cannot reserve atomic history", "Public and attributed batch failures agree");
+            const auto activity = bus.dispatch("collab.events").message;
+            CHECK(activity.find(R"("code":"COMMAND_FAILED")") != std::string::npos &&
+                  sc.count() == 0 && sc.structureRevision() == revision && sc.historyReplayRevision() == replay &&
+                  sc.undoMark().seq == mark && sc.undoDepth() == undo && sc.redoDepth() == redo,
+                  "Report the reservation failure without dispatching a step or changing history");
+            CHECK(sc.rollbackAtomicBatch(), "Failed admission leaves the outer reservation intact");
+        }
         CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok && sc.count() == 1u,
               "BUG-P005: single Redo restores named cube");
 
