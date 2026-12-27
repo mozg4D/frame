@@ -101,8 +101,8 @@ def verify_exe_image(path, core_id, html_bytes=None, wasm_bytes=None):
         raise ValueError('Missing EXE web-exporter resources: ' + ', '.join(sorted(expected)))
 
 
-def parse_wasm_function_exports(wasm_bytes):
-    """Parse WASM binary sections to get total function count and exported function indices."""
+def wasm_layout(wasm_bytes):
+    """Read export indices, section sizes including framing, and direct function body sizes."""
     if len(wasm_bytes) < 8 or wasm_bytes[:8] != b'\x00asm\x01\x00\x00\x00':
         raise ValueError('Invalid WASM binary header')
     pos = 8
@@ -135,13 +135,18 @@ def parse_wasm_function_exports(wasm_bytes):
     imported_funcs = 0
     defined_funcs = 0
     exports = {}
+    export_count = 0
+    sections = {}
+    bodies = {}
     while pos < size:
+        start = pos
         sec_id = wasm_bytes[pos]
         pos += 1
         sec_len = uleb()
         sec_end = pos + sec_len
         if sec_end > size:
             raise ValueError('Truncated WASM section')
+        sections[sec_id] = sections.get(sec_id, 0) + sec_end - start
         if sec_id == 2:  # import section
             cnt = uleb()
             for _ in range(cnt):
@@ -175,21 +180,38 @@ def parse_wasm_function_exports(wasm_bytes):
         elif sec_id == 3:  # function section
             defined_funcs = uleb()
         elif sec_id == 7:  # export section
-            cnt = uleb()
-            for _ in range(cnt):
+            export_count = uleb()
+            for _ in range(export_count):
                 name = read_str()
                 kind = wasm_bytes[pos]
                 pos += 1
                 idx = uleb()
                 if kind == 0:
                     exports[name] = idx
+        elif sec_id == 10:  # code section
+            if uleb() != defined_funcs:
+                raise ValueError('WASM function and code counts differ')
+            for i in range(defined_funcs):
+                length = uleb()
+                if length < 2:
+                    raise ValueError('Incomplete WASM function body')
+                bodies[imported_funcs + i] = length
+                pos += length
+                if pos > sec_end:
+                    raise ValueError('Truncated WASM function body')
+            if pos != sec_end:
+                raise ValueError('Unexpected trailing WASM code')
         pos = sec_end
-    return imported_funcs + defined_funcs, exports
+    if defined_funcs != len(bodies):
+        raise ValueError('Missing WASM function bodies')
+    return dict(functions=imported_funcs + defined_funcs, exports=exports,
+                exportCount=export_count, sections=sections, bodies=bodies)
 
 
 def verify_wasm_symbols(wasm_bytes, symbol_map_text, expected_exports):
     """Bind the Emscripten .symbols file to the actual WASM binary export indices."""
-    total_funcs, bin_exports = parse_wasm_function_exports(wasm_bytes)
+    layout = wasm_layout(wasm_bytes)
+    total_funcs, bin_exports = layout['functions'], layout['exports']
     sym_by_idx = {}
     for line in symbol_map_text.splitlines():
         if ':' not in line:

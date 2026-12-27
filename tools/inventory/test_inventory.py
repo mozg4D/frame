@@ -9,7 +9,7 @@ from contracts import command_union, differences
 from links import (has_lto_parent_helper, has_lto_position_helper, pe_text,
                    require_author_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_project_links, require_rescale_links,
-                   verify_exe_image, verify_wasm_symbols)
+                   verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -168,6 +168,25 @@ class InventoryTests(unittest.TestCase):
             exe.write_bytes(bad_pe)
             with self.assertRaises(ValueError):
                 verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
+
+    def test_wasm_sizes_include_framing_and_skip_imports(self):
+        # Import a.b, export the sole local function as f, with two custom sections.
+        header = b'\x00asm\x01\x00\x00\x00'
+        custom = b'\x00\x02\x01x'
+        module = (header + custom + b'\x01\x04\x01\x60\x00\x00' +
+                  b'\x02\x07\x01\x01a\x01b\x00\x00' + b'\x03\x02\x01\x00' +
+                  b'\x07\x05\x01\x01f\x00\x01' + custom)
+        code = b'\x0a\x04\x01\x02\x00\x0b'
+        layout = wasm_layout(module + code)
+        self.assertEqual(layout['exports'], {'f': 1})
+        self.assertEqual(layout['bodies'], {1: 2})
+        self.assertEqual(layout['sections'][0], 2 * len(custom))
+        self.assertEqual(layout['sections'][10], len(code))
+        self.assertEqual(sum(layout['sections'].values()), len(module + code) - len(header))
+        for bad in (b'', b'\x0a\x01\x00', b'\x0a\x02\x01\x03', b'\x0a\x03\x01\x01\x00',
+                    b'\x0a\x05\x01\x02\x00\x0b\x00'):
+            with self.assertRaises(ValueError):
+                wasm_layout(module + bad)
 
     def test_wasm_symbol_map_binding_rejects_stale_symbols(self):
         # Minimal valid WASM module: 1 type ()->(), 1 function, 1 export frame_wasm_ok -> idx 0.
