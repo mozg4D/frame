@@ -8560,31 +8560,72 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         SceneClipboard clip;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
-        {
-            // A held gesture fences valid outer requests before owner lookup
-            // or batch preflight. Neither rejection is command activity.
+        for (const bool gesture : {true, false}) {
+            // A held gesture or editor ticket fences valid outer requests
+            // before owner lookup or preflight. Refusals are not activity.
             const auto events = bus.dispatch("collab.events").message;
-            bus.gestureActive = [] { return true; };
+            const auto held = gesture ? 0u : bus.service.open(editor::Operation::Update, 1, false, false, false);
+            bus.gestureActive = [gesture] { return gesture; };
             for (const auto request : {
                     R"({"op":"call","tool":"scene.update","args":{"id":"ffffffffffffffffffffffffffffffff","name":"Busy"}})",
+                    R"({"op":"call","tool":"authorData.get","args":{"owner":"scene"}})",
+                    R"({"op":"call","tool":"authorData.inspect","args":{"owner":"scene"}})",
+                    R"({"op":"call","tool":"authorData.replace","args":{"owner":"scene","expected":{"epoch":"e","revision":0},"records":[]}})",
+                    R"({"op":"call","tool":"fields.list","args":{"owner":"x"}})",
+                    R"({"op":"call","tool":"fields.read","args":{"owner":"x","field":"name"}})",
+                    R"({"op":"call","tool":"fields.readBatch","args":{"reads":[{"owner":"x","field":"name"}]}})",
+                    R"({"op":"call","tool":"fields.write","args":{"writes":[{"owner":"x","field":"name","value":"n","epoch":"e","revision":0}]}})",
+                    R"({"op":"call","tool":"fields.list"})",
+                    R"({"op":"call","tool":"fields.read","args":{"name":"tag"}})",
+                    R"({"op":"call","tool":"fields.write","args":{"name":"tag","value":"busy"}})",
+                    R"({"op":"call","tool":"authorData.replace","args":{"id":"tag","payload":"busy"}})",
                     R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.create","args":{"type":"group"}}]}})",
                     R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.removed"}]}})"}) {
                 const auto denied = editor::executeFrameAiJson(request, bus, sc);
-                CHECK(denied.find(R"("code":"BUSY")") != std::string::npos, "Gesture blocks lookup and step preflight");
+                CHECK(denied.find(R"("code":"BUSY")") != std::string::npos, "Editor ownership blocks lookup and preflight");
             }
             const auto malformed = editor::executeFrameAiJson(
                 R"({"op":"call","tool":"scene.update","args":{"id":false}})", bus, sc);
             CHECK(malformed.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos,
                   "Validate the public input schema before gesture admission");
-            CHECK(!events.empty() && bus.dispatch("collab.events").message == events && sc.count() == 0,
-                  "Pre-dispatch gesture refusals leave scene and collaboration events untouched");
+            CHECK(!events.empty() && bus.dispatch("collab.events").message == events && sc.count() == 0 && !sc.undoDepth(),
+                  "Pre-dispatch refusals leave scene and collaboration events untouched");
             bus.gestureActive = {};
+            if (!gesture) CHECK(bus.service.close(held), "Rejected calls preserve the live editor ticket");
         }
         // BUG-P003: undeclared argument rejected without mutating scene
         CHECK(bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Retained")}}).ok, "Setup group");
         const std::string badNew = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.new\",\"args\":{\"qaUnexpected\":true}}", bus, sc);
         CHECK(badNew.find("\"ok\":false") != std::string::npos && sc.count() == 1u,
               "BUG-P003: invalid scene.new with undeclared arg rejected with zero mutation");
+
+        {
+            // Keep genuine native extensions, but never turn a canonical
+            // owner into a scene-level single-record write.
+            const auto call = [&](const std::string& request) { return editor::executeFrameAiJson(request, bus, sc); };
+            for (const auto request : {
+                    R"({"op":"call","tool":"fields.write","args":{"name":"tag","value":"ok"}})",
+                    R"({"op":"call","tool":"fields.read","args":{"name":"tag"}})",
+                    R"({"op":"call","tool":"fields.list","args":{}})"}) {
+                CHECK(call(request).find(R"("ok":true)") != std::string::npos, "Native named fields still dispatch");
+            }
+            CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok && sc.redoDepth() == 1u,
+                  "Hold Redo for mixed author arguments");
+            const auto owner = sc.guids().front();
+            const auto depth = sc.undoDepth();
+            const auto bytes = sc.historyBytes();
+            const auto events = bus.dispatch("collab.events").message;
+            const auto mixed = call(R"({"op":"call","tool":"authorData.replace","args":{"owner":")" +
+                                    owner.toHex() + R"(","id":"tag","payload":"wrong owner"}})");
+            CHECK(mixed.find(R"("code":"INVALID_ARGUMENT")") != std::string::npos &&
+                  !sc.authorData().find(Guid128{}) && !sc.authorData().find(owner) &&
+                  sc.undoDepth() == depth && sc.redoDepth() == 1u && sc.historyBytes() == bytes &&
+                  bus.dispatch("collab.events").message == events,
+                  "Reject mixed author forms before either owner, history or activity changes");
+            CHECK(call(R"({"op":"call","tool":"authorData.replace","args":{"id":"tag","payload":"ok"}})").find(
+                      R"("ok":true)") != std::string::npos && sc.authorData().find(Guid128{}),
+                  "A native single-record write without a canonical owner remains available");
+        }
 
         // BUG-P004: batch preflight rejects before executing first command
         CHECK(bus.dispatch("scene.new").ok && sc.count() == 0u, "Reset scene");

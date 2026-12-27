@@ -778,10 +778,31 @@ const JsonVal* commandInputSchema(std::string_view name, bool legacy) {
     return schemas.find(name);
 }
 
-// Only these additional direct commands use the canonical schema for
-// every public invocation. Keep the separate native field/author forms.
+// Expose scene descriptors without hiding native field/author extensions.
 const JsonVal* sceneInputSchema(std::string_view name) {
     return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
+}
+
+// Only direct native calls expose named FrameFields and single-record writes.
+// Mixed inputs must not turn an invalid canonical write into a legacy edit.
+bool nativeDataForm(const CommandSchema& command, const JsonVal& schema, const JsonVal* args) {
+    const auto& name = command.name;
+    if (!args) return name == "fields.list";
+    if (args->kind != JsonVal::Kind::Object) return false;
+    const auto isString = [&](std::string_view key) {
+        const auto* field = args->find(key);
+        return field && field->kind == JsonVal::Kind::String;
+    };
+    const bool named = (name == "fields.read" || name == "fields.write") && isString("name");
+    const bool single = name == "authorData.replace" && isString("id") && isString("payload");
+    if (name != "fields.list" && !named && !single) return false;
+    // Every member must be declared only by the native extension.
+    const auto* properties = schema.find("properties");
+    for (const auto& [key, value] : args->oVal) {
+        if (properties->find(key) || std::none_of(command.params.begin(), command.params.end(),
+                [&](const auto& p) { return p.name == key; })) return false;
+    }
+    return true;
 }
 
 CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bool legacy) {
@@ -1047,16 +1068,18 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     const bool create = !legacy && toolName == "scene.create";
     const bool update = !legacy && toolName == "scene.update";
     const auto* argsV = callObj.find("args");
-    // Direct native field calls also support a separate named-field form.
-    // Check canonical arguments before conversion can erase their JSON types
-    // or a missing owner can mask an invalid sibling. Unbound steps passed
-    // these checks during preflight.
-    const bool writes = toolName == "fields.write" && (!argsV || argsV->find("writes") || !argsV->find("name"));
-    if ((!ticket && (typed || create || update || writes)) || !batch.refs.empty()) {
-        if (const auto* schema = commandInputSchema(toolName, legacy)) {
+    // Unbound steps already passed the same schema during preflight.
+    if (!ticket || !batch.refs.empty()) {
+        const auto* schema = commandInputSchema(toolName, legacy);
+        const bool data = !ticket && schema && (toolName.starts_with("fields.") || toolName.starts_with("authorData."));
+        if (schema && !(data && nativeDataForm(*foundSchema, *schema, argsV))) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
         }
+        // Web checkAuthorIdle also fences data-only reads. Direct native
+        // extensions must respect the same editor and gesture ownership.
+        if (data && bus.service.blocked(bus.busy()))
+            return {false, "Finish native authoring work first", {}, "BUSY"};
     }
     // Public admission follows schema validation and precedes both owner
     // lookup and activity. The bus still owns the actual transaction ticket.

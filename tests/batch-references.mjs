@@ -32,18 +32,26 @@ export const invalidBatchInputs = [
   ['fields.write',{writes:'[]'},'arguments.writes must be array'],
   ['fields.write',{writes:[]},'arguments.writes has invalid length'],
   ['fields.write',{writes:[{owner:'a',field:'name',revision:0,epoch:'e'}]},'arguments.writes[0].value is required'],
+  ['fields.write',{name:'tag',writes:[]},'Unknown arguments.name'],
   ['fields.read',{owner:'a'},'arguments.field is required'],
+  ['fields.read',{name:'tag',owner:'a',field:'name'},'Unknown arguments.name'],
+  ['fields.read',{owner:'a',field:'x'.repeat(129)},'arguments.field is too long'],
   ['fields.readBatch',{reads:[{}]},'arguments.reads[0].owner is required'],
+  ['fields.readBatch',{reads:'[]'},'arguments.reads must be array'],
   ['fields.list',{},'arguments.owner is required'],
+  ['fields.list',{owner:'a',entity:'b'},'Unknown arguments.entity'],
   ['authorData.replace',{owner:'scene',records:[]},'arguments.expected is required'],
+  ['authorData.replace',{owner:'scene',id:'stale',payload:'text'},'arguments.expected is required'],
+  ['authorData.replace',{owner:'scene',expected:{epoch:'x',revision:0},records:'[]'},'arguments.records must be array'],
   ...[1.5,-1,Number.MAX_SAFE_INTEGER].map(revision=>['authorData.replace',
     {owner:'scene',expected:{epoch:'x',revision},records:[]},
     'arguments.expected.revision '+(revision===1.5?'must be integer':'is out of range')]),
   ['authorData.get',{owner:'x'.repeat(33)},'arguments.owner is too long'],
   ['authorData.inspect',{owner:'😀'.repeat(17)},'arguments.owner is too long']
 ];
+// Native direct fields.list({}) still enumerates legacy named fields.
 export const invalidDirectInputs=invalidBatchInputs.filter(([name,args])=>
-  ['scene.create','scene.update','fields.write'].includes(name) && !args.id?.$ref);
+  !(name==='fields.list' && !('owner' in args)) && !args.id?.$ref);
 export const make={name:'scene.create',args:{type:'group',name:'Temporary'},as:'made'};
 
 // A malformed argument is reported before the protocol checks (aliases,
