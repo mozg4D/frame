@@ -5,6 +5,7 @@
 // --stale removes a previously loaded source, then restores it.
 // --capacity checks growth after scoping using the shared hash-author-import fixture.
 // Add --cpu for the standalone admission oracle only.
+// --ledger leaves one document identity free before localizing several owners.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
@@ -52,6 +53,25 @@ async function admissionOracle() {
     else assert.throws(() => author.envelope(scoped),new RegExp(kind + ' limit'));
     checks += 2;
   }
+}
+
+async function ledgerDestination() {
+  const {H} = await import('./hash-codec-fixture.mjs');
+  const {K,T,address} = H, chunks = [];
+  const id = n => n.toString(16).padStart(32,'0');
+  const owners = Array.from({length:16},(_,i) => id(i + 1));
+  const retired = Array.from({length:4096},(_,i) => id(i + 1));
+  const add = async (id,type,value) => chunks.push((await H.pack({id,type,value})).blob);
+  await add(K.version,T.uint32,new Uint32Array([1]));
+  await add(K.all,T.ids,owners);
+  await add(K.parameters,T.value,{version:1,frame:0,total:120,materials:[]});
+  for (const owner of owners) {
+    await add(address(owner,'type'),T.bytes,new Uint8Array([0]));
+    await add(address(owner,'name'),T.text,'Reserved ' + owner);
+    const data = {version:1,revision:1,records:[],retired:owner === owners.at(-1) ? retired.slice(1) : retired};
+    await add(address(owner,'parameters'),T.value,{version:1,tags:[],animation:[],authorData:data});
+  }
+  return Buffer.from(await new Blob(chunks).arrayBuffer()).toString('base64');
 }
 
 async function exercise(call, install) {
@@ -164,7 +184,31 @@ async function exercise(call, install) {
   assert.deepEqual(active.retired,[retiredId]);
   const bytes = await save();
   await call('scene.new');
+  if (process.argv.includes('--ledger')) {
+    await call('scene.open',{name:'g22-ledger.hash',base64:await ledgerDestination()});
+    let reserved = 0;
+    for (const o of await objects()) reserved += (await data(o.hash)).retired.length;
+    assert.equal(reserved,65535);
+  }
   const file = await install(bytes);
+  if (process.argv.includes('--ledger')) {
+    const link = await create('instance','Over document limit',{params:{file}});
+    await call('scene.update',{id:link,name:'Redo probe'});
+    await history('undo');
+    const before = await depths();
+    await assert.rejects(call('scene.convert',{id:link}),e => !/busy|finish the native/i.test(e.message));
+    compare('Document limit preserves placement', (await objects()).find(o => o.hash === link)?.type,'instance');
+    compare('Document limit preserves history',await depths(),before);
+    await history('redo');
+    compare('Document limit preserves pending Redo',(await objects()).find(o => o.hash === link)?.name,'Redo probe');
+    await call('scene.delete',{ids:[link]});
+    await replace('scene',[record(rootId,'Final available identity')]);
+    compare('Refusal consumes no identities',(await data('scene')).records[0]?.id,rootId);
+    await history('undo');
+    await history('redo');
+    compare('Last identity survives replay',(await data('scene')).records[0]?.id,rootId);
+    return;
+  }
   if (process.argv.includes('--stale')) {
     const link = await create('instance','Last complete source',{params:{file}});
     const row = async () => (await objects()).find(o => o.hash === link);
