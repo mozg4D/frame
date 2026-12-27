@@ -29,10 +29,10 @@ const invalid = {
   'active-retired': x => {x.retired = [id];},
   'duplicate-retired': x => {x.retired = [retired,retired];},
 };
-async function fixture(sceneData, objectData) {
+async function fixture(sceneData, objectData, owners = [object]) {
   const {K,T,address} = H;
   const rows = [
-    [K.version,T.uint32,new Uint32Array([1])], [K.all,T.ids,[object]],
+    [K.version,T.uint32,new Uint32Array([1])], [K.all,T.ids,owners],
     [K.parameters,T.value,{version:1,frame:0,total:120,materials:[],authorData:sceneData}],
     [address(object,'type'),T.bytes,new Uint8Array([0])], [address(object,'name'),T.text,'Fixture'],
     [address(object,'parameters'),T.value,{version:1,tags:[],animation:[],authorData:objectData}]
@@ -60,6 +60,12 @@ async function cpuReader() {
   const valid = await decode(await fixture(root,local));
   assert.deepEqual(valid.records.get(H.K.parameters).value.authorData,root);
   assert.deepEqual(valid.objects[0].authoring.authorData,local);
+  const duplicate = await fixture(root,local,[object,object]);
+  for (let attempt = 0; attempt < 2; ++attempt) await assert.rejects(decode(duplicate),/Invalid HASH objects/);
+  const empty = {version:1,revision:7,records:[]};
+  const accepted = await decode(await fixture(empty,empty));
+  assert.deepEqual(accepted.records.get(H.K.parameters).value.authorData,empty);
+  assert.deepEqual(accepted.objects[0].authoring.authorData,empty);
   const refused = {};
   for await (const [label,blob] of negativeCases()) {
     await assert.rejects(decode(blob),e=>{
@@ -188,6 +194,42 @@ export async function checkSubset(api) {
   assert.deepEqual((await api.call('authorData.get',{owner:object})).data,local);
 }
 
+export async function checkAuthorIdentity(api) {
+  const open = data => api.call('scene.open',{name:'identity.hash',base64:data});
+  const get = async owner => (await api.call('authorData.get',{owner})).data;
+  const save = async () => (await api.call('scene.export',{includeData:true})).base64;
+  await api.call('scene.new',{});
+  const reversed = {...root,records:[...root.records].reverse()};
+  await open(await base64(await fixture(reversed,local)));
+  const before = await get('scene'), duplicate = await base64(await fixture(root,local,[object,object]));
+  let message;
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    await assert.rejects(open(duplicate), error => {
+      message ??= error.message;
+      return !!message && message === error.message;
+    });
+    assert.deepEqual(await get('scene'),before);
+    assert.deepEqual(await get(object),local);
+  }
+  const saved = await save(), decoded = (await readAuthorData(saved)).get('scene');
+  await open(saved);
+  const reopened = await get('scene');
+  const order = data => data.records.map(r=>r.id);
+  // Report the currently different order policies separately from lost content.
+  console.log({input:order(reversed),read:order(before),saved:order(decoded),reopened:order(reopened)});
+  for (const data of [before,decoded,reopened]) {
+    assert.deepEqual({...data,records:[...data.records].sort((a,b)=>a.id.localeCompare(b.id))},root);
+  }
+  const emptyScene = {version:1,revision:7,records:[]}, emptyObject = {version:1,revision:4,records:[]};
+  await open(await base64(await fixture(emptyScene,emptyObject)));
+  const initial = [await get('scene'),await get(object)];
+  const bytes = await save(), wire = await readAuthorData(bytes);
+  await open(bytes);
+  const result = {initial,wire:[wire.get('scene'),wire.get(object)],reopened:[await get('scene'),await get(object)]};
+  const expected = [emptyScene,emptyObject];
+  assert.deepEqual(result,{initial:expected,wire:expected,reopened:expected},'Empty records retain the authored revision');
+}
+
 export async function checkLegacy(api) {
   // This native map is the output shape of f39a200d. No version/revision was written.
   const value = {kind:'opaque',format:'text',data:'  kept α\n'};
@@ -239,14 +281,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const dir = resolve(process.argv.find(a=>a.startsWith('--dir='))?.slice(6) || '.');
     const failures = [];
     let incoming;
-    const legacy = process.argv.includes('--legacy'), subset = process.argv.includes('--subset');
-    const hosts = legacy ? [desktopHost] : subset ? [webHost,desktopHost] : [webHost,desktopHost,webHost];
+    const probe = process.argv.includes('--legacy') ? checkLegacy :
+      process.argv.includes('--subset') ? checkSubset : process.argv.includes('--identity') ? checkAuthorIdentity : null;
+    const hosts = probe === checkLegacy ? [desktopHost] : probe ? [webHost,desktopHost] : [webHost,desktopHost,webHost];
     for (const host of hosts) {
       const api = await host(dir);
       try {
-        if (legacy || subset) {
-          await (legacy ? checkLegacy : checkSubset)(api);
-          console.log(legacy ? 'Legacy map passed' : 'Subset passed',api.adapter);
+        if (probe) {
+          await probe(api);
+          console.log(probe.name+' passed',api.adapter);
           continue;
         }
         const {saved,accepted,refused} = await runAuthorImport(api,{incoming,native:host===desktopHost});
