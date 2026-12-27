@@ -24035,6 +24035,77 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         CHECK(renBad.find("\"ok\":false") != std::string::npos && renBad.find("INVALID_ARGUMENT") != std::string::npos,
               "U3v G9-01 render.param:samples rejects 2^32 overflow with INVALID_ARGUMENT");
     }
+
+    // B3-COW-01. No creation history or third live owner can keep the original mesh alive.
+    {
+        auto e = makeEnv();
+        e.meshes.push_back(primitives::makeCube(0.2f));
+        e.meshes[0].creaseAngleDeg = 44.0f;
+        const auto original = e.meshes[0].indices;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Mesh;
+        desc.meshIndex = 0u;
+        desc.localSphere = e.meshes[0].sphere;
+        const EntityId a = e.sc.createEntity(desc);
+        const EntityId b = e.sc.createEntity(desc);
+        const auto slot = [&](EntityId id) { return e.sc.meshIndices()[e.sc.toDense(id)]; };
+        const auto guid = [&](EntityId id) { return e.sc.guids()[e.sc.toDense(id)].toHex(); };
+        const auto write = [&](int left, int right = -1) {
+            const auto read = e.run(R"({"op":"call","tool":"fields.read","args":{"owner":")" +
+                                    guid(a) + R"(","field":"param:crease angle"}})");
+            const auto epoch = extractStrField(read, "epoch", true);
+            const auto revision = std::to_string(extractU64Field(read, "revision", true));
+            const auto item = [&](EntityId id, int angle) {
+                return R"({"owner":")" + guid(id) + R"(","field":"param:crease angle","epoch":")" +
+                       epoch + R"(","revision":)" + revision + R"(,"value":)" + std::to_string(angle) + "}";
+            };
+            auto rows = item(a, left);
+            if (right >= 0) rows += "," + item(b, right);
+            return e.run(R"({"op":"call","tool":"fields.write","args":{"writes":[)" + rows + "]}}");
+        };
+        const auto intact = [&] {
+            return !e.meshes.empty() && e.meshes[0].indices == original && !original.empty() &&
+                   !e.meshes[0].positions.empty() && e.meshes[0].creaseAngleDeg == 44.0f;
+        };
+        CHECK(write(60, 181).find("INVALID_ARGUMENT") != std::string::npos &&
+              e.sc.undoDepth() == 0u && e.meshes.size() == 1u && intact(),
+              "B3-COW-01 invalid second crease neither copies nor changes the first mesh");
+        CHECK(write(60, 30).find("\"ok\":true") != std::string::npos && e.sc.undoDepth() == 1u,
+              "B3-COW-01 both shared creases commit in one edit");
+        const u32 first = slot(a), second = slot(b);
+        const auto edited = [&] {
+            return first != second && first < e.meshes.size() && second < e.meshes.size() &&
+                   slot(a) == first && slot(b) == second && e.meshes[first].creaseAngleDeg == 60.0f &&
+                   e.meshes[second].creaseAngleDeg == 30.0f && !e.meshes[first].indices.empty() &&
+                   !e.meshes[second].indices.empty();
+        };
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            CHECK(e.sc.reclaimUnreferencedMeshes(e.meshes) == 0u && intact() && edited(),
+                  "B3-COW-01 the last live owner can leave a slot without losing Undo geometry");
+            CHECK(e.sc.undo() && slot(a) == 0u && slot(b) == 0u && intact(),
+                  "B3-COW-01 Undo restores the shared original after reclamation");
+            CHECK(write(44, 44).find("\"ok\":true") != std::string::npos && e.sc.redoDepth() == 1u &&
+                  e.sc.reclaimUnreferencedMeshes(e.meshes) == 0u && e.sc.redo() && edited(),
+                  "B3-COW-01 no-op and reclamation keep both Redo meshes");
+        }
+        CHECK(e.sc.undo() && write(51).find("\"ok\":true") != std::string::npos &&
+              e.sc.redoDepth() == 0u && e.sc.reclaimUnreferencedMeshes(e.meshes) == 2u &&
+              !e.sc.isMeshSlotReferencedAnywhere(first) && !e.sc.isMeshSlotReferencedAnywhere(second) &&
+              slot(b) == 0u && intact() && e.sc.undo() && slot(a) == 0u,
+              "B3-COW-01 branching releases the discarded Redo pair but protects the sibling");
+        e.sc.clearHistory();
+        CHECK(e.sc.reclaimUnreferencedMeshes(e.meshes) == 1u && e.meshes.size() == 1u && intact(),
+              "B3-COW-01 clearing history releases the final unused copy");
+        CHECK(e.sc.deleteEntitiesWithUndo({&b, 1u}, true) && e.sc.isMeshSlotShared(a, 0u, false) &&
+              write(54).find("\"ok\":true") != std::string::npos && slot(a) != 0u && intact(),
+              "B3-COW-01 preserve an absent sibling's undoable mesh snapshot");
+        CHECK(e.sc.undo() && slot(a) == 0u && intact(), "B3-COW-01 Undo restores the surviving owner");
+        e.sc.clearHistory();
+        e.sc.reclaimUnreferencedMeshes(e.meshes);
+        CHECK(write(51).find("\"ok\":true") != std::string::npos && slot(a) == 0u &&
+              e.meshes.size() == 1u && e.meshes[0].creaseAngleDeg == 51.0f && e.sc.undo() && intact(),
+              "B3-COW-01 a sole owner edits in place once the sibling history expires");
+    }
 }
 
 static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
