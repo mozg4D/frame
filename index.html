@@ -13803,10 +13803,11 @@ const FrameAuthorData=(()=>{
  }
  const decodeWasm = raw => FrameValue.decode(raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
  const keys=(v,allowed)=>{if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!allowed.includes(k)))error('Invalid author data shape');};
- function reference(r) {
-   const err = globalThis.frameWasm.authorValidate(1, encodeChecked(r));
+ function reference(input) {
+   const ref = copyJson(input);
+   const err = globalThis.frameWasm.authorValidate(1, encodeChecked(ref));
    if (err) error(err);
-   return r;
+   return ref;
  }
  function record(r) {
    const err = globalThis.frameWasm.authorValidate(2, encodeChecked(r));
@@ -13968,7 +13969,6 @@ const FrameAuthorData=(()=>{
    return get(value);
  }
  function availability(ref, context = null) {
-   if (!context) reference(ref);
    if (ref.unresolved) return { status: 'unresolved-reference' };
    if (ref.owner === 'scene') {
      const present = context ? context.root.has(ref.id) : root()?.records.some(r => r.id === ref.id);
@@ -14017,7 +14017,7 @@ const FrameAuthorData=(()=>{
      get,
      replace,
      inspect,
-     availability,
+     availability: (ref, context) => availability(reference(ref), context),
      root,
      setRoot,
      history,

@@ -96,3 +96,67 @@ test('B2-03 CAS uses one detached owner snapshot through an unchanged replacemen
   assert.equal(commits, 0);
   assert.equal(writes, 0);
 });
+
+test('G11-03 standalone author reference validation returns the captured data', () => {
+  const source = {owner, kind: 'field', field: 'name'};
+  const validated = data.reference(source);
+  source.field = 'visible';
+  assert.deepEqual(validated, {owner, kind: 'field', field: 'name'});
+
+  let gets = 0;
+  const {FrameAuthorData: local} = authorRuntime({nodes: [{nativeHash: owner}]});
+  const proxy = new Proxy({owner, kind: 'object'}, {get() { gets++; return undefined; }});
+  assert.equal(local.availability(proxy).status, 'available');
+  assert.equal(gets, 0);
+});
+
+test('G11-03 reference and envelope reject the same non-JSON properties before reading them', () => {
+  let gets = 0;
+  const plain = {kind: 'object', owner};
+  for (const ref of [
+    {kind: 'object', get owner() { gets++; return owner; }},
+    Object.defineProperty({...plain}, 'unresolved', {value: true}),
+    {...plain, extra() {}}, {...plain, [Symbol()]: true}
+  ]) {
+    assert.throws(() => data.envelope({version: 1, revision: 1, records: [{...row(0), refs: [ref]}]}), invalid);
+    assert.throws(() => data.reference(ref), invalid);
+    assert.throws(() => data.availability(ref), invalid);
+    assert.equal(gets, 0);
+  }
+});
+
+test('G13-04 typed references keep fields, order and identity after transport and remap', () => {
+  const id = row(0).id, other = 'b'.repeat(32);
+  const refs = [
+    {kind: 'object', owner},
+    {kind: 'field', owner, field: 'name'},
+    {kind: 'field', owner, field: 'param:"Ω"\\📐'},
+    {kind: 'record', owner: 'scene', id},
+    {kind: 'record', owner: 'scene', id, unresolved: true},
+    {kind: 'object', owner: other},
+    {kind: 'record', owner, id}
+  ];
+  const envelope = {version: 1, revision: 1, records: [{...row(0), refs}]};
+  const nodes = [{nativeHash: owner, type: 'group', name: 'Object', params: {}}];
+  const {FrameAuthorData: store} = authorRuntime({nodes});
+  let root = FrameValue.decode(FrameValue.encode(envelope));
+  store.attach(() => root, v => { root = v; });
+  for (const ref of refs) {
+    assert.deepEqual(store.reference(structuredClone(ref)), ref);
+    assert.equal(frameWasm.authorValidate(1, FrameValue.encode(ref)), '');
+  }
+  const status = ['available', 'available', 'unsupported-field', 'available',
+    'unresolved-reference', 'missing-owner', 'missing-record'];
+  const inspected = store.inspect('scene');
+  assert.deepEqual(inspected.data, envelope);
+  assert.deepEqual(inspected.references, refs.map((ref, index) => ({record: id, index, ref, status: status[index]})));
+  const changed = store.remap(envelope, new Map([[owner, other]]));
+  assert.deepEqual(changed.records[0].refs, refs.map(r => r.owner === owner ? {...r, owner: other} : r));
+  inspected.references[0].ref.owner = other;
+  assert.deepEqual(store.get('scene').data, envelope);
+  for (const ref of [owner, {kind: 'field', owner: 'scene', field: 'name'},
+    {kind: 'object', owner, unresolved: false}, {kind: 'record', owner, id: 'bad'}]) {
+    assert.throws(() => store.reference(ref), invalid);
+    assert.notEqual(frameWasm.authorValidate(1, FrameValue.encode(ref)), '');
+  }
+});
