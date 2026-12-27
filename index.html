@@ -57611,10 +57611,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     function replayMergedDocumentation(change, undo) {
       // A later independent edit in the Doc window takes priority over this scene history entry.
-      if (!change) return;
+      if (!change || change.detached) return;
       const docs = window.frameDocumentation;
-      if (docs.get().text === (undo ? change.after : change.before))
-        docs.importText(undo ? change.before : change.after);
+      if (docs.get().text !== (undo ? change.after : change.before)) {
+        change.detached = true;
+        return;
+      }
+      docs.importText(undo ? change.before : change.after);
     }
     async function redoObjectCopy(action){
       FrameAuthorData.history(action.after.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(action.after.objects,poseObjects());

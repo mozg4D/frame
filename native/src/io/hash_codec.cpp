@@ -3736,8 +3736,20 @@ bool importHashToSceneImpl(const HashDocument& doc,
             auxOp.approxBytes = approx;
             std::vector<Guid128> texUids = mergeAddedTextureUids;
             // Preserve edits from the independent Doc window. Both callbacks share one charged pair.
-            struct DocChange { std::string before, after; };
-            const auto docs = docChanged ? std::make_shared<const DocChange>(mergeDocBefore, mergeDocAfter) : nullptr;
+            struct DocChange {
+                std::string before, after;
+                bool detached = false;
+
+                void replay(SceneDocStore& doc, bool undo) {
+                    if (detached) return;
+                    if (doc.text() != (undo ? after : before)) {
+                        detached = true;
+                        return;
+                    }
+                    doc.setText(undo ? before : after, false);
+                }
+            };
+            const auto docs = docChanged ? std::make_shared<DocChange>(mergeDocBefore, mergeDocAfter) : nullptr;
             auxOp.sceneUndoFn = [texUids = std::move(texUids), animChanged, mergeAnimBefore, mergePointBefore,
                                  mergeTimelineBefore, docs](SceneStore& self) {
                 for (auto it = texUids.rbegin(); it != texUids.rend(); ++it) {
@@ -3750,8 +3762,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     self.animation().timeline()       = mergeTimelineBefore;
                     self.animation().timeline().currentFrame = liveFrame;
                 }
-                if (docs && self.documentation().text() == docs->after)
-                    self.documentation().setText(docs->before, false);
+                if (docs) docs->replay(self.documentation(), true);
             };
             auxOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords), animChanged, mergeAnimAfter,
                                  mergePointAfter, mergeTimelineAfter, docs](SceneStore& self) {
@@ -3767,9 +3778,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     self.animation().timeline()       = mergeTimelineAfter;
                     self.animation().timeline().currentFrame = liveFrame;
                 }
-                if (docs && self.documentation().text() == docs->before) {
-                    self.documentation().setText(docs->after, false);
-                }
+                if (docs) docs->replay(self.documentation(), false);
             };
             prefixOps.push_back(std::move(auxOp));
         }

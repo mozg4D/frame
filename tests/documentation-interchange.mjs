@@ -108,19 +108,22 @@ async function replay(host,call,dir){
     ]);
   });
   const path=join(dir,host+'.hash');
-  await test('G19-02 preserve a newer independent edit',async()=>{
-    await group('Imported');
-    await set('Incoming');
-    await writeFile(path,await save(call));
-    await reset();
-    await set('Before');
-    await merge(path);
-    await set('Independent new note');
-    for(const action of ['undo','redo']){
-      assert.equal((await history(action)).changed,true);
-      await equalText('Independent new note');
-    }
-  });
+  for(const [before,edit] of [['Before','Independent new note'],['Before','Before'],['','']]){
+    await test('G19-02 preserve independent edit '+JSON.stringify(edit),async()=>{
+      await group('Imported');
+      await set('Incoming');
+      await writeFile(path,await save(call));
+      await reset();
+      await set(before);
+      await merge(path);
+      await equalText(before?before+divider+'Incoming':'Incoming');
+      await set(edit);
+      for(const action of ['undo','redo','undo','redo']){
+        assert.equal((await history(action)).changed,true);
+        await equalText(edit);
+      }
+    });
+  }
   for(const mode of ['prose','history']){
     await test('G19-02 collision '+mode,async()=>{
       const id=await group('Collision');
