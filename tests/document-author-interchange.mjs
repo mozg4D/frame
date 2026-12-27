@@ -1,9 +1,11 @@
-import {save} from './document-author-checks.mjs';
+import assert from 'node:assert/strict';
+import {guid,history,save,stamp} from './document-author-checks.mjs';
 import {authorValueInterchange} from './document-author-values.mjs';
 import {authorVectorInterchange} from './document-author-vectors.mjs';
 import {authorStringOrderInterchange} from './document-author-string-order.mjs';
 import {authorNumberTypes} from './document-author-numbers.mjs';
 import {authorDictionaryInterchange} from './document-author-dictionary.mjs';
+import {authorExactEditInterchange} from './document-author-exact-edit.mjs';
 
 // Independently authored cases use the same throwing adapters and clean scenes.
 // A focused run can use --author-only --only=dictionary,stringOrder.
@@ -12,9 +14,11 @@ const checks={
   vectors:authorVectorInterchange,
   numbers:authorNumberTypes,
   stringOrder:(web,native)=>authorStringOrderInterchange(web,native,save),
-  dictionary:authorDictionaryInterchange
+  dictionary:authorDictionaryInterchange,
+  exactEdit:authorExactEditInterchange
 };
 export async function authorInterchange(web,native,filter){
+  if(filter==='cost')return {cost:{Web:await authorCost(web),EXE:await authorCost(native)}};
   const names=filter?filter.split(','):Object.keys(checks);
   const results={};
   for(const name of names){
@@ -22,4 +26,39 @@ export async function authorInterchange(web,native,filter){
     results[name]=await checks[name](web,native);
   }
   return results;
+}
+
+// Opt in with --author-only --only=cost. Run the same sequence on a previous
+// release by supplying its public call adapter. Timings include host transport.
+export async function authorCost(call){
+  const samples={};
+  for(const size of [1,128]){
+    await call('scene.new');
+    const read=()=>call('authorData.get',{owner:'scene'});
+    let state=await read();
+    const block=samples[size]={write:[],noop:[],read:[]};
+    for(let revision=0;revision<14;revision++){
+      const records=Array.from({length:size},(_,i)=>({
+        id:guid(i+1),revision:i?0:revision,name:'Text '+i,kind:'source',refs:[],
+        payload:{language:'text',text:'Record '+i+' '+(i?0:revision)+' '+'A'.repeat(64)}
+      }));
+      const write=()=>call('authorData.replace',{owner:'scene',expected:stamp(state),records});
+      const start=performance.now();
+      state=await write();
+      const elapsed=performance.now()-start;
+      assert.equal(state.data.revision,revision+1);
+      assert.deepEqual(state.data.records,records);
+      const repeat=performance.now(),same=await write(),noop=performance.now()-repeat;
+      assert.deepEqual(same,state);
+      const inspect=performance.now(),value=await read(),get=performance.now()-inspect;
+      assert.deepEqual(value,state);
+      if(!revision)block.cold=[elapsed,noop,get];
+      if(revision>=4){block.write.push(elapsed);block.noop.push(noop);block.read.push(get);}
+    }
+    await history(call,'undo');
+    assert.equal((await read()).data.revision,13);
+    await history(call,'redo');
+    assert.deepEqual((await read()).data,state.data);
+  }
+  return samples;
 }

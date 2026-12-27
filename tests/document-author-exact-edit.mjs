@@ -53,9 +53,9 @@ export async function authorExactEditInterchange(web,desktop) {
       const request = {owner:'scene',expected:pending,records:[over]};
       assert.ok(FrameValue.encode(request).byteLength<limit);
       assert.ok(Buffer.byteLength(JSON.stringify(request))<limit);
-      await assert.rejects(to('authorData.replace',request),error=>
-        (!error.code || ['INVALID_ARGUMENT','LIMIT_EXCEEDED'].includes(error.code)) &&
-        /author.*(?:limit|capacity)/i.test(error.message));
+      await assert.rejects(to('authorData.replace',request),{
+        code:'INVALID_ARGUMENT',message:/author.*(?:limit|capacity)/i
+      });
       assert.deepEqual(await check(to,initial,[0,1],label),pending);
       await history(to,'redo');
       await check(to,edited,[1,0],label);
