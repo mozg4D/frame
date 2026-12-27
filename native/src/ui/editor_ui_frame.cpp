@@ -5021,13 +5021,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         const auto& k0 = tr.keys[ki];
                         const auto& k1 = tr.keys[ki + 1];
                         if (k1.frame < curvesViewF0_ || k0.frame > curvesViewF1_) continue;
-                        if (k0.interp == InterpMode::Step) {
+                        const auto mode = k0.segmentModeTo(k1);
+                        if (mode == InterpMode::Step) {
                             const Vec2f p0{frameToX(k0.frame), valToY(k0.value)};
                             const Vec2f pm{frameToX(k1.frame), valToY(k0.value)};
                             const Vec2f p1{frameToX(k1.frame), valToY(k1.value)};
                             uiRenderer.pushLine(p0, pm, plotR, lw, col);
                             uiRenderer.pushLine(pm, p1, plotR, lw, col);
-                        } else if (k0.interp == InterpMode::Linear) {
+                        } else if (mode == InterpMode::Linear) {
                             uiRenderer.pushLine({frameToX(k0.frame), valToY(k0.value)},
                                                 {frameToX(k1.frame), valToY(k1.value)}, plotR, lw, col);
                         } else {

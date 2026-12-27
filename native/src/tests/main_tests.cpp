@@ -17198,6 +17198,30 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                   cOpen && cMode == "time" && cCh >= 3u,
                   "OP-15.02 Curves API Time mode opens with >= 3 animated channels");
 
+            {
+                AnimationTrack mixed;
+                mixed.keys.resize(2);
+                auto& left = mixed.keys[0];
+                auto& right = mixed.keys[1];
+                left.autoTangent = right.autoTangent = false;
+                left.interp = InterpMode::Linear;
+                right.frame = 3;
+                right.inTangent = {-1, 100};
+                for (const auto incoming : {InterpMode::CubicBezier, InterpMode::Step}) {
+                    right.interp = incoming;
+                    CHECK(left.segmentModeTo(right) == InterpMode::CubicBezier &&
+                          std::abs(mixed.evaluate(16.0 / 9.0) - 400.0 / 9.0) < 1e-9,
+                          "OP-15.02 Linear start preserves a curved incoming handle");
+                }
+                right.interp = InterpMode::Linear;
+                right.value = 6;
+                CHECK(left.segmentModeTo(right) == InterpMode::Linear && mixed.evaluate(1.5) == 3,
+                      "OP-15.02 Two linear keys draw a straight segment");
+                left.interp = InterpMode::Step;
+                CHECK(left.segmentModeTo(right) == InterpMode::Step && mixed.evaluate(1.5) == 0 &&
+                      mixed.evaluate(3) == 6, "OP-15.02 Step holds only its outgoing segment");
+            }
+
             editorUi.setCurvesViewFromApi(scUi, true, "2d", {0u, 1u}, true);
             CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
                   cOpen && cMode == "2d" && cSamp > 10u,

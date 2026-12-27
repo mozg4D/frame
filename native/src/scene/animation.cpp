@@ -371,10 +371,11 @@ f64 AnimationTrack::evaluate(f64 frame) const {
     const Keyframe& k1 = *it;
     const Keyframe& k0 = *(it - 1);
 
-    if (k0.interp == InterpMode::Step) {
+    const auto mode = k0.segmentModeTo(k1);
+    if (mode == InterpMode::Step) {
         return k0.value;
     }
-    if (k0.interp == InterpMode::Linear && k1.interp == InterpMode::Linear) {
+    if (mode == InterpMode::Linear) {
         return std::lerp(k0.value, k1.value, segmentFraction(k0.frame, k1.frame, frame));
     }
     return evalCubicBezierSegment(k0, k1, frame);

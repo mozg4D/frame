@@ -73,6 +73,14 @@ struct Keyframe {
     bool       autoTangent  = true;
     bool       hasInTangent = false;  // Explicit tin/hin authored on this key
     bool       hasOutTangent = false; // Explicit tout/hout authored on this key
+
+    // A hold starts at the left key. A straight segment needs two linear
+    // endpoints, since the next key can still have an incoming tangent.
+    constexpr InterpMode segmentModeTo(const Keyframe& next) const {
+        if (interp == InterpMode::Step) return InterpMode::Step;
+        return interp == InterpMode::Linear && next.interp == InterpMode::Linear
+            ? InterpMode::Linear : InterpMode::CubicBezier;
+    }
 };
 
 struct AnimationTrack {
