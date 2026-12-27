@@ -41481,11 +41481,7 @@ window.frameEngine=(()=>{
       if(full&&!cameraOnly){navigationScene=null;navigationRevision++;}
       if(splineLoadBatch){sceneFrameDirty=true;return Promise.resolve();}
       if(full){sceneFrameDirty=true;if(!local)viewRevision++;}
-      if(cameraOnly){
-        cameraFrameRequested=true;
-        if(scene&&(drag?.navigated||touchNavigation?.moved||wheelBusy))
-          scene.lodMotionUntil=performance.now()+patchLodDelay;
-      }
+      if(cameraOnly)cameraFrameRequested=true;
       if(pendingFrame)return pendingFrame;
       pendingFrame=new Promise((resolve,reject)=>{
         function present(){
@@ -54852,7 +54848,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }else{
         r.ptCachedReady=false;
       }
-      if(sceneFrameDirty||r.cachedScene!==scene){
+      if(sceneFrameDirty||r.cachedScene!==scene||scene.checkPatchLod){
+        scene.checkPatchLod=false;
         if(updateFastPatchLODs(r,width,height)){
           // Retain the new ranges in this draw so the next gesture starts warm.
           navigationScene=null;
@@ -55645,7 +55642,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(frameViewKind(viewIndex)){
         const next=Math.max(1e-9/scene.scale,Math.min(1e9/scene.scale,value)),factor=zoom/next,rect=canvas.getBoundingClientRect();
         panX+=((x-rect.left)/rect.width*2-1)*(rect.width/rect.height)/zoom*(factor-1);
-        panY+=(1-(y-rect.top)/rect.height*2)/zoom*(factor-1);zoom=next;deferHoverMaps();draw(true,true,true);return;
+        panY+=(1-(y-rect.top)/rect.height*2)/zoom*(factor-1);zoom=next;drawCameraMotion();return;
       }
       const factor=value/zoom;if(!(factor>0)||!Number.isFinite(factor))return;
       const rect=canvas.getBoundingClientRect(),p=point.map((v,i)=>(v-scene.center[i])*scene.scale),r=rotatePoint(p);
@@ -55658,7 +55655,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       panX+=dx*(next-depth);
       panY+=dy*(next-depth);
       const anchor=inverseView([dx*next-panX-orbitOffset[0],dy*next-panY-orbitOffset[1],r[2]]);
-      zoom=value;orbitPivot=anchor;orbitDepth=next;deferHoverMaps();draw(true,true,true);
+      zoom=value;orbitPivot=anchor;orbitDepth=next;drawCameraMotion();
       canvas.dataset.zoomWorld=JSON.stringify(anchor.map((v,i)=>v/scene.scale+scene.center[i]));
       canvas.dataset.zoomAnchor=JSON.stringify([x,y]);canvas.dataset.zoomScreen=JSON.stringify(projectOrbitPoint(anchor));
       canvas.dataset.camera=JSON.stringify({yaw,pitch,fov:45,offset:orbitOffset,pan:[panX,panY]});
@@ -62151,7 +62148,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
         panY -= dy * unit;
       }
       else if(frameViewKind(viewIndex)){const unit=2/(zoom*Math.max(1,canvas.clientHeight));panX=g.panX+dx*unit;panY=g.panY-dy*unit;}
-      else{g.x=p.x;g.y=p.y;applyOrbit(g);}deferHoverMaps();draw(true,true,true);
+      else{g.x=p.x;g.y=p.y;applyOrbit(g);return;}
+      drawCameraMotion();
     },{capture:true,passive:false},true);
     function endTouchNavigation(event,cancel=false){
       cancelledTouchPointers.delete(event.pointerId);
@@ -62217,6 +62215,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
       state.anchor=rotatePoint(state.pivot,state.yaw,state.pitch).map((v,i)=>v+state.offset[i]);
       orbitDepth=Math.max(.01,3.2-state.anchor[2]);state.pending=false;
     }
+    // Only input advances the deadline. Shader completion and a ready LOD
+    // may also request a camera draw while a pointer is held stationary.
+    const patchLodDelay=120;
+    function drawCameraMotion(){
+      if(scene)scene.lodMotionUntil=performance.now()+patchLodDelay;
+      deferHoverMaps();draw(true,true,true);
+    }
     function markDragNavigated(state){
       if(!state||state.navigated)return;
       state.navigated=true;
@@ -62229,7 +62234,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       pitch=state.pitch+(state.y-state.startY)*0.008;
       const rotated=rotatePoint(state.pivot);
       orbitOffset=state.anchor.map((value,i)=>value-rotated[i]);
-      deferHoverMaps();draw(true,true,true);
+      drawCameraMotion();
       canvas.dataset.orbitScreen=JSON.stringify(projectOrbitPoint(state.pivot));
     }
     function beginLookAround(state,x,y){
@@ -62251,7 +62256,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       orbitOffset=state.lookAnchor.map((v,i)=>v-rotated[i]);
       orbitPivot=inverseView([-panX-orbitOffset[0],-panY-orbitOffset[1],3.2-orbitOffset[2]-state.lookDepth]);
       orbitDepth=state.lookDepth;
-      deferHoverMaps();draw(true,true,true);
+      drawCameraMotion();
     }
     function rebaseDragAfterChord(state,buttons){
       state.lookAround=false;
@@ -62505,7 +62510,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if(drag.x!==drag.startX||drag.y!==drag.startY)markDragNavigated(drag);
         drag.middlePan=drag.button===1;
         const unitsPerPixel=(frameViewKind(viewIndex)?2/zoom:2*orbitDepth/cameraFocal())/Math.max(1,canvas.clientHeight);
-        panX=drag.panX+(drag.x-drag.startX)*unitsPerPixel;panY=drag.panY-(drag.y-drag.startY)*unitsPerPixel;deferHoverMaps();draw(true,true,true);
+        panX=drag.panX+(drag.x-drag.startX)*unitsPerPixel;panY=drag.panY-(drag.y-drag.startY)*unitsPerPixel;drawCameraMotion();
       }else if(drag.button===2){
         if (!drag.pending && (drag.x !== drag.startX || drag.y !== drag.startY)) {
           markDragNavigated(drag);
@@ -69679,7 +69684,7 @@ state.pending = false; }
       }finally{fastPatchFullLodLocks=Math.max(0,fastPatchFullLodLocks-1);}
     }
     let fastPatchLodBuilding=new WeakSet();
-    const fastPatchLodPending=new Map(),patchLodDelay=120;
+    const fastPatchLodPending=new Map();
     let fastPatchLodTimer=0,fastPatchLodBusy=false;
     // An assembly's retained draw plan includes the face ranges of all its
     // instances. Keep it intact across a camera burst, then use the final view.
@@ -69690,7 +69695,10 @@ state.pending = false; }
         if(gpu!==renderer||gpu.dead||scene!==space)return;
         const remaining=space.lodMotionUntil-performance.now();
         if(remaining>0){space.lodFrameTimer=setTimeout(resume,remaining);return;}
-        draw(true,single&&!FrameViewWindows.size,true);
+        // Use the next presentation to check the final view. Only a real
+        // tier switch invalidates geometry and the passive views.
+        space.checkPatchLod=true;
+        draw(false,true,true);
       }
       space.lodFrameTimer=setTimeout(resume,delay);
     }

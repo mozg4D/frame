@@ -724,6 +724,29 @@ async function navigationLodChecks(page){
   const settled=performance.now()-start;
   timings.push({name:'Wheel to settled assembly LOD',ms:settled,budgetMs:2000});
   check('Real wheel input converges without another redraw request',settled<2000,settled);
+
+  // A held pointer is not another motion sample. A settlement draw must not
+  // renew its own deadline forever. Keep the pointer down until after the check.
+  const x=box.x+box.width*.68,y=box.y+box.height*.4;
+  const state=()=>page.evaluate(()=>{
+    const s=frameEngine.scene,c=document.querySelector('#frame-engine-canvas');
+    return {deadline:s.lodMotionUntil,now:performance.now(),timer:!!s.lodFrameTimer,
+      frames:frameEngine.renderer.geometryFrames,held:JSON.parse(c.dataset.gpuPasses).heldPointers};
+  });
+  await page.mouse.move(x,y);
+  const before=await state();
+  await page.mouse.down({button:'right'});
+  try{
+    await page.mouse.move(x-50,y+20,{steps:4});
+    const last=await state();
+    await page.waitForFunction(d=>performance.now()>d+320,last.deadline,{timeout:2000});
+    const held=await state();
+    check('Stationary zoom stops scheduling LOD frames while still pressed',
+      held.held===1&&last.deadline>before.deadline&&held.deadline===last.deadline&&!held.timer,{before,last,held});
+    await page.mouse.move(x-90,y+30,{steps:3});
+    const moved=await state();
+    check('Continuing a held zoom starts a fresh motion interval',moved.deadline>held.now,{moved,held});
+  }finally{await page.mouse.up({button:'right'});}
   return {pass:true,checks,timings};
 }
 
