@@ -38604,11 +38604,16 @@ const FrameWasmCore=(()=>{
       morphAdapt(model,next){const w=request('MRAD');wModel(w,model);wRef(w,next);const r=response(ex.frame_wasm_morph_adapt,w,'MRDO');const mc=r.u32(),out=new Array(mc);for(let i=0;i<mc;i++){const kc=r.u32(),ks=new Array(kc);for(let j=0;j<kc;j++)ks[j]=rKey(r);out[i]=ks;}return out;},
       morphAdaptPolygon(beforeModel,beforeIds,positions,indices){
         const w=request('MRAP');wModel(w,beforeModel);w.strList(beforeIds||[]);
-        const payload=w.finish(),posArr=positions instanceof Float32Array?positions:Float32Array.from(positions||[]),idxArr=indices instanceof Uint32Array?indices:Uint32Array.from(indices||[]);
-        const pIn=allocCopy(payload),pPos=posArr.byteLength?allocCopy(posArr):0,pIdx=idxArr.byteLength?allocCopy(idxArr):0;
-        let bytes;
-        try{bytes=takeBytes(ex.frame_wasm_morph_adapt_polygon(pIn,payload.byteLength>>>0,pPos,(posArr.length/3)>>>0,pIdx,idxArr.length>>>0));}
-        finally{ex.frame_wasm_free(pIn);if(pPos)ex.frame_wasm_free(pPos);if(pIdx)ex.frame_wasm_free(pIdx);}
+        // A WASM allocation can detach views of the current heap.
+        const input=(v,T)=>v instanceof T?(v.buffer===mem.buffer?new T(v):v):T.from(v||[]);
+        const payload=w.finish(),pos=input(positions,Float32Array),idx=input(indices,Uint32Array);
+        const pIn=allocCopy(payload);
+        let pPos=0,pIdx=0,bytes;
+        try{
+          if(pos.length)pPos=allocCopy(pos);
+          if(idx.length)pIdx=allocCopy(idx);
+          bytes=takeBytes(ex.frame_wasm_morph_adapt_polygon(pIn,payload.length,pPos,(pos.length/3)>>>0,pIdx,idx.length));
+        }finally{ex.frame_wasm_free(pIn);if(pPos)ex.frame_wasm_free(pPos);if(pIdx)ex.frame_wasm_free(pIdx);}
         const r=Reader(bytes);r.expectTag('MRPO');
         const vertexIds=r.strList(),nextReference=rRef(r),mc=r.u32(),morphs=new Array(mc);
         for(let i=0;i<mc;i++){

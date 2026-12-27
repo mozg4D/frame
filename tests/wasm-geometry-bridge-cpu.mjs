@@ -1,6 +1,33 @@
 import assert from 'node:assert/strict';
 import {isMainModule, printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {createActualBrowserFrameWasmCore, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+
+// Interpose on JS-facing allocations only. The shipped module still executes every kernel.
+async function allocatorProbe() {
+  const live = new Set(), runtime = Object.create(WebAssembly);
+  const state = {step: 0, fail: 0, grow: 0, live};
+  runtime.instantiate = async (mod, imports) => {
+    const {exports: ex} = await WebAssembly.instantiate(mod, imports);
+    state.ex = ex;
+    return {exports: {
+      ...ex,
+      frame_wasm_alloc(size) {
+        if (++state.step === state.fail) return 0;
+        const p = ex.frame_wasm_alloc(size);
+        if (p) live.add(p);
+        if (state.step === state.grow) ex.memory.grow(1);
+        return p;
+      },
+      frame_wasm_free(p) {
+        if (p) assert.ok(live.delete(p), 'Unexpected free');
+        ex.frame_wasm_free(p);
+      }
+    }};
+  };
+  state.core = await createActualBrowserFrameWasmCore(runtime);
+  assert.equal(live.size, 0);
+  return state;
+}
 
 // Exercise the shipped editor bridge, including the serialized worker factory.
 export async function wasmGeometryBridgeCPU() {
@@ -66,6 +93,37 @@ export async function wasmGeometryBridgeCPU() {
   assert.deepEqual(split.nextReference.vertices[split.vertexIds[3]], [1,0,0]);
   assert.equal(core.diagnostics().stats.morphOps, before + 2);
   check('Morph replays point maps, accepts separate polygon buffers and counts each call once');
+
+  const probe = await allocatorProbe(), ex = probe.ex;
+  const adapt = (pos, idx) => probe.core.morphAdaptPolygon(model, ['a','b','c'], pos, idx);
+  const positions = Float32Array.of(0,0,0, 2,0,0, 0,2,0, 1,0,0), indices = Uint32Array.of(0,3,2, 3,1,2);
+  for (const fail of [1,2,3]) {
+    Object.assign(probe, {step: 0, fail});
+    assert.throws(() => adapt(positions, indices), /Frame WASM OOM/);
+    assert.equal(probe.live.size, 0, 'Leaked input before allocation ' + fail);
+    probe.fail = 0;
+    assert.deepEqual(adapt(positions, indices), split);
+  }
+  check('Morph releases each partially allocated request and can immediately retry');
+
+  const ptr = ex.frame_wasm_alloc(128);
+  assert.ok(ptr);
+  try {
+    for (const grow of [1,2,3]) {
+      const bytes = new Uint8Array(ex.memory.buffer, ptr, 128).fill(0x5a);
+      const pos = new Float32Array(ex.memory.buffer, ptr + 8, 12), idx = new Uint32Array(ex.memory.buffer, ptr + 72, 6);
+      pos.set(positions);
+      idx.set(indices);
+      const original = bytes.slice();
+      Object.assign(probe, {step: 0, grow});
+      assert.deepEqual(adapt(pos, idx), split);
+      assert.deepEqual(new Uint8Array(ex.memory.buffer, ptr, 128), original);
+      assert.equal(probe.live.size, 0);
+    }
+  } finally {
+    ex.frame_wasm_free(ptr);
+  }
+  check('Morph preserves offset heap inputs and sentinel bytes across memory growth');
 
   const source = core.splineWorkerRuntimeSource();
   const worker = Function(source + ';return mod=>createWorkerSplineBridge(createWorkerWasmRuntime(mod));')()(core.compiledModule());
