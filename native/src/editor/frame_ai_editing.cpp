@@ -2957,9 +2957,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return "e" + std::to_string(si);
             };
 
-            auto cleanZero = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v; };
+            // Invert the exact scale used by replacement to avoid repeated
+            // rounding drift when an inspector writes the same values back.
+            auto mm = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v / 0.001; };
             std::ostringstream oss;
-            oss.precision(12);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
+            auto writeMm = [&](Vec3d v) {
+                oss << "[" << mm(v.x) << "," << mm(v.y) << "," << mm(v.z) << "]";
+            };
             oss << "{\"owner\":" << jsonEscapeStr(scene.guids()[ownerSl].toHex())
                 << ",\"id\":" << jsonEscapeStr(scene.guids()[srcSl].toHex())
                 << ",\"editable\":" << (editable ? "true" : "false")
@@ -2971,19 +2976,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 << ",\"data\":{\"vertices\":{";
             for (u32 i = 0; i < cage.vertices.size(); ++i) {
                 if (i > 0) oss << ",";
-                const Vec3d p = cage.vertices[i].pos * 1000.0;
-                oss << jsonEscapeStr(vertKey(i)) << ":[" << cleanZero(p.x) << "," << cleanZero(p.y) << "," << cleanZero(p.z) << "]";
+                oss << jsonEscapeStr(vertKey(i)) << ":";
+                writeMm(cage.vertices[i].pos);
             }
             oss << "},\"segments\":{";
             for (u32 i = 0; i < cage.segments.size(); ++i) {
                 if (i > 0) oss << ",";
                 const auto& s = cage.segments[i];
-                const Vec3d ha = s.ha * 1000.0;
-                const Vec3d hb = s.hb * 1000.0;
-                oss << jsonEscapeStr(segKey(i)) << ":{\"a\":" << jsonEscapeStr(vertKey(s.a))
-                    << ",\"b\":" << jsonEscapeStr(vertKey(s.b))
-                    << ",\"ha\":[" << cleanZero(ha.x) << "," << cleanZero(ha.y) << "," << cleanZero(ha.z) << "]"
-                    << ",\"hb\":[" << cleanZero(hb.x) << "," << cleanZero(hb.y) << "," << cleanZero(hb.z) << "]";
+                const auto key = jsonEscapeStr(segKey(i));
+                oss << key << ":{\"id\":" << key << ",\"a\":" << jsonEscapeStr(vertKey(s.a))
+                    << ",\"b\":" << jsonEscapeStr(vertKey(s.b)) << ",\"sequence\":" << jsonEscapeStr(s.sequence);
+                oss << ",\"ha\":"; writeMm(s.ha);
+                oss << ",\"hb\":"; writeMm(s.hb);
+                if (s.hasSoft) oss << ",\"soft\":" << (s.soft ? "true" : "false");
+                if (s.approxAngle) oss << ",\"approximation\":{\"angle\":" << *s.approxAngle << "}";
                 if (s.hasBoundary) oss << ",\"boundary\":" << (s.boundary ? "true" : "false");
                 oss << "}";
             }
@@ -3001,7 +3007,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 oss << "]}";
             }
-            oss << "]}}";
+            oss << "],\"version\":" << cage.version << ",\"next\":" << cage.nextId
+                << ",\"approximation\":{\"angle\":" << cage.approxAngle << "},\"freeHandles\":{";
+            for (size_t i = 0; i < cage.freeHandles.size(); ++i) {
+                if (i) oss << ",";
+                const auto& h = cage.freeHandles[i];
+                oss << jsonEscapeStr(vertKey(h.vertex)) << ":{\"in\":"; writeMm(h.in);
+                oss << ",\"out\":"; writeMm(h.out);
+                oss << "}";
+            }
+            oss << "}}}";
             return {true, oss.str(), id};
         });
 
@@ -3319,7 +3334,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 for (size_t i = 0; i < 3u; ++i) {
                     if (j.a[i].k != SimpleJson::K::Num || !std::isfinite(j.a[i].n)) return false;
                 }
-                out = {j.a[0].n * 0.001, j.a[1].n * 0.001, j.a[2].n * 0.001};
+                out = {j.a[0].n, j.a[1].n, j.a[2].n};
                 return true;
             };
 
@@ -3334,7 +3349,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 for (const auto& el : root.a) {
                     Vec3d p{};
                     if (!parseVec3Mm(el, p)) return {false, "Each spline point must be a finite [x,y,z] triple"};
-                    pts.push_back(p);
+                    pts.push_back(p * 0.001);
                 }
                 u32 prev = kInvalidU32;
                 for (const Vec3d& p : pts) {
@@ -3355,14 +3370,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 std::unordered_map<std::string, u32> vertIdxById;
                 std::unordered_map<std::string, u32> segIdxById;
-                u32 maxNumSuffix = 0u;
-                auto bumpSuffix = [&](const std::string& idStr) {
-                    if (idStr.size() > 1u) {
-                        char* ep = nullptr;
-                        const unsigned long v = std::strtoul(idStr.c_str() + 1, &ep, 10);
-                        if (ep && *ep == '\0') maxNumSuffix = std::max<u32>(maxNumSuffix, static_cast<u32>(v) + 1u);
-                    }
+                auto readAngle = [](const SimpleJson& approx, f64& value) {
+                    const auto* angle = approx.find("angle");
+                    if (!angle || angle->k != SimpleJson::K::Num || !std::isfinite(angle->n) || angle->n <= 0) return false;
+                    value = angle->n;
+                    return true;
                 };
+                if (const auto* version = root.find("version")) {
+                    i64 n;
+                    if (!version->asExactInt(n) || n < 1 || n > std::numeric_limits<u16>::max())
+                        return {false, "Invalid spline version"};
+                    next.cage.version = static_cast<u16>(n);
+                }
+                if (const auto* approx = root.find("approximation"); approx && !readAngle(*approx, next.cage.approxAngle))
+                    return {false, "Invalid spline approximation"};
                 for (const auto& [vk, vv] : vertsJ->o) {
                     Vec3d p{};
                     if (!parseVec3Mm(vv, p)) return {false, "Structured vertex '" + vk + "' must be a finite [x,y,z] triple"};
@@ -3371,7 +3392,21 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         return {false, "Duplicate or empty spline vertex ID: " + vk};
                     }
                     next.cage.vertices.push_back({vk, p});
-                    bumpSuffix(vk);
+                }
+                if (const auto* free = root.find("freeHandles")) {
+                    if (free->k != SimpleJson::K::Obj) return {false, "freeHandles must be an object"};
+                    std::unordered_set<u32> seen;
+                    for (const auto& [v, pair] : free->o) {
+                        const auto it = vertIdxById.find(v);
+                        if (it == vertIdxById.end() || !seen.insert(it->second).second)
+                            return {false, "Invalid free handle vertex: " + v};
+                        const auto* in = pair.find("in");
+                        const auto* out = pair.find("out");
+                        SplineFreeHandle h{it->second};
+                        if (!in || !out || !parseVec3Mm(*in, h.in) || !parseVec3Mm(*out, h.out))
+                            return {false, "Invalid free handles at vertex: " + v};
+                        next.cage.freeHandles.push_back(h);
+                    }
                 }
                 for (const auto& [sk, sv] : segsJ->o) {
                     if (sv.k != SimpleJson::K::Obj) return {false, "Segment '" + sk + "' must be a JSON object"};
@@ -3398,6 +3433,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (const SimpleJson* hbJ = sv.find("hb")) {
                         if (!parseVec3Mm(*hbJ, seg.hb)) return {false, "Segment '" + sk + "' has invalid 'hb'"};
                     }
+                    if (const auto* sequence = sv.find("sequence")) {
+                        if (sequence->k != SimpleJson::K::Str) return {false, "Invalid spline segment sequence"};
+                        seg.sequence = sequence->s;
+                    }
+                    if (const auto* soft = sv.find("soft")) {
+                        if (soft->k != SimpleJson::K::Bool) return {false, "Invalid spline segment softness"};
+                        seg.hasSoft = true;
+                        seg.soft = soft->b;
+                    }
+                    if (const auto* approx = sv.find("approximation")) {
+                        f64 angle;
+                        if (!readAngle(*approx, angle)) return {false, "Invalid spline segment approximation"};
+                        seg.approxAngle = angle;
+                    }
                     if (const SimpleJson* bdJ = sv.find("boundary")) {
                         if (bdJ->k != SimpleJson::K::Bool) return {false, "Segment '" + sk + "' has invalid 'boundary'"};
                         seg.hasBoundary = true;
@@ -3408,10 +3457,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         return {false, "Duplicate or empty spline segment ID: " + sk};
                     }
                     next.cage.segments.push_back(std::move(seg));
-                    bumpSuffix(sk);
                 }
                 if (const SimpleJson* seqsJ = root.find("sequences")) {
                     if (seqsJ->k != SimpleJson::K::Arr) return {false, "sequences must be a JSON array"};
+                    std::vector<bool> owned(next.cage.segments.size());
                     for (size_t i = 0; i < seqsJ->a.size(); ++i) {
                         const auto& sqJ = seqsJ->a[i];
                         if (sqJ.k != SimpleJson::K::Obj) return {false, "Each sequence must be a JSON object"};
@@ -3430,18 +3479,27 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                 if (sIdJ.k != SimpleJson::K::Str) return {false, "Sequence segment ID must be a string"};
                                 auto itS = segIdxById.find(sIdJ.s);
                                 if (itS == segIdxById.end()) return {false, "Sequence references unknown segment"};
+                                auto& edge = next.cage.segments[itS->second];
+                                if (owned[itS->second] || (!edge.sequence.empty() && edge.sequence != seq.id))
+                                    return {false, "Invalid spline segment ownership"};
+                                owned[itS->second] = true;
+                                edge.sequence = seq.id;
                                 seq.segments.push_back(itS->second);
                             }
                         }
-                        bumpSuffix(seq.id);
                         next.cage.sequences.push_back(std::move(seq));
                     }
                 }
-                next.cage.nextId = std::max<u32>(maxNumSuffix, static_cast<u32>(next.cage.vertices.size() + next.cage.segments.size() + next.cage.sequences.size() + 1u));
-                std::string valErr;
-                if (!spline_generators::validateSplineCage(next.cage, &valErr)) {
-                    return {false, valErr.empty() ? "Invalid spline cage" : valErr};
-                }
+                if (const auto* counter = root.find("next")) {
+                    i64 n;
+                    if (!counter->asExactInt(n) || n < 0 || n > std::numeric_limits<u32>::max())
+                        return {false, "Invalid spline ID counter"};
+                    next.cage.nextId = static_cast<u32>(n);
+                } else next.cage.nextId = syncSplineNextId(next.cage);
+                // Match the Web kernel's validation units before committing the scene in metres.
+                const auto validation = spline_authoring::validateSpline(next.cage);
+                if (!validation.ok) return {false, validation.errors.front()};
+                rescaleSplineCage(next.cage, 0.001);
                 scene.setSplineData(id, next, true);
                 return {true, "Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)", reqId};
             }
