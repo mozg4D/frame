@@ -239,11 +239,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            ViewportCamera cam = state->activeViewCam;
-            u32 vw = state->activeViewW, vh = state->activeViewH;
-            if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
-            vw = std::max(vw, 1u);
-            vh = std::max(vh, 1u);
+            auto [cam, vw, vh] = activePane(*state);
             cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
 
             // Component mode picking on active editable Mesh or Spline
@@ -591,11 +587,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            ViewportCamera cam = state->activeViewCam;
-            u32 vw = state->activeViewW, vh = state->activeViewH;
-            if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
-            vw = std::max(vw, 1u);
-            vh = std::max(vh, 1u);
+            auto [cam, vw, vh] = activePane(*state);
             cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
 
             const std::string liveMode = getLiveSelectionMode(state);
@@ -2609,13 +2601,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
-                    ViewportCamera cam = state->activeViewCam;
-                    u32 vw = state->activeViewW, vh = state->activeViewH;
-                    if (state->viewport.getActive) {
-                        state->viewport.getActive(cam, vw, vh);
-                    }
-                    vw = std::max(vw, 1u);
-                    vh = std::max(vh, 1u);
+                    auto [cam, vw, vh] = activePane(*state);
                     cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
                     mesh_edit::LineCutCameraDesc desc{};
                     desc.worldMatrix     = cm.placedFrame(scene.worldTransforms()[scene.toDense(id)]);

@@ -881,9 +881,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 !describesBranch(scene.kinds()[scene.toDense(result.affectedEntity)])) return;
         }
         const auto ids = promoted ? scene.selectionOrder() : std::span<const EntityId>(&result.affectedEntity, 1);
-        ViewportCamera cam = state->activeViewCam;
-        u32 vw = state->activeViewW, vh = state->activeViewH;
-        if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+        const auto [cam, vw, vh] = activePane(*state);
         SceneInspection inspection;
         if (!ids.empty() && !inspection.read(scene, meshes, cam, vh, ids, op == Operation::Create)) {
             result = {false, "Invalid inspection hierarchy or bounds"};
@@ -1635,9 +1633,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                        t == "text" || t == "helix" || t == "gear" || t == "pulley") {
                 std::string text = "Text";
                 extractJsonStringField(pView, "text", text);
-                res = createProfile(scene, t, static_cast<u32>(state->activeViewCam.viewKind()), text);
+                res = createProfile(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()), text);
             } else if (t == "spline" || t == "arc" || t == "hole") {
-                res = createEditableSpline(scene, t, static_cast<u32>(state->activeViewCam.viewKind()));
+                res = createEditableSpline(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()));
             } else if (t == "splinepatch" || t == "spline_patch" || t == "patch" || t == "spline patch") {
                 SplinePatchParams patch{};
                 f64 sub = 0.0;
@@ -1745,9 +1743,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 extractJsonBoolField(pView, "point", isPt);
                 res = createLight(scene, isPt);
             } else if (t == "camera" || t == "render") {
-                ViewportCamera cam = state->activeViewCam;
-                u32 vw = state->activeViewW, vh = state->activeViewH;
-                if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+                const auto [cam, vw, vh] = activePane(*state);
                 Vec3d rD{}, uD{}, fD{};
                 cam.basisFloat64(rD, uD, fD);
                 const Vec3d pos = cam.positionWorld();
@@ -2439,9 +2435,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto& mats = scene.materials();
             const std::string liveMode = getLiveSelectionMode(state);
             const u8 activeViewIdx = std::min<u8>(scene.savedActiveViewIndex(), 3u);
-            ViewportCamera cam = state->activeViewCam;
-            u32 vw = state->activeViewW, vh = state->activeViewH;
-            if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+            const auto [cam, vw, vh] = activePane(*state);
             const auto record = hash::cameraRecord(scene, state->viewport.mainPerspective ? state->viewport.mainPerspective : &cam);
             const auto camArr = record.values();
 

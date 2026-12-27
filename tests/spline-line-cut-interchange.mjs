@@ -16,6 +16,17 @@ const data = {
 
 async function exercise(host,call) {
   await call('scene.new');
+  // A stale Perspective camera collapses an XY cut into a single line in Right.
+  for(const [index,expected] of [[0,[7,-3,2]],[1,[7,-3,2]],[2,[7,2,3]],[3,[3,2,-7]]]){
+    await call('view.set',{index,single:true,mode:'object'});
+    for(const type of ['spline','square']){
+      const {hash}=await call('scene.create',{type});
+      const {point}=await call('view.project',{id:hash,point:[7,2,3]});
+      assert.deepEqual(point,expected,host+' creation plane for '+type+' in view '+index);
+    }
+  }
+  console.log('PASS',host,'spline and profile creation in all four views');
+  await call('scene.new');
   await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms'});
   const parent=(await call('scene.create',{type:'group'})).hash;
   const id = (await call('scene.create',{type:'spline',parent})).hash;
