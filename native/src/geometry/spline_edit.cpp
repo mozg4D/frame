@@ -875,53 +875,16 @@ bool moveSplineHandle(SplineCageData& cage,
     else         seg.hb = newRelHandle;
 
     if (mirrorOpposite) {
-        const f64 newLen = length(newRelHandle);
-        const f64 oldLen = length(oldRelHandle);
-        if (newLen > 1e-9) {
-            const Vec3d newDir = newRelHandle * (1.0 / newLen);
-            struct Sibling { u32 segIdx; bool isStart; };
-            std::vector<Sibling> siblings;
-            for (u32 i = 0; i < cage.segments.size(); ++i) {
-                if (i == segIdx) continue;
-                if (cage.segments[i].a == vIdx) siblings.push_back({i, true});
-                else if (cage.segments[i].b == vIdx) siblings.push_back({i, false});
-            }
-            if (oldLen > 1e-9) {
-                // Canonical HTML carryTangent contract: rotate & scale all sibling handles (degree-2 AND valence >= 3)
-                // preserving length ratios and relative branch angles, including 180-degree flips!
-                const f64   lenRatio = newLen / oldLen;
-                const Vec3d oldDir   = oldRelHandle * (1.0 / oldLen);
-                const Vec3d axis     = cross(oldDir, newDir);
-                const f64   sinA     = length(axis);
-                const f64   cosA     = std::clamp(dot(oldDir, newDir), -1.0, 1.0);
-                auto transformSib = [&](Vec3d v) -> Vec3d {
-                    if (length(v) <= 1e-9) return v;
-                    Vec3d r = v;
-                    if (sinA > 1e-8) {
-                        const Vec3d k = axis * (1.0 / sinA);
-                        r = v * cosA + cross(k, v) * sinA + k * (dot(k, v) * (1.0 - cosA));
-                    } else if (cosA < -0.999999) {
-                        const Vec3d ref = (std::abs(oldDir.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
-                        const Vec3d k   = normalize(cross(oldDir, ref));
-                        r = k * (2.0 * dot(k, v)) - v;
-                    }
-                    return r * lenRatio;
-                };
-                for (const auto& sib : siblings) {
-                    Vec3d& h = sib.isStart ? cage.segments[sib.segIdx].ha : cage.segments[sib.segIdx].hb;
-                    if (length(h) > 1e-9) h = transformSib(h);
-                }
-                for (auto& fh : cage.freeHandles) {
-                    if (fh.vertex == vIdx) {
-                        if (length(fh.in) > 1e-9)  fh.in  = transformSib(fh.in);
-                        if (length(fh.out) > 1e-9) fh.out = transformSib(fh.out);
-                    }
-                }
-            } else if (siblings.size() == 1) {
-                Vec3d& pHandle = siblings[0].isStart ? cage.segments[siblings[0].segIdx].ha : cage.segments[siblings[0].segIdx].hb;
-                const f64 oldPLen = length(pHandle);
-                pHandle = (newDir * -1.0) * (oldPLen > 1e-9 ? oldPLen : newLen);
-            }
+        const spline_authoring::TangentCarry carry(oldRelHandle, newRelHandle, 0.001);
+        for (auto& edge : cage.segments) {
+            if (&edge == &seg) continue;
+            if (edge.a == vIdx) edge.ha = carry.apply(edge.ha);
+            if (edge.b == vIdx) edge.hb = carry.apply(edge.hb);
+        }
+        for (auto& free : cage.freeHandles) {
+            if (free.vertex != vIdx) continue;
+            free.in = carry.apply(free.in);
+            free.out = carry.apply(free.out);
         }
     }
     return true;

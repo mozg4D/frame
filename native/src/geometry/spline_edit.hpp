@@ -138,7 +138,7 @@ void applySplineTransformDelta(SplineCageData& cage,
                                const Mat4d& localDelta,
                                bool breakHandle = false);
 
-// Moves a single relative handle (ha or hb); if `mirrorOpposite` is true, keeps C1/G1 collinearity across the shared vertex!
+// Optionally rotate and scale siblings at the edited endpoint, preserving branch angles.
 bool moveSplineHandle(SplineCageData& cage,
                       u32 segIdx,
                       bool isStart,

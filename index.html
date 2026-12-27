@@ -28952,78 +28952,67 @@ window.FrameSpline=(()=>{
         (x, k) => (x - d.vertices[v][k]) / handleScale
       );
     }
-    if (handles.length) {
-      for (const [id, side] of handles) {
-        const e = d.segments[id], v = side === 'ha' ? e.a : e.b;
-        if (tangents.freeHandles[v])
-          d.freeHandles[v] = structuredClone(tangents.freeHandles[v]);
-      }
-      const chosen = new Set(handles.map(([id, side]) => id + ':' + side));
-      for (const id of segments)
-        for (const side of ['ha', 'hb'])
-        if (!chosen.has(id + ':' + side))
-        d.segments[id][side] = tangents.segments[id][side].slice();
-      if (!t.independent) coupleTangents(d, tangents, handles, segments);
-    }
     for (const [v, side] of t.plan.free) {
       const p = t.data.vertices[v], h = t.data.freeHandles[v][side];
       d.freeHandles[v][side] = point(p.map((x, k) => x + h[k] * handleScale)).map(
         (x, k) => (x - d.vertices[v][k]) / handleScale
       );
     }
-    coupleFreeTangents(d, tangents, t.plan.free, t.independent, segments);
+    applyTangentCarry(d, tangents, t.plan, t.independent);
     preview(t.n, segments, new Set([...vertices, ...t.plan.free.map(([v]) => v)]));
   }
-  function coupleFreeTangents(d, base, free, independent, segments) {
-    for (const [v, side] of free) {
-      const a = base.freeHandles[v][side], b = d.freeHandles[v][side], other = side === 'in' ? 'out' : 'in',
-        carry = h => independent ? h.slice() : carryTangent(a, b, h);
-      if (!free.some(([w, k]) => w === v && k === other))
-        d.freeHandles[v][other] = carry(base.freeHandles[v][other]);
-      for (const [id, e] of Object.entries(d.segments))
-        for (const [key, vertex] of [['ha', e.a], ['hb', e.b]])
-        if (vertex === v) {
-        e[key] = carry(base.segments[id][key]);
-        segments.add(id);
-      }
+  // Keep only addresses for this gesture. Ctrl/Shift can swap out the entire
+  // tangent base, so neither the live handles nor the baseline may be cached.
+  function tangentRoutes(d, plan) {
+    const drivers = new Map(), chosen = new Set(), pairs = [];
+    for (const [id, key] of plan.handles) {
+      const e = d.segments[id], v = key === 'ha' ? e.a : e.b;
+      if (!drivers.has(v)) drivers.set(v, ['segments', id, key]);
+      chosen.add(id + ':' + key);
     }
-  }
-  function carryTangent(a, b, v) {
-    const A = Math.hypot(...a), B = Math.hypot(...b);
-    if (A < 1e-12) return v.slice();
-    if (B < 1e-12) return v.slice();
-    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
-      a[0] * b[1] - a[1] * b[0]
-    ],
-      dot = (a, b) => a.reduce((sum, x, k) => sum + x * b[k], 0), u = a.map(x => x / A),
-      w = b.map(x => x / B),
-      co = Math.max(-1, Math.min(1, dot(u, w)));
-    let axis = cross(u, w), sn = Math.hypot(...axis);
-    if (sn < 1e-12) {
-      if (co > 0) return v.map(x => x * B / A);
-      axis = cross(u, Math.abs(u[0]) < .8 ? [1, 0, 0] : [0, 1, 0]);
-      sn = Math.hypot(...axis);
+    // Free handles run last and own all incident segment ends at that vertex.
+    for (const [v, key] of plan.free) {
+      drivers.set(v, ['freeHandles', v, key]);
+      chosen.add(v + ':' + key);
     }
-    axis = axis.map(x => x / sn);
-    const c = cross(axis, v), d = dot(axis, v);
-    return v.map((x, k) => (x * co + c[k] * Math.sqrt(Math.max(0, 1 - co * co)) + axis[k] * d * (1 - co)) * B / A);
-  }
-  function coupleTangents(d, base, handles, segments) {
-    const chosen = new Set(handles.map(([id, k]) => id + ':' + k)), done = new Set();
-    for (const [id, side] of handles) {
-      const e = d.segments[id], v = side === 'ha' ? e.a : e.b;
-      if (done.has(v)) continue;
-      done.add(v);
-      const a = base.segments[id][side], b = e[side];
-      for (const [sid, other] of Object.entries(d.segments))
-        for (const [key, vertex] of [['ha', other.a], ['hb', other.b]])
-        if (vertex === v && !chosen.has(sid + ':' + key)) {
-        other[key] = carryTangent(a, b, base.segments[sid][key]);
-        segments.add(sid);
-      }
+    function follow(id, key, v) {
+      const driver = drivers.get(v);
+      if (!driver || (driver[0] === 'segments' && chosen.has(id + ':' + key))) return;
+      pairs.push([driver, 'segments', id, key]);
+      plan.segments.add(id);
+    }
+    for (const id of Object.keys(d.segments)) {
+      const e = d.segments[id];
+      follow(id, 'ha', e.a);
+      follow(id, 'hb', e.b);
+    }
+    for (const [v, driver] of drivers)
       if (d.freeHandles[v])
         for (const key of ['in', 'out'])
-        d.freeHandles[v][key] = carryTangent(a, b, base.freeHandles[v][key]);
+          if (!chosen.has(v + ':' + key)) pairs.push([driver, 'freeHandles', v, key]);
+    return { pairs, rows: new Float64Array(Math.min(1024, pairs.length) * 9) };
+  }
+  function applyTangentCarry(d, base, plan, independent) {
+    if (!plan.handles.length && !plan.free.length) return;
+    const { pairs, rows } = plan.carry ??= tangentRoutes(d, plan);
+    if (independent) {
+      for (const [, table, id, key] of pairs) d[table][id][key] = base[table][id][key].slice();
+      return;
+    }
+    const capacity = rows.length / 9;
+    for (let start = 0; start < pairs.length; start += capacity) {
+      const count = Math.min(capacity, pairs.length - start);
+      for (let i = 0; i < count; i++) {
+        const [[kind, owner, side], table, id, key] = pairs[start + i];
+        rows.set(base[kind][owner][side], i * 9);
+        rows.set(d[kind][owner][side], i * 9 + 3);
+        rows.set(base[table][id][key], i * 9 + 6);
+      }
+      globalThis.frameWasm.splineCarryHandles(rows, count);
+      for (let i = 0; i < count; i++) {
+        const [, table, id, key] = pairs[start + i], j = i * 9 + 6;
+        d[table][id][key] = [rows[j], rows[j + 1], rows[j + 2]];
+      }
     }
   }
   function weldSingle(n, plan, before) {
@@ -29650,23 +29639,9 @@ if (drawing) {
     for (const v of vertices)
       if (d.freeHandles[v])
       d.freeHandles[v] = structuredClone(g.data.freeHandles[v]);
-    if (handles.length) {
-      for (const [id, side] of handles) {
-        const e = d.segments[id], v = side === 'ha' ? e.a : e.b;
-        if (tangents.freeHandles[v])
-          d.freeHandles[v] = structuredClone(tangents.freeHandles[v]);
-      }
-      const chosen = new Set(handles.map(([id, side]) => id + ':' + side));
-      for (const id of segments)
-        for (const side of ['ha', 'hb'])
-        if (!chosen.has(id + ':' + side))
-        d.segments[id][side] = tangents.segments[id][side].slice();
-      if (!e.ctrlKey && !e.metaKey && !e.shiftKey)
-        coupleTangents(d, tangents, handles, segments);
-    }
     for (const [v, side] of g.plan.free)
       d.freeHandles[v][side] = g.data.freeHandles[v][side].map((x, k) => x + delta[k] / handleScale);
-    coupleFreeTangents(d, tangents, g.plan.free, e.ctrlKey || e.metaKey || e.shiftKey, segments);
+    applyTangentCarry(d, tangents, g.plan, g.tangentIndependent);
     preview(g.n, segments, new Set([...vertices, ...g.plan.free.map(([v]) => v)]));
     return true;
   }
@@ -39274,6 +39249,16 @@ const FrameWasmCore=(()=>{
       else if(kind==='normalMap')stats.normalMapOps+=count;
       else if(kind==='unite')stats.uniteOps+=count;
       else if(kind==='boolean')stats.booleanOps+=count;
+    },
+    splineCarryHandles(rows,count=rows.length/9){
+      requireReady();
+      const n=count*9;
+      if(!Number.isInteger(count)||count<1||n>rows.length||count>1024)throw Error('Invalid tangent batch');
+      ensureSplineScratch(n);
+      const b=spTPtr>>>3;
+      memF64.set(n===rows.length?rows:rows.subarray(0,n),b);
+      if(!ex.frame_wasm_spline_carry_handles(spTPtr,count))throw Error('Invalid tangent data');
+      rows.set(memF64.subarray(b,b+n));
     },
     splineIsStraight(cp){
       requireReady();ensureSplineScratch(512);

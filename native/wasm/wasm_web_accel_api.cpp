@@ -3857,6 +3857,23 @@ static bool loadCp12(const double* cp12, frame::Vec3d out[4]) {
     return true;
 }
 
+// In-place Float64 triples in the existing spline scratch area. Each row
+// carries the previous driver, current driver and one unselected sibling.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_carry_handles(double* rows, uint32_t count) {
+    if (!count || !readableRange(rows, count, 9u * sizeof(double), alignof(double))) return 0u;
+    for (uint32_t i = 0; i < count; ++i, rows += 9) {
+        for (unsigned j = 0; j < 9; ++j) if (!std::isfinite(rows[j])) return 0u;
+        const frame::spline_authoring::TangentCarry carry(
+            {rows[0], rows[1], rows[2]}, {rows[3], rows[4], rows[5]}, 1.0);
+        const auto v = carry.apply({rows[6], rows[7], rows[8]});
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return 0u;
+        rows[6] = v.x;
+        rows[7] = v.y;
+        rows[8] = v.z;
+    }
+    return 1u;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_is_straight(const double* cp12) {
     frame::Vec3d cp[4];
     if (!loadCp12(cp12, cp)) return 0u;

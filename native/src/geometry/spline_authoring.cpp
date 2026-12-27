@@ -727,6 +727,36 @@ std::string weldSplineVertices(SplineCageData& cage,
     return targetId;
 }
 
+TangentCarry::TangentCarry(Vec3d before, Vec3d after, f64 unitsPerMm) {
+    const f64 a = vlen(before), b = vlen(after), threshold = 1e-12 * unitsPerMm;
+    if (a < threshold || b < threshold) return;
+    scale = b / a;
+    const Vec3d u = before * (1.0 / a), w = after * (1.0 / b);
+    cosine = std::clamp(vdot(u, w), -1.0, 1.0);
+    axis = vcross(u, w);
+    f64 n = vlen(axis);
+    if (n < 1e-12) {
+        if (cosine > 0.0) {
+            cosine = 1.0;
+            return;
+        }
+        // At a reversal the cross product has no preferred axis. Use the
+        // authored Web convention so off-axis siblings rotate the same way.
+        cosine = -1.0;
+        axis = vcross(u, std::abs(u.x) < 0.8 ? Vec3d{1, 0, 0} : Vec3d{0, 1, 0});
+        n = vlen(axis);
+    } else {
+        // The cross product retains small angles even when the dot rounds to 1.
+        sine = n;
+    }
+    axis = axis * (1.0 / n);
+}
+
+Vec3d TangentCarry::apply(Vec3d v) const {
+    if (cosine == 1.0 && sine == 0.0) return v * scale;
+    return (v * cosine + vcross(axis, v) * sine + axis * (vdot(axis, v) * (1.0 - cosine))) * scale;
+}
+
 bool setSplineSoft(SplineCageData& cage,
                    const std::vector<std::string>& vertexIds,
                    bool soft,

@@ -268,6 +268,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_parsed_mesh_header
     _frame_wasm_parsed_mesh_free
     _frame_wasm_spline_is_straight
+    _frame_wasm_spline_carry_handles
     _frame_wasm_spline_stationary_params
     _frame_wasm_spline_turn_integral
     _frame_wasm_spline_adaptive_breaks

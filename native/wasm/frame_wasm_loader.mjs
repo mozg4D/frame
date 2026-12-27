@@ -1603,6 +1603,17 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        splineCarryHandles(rows, count = rows.length / 9) {
+            const n = count * 9;
+            if (!Number.isInteger(count) || count < 1 || n > rows.length || count > 1024)
+                throw new Error('Invalid tangent batch');
+            ensureSplineScratch(n);
+            const b = splineTPtr >>> 3;
+            f64().set(n === rows.length ? rows : rows.subarray(0, n), b);
+            if (!ex.frame_wasm_spline_carry_handles(splineTPtr, count)) throw new Error('Invalid tangent data');
+            rows.set(f64().subarray(b, b + n));
+        },
+
         splineIsStraight(cp) {
             ensureSplineScratch(512);
             const wf = f64();

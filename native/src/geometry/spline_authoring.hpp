@@ -46,6 +46,14 @@ struct SoftAnchor {
     bool isStart = true; // true = "a", false = "b"
 };
 
+// Transport unselected tangent handles with the edited direction and length.
+struct TangentCarry {
+    Vec3d axis{};
+    f64 cosine = 1.0, sine = 0.0, scale = 1.0;
+    TangentCarry(Vec3d before, Vec3d after, f64 unitsPerMm);
+    Vec3d apply(Vec3d handle) const;
+};
+
 enum class TangentMode { Hard, Soft, Equal };
 
 // One edit per selected vertex. The native cage uses metres, SSF1 uses millimetres.
