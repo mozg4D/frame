@@ -71,6 +71,8 @@ struct CommandResult {
     EntityId    affectedEntity = EntityId::invalid();
     const char* code = nullptr;
     std::optional<ResultType> projection = {};
+
+    bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
 };
 
 struct CommandLogEntry {

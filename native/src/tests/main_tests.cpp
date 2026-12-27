@@ -8533,6 +8533,26 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
 static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::path& repoRoot) {
     std::printf("[Test] QA Parity & Regressions (BUG-P001..P021, BUG-F002..F003, UTF-8 paths, Perspective parity) ...\n");
 
+    // Successful inner calls return their payload without duplicating it in the log.
+    {
+        using namespace editor;
+        CommandBus bus;
+        const EntityId owner{11};
+        const std::string payload = R"({"body":")" + std::string(300000, 'x') + R"("})";
+        bus.registerCommand({"scene.export", "Payload", {}}, [&](const CommandArgs&) {
+            return CommandResult{true, payload, owner};
+        });
+        CHECK(bus.dispatch("scene.export", {}, 0, CommandBus::Reply::Api).message == payload &&
+              bus.log().back().result.message.empty() && bus.log().back().result.affectedEntity == owner,
+              "A batch or collaboration read logs the owner without retaining its API payload");
+        bus.registerCommand({"fixture.failure", "Failure", {}}, [](const CommandArgs&) {
+            return CommandResult{false, "[failed] export", {}, "NOT_FOUND"};
+        });
+        CHECK(!bus.dispatch("fixture.failure", {}, 0, CommandBus::Reply::Api).ok &&
+              bus.log().back().result.message == "[failed] export" && bus.log().back().result.code &&
+              std::string_view(bus.log().back().result.code) == "NOT_FOUND", "Keep API failure diagnostics in the log");
+    }
+
     // 1. BUG-P002, P003, P004, P005, P007: frameAI validation, batch preflight, docs.replace, 1-Undo create, view.project
     {
         SceneStore sc;

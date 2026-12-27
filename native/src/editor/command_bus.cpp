@@ -203,12 +203,13 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
-    // Do not pin large inspection results, exports in attributed requests,
-    // or a second copy of the coordination feed in the command log.
+    // The log also sees commands inside a batch or attributed request. Keep
+    // their status and owner without pinning successful API payloads.
     const bool statusOnly = operation == Operation::Inspect || operation == Operation::History ||
-        name == "collab.run" || name == "collab.request" || name == "collab.events";
+        name == "collab.run" || name == "collab.request" || name == "collab.events" ||
+        (reply == Reply::Api && res.hasJsonPrefix());
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
-        res.ok && statusOnly ? CommandResult{true, {}} : res});
+        res.ok && statusOnly ? CommandResult{true, {}, res.affectedEntity, res.code, res.projection} : res});
     if (reply == Reply::Api && res.ok && operation && projectReply) projectReply(*operation, res);
     if (direct) service.step(ticket, res.ok);
     return res;

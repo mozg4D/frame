@@ -1325,8 +1325,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 if (r.ok) {
                     // Unmigrated tools can still return a plain status string.
                     JsonVal parsed;
-                    const bool data = r.projection || commandSpec(command->sVal) || (!r.message.empty() &&
-                        (r.message.front() == '{' || r.message.front() == '[') && JsonParser(r.message).parse(parsed));
+                    const bool data = r.projection || commandSpec(command->sVal) ||
+                        (r.hasJsonPrefix() && JsonParser(r.message).parse(parsed));
                     // Store the same JSON value that later references see.
                     // The low-level protocol keeps its original status text.
                     if (!data) r.message = "{\"message\":" + jsonEscape(r.message) + "}";
@@ -1412,8 +1412,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         if (local) {
             if (result.ok) {
                 JsonVal parsed;
-                if (!result.message.empty() && (result.message.front() == '{' || result.message.front() == '[')
-                    && JsonParser(result.message).parse(parsed)) return std::move(result.message);
+                if (result.hasJsonPrefix() && JsonParser(result.message).parse(parsed)) return std::move(result.message);
                 return "{\"message\":" + jsonEscape(result.message) + "}";
             }
             if (result.code) local->errorCode = result.code;
