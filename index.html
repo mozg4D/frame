@@ -24842,6 +24842,8 @@ function createFrameSplineCodec(types){
     if (shape.type === 'bolt') def.type = 'DIN 912';
     if (shape.type === 'cloner') def.type = 'matrix';
     if (shape.type === 'sweep') def.movement = 'tangent';
+    // A positive Unite radius without a fast flag denotes a legacy percentage.
+    if (shape.type === 'unite' && shape.params.smoothing > 0) def.fast = undefined;
     const fields = Object.entries(shape.params).filter(([k, v]) => v !== def[k]);
     u16(fields.length);
     for (const [key, value] of fields) {

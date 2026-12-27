@@ -22,6 +22,34 @@ function readErrors(id) {
   ];
 }
 
+async function checkUniteCodec(definitions, FrameParameters) {
+  const {fragment, html} = await import('./scene-data-runtime.mjs');
+  const {extractFunction} = await import('./source-extract.mjs');
+  const {codec, shape, restore} = new Function('definitions', 'FrameParameters',
+    fragment('const defaults = fields =>') + '\n' + extractFunction(html, 'createFrameSplineCodec') +
+    '\nconst supported = new Set(["unite"]), special = new Set(), bakedHashes = new Set();\n' +
+    fragment('function shape(n){', 'const isEditing=') +
+    ';return {codec:createFrameSplineCodec(["unite"]), shape, restore};')(definitions, FrameParameters);
+  for (const fast of [true, false]) for (const smoothing of [0, .03, next03, 8]) {
+    const params = {resolution: 8, smoothing, optimize: 0, fast};
+    const record = shape({type: 'unite', params});
+    // Reopen fresh bytes. Reusing the output object hits the encoder's WeakMap.
+    const bytes = codec.encode(record);
+    const decoded = codec.decode(bytes.slice());
+    const reopened = {};
+    restore(reopened, decoded);
+    assert.equal(reopened.params.smoothing, smoothing);
+    assert.equal(reopened.params.fast, fast);
+    assert.equal(reopened.uniteLegacySmoothing, undefined);
+    assert.deepEqual(codec.encode(shape(reopened)), bytes);
+    if (fast && !smoothing) assert.ok(!Object.hasOwn(decoded.params, 'fast'));
+  }
+  const legacy = {};
+  restore(legacy, {type: 'unite', params: {resolution: 8, smoothing: 10}});
+  assert.equal(legacy.uniteLegacySmoothing, 10);
+  assert.equal(legacy.params.smoothing, 0);
+}
+
 async function cpuFields() {
   const {authorRuntime, fragment, frameWasm} = await import('./scene-data-runtime.mjs');
   const definitions = new Function(fragment('const boltLabels =') +
@@ -42,6 +70,7 @@ async function cpuFields() {
   });
   rt.FrameAuthorData.installed();
   const fields = rt.FrameFields;
+  await checkUniteCodec(definitions, rt.FrameParameters);
   for (const value of [next44, 44, 44.1, 0, 180]) {
     const before = fields.read(owner, angle);
     const [after] = fields.write([row(before, value)]);
