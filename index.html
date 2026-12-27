@@ -13738,7 +13738,7 @@ const FrameAuthorData=(()=>{
  const id=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(1,v),owner=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(4,v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
  function copyJson(input) {
    let items = 0, bytes = 0;
-   const seen = new Set();
+   const seen = new Set(), checked = new Set();
    function copy(v, depth) {
      if (++items > limits.items || depth > limits.depth)
        error('Author data exceeds structural limit');
@@ -13760,22 +13760,31 @@ const FrameAuthorData=(()=>{
      if (!array && proto !== Object.prototype && proto !== null)
        error('Author data requires plain JSON objects');
      seen.add(v);
-     const descriptors = Object.getOwnPropertyDescriptors(v), out = array ? [] : {};
+     const out = array ? [] : {}, names = Reflect.ownKeys(v);
      // Encounter order determines string-table indices. Keep opaque keys in
      // document order. The shared author planner orders its own schema fields.
-     for (const key of Reflect.ownKeys(descriptors)) {
-       if (array && key === 'length') continue;
-       if (typeof key !== 'string' || globalThis.frameWasm.authorValidateText(0, key) || !key.isWellFormed() ||
-           key.length > 256 || array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= v.length))
-         error('Invalid author data key');
-       const d = descriptors[key];
-       if (!Object.hasOwn(d, 'value') || !d.enumerable)
+     // Snapshot siblings before descending into potentially user-supplied objects.
+     const descriptors = names.map(key => Object.getOwnPropertyDescriptor(v, key));
+     for (let i = 0; i < names.length; i++) {
+       const key = names[i];
+       if (typeof key !== 'string') error('Invalid author data key');
+       if (array) {
+         if (key === 'length') continue;
+         if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= v.length) error('Invalid author data key');
+       } else if (!checked.has(key)) {
+         // Only property names are shared. Charge each occurrence and check its own descriptor.
+         if (key.length > 256 || !key.isWellFormed() || globalThis.frameWasm.authorValidateText(0, key))
+           error('Invalid author data key');
+         checked.add(key);
+       }
+       const d = descriptors[i];
+       if (!d || !Object.hasOwn(d, 'value') || !d.enumerable)
          error('Author data accessors and hidden properties are unsupported');
        bytes += key.length * 2;
        if (bytes > limits.bytes) error('Author data exceeds text limit');
        out[key] = copy(d.value, depth + 1);
      }
-     if (array && (v.length > limits.items || Object.keys(out).length !== v.length))
+     if (array && (v.length > limits.items || names.length !== v.length + 1))
        error('Sparse or oversized author data array');
      seen.delete(v);
      return out;
