@@ -1,10 +1,10 @@
 // One authored spline. Inspect/replace and unedited save/reopen are independent.
-// Use --fixture for a codec-only control, --headless for PWA or --desktop --binary=... for EXE.
+// Pass --pair for four routes, --fixture for the codec, --headless for PWA or --desktop --binary=... for EXE.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween} from './source-extract.mjs';
-import {connectNativeBridge, option} from './native-test-harness.mjs';
+import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const codec=Function('defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
@@ -51,6 +51,7 @@ async function decode(base64) {
   const bytes=await H.read(blob,index.get(H.address(id,'spline')));
   return codec.decode(bytes).data;
 }
+const pair=process.argv.includes('--pair');
 const errors=[],zeroSigns=[];
 let checks=0;
 function verify(stage,d,want=expected) {
@@ -66,7 +67,6 @@ function verify(stage,d,want=expected) {
   }
   const check=(key,got,want)=>{
     checks++;
-    if (key==='vertex precision'&&typeof got==='number'&&Math.abs(want-got)<1e-14) return;
     try {assert.deepEqual(normalizeZero(got,want,key),want);}
     catch(e) {errors.push({stage,key,got:got??null,want,detail:e.message});}
   };
@@ -83,10 +83,12 @@ function verify(stage,d,want=expected) {
 const fixture=await seed();
 verify('fixture',await decode(fixture));
 assert.deepEqual(errors,[]);
-const cells=process.argv.includes('--cells')?cellCage():null;
+const cells=pair||process.argv.includes('--cells')?cellCage():null;
 if(cells) assert.deepEqual((await decode(await seed(cells))).sourceCells,cells.sourceCells);
-async function exercise(call) {
-  const open=async base64=>{
+async function exercise(write,read=write) {
+  let call;
+  const open=async (base64,target=write)=>{
+    call=target;
     await call('scene.new');
     await call('scene.open',{name:'spline-cycle.hash',base64});
   };
@@ -98,9 +100,11 @@ async function exercise(call) {
   };
   try {
     await open(fixture);
-    const untouched=await save('untouched bytes');
-    await open(untouched);
-    verify('untouched reopen',await inspect());
+    for(let i=0;i<(pair?6:1);i++) {
+      const untouched=await save('untouched bytes '+i);
+      await open(untouched,i%2?write:read);
+      verify('untouched reopen '+i,await inspect());
+    }
   } catch(e) {errors.push({stage:'untouched',error:e.message});}
   // An omitted conversion on both import and export cancels out until
   // the first operation combines a segment end with a free handle.
@@ -110,7 +114,7 @@ async function exercise(call) {
     await save('equal bytes',equal);
     await call('edit.history',{action:'undo'});
     await save('undo bytes');
-    if (process.argv.includes('--negative')) {
+    if (pair||process.argv.includes('--negative')) {
       for (const [name,mutate] of [
         ['malformed free end',d=>{d.freeHandles.v1.in=[1,2];}],
         ['orphaned vertex',d=>{d.vertices.v3=[1,1,1];}],
@@ -124,8 +128,14 @@ async function exercise(call) {
     }
     await call('edit.history',{action:'redo'});
     const redone=await save('redo bytes',equal);
-    await open(redone);
-    verify('redo reopen',await inspect(),equal);
+    await open(redone,read);
+    const edited=await inspect();
+    verify('redo reopen',edited,equal);
+    if(pair) {
+      await call('spline.replace',{id,data:edited});
+      await open(await save('edited return bytes',equal));
+      verify('edited return',await inspect(),equal);
+    }
   } catch(e) {errors.push({stage:'equal',error:e.message});}
   await open(fixture);
   const original=await inspect();
@@ -133,7 +143,7 @@ async function exercise(call) {
   await call('spline.replace',{id,data:original});
   verify('replace',await inspect());
   const replaced=await save('replaced bytes');
-  await open(replaced);
+  await open(replaced,read);
   verify('replaced reopen',await inspect());
   if(cells) {
     const checkLoops=(stage,data)=>{
@@ -148,17 +158,40 @@ async function exercise(call) {
     checkLoops('cell replace',await inspect());
     const {base64}=await call('scene.export',{format:'hash',includeData:true});
     checkLoops('cell bytes',await decode(base64));
-    await open(base64);
+    await open(base64,read);
     checkLoops('cell reopen',await inspect());
     const broken=structuredClone(cells);
     broken.sourceCells[0].loops[1][2].reversed=false;
     await assert.rejects(call('spline.replace',{id,data:broken}),'broken hole');
     checkLoops('rejected hole edit',await inspect());
+    if(pair) {
+      const {base64:returned}=await call('scene.export',{format:'hash',includeData:true});
+      checkLoops('returned cell bytes',await decode(returned));
+      await open(returned);
+      checkLoops('returned cell reopen',await inspect());
+    }
   }
 }
 let session;
 try {
-  if (option('binary')) {
+  if(pair) {
+    const {webHost,desktopHost}=await import('./ungroup-baseline-hosts.mjs');
+    session=await webHost(repoRoot);
+    const desktop=await desktopHost(repoRoot);
+    try {
+      const core=(await session.call('diagnostics.frame')).coreSourceId;
+      assert.ok(core);
+      assert.equal((await desktop.call('diagnostics.frame')).coreSourceId,core);
+      console.log(core,session.adapter,desktop.adapter);
+      const hosts=Object.entries({web:session.call,native:desktop.call});
+      for(const [from,write] of hosts) for(const [to,read] of hosts) {
+        const start=checks, prior=errors.length;
+        try {await exercise(write,read);} catch(e) {errors.push({stage:'route',error:e.stack});}
+        console.log(errors.length===prior?'PASS':'FAIL',from,'to',to,checks-start,'spline checks');
+        for(let i=prior;i<errors.length;i++) Object.assign(errors[i],{from,to});
+      }
+    } finally {await desktop.close();}
+  } else if (option('binary')) {
     session=await connectNativeBridge({executable:option('binary'),mode:process.argv.includes('--desktop')?'desktop':'cpu-core'});
     await exercise((name,args={})=>session.call(name,args));
   } else if (process.argv.includes('--headless')) {
