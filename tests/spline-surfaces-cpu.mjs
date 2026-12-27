@@ -95,6 +95,29 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
       assert.deepEqual(h.spline.selected(),[]);assert.deepEqual([...h.stacks()],[1,0]);
     });
    }
+   {
+    const {data,edge}=splitFixture(K), key='c0:'+edge, e=data.segments[edge];
+    // Merged splines use colon-prefixed IDs. Free controls are available
+    // only on a side without an incident span.
+    delete data.segments[edge];e.id=key;e.hb=[0,0,0];data.segments[key]=e;
+    data.sequences[0].segments=[key];
+    data.freeHandles[e.a]={in:[-1,2,0],out:[4,0,0]};
+    data.freeHandles[e.b]={in:[-2,0,0],out:[1,2,0]};
+    const missing=K.addSplineVertex(data,[9,2,0]),zero=K.addSplineVertex(data,[8,2,0]);
+    data.freeHandles[zero]={in:[0,0,0],out:[0,0,0]};
+    const wanted=['h:'+key+':ha','free:'+e.a+':in','free:'+e.b+':out'];
+    const stale=['h:'+key+':hb','h:'+key+':in','h:'+key+':ha:extra','h:missing:ha',
+     'free:'+e.a+':out','free:'+e.b+':in','free:'+e.a+':ha','free:missing:out',
+     'free:'+missing+':in','free:'+zero+':out','free:constructor:in','handle:'+key+':ha','constructor'];
+    const h=historyRuntime(html,data,[...wanted,...stale]);
+    h.commit(()=>{e.ha=[0,0,0];data.freeHandles[e.a].in=[0,0,0];h.spline.clear(false);});
+    await h.undo();
+    check('Undo restores only authored visible handles, including merged IDs',()=>{
+      assert.deepEqual(h.spline.selected(),wanted);
+    });
+    await h.redo();
+    check('Redo clears free and segment handles together',()=>assert.deepEqual(h.spline.selected(),[]));
+   }
    check('Split uses one WASM call, preserves tiny curves and handles motion frames',()=>{
     const {data:d,edge}=splitFixture(K,false);
     d.motionFrames=true; d.next=72;

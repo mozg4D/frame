@@ -30280,8 +30280,25 @@ if (drawing) {
       for (const [hash, keys] of saved.rows) {
         const data = frameNodeByHash(hash)?.splineData;
         if (!data) continue;
-        const valid = keys.filter(k => data.vertices[k] || data.segments[k] || k.startsWith('cell:') ||
-          k.startsWith('h:') && data.segments[k.split(':')[1]]);
+        // Match the display's control keys. A merged ID may itself contain
+        // colons. A segment end hides the free control on that side.
+        const free = new Set(keys.filter(k => typeof k === 'string' && k.startsWith('free:')));
+        if (free.size) for (const id in data.segments) {
+          const edge = data.segments[id];
+          free.delete('free:' + edge.a + ':out');
+          free.delete('free:' + edge.b + ':in');
+          if (!free.size) break;
+        }
+        const valid = keys.filter(k => {
+          if (typeof k !== 'string') return false;
+          if (Object.hasOwn(data.vertices,k) || Object.hasOwn(data.segments,k) || /^cell:(0|[1-9]\d*)$/.test(k))
+            return true;
+          const h = /^h:(.+):(h[ab])$/.exec(k);
+          if (h) return Object.hasOwn(data.segments,h[1]) &&
+            data.segments[h[1]][h[2]]?.some(x => Math.abs(x) > 1e-10);
+          const f = free.has(k) && /^free:(.+):(in|out)$/.exec(k);
+          return f && Object.hasOwn(data.vertices,f[1]) && data.freeHandles?.[f[1]]?.[f[2]]?.some(x => Math.abs(x) > 1e-12);
+        });
         if (!valid.length) continue;
         const row = { hash, selection: new Set(valid) };
         edits.set(hash, row);
