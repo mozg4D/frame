@@ -68,8 +68,10 @@ export async function batchData(call,raw,owner) {
   const batch = (commands,options={})=>raw('api.batch',{commands,...options});
   const direct = await call(replace.name,{owner:'scene',expected:expected(await state()),records});
   assert.deepEqual(direct.data.records, records);
-  // The same result is consumed by index, then by both index and alias.
-  const repeat = await batch([get,{name:get.name,args:{owner:ref('0.owner')}},replace]);
+  // Grow the reply before borrowing a whole record array from the first
+  // result. Its literal schema references remain data on the second use.
+  const repeat = await batch([get,{name:get.name,args:{owner:ref('0.owner')}},
+    {...replace,args:{...replace.args,records:ref('before.data.records')}}]);
   assert.equal(repeat.completed,3,JSON.stringify(repeat));
   assert.deepEqual(repeat.results.slice(1).map(row=>row.result),[direct,direct]);
   assert.deepEqual(await state(),direct);

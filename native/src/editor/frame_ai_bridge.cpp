@@ -567,7 +567,17 @@ using BatchRefs = std::vector<BatchLeaf>;
 struct BatchStep {
     BatchRefs refs;
     uint32_t lastUse = 0;
-    CommandResult result;
+    bool ok = false;
+    // Public bindings borrow the JSON in the reply by offset. The legacy
+    // protocol embeds an escaped status and needs its original text and ID.
+    size_t offset = 0, bytes = 0;
+    EntityId affectedEntity = EntityId::invalid();
+    std::string legacyMessage;
+};
+struct BatchInput {
+    std::span<const BatchStep> previous;
+    std::span<const BatchLeaf> refs;
+    std::string_view reply;
 };
 
 // The public API checks argument shapes and malformed placeholders before
@@ -777,15 +787,14 @@ const JsonVal* sceneInputSchema(std::string_view name) {
     return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
 }
 
-CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const BatchStep> previous,
-                            const SceneStore& scene, bool legacy) {
-    const CommandResult* source = nullptr;
+CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bool legacy) {
+    const BatchStep* source = nullptr;
     JsonVal decoded;
-    auto resolveSingleRef = [&](const CommandResult& prev, std::string_view field, JsonVal& outResolved) -> bool {
+    auto resolveSingleRef = [&](const BatchStep& prev, std::string_view field, JsonVal& outResolved) -> bool {
         if (legacy && field.starts_with("value.")) field.remove_prefix(6);
         if (legacy && field == "message") {
             outResolved.kind = JsonVal::Kind::String;
-            outResolved.sVal = prev.message;
+            outResolved.sVal = prev.legacyMessage;
             return true;
         }
         if (legacy && (field == "guid" || field == "hash")) {
@@ -806,10 +815,11 @@ CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const Bat
         if (source != &prev) {
             source = nullptr;
             decoded = {};
-            if (!JsonParser(prev.message).parse(decoded)) {
+            const auto text = legacy ? std::string_view(prev.legacyMessage) : batch.reply.substr(prev.offset, prev.bytes);
+            if (!JsonParser(text).parse(decoded)) {
                 if (!legacy || !field.empty()) return false;
                 outResolved.kind = JsonVal::Kind::String;
-                outResolved.sVal = prev.message;
+                outResolved.sVal = prev.legacyMessage;
                 return true;
             }
             source = &prev;
@@ -845,15 +855,15 @@ CommandResult bindBatchRefs(std::span<const BatchLeaf> refs, std::span<const Bat
         return false;
     };
 
-    for (const auto& [leaf, binding] : refs) {
+    for (const auto& [leaf, binding] : batch.refs) {
         std::string_view ref;
         if (!extractRefSpec(*leaf, ref, legacy)) return {false, "Malformed batch reference", {}, "INVALID_ARGUMENT"};
         const auto [index, length] = binding;
-        if (index >= previous.size() || !previous[index].result.ok)
+        if (index >= batch.previous.size() || !batch.previous[index].ok)
             return {false, "Unknown batch result: " + std::string(ref.substr(0, length)), {}, "INVALID_ARGUMENT"};
         const auto field = length < ref.size() ? ref.substr(length + 1) : std::string_view{};
         JsonVal resolved;
-        if (!resolveSingleRef(previous[index].result, field, resolved))
+        if (!resolveSingleRef(batch.previous[index], field, resolved))
             return {false, "Unknown batch result path: " + std::string(ref), {}, "INVALID_ARGUMENT"};
         *leaf = std::move(resolved);
     }
@@ -946,16 +956,15 @@ bool preflightBatchCall(JsonVal& callObj,
 CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& toolName,
                                  CommandBus& bus,
                                  SceneStore& scene,
-                                 std::span<const BatchStep> previous = {},
                                  uint32_t ticket = 0, bool legacy = false,
-                                 std::span<const BatchLeaf> refs = {}) {
+                                 const BatchInput& batch = {}) {
     const auto* foundSchema = bus.schema(toolName);
     if (!foundSchema) {
         return {false, "Unknown tool: " + toolName, {}, "UNKNOWN_TOOL"};
     }
 
-    if (!refs.empty()) {
-        auto bound = bindBatchRefs(refs, previous, scene, legacy);
+    if (!batch.refs.empty()) {
+        auto bound = bindBatchRefs(batch, scene, legacy);
         if (!bound.ok) return bound;
     }
 
@@ -1025,7 +1034,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     // or a missing owner can mask an invalid sibling. Unbound steps passed
     // these checks during preflight.
     const bool writes = toolName == "fields.write" && (!argsV || argsV->find("writes") || !argsV->find("name"));
-    if ((!ticket && (typed || create || update || writes)) || !refs.empty()) {
+    if ((!ticket && (typed || create || update || writes)) || !batch.refs.empty()) {
         if (const auto* schema = commandInputSchema(toolName, legacy)) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
@@ -1321,19 +1330,19 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const auto& c = listArr.aVal[i];
             const auto* command = c.find("name");
             if (!command) command = c.find("tool");
-            const auto& refs = plan[i].refs;
-            CommandResult r = invokeToolFromJson(c, command->sVal, bus, scene,
-                                                 std::span(plan).first(i), ticket, op != "call", refs);
-            // Numeric and named references share one source. Drop its second
-            // copy after the last consumer, even on a partially bound step.
-            for (const auto& leaf : refs) {
+            auto& step = plan[i];
+            // Reacquire the view after any growth. No view survives dispatch.
+            CommandResult r = invokeToolFromJson(c, command->sVal, bus, scene, ticket, op != "call",
+                                                 {std::span(plan).first(i), step.refs, oss.view()});
+            for (const auto& leaf : step.refs) {
                 *leaf.value = JsonVal{};
                 auto& source = plan[leaf.binding.source];
-                if (source.lastUse == i) std::string{}.swap(source.result.message);
+                if (source.lastUse == i && op != "call") std::string{}.swap(source.legacyMessage);
             }
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
             decision = bus.service.step(ticket, r.ok);
+            step.ok = r.ok;
             if (op == "call") {
                 oss << "{\"index\":" << i << ",\"name\":" << jsonEscape(command->sVal)
                     << ",\"ok\":" << (r.ok ? "true" : "false");
@@ -1345,7 +1354,10 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                     // Store the same JSON value that later references see.
                     // The low-level protocol keeps its original status text.
                     if (!data) r.message = "{\"message\":" + jsonEscape(r.message) + "}";
-                    oss << ",\"result\":" << r.message;
+                    oss << ",\"result\":";
+                    step.offset = oss.view().size();
+                    step.bytes = r.message.size();
+                    oss << r.message;
                 } else {
                     const auto* code = r.code ? r.code :
                         commandSpec(command->sVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
@@ -1355,8 +1367,11 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 oss << "}";
             } else {
                 oss << serializeResult(r, scene);
+                if (r.ok && step.lastUse) {
+                    step.affectedEntity = r.affectedEntity;
+                    step.legacyMessage = std::move(r.message);
+                }
             }
-            if (r.ok && plan[i].lastUse) plan[i].result = std::move(r);
             if (decision != Decision::Next) break;
         }
         bool rolledBack = false;
