@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace frame::editor {
@@ -596,6 +597,7 @@ private:
     Mat4d                                splineHandleLastDelta_  = Mat4d::identity();
     Mat4d                                splineHandleLatchDeltaInv_ = Mat4d::identity();
     std::vector<spline_edit::HandlePair> splineHandleLatchHandles_;
+    std::vector<std::pair<size_t, SplineFreeHandle>> splineHandleLatchFree_;
 
     // Interactive 3D Cubic UV Projection Box drag state
     bool  uvProjDrag_           = false;

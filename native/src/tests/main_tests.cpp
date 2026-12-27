@@ -5779,6 +5779,41 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
               "U4 quarter turn scales free and segment handles together");
     }
 
+    // Replaying the same absolute gizmo delta must not keep scaling a free handle.
+    {
+        SceneStore scene;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Spline;
+        desc.splineData.cage = spline_edit::makeCircleSpline(1.0, 2);
+        const auto& initial = desc.splineData.cage;
+        const Vec3d sibling = initial.segments[3].hb;
+        desc.splineData.cage.freeHandles = {{0, sibling, {}}};
+        const auto id = scene.createEntity(desc);
+        scene.evaluateHierarchy(jobs);
+        ViewportCamera camera(ViewKind::Right);
+        camera.setOrthoCenterAndHalfHeight({0, 0, 0}, 2.0);
+        camera.updateMatrices(16.0f / 9.0f, {0, 0, 0});
+        spline_edit::SplineSelection sel;
+        sel.selectHandle({0, true});
+        editor::TransformGizmo gizmo;
+        Vec2f p{};
+        CHECK(camera.projectWorldToScreen(initial.vertices[0].pos + initial.segments[0].ha, 1280, 720, p) &&
+              gizmo.beginSplineDrag(scene, id, sel, camera, 1280, 720, 1.0f, p.x, p.y, editor::GizmoPart::MoveScreen),
+              "U4 begin spline handle drag");
+        auto drag = [&](float offset, bool independent) {
+            gizmo.updateSplineDrag(scene, sel, camera, 1280, 720, p.x + offset, p.y - offset, false, {}, independent);
+            const auto& cage = scene.splineData(id)->cage;
+            return cage.freeHandles.size() == 1 && length(cage.freeHandles[0].in - cage.segments[3].hb) < 1e-12;
+        };
+        CHECK(drag(20, false) && length(scene.splineData(id)->cage.segments[3].hb - sibling) > 1e-6 &&
+              drag(20, false) && drag(40, true) && drag(60, false) && drag(60, false),
+              "U4 free and segment siblings share one baseline across repeats, break and recouple");
+        gizmo.cancelSplineDrag(scene, &sel);
+        const auto& restored = scene.splineData(id)->cage;
+        CHECK(restored.freeHandles.size() == 1 && length(restored.freeHandles[0].in - sibling) < 1e-12,
+              "U4 cancellation restores original free handles");
+    }
+
     // U4. A segment masks the free handle on its own side, including a hard segment.
     {
         using Mode = spline_edit::TangentMode;

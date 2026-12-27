@@ -2633,19 +2633,35 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
     if (sel.activeHandle.isValid()) {
         // Latch current handle configuration on mid-drag Ctrl/Shift modifier changes so siblings never jump!
+        if (splineHandleHasLatch_)
+            for (const auto& [k, free] : splineHandleLatchFree_)
+                if (k >= sd->cage.freeHandles.size() || sd->cage.freeHandles[k].vertex != free.vertex)
+                    return false;
         if (!splineHandleHasLatch_) {
             splineHandleHasLatch_      = true;
             splineHandleBreakLatch_    = breakHandle;
             splineHandleLatchHandles_  = splineBeforeHandles_;
             splineHandleLatchDeltaInv_ = Mat4d::identity();
+            splineHandleLatchFree_.clear();
+            if (sel.activeHandle.segIdx < sd->cage.segments.size()) {
+                const auto& edge = sd->cage.segments[sel.activeHandle.segIdx];
+                const u32 v = sel.activeHandle.isStart ? edge.a : edge.b;
+                for (size_t k = 0; k < sd->cage.freeHandles.size(); ++k)
+                    if (sd->cage.freeHandles[k].vertex == v)
+                        splineHandleLatchFree_.emplace_back(k, sd->cage.freeHandles[k]);
+            }
         } else if (breakHandle != splineHandleBreakLatch_) {
             splineHandleBreakLatch_ = breakHandle;
             splineHandleLatchHandles_.resize(sd->cage.segments.size());
             for (size_t k = 0; k < sd->cage.segments.size(); ++k) {
                 splineHandleLatchHandles_[k] = {sd->cage.segments[k].ha, sd->cage.segments[k].hb};
             }
+            for (auto& [k, free] : splineHandleLatchFree_) free = sd->cage.freeHandles[k];
             splineHandleLatchDeltaInv_ = Mat4d::inverseAffine(splineHandleLastDelta_);
         }
+        // The delta is absolute since the last latch. Replaying it on the
+        // previous preview would repeatedly scale and rotate the free handles.
+        for (const auto& [k, free] : splineHandleLatchFree_) sd->cage.freeHandles[k] = free;
         const Mat4d effDelta = Mat4d::mulAffine(localDelta, splineHandleLatchDeltaInv_);
         spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineHandleLatchHandles_, effDelta, breakHandle);
         splineHandleLastDelta_ = localDelta;
