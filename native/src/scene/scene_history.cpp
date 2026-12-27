@@ -568,7 +568,10 @@ u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, st
     u32 reclaimed = 0u;
     for (u32 i = 0; i < n; ++i) {
         if (refMask[i] == 0u) {
-            if (!meshes[i].positions.empty() || !meshes[i].indices.empty() || !meshes[i].name.empty()) {
+            // An empty interior slot can still retain cleared arrays or auxiliary channels.
+            if (!meshes[i].name.empty() || canonicalMeshHeapBytes(meshes[i]) != 0u) {
+                // Assigning an empty string can keep the old name allocation.
+                std::string{}.swap(meshes[i].name);
                 meshes[i] = CanonicalMesh{};
                 ++reclaimed;
             }

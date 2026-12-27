@@ -20269,6 +20269,14 @@ static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
               !meshes[0].indices.empty() && !meshes[2].indices.empty(),
               "W5.1 reclaimUnreferencedMeshes freed unreferenced slot 1 heap buffers while keeping slots 0 and 2");
 
+        meshes[1].positions.reserve(4096);
+        meshes[1].triEdgeFlags.reserve(12288);
+        meshes[1].normals.resize(8192);
+        meshes[1].name.reserve(4096);
+        CHECK(canonicalMeshHeapBytes(meshes[1]) > 0u && sc.reclaimUnreferencedMeshes(meshes) == 1u &&
+              canonicalMeshHeapBytes(meshes[1]) == 0u && sc.reclaimUnreferencedMeshes(meshes) == 0u,
+              "W5.1 reclaim also frees empty arrays and auxiliary channels once per unreferenced interior slot");
+
         // Creating a new procedural ParamSolid reuses dead slot 1 instead of growing meshes past 3!
         EntityCreateDesc sd{};
         sd.name = "ReusedSlotSphere";
