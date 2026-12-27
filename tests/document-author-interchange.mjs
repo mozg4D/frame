@@ -30,14 +30,14 @@ export async function authorInterchange(web,native,filter){
 
 // Opt in with --author-only --only=cost. Run the same sequence on a previous
 // release by supplying its public call adapter. Timings include host transport.
-export async function authorCost(call){
+export async function authorCost(call,sizes=[1,128],samplesPerSize=10){
   const samples={};
-  for(const size of [1,128]){
+  for(const size of sizes){
     await call('scene.new');
     const read=()=>call('authorData.get',{owner:'scene'});
     let state=await read();
     const block=samples[size]={write:[],noop:[],read:[]};
-    for(let revision=0;revision<14;revision++){
+    for(let revision=0;revision<4+samplesPerSize;revision++){
       const records=Array.from({length:size},(_,i)=>({
         id:guid(i+1),revision:i?0:revision,name:'Text '+i,kind:'source',refs:[],
         payload:{language:'text',text:'Record '+i+' '+(i?0:revision)+' '+'A'.repeat(64)}
@@ -56,7 +56,7 @@ export async function authorCost(call){
       if(revision>=4){block.write.push(elapsed);block.noop.push(noop);block.read.push(get);}
     }
     await history(call,'undo');
-    assert.equal((await read()).data.revision,13);
+    assert.equal((await read()).data.revision,3+samplesPerSize);
     await history(call,'redo');
     assert.deepEqual((await read()).data,state.data);
   }

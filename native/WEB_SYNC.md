@@ -2,6 +2,31 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3w Author record interchange
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/ec812c74524a48519b208be7463d8bcb1e5ea0e1) · [Evidence](evidence/U3w.json) · Source `d6c8ff69` · `2026 27 dec 16:49` · Core `1a3e3815eb780d2fad0673783804349cdc985c458c6195f64a8bdedb7fe60932`
+
+**G11-01 and G11-06.** The portable [FrameValue codec](src/core/frame_value.cpp) now accounts for decoded literals and dictionary references separately, bounds container admission before allocation and writes homogeneous integer and double vectors with their compact tags. Native author JSON distinguishes safe integers, fractional values and signed zero. Other JSON callers retain their numeric contract. The [author planner](src/editor/author_contract.cpp) orders fixed schema fields before admission and moves the request into the accepted envelope. The WASM entry and desktop handler use this same decision. The browser snapshots JS descriptors without sorting opaque keys by locale. Native getters, validation and HASH export walk stored array ordinals. Map-only input uses a deterministic ID tie-break. The ordinal stays out of the wire format. Empty envelopes retain nonzero revisions.
+
+**Failure and recovery.** At 4,194,304 bytes a sort by record ID moved a repeated string across dictionary index 128. The saved document gained a byte and could no longer reopen. The previous Web snapshot could do the same to opaque keys. Both editors now round-trip the admitted order. They accept an edit reaching the limit and reject an edit exceeding it by one byte before publication, preserving pending Redo. Permutation alone preserves the current order and history. The direct author operation still has two host journals. The JS binary codec, desktop file adapter and live history owners remain in the inventory.
+
+**Checks.** The delivered pair ran 24 string and 16 vector routes, six tag checks, three reference-count cases (110, 111, 256), 16 dictionary routes and four mixed-number edits. These cover a return save and reopened edits on hardware WebGPU and DX12. The previous candidate failed the exact ID-order route on two machines. The additional HOME test with 10,000 repeated strings returned 4,190,208 bytes on both hosts at every reference count. The packaged EXE and offline HTML passed the command, export and isolated Player checks. Four focused native suites passed 542 assertions, the WASM matrix passed 227, the shared author checks passed 27 per host and the browser passed 882 Scene Control checks. Both link maps correspond to the actual delivery (identical PE code and WASM). The report covers reviewed decisions with their consumers, remaining independent writers and adapters. Registry counts do not establish shared behavior.
+
+**Independent check.** [LAB](https://github.com/mozg4D/frame/commit/e52ba22e89532ab8426570b52aa6799b7e841989) rebuilt the exact source with the same core ID. Its 16 dictionary routes, three reference-count checks and four mixed edits passed, including every 4,194,305-byte refusal with `INVALID_ARGUMENT` and pending Redo.
+
+**Measured API times in milliseconds.** The same headless Chromium 156, RTX 2080 Ti and DPR 1 compared three pairs in alternating runs. The workload edits the first of 128 source records, repeats the write and reads the owner. Each entry below shows median / p95 / maximum for 20 warmed edits including transport. The receipt includes cold, no-op, read and process samples. GPU frame time was outside the scope of this operation.
+
+| Host | Original f0c7990 | U3v | U3w |
+|---|---:|---:|---:|
+| PWA | 49.657 / 56.438 / 63.216 | 50.377 / 55.416 / 57.971 | 45.204 / 50.879 / 53.184 |
+| EXE | 3.549 / 3.792 / 3.861 | 4.032 / 4.893 / 5.201 | 3.761 / 3.864 / 3.926 |
+
+The first 20 single-record samples had slower tails. A separate 200-sample comparison found the same in-page write median of 1.0 ms and p95 of 1.3 ms on U3v vs 1.4 ms on U3w. Web transport-inclusive p95 rose from 2.693 to 2.879 ms. EXE p95 changed from 0.164 to 0.159 ms. Keep the small edit as a regression probe. The 128-record improvement does not extend to every size.
+
+**Physical cost against U3v.** The shell grew 106 bytes (+45 gzip9, −113 Brotli 11). WASM grew 3,336 bytes (+1,413 gzip9, +1,047 Brotli 11) with unchanged exports. Its largest direct export change was +301 bytes in `frame_wasm_author_plan_replace_v1`. EXE grew 14,361 bytes, including 12,288 code, 512 read-only data and 1,561 overlay bytes. Standalone HTML grew 1,947 bytes. The new bounds checks, packed encodings and ordered projections increased shared C++ source by 3,936 bytes. Desktop-only C++ fell 759 bytes. The receipt also compares the original baseline and separates headers from implementation.
+
+**Next.** G21-01 still needs reversible capacity planning, including prior Undo entries, cancelled copies and reserved identities. G15-03 and G15-04 still need atomic transfer of the complete remapped author graph. No broad manual acceptance, physical desktop input, live Hub routing, DPR 2 or other plugin verification in this slice.
+
 ## U3v Unified portable C++23/WASM `AuthorData` contract, outgoing closure, root merge & `FrameFields` perf
 
 [Measured pair](https://github.com/mozg4D/frame/tree/c0c7e8bf49777f1bb7a03894c29cfb3ecf93fd14) · [Evidence](evidence/U3v.json)
