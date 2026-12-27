@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import {isMainModule, runBrowserSuite} from './test-policy.mjs';
+
+// One public authoring fixture. Reopen its bytes for repeated gestures so that
+// occurrence tints, the camera anchor and every draw ID have the same inputs.
+export async function navigationFixture({count = 132, dense = false} = {}) {
+  const call = (name, args = {}) => frameAI.call(name, args);
+  await call('scene.new');
+  async function box(x, y, z, subdivision, auto = true) {
+    const cube = await call('scene.create', {type: 'cube', params: {'size x': x, 'size y': y, 'size z': z}});
+    const {hash} = await call('scene.convert', {id: cube.hash});
+    await call('scene.update', {id: hash, params: {mode: 'organic', subdivision, 'auto lod': auto}});
+    return hash;
+  }
+  const src = await box(100, 100, 100, 8);
+  if (dense) {
+    const mat = await call('material.create', {name: 'Panel', params: {h: 160, s: 50, l: 40}});
+    await call('material.assign', {id: src, material: mat.uid});
+    const base = await box(18, 24, 12, 2, false);
+    await call('material.assign', {id: base, material: mat.uid});
+    const fixed = await call('scene.create', {type: 'cloner', inputs: [base], params: {
+      type: 'matrix', 'count x': 24, 'count y': 24, 'count z': 1, 'spacing x': 4, 'spacing y': 4, 'spacing z': 0
+    }});
+    await call('scene.create', {type: 'instance', params: {object: fixed.hash}});
+  }
+  const copies = await call('scene.create', {type: 'cloner', inputs: [src], params: {type: 'radial', count}});
+  const {hash: nested} = await call('scene.create', {type: 'instance', params: {object: copies.hash}});
+  await call('scene.select', {ids: [nested], mode: 'object'});
+  await call('view.set', {index: 0, single: true, shading: 'solid-isoparms', focus: src});
+  const {base64} = await call('scene.export', {includeData: true});
+  return {src, nested, count, dense, base64};
+}
+
+async function raster() {
+  const r = frameEngine.renderer, {device, width, height} = r;
+  const bytesPerRow = Math.ceil(width / 64) * 256, size = bytesPerRow * height;
+  const read = device.createBuffer({size: size * 2, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  try {
+    const encoder = device.createCommandEncoder();
+    for (const [i, texture] of [r.cachedColor, r.triangleIds].entries())
+      encoder.copyTextureToBuffer({texture}, {buffer: read, bytesPerRow, offset: i * size}, [width, height]);
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const bytes = read.getMappedRange(), words = new Uint32Array(bytes, size);
+    const digest = async offset => [...new Uint8Array(await crypto.subtle.digest('SHA-256',
+      new Uint8Array(bytes, offset, size)))].map(n => n.toString(16).padStart(2, '0')).join('');
+    const color = await digest(0), ids = await digest(size);
+    let hits = 0, invalid = 0, sample = null, best = Infinity;
+    const total = frameEngine.scene.triangleCount;
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const value = words[y * (bytesPerRow / 4) + x];
+      if (!value) continue;
+      hits++;
+      if (value > total) invalid++;
+      const dist = (x - width / 2) ** 2 + (y - height / 2) ** 2;
+      if (dist < best) {
+        sample = {x: x + 0.5, y: y + 0.5, id: value};
+        best = dist;
+      }
+    }
+    read.unmap();
+    return {color, ids, hits, invalid, width, height, total, sample};
+  } finally { read.destroy(); }
+}
+
+async function navigationInput(page) {
+  const checks = [], timings = [];
+  function check(name, pass, detail) {
+    assert.ok(pass, name + ' ' + JSON.stringify(detail));
+    checks.push({name, pass: true, detail});
+  }
+  const call = (name, args = {}) => page.evaluate(([name,args]) => frameAI.call(name, args), [name,args]);
+  const adapter = await page.evaluate(() => {
+    const {vendor, architecture, isFallbackAdapter, description} = frameEngine.renderer.device.adapterInfo;
+    return {vendor, architecture, isFallbackAdapter, description, dpr: devicePixelRatio};
+  });
+  check('Hardware WebGPU at DPR 1', adapter.dpr === 1 && adapter.isFallbackAdapter === false &&
+    !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)), adapter);
+  const fixture = await page.evaluate(navigationFixture, {dense: true});
+  const {src, nested} = fixture;
+  const load = async () => {
+    await call('scene.open', {name: 'Navigation.hash', base64: fixture.base64});
+    await call('scene.select', {ids: [nested], mode: 'object'});
+    return (await call('view.set', {index: 0, single: true, shading: 'solid-isoparms', focus: src})).camera;
+  };
+  const near = await load(), far = near.slice();
+  for (let i = 8; i < 11; i++) far[i] *= 100;
+  const canvas = await page.locator('#frame-engine-canvas').boundingBox();
+  const x = Math.round(canvas.x + canvas.width * .67), y = Math.round(canvas.y + canvas.height * .35);
+  const set = camera => call('view.set', {index: 0, camera});
+  async function settle(coarse) {
+    await page.waitForFunction(({src,coarse}) => {
+      const scene = frameEngine.scene;
+      const patch = scene.meshes.find(m => m.hashId === src && !m.replicaMatrix)?.fastPatch;
+      return patch && (patch.activeLod < patch.fullLod) === coarse &&
+        !scene.lodFrameTimer && !scene.checkPatchLod && !(scene.lodMotionUntil > performance.now());
+    }, {src,coarse}, {timeout: 3000});
+    await page.evaluate(() => frameEngine.renderer.device.queue.onSubmittedWorkDone());
+  }
+  async function picture(coarse) {
+    await settle(coarse);
+    const result = await page.evaluate(raster);
+    check('Classified surface covers valid IDs', result.hits > 0 && !result.invalid, result);
+    const {point} = await call('view.pick', {x: canvas.x + result.sample.x, y: canvas.y + result.sample.y});
+    check('Pick at a covered sample returns a world position', point?.length === 3 && point.every(Number.isFinite), point);
+    return {...result, point};
+  }
+  const geometry = async () => {
+    const {positionsSHA256,indicesSHA256,finite,indicesValid} = await call('diagnostics.mesh', {id: src, geometry: true});
+    assert.ok(positionsSHA256 && indicesSHA256 && finite && indicesValid);
+    return {positionsSHA256,indicesSHA256};
+  };
+  const exact = await geometry();
+  await set(far);
+  const distant = await picture(true);
+  await set(near);
+  const close = await picture(false);
+  check('Near view restores more triangles than the distant view', close.total > distant.total, [close.total,distant.total]);
+
+  const watch = () => page.evaluate(() => {
+    const view = document.querySelector('#frame-engine-canvas'), r = frameEngine.renderer;
+    const events = [], frames = [], changes = [];
+    const start = performance.now(), before = frameEngine.scene.topologyRevision;
+    const atlas = r.navigationAtlas;
+    const listen = e => {
+      if (e.type === 'frame-engine-transform') changes.push(e.type);
+      else if (e.isTrusted) events.push({ms: performance.now() - start, type: e.type});
+    };
+    const types = ['pointermove', 'wheel', 'frame-engine-transform'];
+    for (const type of types) window.addEventListener(type, listen, true);
+    const observer = new MutationObserver(() => {
+      const {geometry,heldPointers} = JSON.parse(view.dataset.gpuPasses);
+      if (geometry) frames.push({ms: performance.now() - start, heldPointers, revision: frameEngine.scene.topologyRevision});
+    });
+    observer.observe(view, {attributeFilter: ['data-hover']});
+    window.endNavigationWatch = () => {
+      for (const type of types) window.removeEventListener(type, listen, true);
+      observer.disconnect();
+      delete window.endNavigationWatch;
+      return {events, frames, changes, before, after: frameEngine.scene.topologyRevision,
+        packed: atlas?.packed.size, sameHeap: !!atlas && atlas.heap === r.navigationAtlas?.heap};
+    };
+  });
+  const finish = () => page.evaluate(() => window.endNavigationWatch());
+  const mouse = page.mouse;
+  await mouse.move(x, y);
+  await watch();
+  await mouse.down({button: 'left'});
+  let held;
+  try {
+    await mouse.move(x + 84, y + 32, {steps: 12});
+    await settle(false);
+    const count = () => page.evaluate(() => frameEngine.renderer.geometryFrames);
+    const frames = await count();
+    await page.waitForTimeout(360);
+    check('Held orbit with a settled tier produces no geometry work', await count() === frames, frames);
+    await mouse.move(x + 58, y + 16, {steps: 4});
+    await page.waitForFunction(n => frameEngine.renderer.geometryFrames > n, frames, {timeout: 1000});
+  } finally {
+    await mouse.up({button: 'left'});
+    held = await finish();
+  }
+  check('Trusted resumed orbit makes frames without edits', held.events.length >= 2 &&
+    held.frames.some(f => f.heldPointers === 1) && !held.changes.length, held);
+  await set(near);
+  await mouse.move(x, y);
+  await settle(false);
+  await watch();
+  let zoom;
+  const start = performance.now();
+  try {
+    for (let i = 0; i < 16; i++) await mouse.wheel(0, 260);
+    await settle(true);
+  } finally { zoom = await finish(); }
+  const ms = performance.now() - start;
+  timings.push({name: 'Wheel and automatic assembly detail', ms, budgetMs: 2000});
+  check('Real wheel input settles without another draw or transform', ms < 2000 &&
+    zoom.events.some(e => e.type === 'wheel') && zoom.frames.length && !zoom.changes.length &&
+    zoom.after > zoom.before, zoom);
+  check('Cached smaller tiers retain the dense geometry allocation', zoom.packed >= 512 && zoom.sameHeap, zoom);
+
+  await set(near);
+  assert.deepEqual(await picture(false), close, 'Restored full pixels, IDs and cursor hit');
+  await set(far);
+  assert.deepEqual(await picture(true), distant, 'Restored distant pixels, IDs and cursor hit');
+  assert.deepEqual(await geometry(), exact, 'Geometry reads pin canonical detail after a distant frame');
+  await set(near);
+  await settle(false);
+  const exported = async () => page.evaluate(async () => {
+    const {base64} = await frameAI.call('scene.export', {format: 'stl', includeData: true});
+    const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+    const count = new DataView(bytes.buffer).getUint32(80, true);
+    return {count, size: bytes.length, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))};
+  });
+  const full = await exported();
+  check('STL has visible geometry', full.count > 0 && full.size === 84 + 50 * full.count, full.count);
+  await set(far);
+  await settle(true);
+  assert.deepEqual(await exported(), full, 'Export is independent of the displayed tier');
+  const reopened = await load();
+  assert.deepEqual(reopened, near, 'Reopened focus');
+  await set(near);
+  assert.deepEqual(await picture(false), close, 'Reopened scene has fresh bindings and the same full raster');
+  checks.push({name: 'Exact reads, exports, hits and reopen', pass: true});
+
+  // Use a full-detail orthographic view beside the distant perspective view.
+  await set(far);
+  await settle(true);
+  await call('view.set', {index: 1, single: false, focus: src});
+  const quad = await call('view.set', {index: 0});
+  await settle(false);
+  const single = await call('view.set', {index: 0, single: true, camera: far});
+  await settle(true);
+  check('Finest visible view wins until returning to single perspective',
+    !quad.single && single.single && quad.camera.slice(0, 12).every((v, i) => v === far[i]), {quad, single});
+  await call('scene.select', {ids: [src], mode: 'polygon'});
+  await set(far);
+  await settle(false);
+  const red = await call('material.create', {name: 'Mask', params: {h: 5, s: 90, l: 50}});
+  await call('material.assign', {id: src, material: red.uid, faces: [0]});
+  await call('scene.select', {ids: [nested], mode: 'object'});
+  await set(near);
+  await set(far);
+  await settle(false);
+  const mask = await call('diagnostics.appearance', {id: src, faces: [0]});
+  check('Masked full-detail face remains attached after camera switches',
+    mask.materials.findLast(m => m.samples[0].selected)?.material === red.uid, mask);
+  assert.deepEqual(await geometry(), exact, 'A face mask does not edit the surface');
+  return {checks, timings};
+}
+
+export const navigationInputBrowserStages = [{id: 'navigationInput', run: navigationInput, isolated: true}];
+if (isMainModule(import.meta.url))
+  await runBrowserSuite('navigation-input-browser', navigationInputBrowserStages, {cli: true});
