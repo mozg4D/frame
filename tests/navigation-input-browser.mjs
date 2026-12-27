@@ -31,20 +31,22 @@ export async function navigationFixture({count = 132, dense = false} = {}) {
   return {src, nested, count, dense, base64};
 }
 
-async function raster() {
+async function raster(colorOnly = false) {
   const r = frameEngine.renderer, {device, width, height} = r;
   const bytesPerRow = Math.ceil(width / 64) * 256, size = bytesPerRow * height;
-  const read = device.createBuffer({size: size * 2, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  const targets = colorOnly ? [r.cachedColor] : [r.cachedColor, r.triangleIds];
+  const read = device.createBuffer({size: size * targets.length, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
   try {
     const encoder = device.createCommandEncoder();
-    for (const [i, texture] of [r.cachedColor, r.triangleIds].entries())
+    for (const [i, texture] of targets.entries())
       encoder.copyTextureToBuffer({texture}, {buffer: read, bytesPerRow, offset: i * size}, [width, height]);
     device.queue.submit([encoder.finish()]);
     await read.mapAsync(GPUMapMode.READ);
-    const bytes = read.getMappedRange(), words = new Uint32Array(bytes, size);
+    const bytes = read.getMappedRange();
     const digest = async offset => [...new Uint8Array(await crypto.subtle.digest('SHA-256',
       new Uint8Array(bytes, offset, size)))].map(n => n.toString(16).padStart(2, '0')).join('');
-    const color = await digest(0), ids = await digest(size);
+    if (colorOnly) return digest(0);
+    const words = new Uint32Array(bytes, size), color = await digest(0), ids = await digest(size);
     let hits = 0, invalid = 0, sample = null, best = Infinity;
     const total = frameEngine.scene.triangleCount;
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
@@ -63,7 +65,7 @@ async function raster() {
   } finally { read.destroy(); }
 }
 
-async function navigationInput(page) {
+async function navigationHost(page) {
   const checks = [], timings = [];
   function check(name, pass, detail) {
     assert.ok(pass, name + ' ' + JSON.stringify(detail));
@@ -76,6 +78,11 @@ async function navigationInput(page) {
   });
   check('Hardware WebGPU at DPR 1', adapter.dpr === 1 && adapter.isFallbackAdapter === false &&
     !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)), adapter);
+  return {checks, timings, check, call};
+}
+
+async function navigationInput(page) {
+  const {checks, timings, check, call} = await navigationHost(page);
   const fixture = await page.evaluate(navigationFixture, {dense: true});
   const {src, nested} = fixture;
   const load = async () => {
@@ -250,6 +257,63 @@ async function navigationInput(page) {
   return {checks, timings};
 }
 
-export const navigationInputBrowserStages = [{id: 'navigationInput', run: navigationInput, isolated: true}];
+async function wireNavigation(page) {
+  const {checks, timings, check, call} = await navigationHost(page);
+  const {src, nested} = await page.evaluate(navigationFixture, {count: 12});
+  const small = {vertices: [-76,-20,70, 43,51,69, 46,-63,63], indices: [0,1,2]};
+  const {hash} = await call('mesh.create', {...small, storage: 'texture'});
+  const large = {vertices: [], indices: []};
+  for (let y = 0; y <= 40; y++) for (let x = 0; x <= 40; x++) {
+    const i = y * 41 + x;
+    large.vertices.push(x * 3 - 60, y * 3 - 60, 0);
+    if (x && y) large.indices.push(i - 42, i - 1, i, i - 42, i, i - 41);
+  }
+  await call('mesh.create', large);
+  await page.mouse.move(2, 2);
+  await call('view.set', {index: 0, single: true, shading: 'wireframe', focus: src});
+  await page.waitForFunction(() => !!frameEngine.renderer.wireRaster?.tileView);
+  const rows = await page.evaluate(id => {
+    const r = frameEngine.renderer, list = frameEngine.scene.meshes;
+    const edges = list.flatMap(m => (m.parts || [m]).map(p => p.wireRaster?.edges || 0));
+    return {short: edges.filter(n => n && n <= 4096).length, long: edges.filter(n => n > 4096).length,
+      paged: list.some(m => m.hashId === id && m.paged && m.parts.some(p => p.wireRaster)),
+      lanes: r.wireRaster.tile.width * r.wireRaster.tile.height};
+  }, hash);
+  check('Wire uses paged and buffer rows alongside a long compute row',
+    rows.lanes === 16 && rows.short > 12 && rows.long > 0 && rows.paged, rows);
+  // Compare the full color attachment against the same shader run only in compute.
+  const render = async tiles => {
+    await page.evaluate(tiles => {
+      const w = frameEngine.renderer.wireRaster;
+      window.__wireTiles ??= w.tiles;
+      w.tiles = tiles ? window.__wireTiles : null;
+    }, tiles);
+    await call('diagnostics.frame', {frames: 2});
+    return page.evaluate(raster, true);
+  };
+  const colors = new Set();
+  try {
+    for (const [shading, ids] of [['wireframe', []], ['wireframe', [nested]], ['isoparms', [hash]]]) {
+      await call('view.set', {shading});
+      await call('scene.select', {ids, mode: 'object'});
+      const before = await render(false), after = await render(true);
+      check(shading + ' compute and tile pixels agree for ' + ids.length + ' selected',
+        before === after, {before, after});
+      colors.add(after);
+    }
+  } finally {
+    await page.evaluate(() => {
+      if (window.__wireTiles) frameEngine.renderer.wireRaster.tiles = window.__wireTiles;
+      delete window.__wireTiles;
+    });
+  }
+  check('Selection and Isoparms change the visible result', colors.size === 3);
+  return {checks, timings};
+}
+
+export const navigationInputBrowserStages = [
+  {id: 'navigationInput', run: navigationInput, isolated: true},
+  {id: 'wireNavigation', run: wireNavigation, isolated: true}
+];
 if (isMainModule(import.meta.url))
   await runBrowserSuite('navigation-input-browser', navigationInputBrowserStages, {cli: true});

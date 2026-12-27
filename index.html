@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-u5IRifFRvd3BLCoM+I47UNPUtK3R/bqFDxSWpI0FaKw=">
-<meta name="frame-version" content="2026 27 dec 22:43">
+<meta name="frame-version" content="2026 27 dec 23:22">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -50033,25 +50033,26 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
 
 // END native-materials-render
 
-    // Compute coverage avoids fixed-function line setup; all unique edges, including back edges, remain.
+    // All unique edges, including back edges, use the same diamond coverage test.
     function ensureWireRaster(r){
       if(r.wireRasterInit)return r.wireRasterInit;
       r.wireRasterInit=(async()=>{
         const d = r.device,
+          visibility = GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT,
           globalLayout = d.createBindGroupLayout({
             entries: [
-              { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-              { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }
+              { binding: 0, visibility, buffer: { type: 'uniform' } },
+              { binding: 1, visibility, buffer: { type: 'storage' } }
             ]
           }),
           edgeLayout = d.createBindGroupLayout({
             entries: [
               ...[0, 1, 2, 3, 5].map(binding => ({
-                    binding, visibility: GPUShaderStage.COMPUTE,
+                    binding, visibility,
                     buffer: { type: binding === 2 || binding === 3 ? 'uniform' : 'read-only-storage' }
                   })),
               {
-                binding: 4, visibility: GPUShaderStage.COMPUTE,
+                binding: 4, visibility,
                 texture: { sampleType: 'uint', viewDimension: '2d-array' }
               }
             ]
@@ -50068,6 +50069,17 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
  fn mark(p:vec2i,a:vec2f,b:vec2f,color:u32){if(all(p>=vec2i(0))&&all(p<vec2i(c.frame.xy))&&diamond(a,b,p)){let index=u32(p.y)*u32(c.frame.x)+u32(p.x);if(atomicLoad(&pixels[index])<color){atomicMax(&pixels[index],color);}}}
  ${splineWireHighlightWGSL("splineEdges")}
  fn rasterEdge(edge:u32,frame:ObjectFrame,baseColor:u32){let ab=lines[edge];var color=baseColor;if((count.y&2u)!=0u&&splineEdges[0]!=0u&&((splineEdges[1u+count.w+(edge>>5u)]>>(edge&31u))&1u)!=0u){color=pack4x8unorm(vec4f(.18095,.3542,.4158,1));}if((count.y&4u)!=0u){var state=splineLineHighlight(edge,count.w,count.x);if(state==4u){state=splineHighlight(position(ab.x),position(ab.y));}if(state!=0u){color=pack4x8unorm(vec4f(splineHighlightColor(state),1));}}var a=projectFrame(ab.x,frame);var b=projectFrame(ab.y,frame);let pa=array<f32,6>(a.x+a.w,a.w-a.x,a.y+a.w,a.w-a.y,a.z,a.w-a.z);let pb=array<f32,6>(b.x+b.w,b.w-b.x,b.y+b.w,b.w-b.y,b.z,b.w-b.z);var lo=0.;var hi=1.;for(var i=0;i<6;i++){if(pa[i]<0.&&pb[i]<0.){return;}if(pa[i]<0.||pb[i]<0.){let t=pa[i]/(pa[i]-pb[i]);if(pa[i]<0.){lo=max(lo,t);}else{hi=min(hi,t);}}}if(lo>=hi){return;}let delta=b-a;b=a+delta*hi;a+=delta*lo;let p=round((a.xy/a.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let q=round((b.xy/b.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let v=q-p;let axis=select(1u,0u,abs(v.x)>=abs(v.y));if(abs(v[axis])<1e-10){return;}let other=1u-axis;let begin=max(0,i32(floor(min(p[axis],q[axis]))));let end=min(i32(c.frame[axis])-1,i32(floor(max(p[axis],q[axis]))));for(var i=begin;i<=end;i++){let t=(f32(i)+.5-p[axis])/v[axis];let side=i32(floor(p[other]+t*v[other]));var pixel=vec2i(0);pixel[axis]=i;pixel[other]=side;mark(pixel,p,q,color);pixel[other]=side-1;mark(pixel,p,q,color);pixel[other]=side+1;mark(pixel,p,q,color);}}
+ // Each instance covers 16 fragments. Issue one invocation per edge in the
+ // same render pass so unrelated short rows can update the atomic mask together.
+ struct WireTile { @builtin(position) position:vec4f, @location(0) @interpolate(flat) base:u32 }
+ @vertex fn tile(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->WireTile{
+   return WireTile(vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1),i*16u);
+ }
+ @fragment fn shortRow(t:WireTile)->@location(0) u32{
+   let edge=t.base+u32(t.position.x)+4u*u32(t.position.y);
+   if(edge<count.x){rasterEdge(edge,f,count.z);}
+   return 0u;
+ }
  @compute @workgroup_size(128) fn raster(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let edge=id.x+id.y*groups.x*128u;if(edge<count.x){rasterEdge(edge,f,count.z);}}
  @group(2) @binding(0) var<storage,read> frames:array<ObjectFrame>;
  @group(2) @binding(1) var<storage,read> colors:array<u32>;
@@ -50082,7 +50094,12 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
    let v=(q-p)*request[0].zw;let offset=(request[0].xy-p)*request[0].zw;let t=clamp(dot(offset,v)/max(dot(v,v),1e-20),0.,1.);let residual=offset-t*v;let distance=dot(residual,residual);if(distance>64.){return;}
    let depth=clamp(mix(a.z/a.w,b.z/b.w,t),0.,1.);let key=(u32(round(distance*256.))<<16u)|u32(depth*65534.);atomicMin(&pixels[bitcast<u32>(request[1].x)],key);
  }
- `}),compute=await d.createComputePipelineAsync({layout:d.createPipelineLayout({bindGroupLayouts:[globalLayout,edgeLayout]}),compute:{module,entryPoint:'raster'}});
+ `}),layout=d.createPipelineLayout({bindGroupLayouts:[globalLayout,edgeLayout]});
+        const [compute,tiles]=await Promise.all([
+          d.createComputePipelineAsync({layout,compute:{module,entryPoint:'raster'}}),
+          d.createRenderPipelineAsync({layout,vertex:{module,entryPoint:'tile'},
+            fragment:{module,entryPoint:'shortRow',targets:[{format:'r32uint',writeMask:0}]}})
+        ]);
         const requestLayout = d.createBindGroupLayout({
             entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }]
           }),
@@ -50110,7 +50127,7 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
             primitive: { topology: 'triangle-list' },
             depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' }
           });
-        if(renderer!==r||r.dead)return;r.wireRaster={compute,present,pick,replicas,replicasLayout,targets:new Map()};draw();
+        if(renderer!==r||r.dead)return;r.wireRaster={compute,tiles,present,pick,replicas,replicasLayout,targets:new Map()};draw();
       })().catch(editError);return r.wireRasterInit;
     }
     function clearWirePixels(r, view = null) {
@@ -50128,6 +50145,8 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
         }
         return;
       }
+      releaseGPU(wire.tile);
+      wire.tile=wire.tileView=null;
       for (const t of targets.values()) releaseGPU(t.pixels);
       targets.clear();
       wire.pixels = null;
@@ -50271,9 +50290,14 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
       let visible=0,calls=0,instances=0;
       const markCage=shadingMode==='isoparms'&&elementMode!=='object';
       const selectedSet=!globalThis.frameHTMLPlayer&&elementMode==='object'&&objectSelection.length?new Set(objectSelection):null;
-      function dispatch(row,instances=1){
+      // Keep long rows and ordered replica batches in compute. A fresh dispatch
+      // per small part serializes access to the same pixel buffer during navigation.
+      const short=wire.tiles&&scene.meshes.length>1?[]:null;
+      function dispatch(row,instances=0){
+        if(!row.edges)return;
+        if(short&&!instances&&row.edges<=4096){short.push(row);return;}
         const groups=Math.ceil(row.edges/128),nx=Math.min(groups,limit);
-        if(nx){pass.setBindGroup(1,row.group);pass.dispatchWorkgroups(nx,Math.ceil(groups/nx),instances);}
+        pass.setBindGroup(1,row.group);pass.dispatchWorkgroups(nx,Math.ceil(groups/nx),instances||1);
       }
       function drawMesh(mesh){
         if((include&&!include(mesh))||!meshVisible(mesh)||(shadingMode==='isoparms'&&mesh.splineGenerated&&replicaDisplay(mesh)&&!replicaDisplay(mesh).booleanSeamOnly))return;
@@ -50310,6 +50334,22 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
         for(const mesh of scene.meshes)drawMesh(mesh);
       }
       pass.end();
+      if(short?.length){
+        if(!wire.tileView){
+          wire.tile=makeWireIDTarget(r,4,4,'wire edge lanes');
+          wire.tileView=wire.tile.createView();
+        }
+        const batch=encoder.beginRenderPass({colorAttachments:[
+          {view:wire.tileView,loadOp:'clear',storeOp:'discard',clearValue:[0,0,0,0]}
+        ]});
+        batch.setPipeline(wire.tiles);
+        batch.setBindGroup(0,target.global);
+        for(const row of short){
+          batch.setBindGroup(1,row.group);
+          batch.draw(3,Math.ceil(row.edges/16));
+        }
+        batch.end();
+      }
       r.replicaDraws??=new Map();r.replicaDraws.set(viewIndex,{instances,calls,previewInstances:0});
       return {wire,paint:target.paint,visible};
     }
