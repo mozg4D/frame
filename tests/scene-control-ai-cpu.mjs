@@ -260,7 +260,8 @@ const {creationSanityCPUChecks} = await (async () => {
   });
   check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(K.primitive(type,params),legacy.primitive(type,params));});
   const definitionSource=extractBetween(html,'const approximation =','const generatorTypes');
-  const definitions=Function('boltLabels',definitionSource+';return definitions;')({}),defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));
+  const {definitions,defaults}=Function('boltLabels',definitionSource+'\n'+extractStatement(html,'const defaults = fields =>')+
+   ';return {definitions,defaults};')(globalThis.frameWasm.hardwareCatalogue().boltLabels);
   const types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'];
   const codecSource=extractFunction(html,'createFrameSplineCodec');
   const codec=Function('defaults','definitions',codecSource+';return createFrameSplineCodec;')(defaults,definitions)(types);
@@ -269,6 +270,15 @@ const {creationSanityCPUChecks} = await (async () => {
   for(const [type,params]of anchored.slice(0,2).concat(anchored.slice(3,5),anchored.slice(6,8),anchored.slice(9,11)))check(type+' single origin contract survives native typed serialization',()=>{
    const accepted=Object.fromEntries(Object.entries(params).filter(([key])=>Object.hasOwn(definitions[type][2],key))),shape=life.shape({type,params:accepted}),bytes=codec.encode(shape),decoded=codec.decode(bytes.slice()),n={};life.restore(n,decoded);assert.deepEqual(K.primitive(type,n.params),K.primitive(type,params));assert.deepEqual(Array.from(codec.encode(life.shape(n))),Array.from(bytes));assert.deepEqual(Object.keys(shape).sort(),['params','type']);
   });
+  for(const [family,size,length] of [['DIN 912','M20',30],['DIN 912','M6',75],['ISO 7380-1','M6',30]])
+   check(family+' '+size+' keeps its family and exact typed bytes on reopen',()=>{
+    const params={...defaults(definitions.bolt[2]),type:family,size,length};
+    const bytes=codec.encode(life.shape({type:'bolt',params})),decoded=codec.decode(bytes.slice()),n={};
+    assert.equal(Object.hasOwn(decoded.params,'type'),family!=='DIN 912');
+    life.restore(n,decoded);
+    assert.deepEqual(n.params,params);
+    assert.deepEqual(codec.encode(life.shape(n)),bytes);
+   });
   check('Primitive codec safely ignores trailing future SPL1 bytes without mutating params',()=>{for(const type of ['square','cube','cylinder','tube','circle']){const bytes=codec.encode({type,params:{}}),base=codec.decode(bytes.slice());for(const suffix of [[0],[1],[2],[1,1]])assert.deepEqual(codec.decode(Uint8Array.from([...bytes,...suffix])),base);}});
   check('Runtime has one primitive contract without an opt-in origin property',()=>assert.ok(!html.includes('mountingOrigin')));
   const anchorAt=performance.now();for(let i=0;i<2000;i++){const [type,params]=anchored[i%anchored.length];K.primitive(type,params);}const anchorMs=performance.now()-anchorAt;timings.push({name:'2000 complete anchored primitive cage builds',ms:anchorMs,budget:2000});check('Anchored primitive cage builds bounded latency',()=>assert.ok(anchorMs<2000));
@@ -394,6 +404,14 @@ async function sceneCreateNameCPUChecks(){
    const n=await h.call({type:c.type,params:c.params});check(c.type+' omitted name follows final parameters',()=>assert.equal(n.name,c.auto));
   }
   for(const [type,expected]of [['nut','regular M6'],['washer','DIN 125 M6'],['bolt','DIN 912 M6*20'],['tree','Oak']])check('Native UI '+type+' default name is unchanged',()=>assert.equal(h.ui(type).name,expected));
+  for(const params of [{size:'M20',length:30},{size:'M6',length:75},{type:'ISO 7380-1',size:'M6',length:30}]){
+   const made=await h.call({type:'bolt',params});
+   const family=params.type||'DIN 912';
+   check('Create resolves '+family+' before size and length admission',()=>{
+    assert.equal(made.params.type,family);
+    assert.equal(made.name,family+' '+params.size+'*'+params.length);
+   });
+  }
   const before=h.count();await assert.rejects(h.call({type:'nut',name:'Nut',params:{type:'high',size:'M999'}}),/not listed/);check('Invalid hardware parameters reject before creation',()=>assert.equal(h.count(),before));
   const defaults=await h.call({type:'nut',name:'Nut'}),automatic=await h.call({type:'nut'});
   check('Explicit label without parameters overrides only the name',()=>{assert.equal(defaults.name,'Nut');assert.deepEqual(defaults.params,automatic.params);assert.equal(automatic.name,'regular M6');});

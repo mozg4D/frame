@@ -13455,6 +13455,7 @@ const node = id => frameLookupNode(id);
 const current = () => node(selectedTag?.owner||(selected.has(focusId)?focusId:[...selected][0]));
 const defaults = fields => {
   const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));
+  if(fields===definitions.bolt[2])values.type='DIN 912';
   if(fields===definitions.tree[2])Object.assign(values,{type:'oak'});
   if(fields===definitions.car[2])values['color preset']='blue';
   return values;
@@ -17308,7 +17309,6 @@ function create(type, parent=null, name=definitions[type][0], append=false) {
   const n={id:'n'+(++serial),type,name,parent,folded:false,visible:true,enabled:true,tags:[],params:defaults(definitions[type][2]),transform:[0,0,1,0,0,1,0,0,1]};
   if (FramePlugins.owner(n))
     n.nativeHash = crypto.randomUUID().replaceAll('-', '');
-  if (type === 'bolt') n.params.type = 'DIN 912';
   if (type === 'cloner') n.params.type = 'matrix';
   if (type === 'sweep') n.params.movement = 'tangent';
   if (type === 'render') {

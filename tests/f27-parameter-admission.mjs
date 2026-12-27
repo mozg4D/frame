@@ -410,6 +410,21 @@ async function editor(host, call) {
   await reject('scene.create',{type:'cube',params:{diameter:10}});
   await reject('scene.create',{type:'spline_patch',params:{mode:'other'}});
   await reject('scene.create',{type:'unite',params:{fast:1}});
+  for (const params of [{size:'M20',length:30},{size:'M6',length:75},{type:'ISO 7380-1',size:'M6',length:30}]) {
+    const family = params.type || 'DIN 912';
+    const offer = await call('scene.catalogue',{type:'bolt',params});
+    const made = await call('scene.create',{type:'bolt',params});
+    for (const value of [offer.params,made.params]) {
+      assert.equal(value.type,family);
+      assert.equal(value.size,params.size);
+      assert.equal(value.length,params.length);
+    }
+    assert(offer.lengths.includes(params.length));
+  }
+  for (const name of ['scene.catalogue','scene.create'])
+    for (const [size,length] of [['M20',30],['M6',75]])
+      await reject(name,{type:'bolt',params:{type:'ISO 7380-1',size,length}});
+  await call('scene.new');
   const bolt = {type:'DIN 7991',size:'M2',length:10};
   await reject('scene.create',{type:'bolt',params:{...bolt,length:adjacent(10,1)}});
   const b = await call('scene.create',{type:'bolt',params:bolt});
