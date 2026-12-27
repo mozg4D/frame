@@ -15,6 +15,19 @@ namespace frame::spline_authoring {
 // Exact base-36 ID generator matching index.html `j(e, t) = t + (e.next++).toString(36)`.
 std::string nextBase36Id(u32& nextId, char prefix);
 
+struct SplitSpan {
+    Vec3d point{}, leftA{}, leftB{}, rightA{}, rightB{};
+    f64 t = 0.5;
+};
+
+// The authored endpoints and their local handle vectors use the same unit.
+bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
+               bool hasMotionFrames, SplitSpan& out);
+
+// Synchronize the cage's ID counter once before a batch. Returns the new
+// vertex index. The right half is appended, retaining the original left ID.
+u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool hasMotionFrames = false);
+
 // Exact de Casteljau inverse for two adjacent cubics (orders 1..3, 128*eps*scale tolerance).
 bool unsplitCubic(const std::array<Vec3d, 4>& left,
                   const std::array<Vec3d, 4>& right,
@@ -39,7 +52,8 @@ DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElem
 std::string weldSplineVertices(SplineCageData& cage,
                                const std::string& targetId,
                                const std::string& sourceId,
-                               bool hasMotionFrames = false);
+                               bool hasMotionFrames = false,
+                               f64 unitsPerMm = 1.0);
 
 struct SoftAnchor {
     std::string segmentId;

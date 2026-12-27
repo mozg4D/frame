@@ -396,49 +396,72 @@ std::vector<Vec3d> gatherContourControlPoints(const SplineCageData& cage,
     return pts;
 }
 
-// Exact port of `Q(data, segId, t)` for lobe splitting during weldSplineVertices.
-bool splitSegmentInPlace(SplineCageData& cage, u32 segIdx, f64 tIn, bool hasMotionFrames) {
-    if (segIdx >= cage.segments.size()) return false;
-    const SplineSegment r = cage.segments[segIdx];
-    u32 seqIdx = kInvalidU32;
-    for (u32 i = 0; i < cage.sequences.size(); ++i) {
-        if (cage.sequences[i].id == r.sequence) { seqIdx = i; break; }
-    }
-    if (seqIdx == kInvalidU32) return false;
-    const f64 n = std::max(1e-6, std::min(0.999999, tIn == 0.0 ? 0.0 : (std::isfinite(tIn) && tIn != 0.0 ? tIn : 0.5)));
-    const Vec3d pa = cage.vertices[r.a].pos;
-    const Vec3d pb = cage.vertices[r.b].pos;
-    const std::array<Vec3d, 4> cp = {pa, vadd(pa, r.ha), vadd(pb, r.hb), pb};
-    const bool straight = !hasMotionFrames && vlen(r.ha) < 1e-9 && vlen(r.hb) < 1e-9;
+} // namespace
+
+bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
+               bool hasMotionFrames, SplitSpan& out) {
+    if (!isFinitePt(a) || !isFinitePt(b) || !isFinitePt(ha) || !isFinitePt(hb)) return false;
+    out.t = std::clamp(std::isnan(t) ? 0.5 : t, 1e-6, 0.999999);
     std::array<Vec3d, 4> left{}, right{};
-    splitCubicAt(cp, n, left, right);
+    splitCubicAt({a, vadd(a, ha), vadd(b, hb), b}, out.t, left, right);
+    out.point = left[3];
+    if (!isFinitePt(out.point)) return false;
+    const f64 epsilon = 1e-9 * unitsPerMm;
+    if (!hasMotionFrames && vlen(ha) < epsilon && vlen(hb) < epsilon) {
+        out.leftA = out.leftB = out.rightA = out.rightB = {};
+        return true;
+    }
+    out.leftA = vsub(left[1], a);
+    out.leftB = vsub(left[2], out.point);
+    out.rightA = vsub(right[1], out.point);
+    out.rightB = vsub(right[2], b);
+    return isFinitePt(out.leftA) && isFinitePt(out.leftB) && isFinitePt(out.rightA) && isFinitePt(out.rightB);
+}
 
-    const u32 cIdx = static_cast<u32>(cage.vertices.size());
-    cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), left[3]});
-
-    SplineSegment u = r;
-    u.b = cIdx;
-    u.ha = straight ? Vec3d{0.0, 0.0, 0.0} : vsub(left[1], left[0]);
-    u.hb = straight ? Vec3d{0.0, 0.0, 0.0} : vsub(left[2], left[3]);
-
-    SplineSegment f = r;
-    f.id = nextBase36Id(cage.nextId, 's');
-    f.a = cIdx;
-    f.b = r.b;
-    f.ha = straight ? Vec3d{0.0, 0.0, 0.0} : vsub(right[1], right[0]);
-    f.hb = straight ? Vec3d{0.0, 0.0, 0.0} : vsub(right[2], right[3]);
-
+u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool hasMotionFrames) {
+    if (segIdx >= cage.segments.size() || cage.nextId > kInvalidU32 - 2u) return kInvalidU32;
+    const auto& edge = cage.segments[segIdx];
+    if (edge.a >= cage.vertices.size() || edge.b >= cage.vertices.size()) return kInvalidU32;
+    auto seq = std::find_if(cage.sequences.begin(), cage.sequences.end(), [&](const auto& q) {
+        return !edge.sequence.empty() && q.id == edge.sequence;
+    });
+    if (seq == cage.sequences.end()) {
+        seq = std::find_if(cage.sequences.begin(), cage.sequences.end(), [&](const auto& q) {
+            return std::find(q.segments.begin(), q.segments.end(), segIdx) != q.segments.end();
+        });
+    }
+    if (seq == cage.sequences.end()) return kInvalidU32;
+    auto& ids = seq->segments;
+    auto at = std::find(ids.begin(), ids.end(), segIdx);
+    if (at == ids.end()) return kInvalidU32;
+    bool reversed = seq->first == edge.b;
+    if (at != ids.begin()) {
+        const u32 prev = *(at - 1);
+        if (prev >= cage.segments.size()) return kInvalidU32;
+        const auto& p = cage.segments[prev];
+        reversed = p.b != edge.a && (p.b == edge.b || p.a == edge.b);
+    }
+    SplitSpan split;
+    if (!splitSpan(cage.vertices[edge.a].pos, edge.ha, edge.hb, cage.vertices[edge.b].pos,
+                   t, unitsPerMm, hasMotionFrames, split)) return kInvalidU32;
+    const u32 mid = static_cast<u32>(cage.vertices.size());
     const u32 fIdx = static_cast<u32>(cage.segments.size());
-    cage.segments[segIdx] = u;
-    cage.segments.push_back(f);
-
-    auto& ss = cage.sequences[seqIdx].segments;
-    auto it = std::find(ss.begin(), ss.end(), segIdx);
-    if (it != ss.end()) ss.insert(it + 1, fIdx);
-    else ss.push_back(fIdx);
+    cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), split.point});
+    auto right = edge;
+    right.id = nextBase36Id(cage.nextId, 's');
+    right.a = mid;
+    right.ha = split.rightA;
+    right.hb = split.rightB;
+    auto& left = cage.segments[segIdx];
+    left.b = mid;
+    left.ha = split.leftA;
+    left.hb = split.leftB;
+    cage.segments.push_back(std::move(right));
+    ids.insert(reversed ? at : at + 1, fIdx);
 
     for (auto& cell : cage.sourceCells) {
         for (auto& loop : cell.loops) {
+            if (std::none_of(loop.begin(), loop.end(), [&](const auto& ref) { return ref.edge == segIdx; })) continue;
             std::vector<SplineCellEdgeRef> nextLoop;
             nextLoop.reserve(loop.size() + 1u);
             for (const auto& ref : loop) {
@@ -457,10 +480,8 @@ bool splitSegmentInPlace(SplineCageData& cage, u32 segIdx, f64 tIn, bool hasMoti
             loop = std::move(nextLoop);
         }
     }
-    return true;
+    return mid;
 }
-
-} // namespace
 
 std::string nextBase36Id(u32& nextId, char prefix) {
     u32 v = nextId++;
@@ -672,7 +693,7 @@ DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElem
 std::string weldSplineVertices(SplineCageData& cage,
                                const std::string& targetId,
                                const std::string& sourceId,
-                               bool hasMotionFrames) {
+                               bool hasMotionFrames, f64 unitsPerMm) {
     if (targetId == sourceId) return targetId;
     cage.nextId = syncSplineNextId(cage);
     u32 target = kInvalidU32, source = kInvalidU32;
@@ -690,7 +711,7 @@ std::string weldSplineVertices(SplineCageData& cage,
         const auto& e = cage.segments[i];
         if (!((e.a == source && e.b == target) || (e.a == target && e.b == source))) continue;
         if (vlen(vcross(e.ha, e.hb)) > 128.0 * kEps * vlen(e.ha) * vlen(e.hb)) {
-            splitSegmentInPlace(cage, i, 0.5, hasMotionFrames);
+            splitSegment(cage, i, 0.5, unitsPerMm, hasMotionFrames);
         }
     }
 

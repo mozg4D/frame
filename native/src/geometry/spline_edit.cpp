@@ -59,32 +59,6 @@ f32 distSqPtToSeg2D(Vec2f p, Vec2f a, Vec2f b, f32& outT) {
     return d.x * d.x + d.y * d.y;
 }
 
-void rebuildSequenceSegmentList(SplineCageData& cage, u32 oldSegIdx, u32 newSegIdx) {
-    for (auto& seq : cage.sequences) {
-        for (size_t i = 0; i < seq.segments.size(); ++i) {
-            if (seq.segments[i] == oldSegIdx) {
-                // Determine direction of oldSegIdx inside sequence
-                bool reversedInSeq = false;
-                if (i == 0 && seq.first != kInvalidU32) {
-                    reversedInSeq = (cage.segments[oldSegIdx].a != seq.first);
-                } else if (i > 0) {
-                    const auto& prev = cage.segments[seq.segments[i - 1]];
-                    // If prev ends at newSeg.b (old cur.b), then cur was traversed reversed
-                    if (prev.b == cage.segments[newSegIdx].b || prev.a == cage.segments[newSegIdx].b) {
-                        reversedInSeq = true;
-                    }
-                }
-                if (reversedInSeq) {
-                    seq.segments.insert(seq.segments.begin() + static_cast<ptrdiff_t>(i), newSegIdx);
-                } else {
-                    seq.segments.insert(seq.segments.begin() + static_cast<ptrdiff_t>(i + 1), newSegIdx);
-                }
-                break;
-            }
-        }
-    }
-}
-
 // Filtering a closed sequence does not leave an ordered open path: its last
 // surviving run can precede its first one. Keep each surviving run connected,
 // join that wraparound pair, and give disconnected runs their own identities.
@@ -937,63 +911,11 @@ bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx) {
 }
 
 u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t) {
-    if (segIdx >= cage.segments.size()) return kInvalidU32;
-    t = std::clamp(t, 1e-4, 1.0 - 1e-4);
-
-    const SplineSegment orig = cage.segments[segIdx];
-    if (orig.a >= cage.vertices.size() || orig.b >= cage.vertices.size()) return kInvalidU32;
-
-    // Exact de Casteljau cubic Bezier split
-    const Vec3d p0 = cage.vertices[orig.a].pos;
-    const Vec3d p1 = p0 + orig.ha;
-    const Vec3d p3 = cage.vertices[orig.b].pos;
-    const Vec3d p2 = p3 + orig.hb;
-
-    const auto lerp3 = [](Vec3d a, Vec3d b, f64 s) -> Vec3d { return a + (b - a) * s; };
-    const Vec3d q0 = lerp3(p0, p1, t);
-    const Vec3d q1 = lerp3(p1, p2, t);
-    const Vec3d q2 = lerp3(p2, p3, t);
-    const Vec3d r0 = lerp3(q0, q1, t);
-    const Vec3d r1 = lerp3(q1, q2, t);
-    const Vec3d m  = lerp3(r0, r1, t);
-
-    const u32 midVert = static_cast<u32>(cage.vertices.size());
-    cage.vertices.push_back({nextIdStr(cage, "v"), m});
-
-    // Mutate existing segment into first half [a -> midVert]
-    cage.segments[segIdx].b  = midVert;
-    cage.segments[segIdx].ha = q0 - p0;
-    cage.segments[segIdx].hb = r0 - m;
-
-    // Append second half [midVert -> b]
-    SplineSegment seg2 = orig;
-    seg2.id = nextIdStr(cage, "s");
-    seg2.a  = midVert;
-    seg2.b  = orig.b;
-    seg2.ha = r1 - m;
-    seg2.hb = q2 - p3;
-    const u32 newSegIdx = static_cast<u32>(cage.segments.size());
-    cage.segments.push_back(std::move(seg2));
-
-    // Update sequences & sourceCells in place so patch topology stays watertight!
-    rebuildSequenceSegmentList(cage, segIdx, newSegIdx);
-    for (auto& cell : cage.sourceCells) {
-        for (auto& loop : cell.loops) {
-            for (size_t i = 0; i < loop.size(); ++i) {
-                if (loop[i].edge == segIdx) {
-                    const bool rev = loop[i].reversed;
-                    if (!rev) {
-                        loop.insert(loop.begin() + static_cast<ptrdiff_t>(i + 1), SplineCellEdgeRef{newSegIdx, false});
-                    } else {
-                        loop.insert(loop.begin() + static_cast<ptrdiff_t>(i), SplineCellEdgeRef{newSegIdx, true});
-                    }
-                    ++i;
-                }
-            }
-        }
-    }
-
-    return midVert;
+    const u32 oldNext = cage.nextId;
+    cage.nextId = syncSplineNextId(cage);
+    const u32 vertex = spline_authoring::splitSegment(cage, segIdx, t, 0.001);
+    if (vertex == kInvalidU32) cage.nextId = oldNext;
+    return vertex;
 }
 
 u32 appendSplinePoint(SplineCageData& cage,
@@ -1151,7 +1073,7 @@ u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
     ensureCanonicalCageIds(cage);
     const std::string targetId = cage.vertices[target].id;
     const std::string sourceId = cage.vertices[movedVert].id;
-    spline_authoring::weldSplineVertices(cage, targetId, sourceId, false);
+    spline_authoring::weldSplineVertices(cage, targetId, sourceId, false, 0.001);
     for (u32 i = 0; i < cage.vertices.size(); ++i) {
         if (cage.vertices[i].id == targetId) return i;
     }

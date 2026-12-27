@@ -1603,6 +1603,16 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        splineSplit(a, ha, hb, b, t, motion = false) {
+            ensureSplineScratch(16);
+            const row = new Float64Array(mem.buffer, splineTPtr, 16);
+            const put = (i, v) => { row[i] = v[0]; row[i+1] = v[1]; row[i+2] = v[2]; };
+            put(0,a); put(3,ha); put(6,hb); put(9,b);
+            if (!ex.frame_wasm_spline_split(splineTPtr, t, +motion)) throw new Error('Invalid spline split');
+            const get = i => [row[i], row[i+1], row[i+2]];
+            return [get(0), get(3), get(6), get(9), get(12), row[15]];
+        },
+
         splineTangentEnds(rows, hard) {
             const n = rows.length;
             if (!n || n % 5 || rows.byteLength > 0xffffffff) throw new Error('Invalid tangent ends');

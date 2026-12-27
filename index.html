@@ -1184,7 +1184,6 @@ function f(){
     g = (e, t) => [e[0] + t[0], e[1] + t[1], e[2] + t[2]],
     M = (e, t) => [e[0] - t[0], e[1] - t[1], e[2] - t[2]], b = (e, t) => [e[0] * t, e[1] * t, e[2] * t],
     x = e => Math.hypot(e[0], e[1], e[2]),
-    S = (e, t, n) => [e[0] + (t[0] - e[0]) * n, e[1] + (t[1] - e[1]) * n, e[2] + (t[2] - e[2]) * n],
     A = (e, t) => x(M(e, t)), k = (e, t, n = 1e-7) => A(e, t) <= n;
   function q(e) {
     if (!e || "object" != typeof e) throw new Error("invalid spline data");
@@ -1339,30 +1338,27 @@ function T(e, t) {
     return t
   }
   function Q(e, t, n) {
-    let r = e.segments[t], s = r && e.sequences.find(e => e.id === r.sequence);
-    if (!r || !s) throw new Error("spline segment not found");
-    n = Math.max(1e-6, Math.min(.999999, n === 0 ? 0 : +n || .5))
-    ;
-    let o = P(e, r),
-      a = !e.motionFrames && x(r.ha) < 1e-9 && x(r.hb) < 1e-9,
-      [i, l] = function(e, t = .5) {
-      let n = S(e[0], e[1], t), r = S(e[1], e[2], t), s = S(e[2], e[3], t), o = S(n, r, t), a =
-        S(r, s, t), i = S(o, a, t);
-      return [[e[0], n, o, i], [i, a, s, e[3]]]
-    }(o, n), c = F(e, i[3]), u = {
-      ...r, id: t,
-    a: r.a, b: c, ha: a ? [0, 0, 0] : M(i[1], i[0]), hb: a ? [0, 0, 0] : M(i[2], i[3]),
-    sequence: r.sequence }, h = j(e, "s"),
-    f = {
-    ...r, id: h, a: c, b: r.b, ha: a ? [0, 0, 0] : M(l[1], l[0]), hb: a ? [0, 0, 0] : M(l[2], l[3]),
-    sequence: r.sequence
-  };
-  e.segments[t] = u, e.segments[h] = f
-    ;
-    let d = s.segments.indexOf(t);
-    return s.segments.splice(d + 1, 0, h),
+    const r = e.segments[t], s = r && e.sequences.find(e => e.id === r.sequence);
+    const d = s?.segments.indexOf(t) ?? -1;
+    if (!r || d < 0) throw new Error("spline segment not found");
+    const [point,ha,hb,ra,rb,parameter] = requireSplineWasm().splineSplit(
+      e.vertices[r.a],r.ha,r.hb,e.vertices[r.b],n===0?0:+n||.5,!!e.motionFrames
+    );
+    let next = e.next;
+    if(!Number.isInteger(next)||next<0||next>=0xffffffff)throw Error('Invalid spline ID counter');
+    while (Object.hasOwn(e.vertices,'v'+next.toString(36))) next++;
+    const c = 'v'+(next++).toString(36);
+    while (Object.hasOwn(e.segments,'s'+next.toString(36))) next++;
+    if (next >= 0xffffffff) throw Error('Spline ID counter exhausted');
+    const h = 's'+(next++).toString(36);
+    e.next = next;
+    e.vertices[c] = point;
+    e.segments[t] = {...r,id:t,b:c,ha,hb};
+    e.segments[h] = {...r,id:h,a:c,ha:ra,hb:rb};
+    s.segments.splice(d + 1, 0, h);
     e.sourceCells?.forEach(cell => {
         if (Array.isArray(cell)) {
+          if (!cell.includes(r.a) || !cell.includes(r.b)) return;
           const out = [];
           for (let i = 0; i < cell.length; i++) {
             const u = cell[i], v = cell[(i + 1) % cell.length];
@@ -1372,13 +1368,15 @@ function T(e, t) {
           }
           cell.splice(0, cell.length, ...out);
         } else if (cell?.loops) {
-          cell.loops = cell.loops.map(loop => loop.flatMap(ref =>
-                ref.edge === t ? (ref.reversed ? [{ edge: h, reversed: true }, ref] : [ref,
-                  { edge: h, reversed: false }
-                ]) : [ref]));
+          for (let i=0;i<cell.loops.length;i++) {
+            const loop=cell.loops[i];
+            if (!loop.some(ref=>ref.edge===t)) continue;
+            cell.loops[i]=loop.flatMap(ref=>ref.edge!==t ? ref :
+              ref.reversed ? [{edge:h,reversed:true},ref] : [ref,{edge:h,reversed:false}]);
+          }
         }
-      }),
-    { vertex: c, left: t, right: h, t: n }
+      });
+    return { vertex: c, left: t, right: h, t: parameter };
   }
 const X=(()=>{
   const gauss=[
@@ -37074,6 +37072,14 @@ const FrameWasmCore=(()=>{
       return out;
     }
     return {
+      splineSplit(ex,mem,ptr,a,ha,hb,b,t,motion){
+        const row=new Float64Array(mem.buffer,ptr,16);
+        const put=(i,v)=>{row[i]=v[0];row[i+1]=v[1];row[i+2]=v[2];};
+        put(0,a);put(3,ha);put(6,hb);put(9,b);
+        if(!ex.frame_wasm_spline_split(ptr,t,+motion))throw Error('Invalid spline split');
+        const get=i=>[row[i],row[i+1],row[i+2]];
+        return [get(0),get(3),get(6),get(9),get(12),row[15]];
+      },
       splinePrimitive(ex,mem,err,alloc,takeBytes,type,params,applyOffset){
         const kind=PRIMITIVE_KINDS[type];
         if(!kind)throw Error('Unsupported spline primitive type: '+type);
@@ -37924,6 +37930,7 @@ const FrameWasmCore=(()=>{
       for(let i=0;i<4;i++){const p=cp[i];f[i*3]=p[0];f[i*3+1]=p[1];f[i*3+2]=p[2];}
     };
     return {
+      splineSplit(a,ha,hb,b,t,motion=false){ensure(16);wSplineAuthorOps++;return sp.splineSplit(ex,mem,tPtr,a,ha,hb,b,t,motion);},
       splineIsStraight(cp){ensure(512);writeCp(cp);return ex.frame_wasm_spline_is_straight(cpPtr)!==0;},
       splineStationaryParams(cp){
         ensure(512);writeCp(cp);
@@ -39295,6 +39302,10 @@ const FrameWasmCore=(()=>{
       else if(kind==='normalMap')stats.normalMapOps+=count;
       else if(kind==='unite')stats.uniteOps+=count;
       else if(kind==='boolean')stats.booleanOps+=count;
+    },
+    splineSplit(a,ha,hb,b,t,motion=false){
+      requireReady();ensureSplineScratch(16);stats.splineAuthorOps++;
+      return spHelpers.splineSplit(ex,mem,spTPtr,a,ha,hb,b,t,motion);
     },
     splineTangentEnds(rows,hard){
       requireReady();stats.splineAuthorOps++;

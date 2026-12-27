@@ -1764,8 +1764,9 @@ int main(int argc, char** argv) {
         std::vector<u32> segs = splineSel.segments;
         if (segs.empty()) segs.push_back(0u);
         u32 inserted = 0;
+        next.cage.nextId = syncSplineNextId(next.cage);
         for (u32 si : segs) {
-            if (spline_edit::subdivideSegmentAt(next.cage, si, 0.5) != kInvalidU32) ++inserted;
+            if (spline_authoring::splitSegment(next.cage, si, 0.5, 0.001) != kInvalidU32) ++inserted;
         }
         if (inserted > 0) {
             splineSel.clear();

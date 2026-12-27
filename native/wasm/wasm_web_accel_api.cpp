@@ -3857,6 +3857,21 @@ static bool loadCp12(const double* cp12, frame::Vec3d out[4]) {
     return true;
 }
 
+// One in-place scratch row, in millimetres. The input is A, ha, hb, B.
+// Copy back the split point, four local handle vectors and the clamped t.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split(double* row, double t, uint32_t hasMotionFrames) {
+    if (hasMotionFrames > 1u || !readableRange(row, 16u, sizeof(double), alignof(double))) return 0u;
+    auto get = [&](size_t i) { return frame::Vec3d{row[i], row[i + 1], row[i + 2]}; };
+    frame::spline_authoring::SplitSpan split;
+    if (!frame::spline_authoring::splitSpan(get(0), get(3), get(6), get(9), t, 1.0,
+                                             hasMotionFrames != 0u, split)) return 0u;
+    auto put = [&](size_t i, frame::Vec3d v) { row[i] = v.x; row[i + 1] = v.y; row[i + 2] = v.z; };
+    put(0, split.point); put(3, split.leftA); put(6, split.leftB);
+    put(9, split.rightA); put(12, split.rightB);
+    row[15] = split.t;
+    return 1u;
+}
+
 // Hard and Equal need no strings, vertex positions or unselected handles.
 // Rows in spline scratch are [selection slot, hb/ha/in/out, x, y, z].
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_tangent_ends(double* rows, uint32_t count, uint32_t hard) {

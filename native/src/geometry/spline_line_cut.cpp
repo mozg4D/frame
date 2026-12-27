@@ -1,4 +1,5 @@
 #include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_authoring.hpp"
 #include "geometry/cage_resolver.hpp"
 
 #include <algorithm>
@@ -48,140 +49,10 @@ std::string undirectedEdgeKey(const std::string& a, const std::string& b) {
     return a < b ? (a + ":" + b) : (b + ":" + a);
 }
 
-struct SplitOut {
-    std::string vertexId;
-    std::string leftId;
-    std::string rightId;
-    u32         leftIdx = kInvalidU32;
-    u32         rightIdx = kInvalidU32;
-};
-
-// Exact port of index.html FrameSplineKernel `Q` (`splitSplineSegment`).
-bool splitSplineSegmentExact(SplineCageData& data,
-                             u32 segIdx,
-                             f64 tIn,
-                             bool hasMotionFrames,
-                             SplitOut& out) {
-    if (segIdx >= data.segments.size()) return false;
-    const SplineSegment orig = data.segments[segIdx];
-    u32 seqIdx = kInvalidU32;
-    if (!orig.sequence.empty()) {
-        for (u32 i = 0; i < data.sequences.size(); ++i) {
-            if (data.sequences[i].id == orig.sequence) {
-                seqIdx = i;
-                break;
-            }
-        }
-    }
-    if (seqIdx == kInvalidU32) {
-        for (u32 i = 0; i < data.sequences.size(); ++i) {
-            const auto& ss = data.sequences[i].segments;
-            if (std::find(ss.begin(), ss.end(), segIdx) != ss.end()) {
-                seqIdx = i;
-                break;
-            }
-        }
-    }
-    if (seqIdx == kInvalidU32) return false;
-    if (orig.a >= data.vertices.size() || orig.b >= data.vertices.size()) return false;
-
-    const f64 t = std::clamp(tIn == 0.0 ? 0.0 : (std::isfinite(tIn) && tIn != 0.0 ? tIn : 0.5), 1e-6, 0.999999);
-    const Vec3d p0 = data.vertices[orig.a].pos;
-    const Vec3d p1 = p0 + orig.ha;
-    const Vec3d p3 = data.vertices[orig.b].pos;
-    const Vec3d p2 = p3 + orig.hb;
-    const bool straight = !hasMotionFrames && length(orig.ha) < 1e-9 && length(orig.hb) < 1e-9;
-
-    auto lerp3 = [](const Vec3d& u, const Vec3d& v, f64 s) -> Vec3d {
-        return u + (v - u) * s;
-    };
-    const Vec3d q0 = lerp3(p0, p1, t);
-    const Vec3d q1 = lerp3(p1, p2, t);
-    const Vec3d q2 = lerp3(p2, p3, t);
-    const Vec3d r0 = lerp3(q0, q1, t);
-    const Vec3d r1 = lerp3(q1, q2, t);
-    const Vec3d mid = lerp3(r0, r1, t);
-
-    const std::string newVertId = nextBase36Id(data.nextId, 'v');
-    const u32 newVertIdx = static_cast<u32>(data.vertices.size());
-    data.vertices.push_back({newVertId, mid});
-
-    const std::string rightId = nextBase36Id(data.nextId, 's');
-    const u32 rightIdx = static_cast<u32>(data.segments.size());
-
-    SplineSegment leftSeg = orig;
-    leftSeg.a = orig.a;
-    leftSeg.b = newVertIdx;
-    leftSeg.ha = straight ? Vec3d{0.0, 0.0, 0.0} : (q0 - p0);
-    leftSeg.hb = straight ? Vec3d{0.0, 0.0, 0.0} : (r0 - mid);
-
-    SplineSegment rightSeg = orig;
-    rightSeg.id = rightId;
-    rightSeg.a = newVertIdx;
-    rightSeg.b = orig.b;
-    rightSeg.ha = straight ? Vec3d{0.0, 0.0, 0.0} : (r1 - mid);
-    rightSeg.hb = straight ? Vec3d{0.0, 0.0, 0.0} : (q2 - p3);
-
-    data.segments[segIdx] = std::move(leftSeg);
-    data.segments.push_back(std::move(rightSeg));
-
-    auto& seqSegs = data.sequences[seqIdx].segments;
-    auto it = std::find(seqSegs.begin(), seqSegs.end(), segIdx);
-    if (it != seqSegs.end()) {
-        seqSegs.insert(it + 1, rightIdx);
-    } else {
-        seqSegs.push_back(rightIdx);
-    }
-
-    for (auto& cell : data.sourceCells) {
-        for (auto& loop : cell.loops) {
-            std::vector<SplineCellEdgeRef> nextLoop;
-            nextLoop.reserve(loop.size() + 2);
-            for (const auto& ref : loop) {
-                if (ref.edge == segIdx) {
-                    if (ref.reversed) {
-                        nextLoop.push_back({rightIdx, true});
-                        nextLoop.push_back(ref);
-                    } else {
-                        nextLoop.push_back(ref);
-                        nextLoop.push_back({rightIdx, false});
-                    }
-                } else {
-                    nextLoop.push_back(ref);
-                }
-            }
-            loop = std::move(nextLoop);
-        }
-    }
-
-    out.vertexId = newVertId;
-    out.leftId = orig.id;
-    out.rightId = rightId;
-    out.leftIdx = segIdx;
-    out.rightIdx = rightIdx;
-    return true;
-}
-
 } // namespace
 
 std::string nextBase36Id(u32& nextCounter, char prefix) {
-    static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
-    u32 n = nextCounter++;
-    char buf[16];
-    int len = 0;
-    if (n == 0u) {
-        buf[len++] = '0';
-    } else {
-        while (n > 0u) {
-            buf[len++] = kDigits[n % 36u];
-            n /= 36u;
-        }
-    }
-    std::string out;
-    out.reserve(static_cast<size_t>(len) + 1u);
-    out.push_back(prefix);
-    for (int i = len - 1; i >= 0; --i) out.push_back(buf[i]);
-    return out;
+    return spline_authoring::nextBase36Id(nextCounter, prefix);
 }
 
 std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& vIn) {
@@ -746,7 +617,7 @@ bool execute(const SplineCageData& input,
             const u32 curSegIdx = itSeg->second;
             f64 t = (hit.t - previous) / (1.0 - previous);
             const auto& e = result.segments[curSegIdx];
-            if (previous != 0.0 && !options.hasMotionFrames && length(e.ha) < 1e-9 && length(e.hb) < 1e-9) {
+            if (previous != 0.0 && !options.hasMotionFrames && length(e.ha) < 1e-9 * options.unitsPerMm && length(e.hb) < 1e-9 * options.unitsPerMm) {
                 const Vec3d aPos = result.vertices[e.a].pos;
                 const Vec3d v = result.vertices[e.b].pos - aPos;
                 const f64 len2 = dot(v, v);
@@ -761,16 +632,17 @@ bool execute(const SplineCageData& input,
                     t = (lo + hi) * 0.5;
                 }
             }
-            SplitOut sp{};
-            if (!splitSplineSegmentExact(result, curSegIdx, t, options.hasMotionFrames, sp)) {
+            const u32 mid = spline_authoring::splitSegment(result, curSegIdx, t, options.unitsPerMm, options.hasMotionFrames);
+            if (mid == kInvalidU32) {
                 if (outError) *outError = "spline segment not found";
                 return false;
             }
-            vertIdToIdx.emplace(sp.vertexId, static_cast<u32>(result.vertices.size() - 1u));
-            segIdToIdx.emplace(sp.rightId, sp.rightIdx);
-            ptIdxToVertId.emplace(hit.index, sp.vertexId);
-            outResult.vertices.push_back(sp.vertexId);
-            curEdgeId = sp.rightId;
+            const auto& vertexId = result.vertices[mid].id;
+            curEdgeId = result.segments.back().id;
+            vertIdToIdx.emplace(vertexId, mid);
+            segIdToIdx.emplace(curEdgeId, static_cast<u32>(result.segments.size() - 1u));
+            ptIdxToVertId.emplace(hit.index, vertexId);
+            outResult.vertices.push_back(vertexId);
             previous = hit.t;
         }
     }
@@ -872,6 +744,7 @@ u32 executeWorldCut(SplineCageData& cage,
     const Proj4 pB = projectPoint(proj, cutB);
 
     Options opts{};
+    opts.unitsPerMm = 0.001;
     opts.projection = proj;
     opts.line = {{pA.x, pA.y}, {pB.x, pB.y}};
     if (!allowedSegments.empty()) {
@@ -894,7 +767,7 @@ u32 executeWorldCut(SplineCageData& cage,
             }
         }
     }
-    // Ensure every segment belongs to some sequence so splitSplineSegmentExact can splice it.
+    // Ensure every segment belongs to some sequence so the split can splice it.
     std::vector<u8> inSeq(cage.segments.size(), 0u);
     for (const auto& seq : cage.sequences) {
         for (u32 si : seq.segments) if (si < inSeq.size()) inSeq[si] = 1u;

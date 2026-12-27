@@ -59,6 +59,7 @@ struct Options {
     bool                     hasVisible        = false;
     std::vector<u8>          visible;
     bool                     hasMotionFrames   = false;
+    f64                      unitsPerMm        = 1.0;
 };
 
 struct Result {
