@@ -50123,23 +50123,28 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
  fn diamond(a:vec2f,b:vec2f,p:vec2i)->bool{let center=vec2f(f32(p.x+p.y+1),f32(p.x-p.y));let u=vec2f(a.x+a.y,a.x-a.y)-center;let v=vec2f(b.x+b.y,b.x-b.y)-center;var lo=0.;var hi=1.;for(var i=0;i<2;i++){let delta=v[i]-u[i];if(abs(delta)<1e-10){if(abs(u[i])>=.5){return false;}}else{let t0=(-.5-u[i])/delta;let t1=(.5-u[i])/delta;lo=max(lo,min(t0,t1));hi=min(hi,max(t0,t1));}}return lo<hi&&hi<1.;}
  fn mark(p:vec2i,a:vec2f,b:vec2f,color:u32){if(all(p>=vec2i(0))&&all(p<vec2i(c.frame.xy))&&diamond(a,b,p)){let index=u32(p.y)*u32(c.frame.x)+u32(p.x);if(atomicLoad(&pixels[index])<color){atomicMax(&pixels[index],color);}}}
  ${splineWireHighlightWGSL("splineEdges")}
- fn rasterEdge(edge:u32,frame:ObjectFrame,baseColor:u32){let ab=lines[edge];var color=baseColor;if((count.y&2u)!=0u&&splineEdges[0]!=0u&&((splineEdges[1u+count.w+(edge>>5u)]>>(edge&31u))&1u)!=0u){color=pack4x8unorm(vec4f(.18095,.3542,.4158,1));}if((count.y&4u)!=0u){var state=splineLineHighlight(edge,count.w,count.x);if(state==4u){state=splineHighlight(position(ab.x),position(ab.y));}if(state!=0u){color=pack4x8unorm(vec4f(splineHighlightColor(state),1));}}var a=projectFrame(ab.x,frame);var b=projectFrame(ab.y,frame);let pa=array<f32,6>(a.x+a.w,a.w-a.x,a.y+a.w,a.w-a.y,a.z,a.w-a.z);let pb=array<f32,6>(b.x+b.w,b.w-b.x,b.y+b.w,b.w-b.y,b.z,b.w-b.z);var lo=0.;var hi=1.;for(var i=0;i<6;i++){if(pa[i]<0.&&pb[i]<0.){return;}if(pa[i]<0.||pb[i]<0.){let t=pa[i]/(pa[i]-pb[i]);if(pa[i]<0.){lo=max(lo,t);}else{hi=min(hi,t);}}}if(lo>=hi){return;}let delta=b-a;b=a+delta*hi;a+=delta*lo;let p=round((a.xy/a.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let q=round((b.xy/b.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let v=q-p;let axis=select(1u,0u,abs(v.x)>=abs(v.y));if(abs(v[axis])<1e-10){return;}let other=1u-axis;let begin=max(0,i32(floor(min(p[axis],q[axis]))));let end=min(i32(c.frame[axis])-1,i32(floor(max(p[axis],q[axis]))));for(var i=begin;i<=end;i++){let t=(f32(i)+.5-p[axis])/v[axis];let side=i32(floor(p[other]+t*v[other]));var pixel=vec2i(0);pixel[axis]=i;pixel[other]=side;mark(pixel,p,q,color);pixel[other]=side-1;mark(pixel,p,q,color);pixel[other]=side+1;mark(pixel,p,q,color);}}
- // Each instance covers 16 fragments. Issue one invocation per edge in the
- // same render pass so unrelated short rows can update the atomic mask together.
+ fn rasterEdge(edge:u32,frame:ObjectFrame,baseColor:u32,lane:i32,stride:i32){let ab=lines[edge];var color=baseColor;if((count.y&2u)!=0u&&splineEdges[0]!=0u&&((splineEdges[1u+count.w+(edge>>5u)]>>(edge&31u))&1u)!=0u){color=pack4x8unorm(vec4f(.18095,.3542,.4158,1));}if((count.y&4u)!=0u){var state=splineLineHighlight(edge,count.w,count.x);if(state==4u){state=splineHighlight(position(ab.x),position(ab.y));}if(state!=0u){color=pack4x8unorm(vec4f(splineHighlightColor(state),1));}}var a=projectFrame(ab.x,frame);var b=projectFrame(ab.y,frame);let pa=array<f32,6>(a.x+a.w,a.w-a.x,a.y+a.w,a.w-a.y,a.z,a.w-a.z);let pb=array<f32,6>(b.x+b.w,b.w-b.x,b.y+b.w,b.w-b.y,b.z,b.w-b.z);var lo=0.;var hi=1.;for(var i=0;i<6;i++){if(pa[i]<0.&&pb[i]<0.){return;}if(pa[i]<0.||pb[i]<0.){let t=pa[i]/(pa[i]-pb[i]);if(pa[i]<0.){lo=max(lo,t);}else{hi=min(hi,t);}}}if(lo>=hi){return;}let delta=b-a;b=a+delta*hi;a+=delta*lo;let p=round((a.xy/a.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let q=round((b.xy/b.w*vec2f(.5,-.5)+.5)*c.frame.xy*256.)/256.+vec2f(.0001,.00001);let v=q-p;let axis=select(1u,0u,abs(v.x)>=abs(v.y));if(abs(v[axis])<1e-10){return;}let other=1u-axis;let begin=max(0,i32(floor(min(p[axis],q[axis]))));let end=min(i32(c.frame[axis])-1,i32(floor(max(p[axis],q[axis]))));for(var i=begin+lane;i<=end;i+=stride){let t=(f32(i)+.5-p[axis])/v[axis];let side=i32(floor(p[other]+t*v[other]));var pixel=vec2i(0);pixel[axis]=i;pixel[other]=side;mark(pixel,p,q,color);pixel[other]=side-1;mark(pixel,p,q,color);pixel[other]=side+1;mark(pixel,p,q,color);}}
+ // Each instance covers 16 fragments. Short rows have few independent edges.
+ // Split their major-axis loops into disjoint pixel lanes in the same mask.
  struct WireTile { @builtin(position) position:vec4f, @location(0) @interpolate(flat) base:u32 }
  @vertex fn tile(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->WireTile{
    return WireTile(vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1),i*16u);
  }
  @fragment fn shortRow(t:WireTile)->@location(0) u32{
-   let edge=t.base+u32(t.position.x)+4u*u32(t.position.y);
-   if(edge<count.x){rasterEdge(edge,f,count.z);}
+   // 4096 edges fit in 256 tiles. firstInstance 256 selects eight lanes
+   // for sparse rows without changing the shared bindings between views.
+   let job=(t.base&4095u)+u32(t.position.x)+4u*u32(t.position.y);
+   let shift=select(0u,3u,t.base>=4096u);
+   let edge=job>>shift;
+   let stride=1u<<shift;
+   if(edge<count.x){rasterEdge(edge,f,count.z,i32(job&(stride-1u)),i32(stride));}
    return 0u;
  }
- @compute @workgroup_size(128) fn raster(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let edge=id.x+id.y*groups.x*128u;if(edge<count.x){rasterEdge(edge,f,count.z);}}
+ @compute @workgroup_size(128) fn raster(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let edge=id.x+id.y*groups.x*128u;if(edge<count.x){rasterEdge(edge,f,count.z,0,1);}}
  @group(2) @binding(0) var<storage,read> frames:array<ObjectFrame>;
  @group(2) @binding(1) var<storage,read> colors:array<u32>;
  @group(2) @binding(2) var<uniform> first:u32;
- @compute @workgroup_size(128) fn rasterReplicas(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let edge=id.x+id.y*groups.x*128u;if(edge<count.x){let instance=first+id.z;rasterEdge(edge,frames[instance],colors[instance]);}}
+ @compute @workgroup_size(128) fn rasterReplicas(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let edge=id.x+id.y*groups.x*128u;if(edge<count.x){let instance=first+id.z;rasterEdge(edge,frames[instance],colors[instance],0,1);}}
  @group(2) @binding(0) var<uniform> request:array<vec4f,2>;
  @compute @workgroup_size(128) fn pickLine(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
    let edge=id.x+id.y*groups.x*128u;if(edge>=count.x){return;}let ab=lines[edge];var a=project(ab.x);var b=project(ab.y);
@@ -50348,16 +50353,31 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
       // Keep long rows and ordered replica batches in compute. A fresh dispatch
       // per small part serializes access to the same pixel buffer during navigation.
       const short=wire.tiles&&scene.meshes.length>1?[]:null;
-      function dispatch(row,instances=0){
+      // Sparse rows benefit from splitting long strokes. Avoid projecting
+      // each endpoint eight times when the whole part spans just a few pixels.
+      const ortho=frameViewKind(viewIndex),pixels=height*.5*scene.scale*(ortho?zoom:cameraFocal());
+      function spread(mesh){
+        const a=mesh.boundsMin,b=mesh.boundsMax,c=scene.center;
+        const span=pixels*Math.max(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+        if(ortho)return span>16;
+        const z=visibilityFrustum.planes[4][0];
+        const depth=3.2-orbitOffset[2]-scene.scale*(
+          z[0]*(a[0]-c[0]+(b[0]-a[0])*.5)+z[1]*(a[1]-c[1]+(b[1]-a[1])*.5)+z[2]*(a[2]-c[2]+(b[2]-a[2])*.5));
+        return span>16*depth;
+      }
+      function dispatch(row,instances=0,mesh=null){
         if(!row.edges)return;
-        if(short&&!instances&&row.edges<=4096){short.push(row);return;}
+        if(short&&!instances&&row.edges<=4096){
+          if(row.edges<=64&&spread(mesh))row=row.parallel??={edges:row.edges,group:row.group,wide:true};
+          short.push(row);return;
+        }
         const groups=Math.ceil(row.edges/128),nx=Math.min(groups,limit);
         pass.setBindGroup(1,row.group);pass.dispatchWorkgroups(nx,Math.ceil(groups/nx),instances||1);
       }
       function drawMesh(mesh){
         if((include&&!include(mesh))||!meshVisible(mesh)||(shadingMode==='isoparms'&&mesh.splineGenerated&&replicaDisplay(mesh)&&!replicaDisplay(mesh).booleanSeamOnly))return;
         visible++;const flags=(mesh.paged?1:0)|(markCage?2:0)|(mesh.splineHighlightActive?4:0),color=packedWireColor(mesh,isMeshObjectSelected(mesh,selectedSet));
-        for(const part of mesh.parts||[mesh])if(!mesh.paged||meshVisible(part))dispatch(wireRasterRow(r,mesh,part,flags,color));
+        for(const part of mesh.parts||[mesh])if(!mesh.paged||meshVisible(part))dispatch(wireRasterRow(r,mesh,part,flags,color),0,mesh);
       }
       const plan=!include&&elementMode==='object'&&scene.meshes.length>=256?orderedReplicaPlan(r):null;
       const group=plan&&prepareWireReplicaDraws(r,plan);
@@ -50411,7 +50431,8 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
           out.setBindGroup(0,target.global);
           for(const row of short){
             out.setBindGroup(1,row.group);
-            out.draw(3,Math.ceil(row.edges/16));
+            if(row.wide)out.draw(3,Math.ceil(row.edges/2),0,256);
+            else out.draw(3,Math.ceil(row.edges/16));
           }
           if(stable)target.bundle=out.finish();
         }

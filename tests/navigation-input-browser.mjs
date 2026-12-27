@@ -262,6 +262,21 @@ async function wireNavigation(page) {
   const {src, nested} = await page.evaluate(navigationFixture, {count: 32});
   const small = {vertices: [-76,-20,70, 43,51,69, 46,-63,63], indices: [0,1,2]};
   const {hash} = await call('mesh.create', {...small, storage: 'texture'});
+  // Fan rows with 63/64/65 and 4095/4096/4097 edges exercise both
+  // cutoffs, including the last ordinary tile before the wide instance range.
+  for (const n of [30,31,32,2046,2047,2048]) {
+    const vertices = [0,0,80], indices = [];
+    for (let i = 0; i <= n; i++) {
+      const angle = (i / n - .5) * Math.PI + n;
+      vertices.push(145 * Math.cos(angle), 145 * Math.sin(angle), 80);
+      if (i) indices.push(0,i,i+1);
+    }
+    if (n === 30 || n === 2046) {
+      vertices.push(-70,10,80, 0,50,80, 25,-35,80);
+      indices.push(n+2,n+3,n+4);
+    }
+    await call('mesh.create', {vertices, indices});
+  }
   const large = {vertices: [], indices: []};
   for (let y = 0; y <= 40; y++) for (let x = 0; x <= 40; x++) {
     const i = y * 41 + x;
@@ -270,17 +285,19 @@ async function wireNavigation(page) {
   }
   await call('mesh.create', large);
   await page.mouse.move(2, 2);
-  await call('view.set', {index: 0, single: true, shading: 'wireframe', focus: src});
+  const {camera} = await call('view.set', {index: 0, single: true, shading: 'wireframe', focus: src});
   await page.waitForFunction(() => !!frameEngine.renderer.wireRaster?.tileView);
   const rows = await page.evaluate(id => {
     const r = frameEngine.renderer, list = frameEngine.scene.meshes;
     const edges = list.flatMap(m => (m.parts || [m]).map(p => p.wireRaster?.edges || 0));
     return {short: edges.filter(n => n && n <= 4096).length, long: edges.filter(n => n > 4096).length,
+      boundary: [63,64,65,4095,4096,4097].every(n => edges.includes(n) &&
+        r.wireRaster.targets.get(0).rows?.some(row => row.edges === n && !!row.wide === (n <= 64)) === (n <= 4096)),
       paged: list.some(m => m.hashId === id && m.paged && m.parts.some(p => p.wireRaster)),
       lanes: r.wireRaster.tile.width * r.wireRaster.tile.height};
   }, hash);
   check('Wire uses paged and buffer rows alongside a long compute row',
-    rows.lanes === 16 && rows.short > 12 && rows.long > 0 && rows.paged, rows);
+    rows.lanes === 16 && rows.short > 12 && rows.long > 0 && rows.paged && rows.boundary, rows);
   // Compare the full color attachment against the same shader run only in compute.
   const render = async tiles => {
     await page.evaluate(tiles => {
@@ -303,6 +320,25 @@ async function wireNavigation(page) {
       if (ids[0] === nested) selectedColor = before;
       colors.add(after);
     }
+    const far = camera.slice();
+    for (let i = 8; i <= 10; i++) far[i] = camera[i-3] + (camera[i] - camera[i-3]) * 512;
+    far[11] *= 512;
+    await call('view.set', {camera: far, shading: 'wireframe'});
+    // The first redraw after a large zoom can still change the active surface tier.
+    await call('diagnostics.frame', {frames: 6});
+    const narrow = await page.evaluate(async () => {
+      const target = () => frameEngine.renderer.wireRaster.targets.get(0);
+      const first = target().bundle;
+      await frameAI.call('diagnostics.frame', {frames: 3});
+      return {reused: !!first && first === target().bundle, wide: target().rows?.filter(row => row.wide).length};
+    });
+    const distant = await page.evaluate(raster, true);
+    const reference = await render(false);
+    check('Distant rows switch back to one lane without losing pixels',
+      narrow.reused && narrow.wide === 0 && distant === reference, {...narrow, distant, reference});
+    await call('view.set', {camera, shading: 'wireframe'});
+    await call('diagnostics.frame', {frames: 6});
+    await render(true);
   } finally {
     await page.evaluate(() => {
       if (window.__wireTiles) frameEngine.renderer.wireRaster.tiles = window.__wireTiles;
