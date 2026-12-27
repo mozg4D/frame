@@ -1,0 +1,65 @@
+// Compare complete authored edits, including the JS adapter and sequence splice.
+// --bench times the two kernels on separate identical prebuilt cages.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import {extractScript} from './source-extract.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
+
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+const kernel=(source,frameWasm)=>Function('globalThis','return ('+extractScript(source,'frame-spline-kernel')+')')({frameWasm})();
+const core=await loadActualBrowserFrameWasmCore(), web=kernel(html,core);
+const loader=kernel(html,await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url))));
+
+function chain(n) {
+  const d=web.createSplineData(), q=web.addSplineSequence(d), ids=[];
+  let a=web.addSplineVertex(d,[0,0,0]);
+  for(let i=1;i<=n;i++){
+    const b=web.addSplineVertex(d,[12*i,0,0]);
+    ids.push(web.addSplineSegment(d,q,a,b,[4,3,0],[-4,3,0]));
+    a=b;
+  }
+  return {d,ids};
+}
+
+for(const K of [web,loader]){
+  for(const t of [0,5e-5,0.5,1]){
+    const {d,ids}=chain(1),r=K.splitSplineSegment(d,ids[0],t);
+    assert.equal(r.t,Math.min(.999999,Math.max(1e-6,t)));
+    assert.ok(Math.abs(d.vertices[r.vertex][0]-12*r.t)<1e-13);
+  }
+}
+console.log('PASS browser and standalone loader Split controls');
+
+if(process.argv.includes('--bench')){
+  const base='7ffd63caef1063802d28940fc1d83d6e149143cf';
+  const old=kernel(execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024}));
+  let seed=8384;
+  const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32)-.5;
+  const t=[0,1,.5,5e-5,1e-12,-3,8,-Infinity,Infinity,.007];
+  for(let i=0;i<8192;i++){
+    const {d,ids:[id]}=chain(1),edge=d.segments[id],v=()=>Array.from({length:3},()=>random()*10**((i%17)-7));
+    d.vertices[edge.a]=v(); d.vertices[edge.b]=v();
+    edge.ha=i%3?v():[0,0,0];edge.hb=i%3?v():[0,0,0];
+    d.motionFrames=i%9===0;d.next=72;edge.soft=false;edge.boundary=true;
+    const parameter=t[i%11]??(random()+.5),want=structuredClone(d);
+    assert.deepEqual(web.splitSplineSegment(d,id,parameter),old.splitSplineSegment(want,id,parameter));
+    assert.deepEqual(d,want);
+  }
+  console.log('PASS 8192 prior JS comparisons');
+  for(const [edges,selected,repeats] of [[2,1,512],[64,1,64],[4096,1,4],[128,128,8],[512,512,2]]){
+    const times=[[],[]];
+    for(let i=0;i<12;i++)for(const side of (i%2?[1,0]:[0,1])){
+      const K=side?web:old, batch=Array.from({length:repeats},()=>chain(edges));
+      const calls=core.diagnostics().stats.splineAuthorOps,start=performance.now();
+      for(const {d,ids} of batch)
+        for(let j=0;j<selected;j++)K.splitSplineSegment(d,ids[edges-j-1],.37);
+      const ms=(performance.now()-start)/repeats;
+      assert.equal(core.diagnostics().stats.splineAuthorOps-calls,side*selected*repeats);
+      if(i>=3)times[side].push(ms);
+    }
+    const [js,wasm]=times.map(row=>row.sort((a,b)=>a-b)[4]);
+    console.log({edges,selected,samples:9,js,wasm,unit:'ms per edit'});
+  }
+}
