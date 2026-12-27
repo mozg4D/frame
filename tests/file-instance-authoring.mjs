@@ -1,6 +1,7 @@
 // G22-01 / G22-02. Run with --headless (PWA), --desktop --binary=Frame.exe
 // or --binary=<frame_core_bridge>. --save=<new file> and --read=<file> exchange
 // a synthetic standalone document and its oracle between isolated hosts.
+// --lifecycle runs the nested file, missing dependency and rollback controls.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
@@ -22,6 +23,7 @@ const record = (id, name, refs = []) => ({
 const ref = (owner, id) => ({kind:'record', owner, id});
 const rootId = 'a'.repeat(32), retiredId = 'b'.repeat(32), localId = 'c'.repeat(32);
 const part = 'g22-part.hash';
+const assembly = 'g22-assembly.hash', broken = 'g22-broken.hash', staging = 'g22-base.hash';
 
 async function exercise(call, install) {
   const objects = async () => (await call('scene.inspect')).objects;
@@ -99,6 +101,90 @@ async function exercise(call, install) {
   const bytes = await save();
   await call('scene.new');
   const file = await install(bytes);
+  if (process.argv.includes('--lifecycle')) {
+    // Store two relative occurrences under the same outer file. Include a
+    // missing third part only in the negative control, after the valid ones.
+    if (folder) await call('scene.saveAs',{path:join(folder,staging),createOnly:true});
+    await create('instance','First nested',{params:{file:part}});
+    const nested = await create('instance','Second nested',{params:{file:part}});
+    await call('transform.apply',{ids:[nested],position:[75,0,0]});
+    const valid = await install(await save(),assembly);
+    await create('instance','Unavailable',{params:{file:'g22-absent.hash'}});
+    const invalid = await install(await save(),broken);
+    await call('scene.new');
+    const link = await create('instance','Outer',{params:{file:invalid}});
+    const dependent = await create('group','Local child',{parent:link});
+    await call('transform.apply',{ids:[dependent],position:[1.25,2.5,3.75]});
+    const owner = await create('group','Local witness');
+    await replace(owner,[record(localId,'incoming',[{kind:'object',owner:link}])]);
+    await replace(link,[record(localId,'placement')]);
+    const row = async hash => (await objects()).find(o => o.hash === hash);
+    const placement = await data(link), childMatrix = (await row(dependent)).matrix;
+    const checkLocal = async (label, type) => {
+      compare(label + ' placement', (await row(link))?.type, type);
+      compare(label + ' occurrence data', await data(link), placement);
+      compare(label + ' child parent', (await row(dependent))?.parent, link);
+      compare(label + ' child frame', (await row(dependent))?.matrix, childMatrix);
+      compare(label + ' witness', (await call('authorData.inspect',{owner})).references[0]?.status, 'available');
+    };
+    const depths = async () => {
+      const {undoDepth,redoDepth} = await history('status');
+      assert.ok(Number.isInteger(undoDepth) && Number.isInteger(redoDepth));
+      return [undoDepth,redoDepth];
+    };
+    await call('scene.update',{id:owner,name:'Redo probe'});
+    await history('undo');
+    const before = await depths();
+    await assert.rejects(call('scene.convert',{id:link}));
+    await checkLocal('Missing nested source','instance');
+    compare('Refusal preserves pending Redo', await depths(), before);
+    await history('redo');
+    compare('Redo still works', (await row(owner)).name, 'Redo probe');
+    await call('scene.update',{id:link,params:{file:valid}});
+    await call('scene.update',{id:owner,name:'Rollback probe'});
+    await history('undo');
+    const ready = await depths();
+    const rollback = await call('api.batch',{atomic:true,commands:[
+      {name:'scene.convert',args:{id:link}},
+      {name:'scene.update',args:{id:'f'.repeat(32),name:'Missing owner'}}
+    ]});
+    compare('First step actually localized', rollback.results?.[0]?.ok, true);
+    compare('Later refusal rolls back', rollback.rolledBack, true);
+    await checkLocal('Cancelled localization','instance');
+    compare('Rollback preserves pending Redo', await depths(), ready);
+    await history('redo');
+    compare('Redo after rollback', (await row(owner)).name, 'Rollback probe');
+    await call('scene.connect',{ids:[link]});
+    await checkLocal('After replacement','group');
+    const capture = async () => {
+      const rows = await objects();
+      const ids = rows.filter(o => o.name === 'G22 authored').map(o => o.hash).sort();
+      // Web can share a local definition. Native can expand each placement.
+      assert.ok(ids.length > 0);
+      for (const id of ids) {
+        const s = await call('authorData.inspect',{owner:id});
+        compare('Nested owner revision', s.data.revision, active.revision);
+        compare('Nested self edge', s.data.records[0]?.refs[0], ref(id,source));
+        compare('Nested root and related owners', s.references.map(r => r.status), ['available','available','available']);
+      }
+      const rowsByName = rows.filter(o => ['First nested','Second nested'].includes(o.name));
+      compare('Both nested placements retained', rowsByName.length, 2);
+      compare('No remaining external dependencies', rows.some(o => o.params?.file), false);
+      return ids;
+    };
+    const localized = await capture();
+    await history('undo');
+    await checkLocal('Undo localization','instance');
+    await history('redo');
+    await checkLocal('Redo localization','group');
+    compare('Redo preserves cloned identities', await capture(), localized);
+    const unpacked = await save();
+    await call('scene.new');
+    await call('scene.open',{base64:unpacked,name:'g22-unpacked.hash'});
+    await checkLocal('Standalone reopen','group');
+    compare('Reopen preserves cloned identities', await capture(), localized);
+    return;
+  }
   const occurrence = await create('instance','G22 selected',{params:{file}});
   const sibling = await create('instance','G22 sibling',{params:{file}});
   const witness = await create('group','G22 witness');
@@ -146,20 +232,20 @@ try {
     assert.ok(adapter.slice(0,4).some(Boolean) && !adapter[4] && !/swiftshader|llvmpipe|software|basic render|lavapipe/i.test(adapter.join(' ')));
     console.log({adapter});
     await exercise((tool,args={}) => page.evaluate(([t,a]) => frameAI.call(t,a), [tool,args]),
-      bytes => page.evaluate(async ({name,bytes}) => {
+      (bytes,name=part) => page.evaluate(async ({name,bytes,attach}) => {
         const dir = await navigator.storage.getDirectory();
         const handle = await dir.getFileHandle(name,{create:true}), writer = await handle.createWritable();
         await writer.write(Uint8Array.from(atob(bytes), c => c.charCodeAt(0)));
         await writer.close();
-        await frameFiles.attachDirectory(dir);
+        if (attach) await frameFiles.attachDirectory(dir);
         return name;
-      },{name:part,bytes}));
+      },{name,bytes,attach:name===part}));
     compare('GPU validation',await page.evaluate(async () => (await frameEngine.renderer.device.popErrorScope())?.message || null),null);
   } else {
     session = await connectNativeBridge({executable:binary,mode:host,onDiagnostic:line=>console.error(line)});
-    await exercise(session.call, async bytes => {
-      folder = await mkdtemp(join(tmpdir(),'frame-g22-'));
-      const path = join(folder,part);
+    await exercise(session.call, async (bytes,name=part) => {
+      folder ??= await mkdtemp(join(tmpdir(),'frame-g22-'));
+      const path = join(folder,name);
       await writeFile(path,Buffer.from(bytes,'base64'),{flag:'wx'});
       return path.replaceAll('\\','/');
     });
@@ -169,7 +255,10 @@ try {
 } finally {
   const exit = await session?.close();
   if (exit) compare('native host exit',exit.code,0);
-  if (folder) { await rm(join(folder,part),{force:true}); await rmdir(folder); }
+  if (folder) {
+    for (const name of [part,assembly,broken,staging]) await rm(join(folder,name),{force:true});
+    await rmdir(folder);
+  }
 }
 console.log(JSON.stringify({host,checks,timings,errors},null,2));
 if (errors.length) process.exitCode = 1;
