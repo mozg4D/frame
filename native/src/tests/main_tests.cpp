@@ -22747,6 +22747,42 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(doc.undo() && doc.orderedGuids() == original && doc.selectedEntity() == parent &&
               doc.parentOf(child) == branch && doc.parentOf(ref) == branch && world(child) == a && world(ref) == b &&
               doc.redo() && published(), "F27 both generator input orders replay parents, frames and focus");
+
+        // The old reference reaches the new parent. The combined edit only
+        // works if admission inspects the new source and all remaining edges.
+        EntityCreateDesc other{};
+        other.kind = EntityKind::Group;
+        const auto replacement = doc.createEntity(other);
+        auto source = [&] {
+            return kind == EntityKind::Instance ? doc.instanceParams(parent)->sourceGuid
+                                                : doc.clonerParams(parent)->targetGuid;
+        };
+        auto move = [&](EntityId next) {
+            const auto hash = next.isValid() ? guid(next).toHex() : std::string{};
+            return api.dispatch("scene.update", {{"id", parent}, {"parent", branch}, {"name", std::string("Changed")},
+                {"params", std::string(R"({"object":")") + hash + R"("})"}});
+        };
+        const auto pose = world(parent);
+        const auto focus = doc.selectedEntity();
+        const auto depth = doc.undoDepth();
+        CHECK(doc.setNameWithUndo(parent, "Pending") && doc.undo(), "F27 prepare source edit Redo");
+        const auto retained = doc.historyBytes();
+        CHECK(!move(parent).ok && !move(branch).ok && !move(child).ok &&
+              !api.dispatch("scene.update", {{"id", parent}, {"parent", branch}}).ok &&
+              doc.historyBytes() == retained && !doc.parentOf(parent).isValid() && source() == guid(branch) &&
+              doc.redo() && doc.names()[doc.toDense(parent)] == "Pending" && doc.undo(),
+              "F27 stale or cyclic sources preserve parent, reference, history and Redo");
+        for (auto next : {replacement, EntityId::invalid()}) {
+            const auto target = next.isValid() ? guid(next) : Guid128{};
+            auto complete = [&] {
+                return doc.parentOf(parent) == branch && source() == target && world(parent) == pose &&
+                       doc.names()[doc.toDense(parent)] == "Changed" && doc.selectedEntity() == focus;
+            };
+            CHECK(move(next).ok && complete() && doc.undoDepth() == depth + 1 && doc.undo() &&
+                  !doc.parentOf(parent).isValid() && source() == guid(branch) && world(parent) == pose &&
+                  doc.selectedEntity() == focus && doc.redo() && complete() && doc.undo(),
+                  "F27 changing or clearing a source under its previous target replays in one step");
+        }
     }
 }
 

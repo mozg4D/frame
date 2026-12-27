@@ -414,9 +414,47 @@ async function editor(host, call) {
   const capture = async()=>{
     const {objects,selection} = await call('scene.inspect');
     const {undoDepth,redoDepth} = await history('status');
-    return {rows:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),
+    return {rows:objects.map(({hash,parent,worldMatrix,name,params})=>
+      ({hash,parent,worldMatrix,name,source:params?.object??''})),
       selected:selection.objects,undoDepth,redoDepth};
   };
+  // The old source points at the new parent, directly or through an alias.
+  for (const type of ['instance','cloner']) for (const indirect of [false,true]) {
+    await call('scene.new');
+    const a = await call('scene.create',{type:'cube'});
+    const b = await call('scene.create',{type:'cube'});
+    const old = indirect ? await call('scene.create',{type:'instance',params:{object:a.hash}}) : a;
+    const n = await call('scene.create',type==='instance' ? {type,params:{object:old.hash}} :
+      {type,inputs:[],params:{type:'object',object:old.hash}});
+    const link = await call('scene.create',{type:'instance',params:{object:n.hash}});
+    const args = {id:n.hash,parent:a.hash,name:'Changed'};
+    const label = host+' source and parent '+type+' indirect='+indirect;
+    await call('scene.update',{id:n.hash,name:'Pending'});
+    const pending = await capture();
+    await history('undo');
+    const before = await capture();
+    await reject('scene.update',args);
+    for (const object of [n.hash,a.hash,link.hash])
+      await reject('scene.update',{...args,params:{object}});
+    assert.deepEqual(await capture(),before,label+' refusal');
+    await history('redo');
+    assert.deepEqual(await capture(),pending,label+' preserved Redo');
+    await history('undo');
+    for (const object of [b.hash,'']) {
+      await call('scene.update',{...args,params:{object}});
+      const after = await capture();
+      assert.equal(after.undoDepth,before.undoDepth+1,label);
+      assert.equal(after.redoDepth,0,label);
+      assert.deepEqual(after.selected,before.selected,label);
+      const row = state=>state.rows.find(r=>r.hash===n.hash);
+      assert.deepEqual(row(after),{...row(before),parent:a.hash,name:'Changed',source:object},label);
+      await history('undo');
+      assert.deepEqual(await capture(),before,label+' Undo');
+      await history('redo');
+      assert.deepEqual(await capture(),after,label+' Redo');
+      await history('undo');
+    }
+  }
   // A -> J -> I stops reaching I as soon as both siblings leave A. The
   // same edit must work with either input first, including on history replay.
   for (const type of ['instance','cloner']) for (const reverse of [false,true]) {

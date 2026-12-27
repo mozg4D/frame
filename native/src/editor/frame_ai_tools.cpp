@@ -2087,7 +2087,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             std::optional<Guid128> reference;
             std::optional<InstanceParams> instanceSource;
-            std::optional<Guid128> clonerTarget;
             const bool editsParams = kind != EntityKind::Target && args.contains("params");
             SimpleJson pobj{};
 
@@ -2134,20 +2133,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     auto proposed = *current;
                     if (!readInstanceSource(scene, pobj, proposed))
                         return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
-                    if (proposed.sourceGuid.isValid() && (proposed.sourceGuid != current->sourceGuid || beforePar != afterPar) &&
-                        !scene.isInstanceLinkValid(id, scene.findByGuid(proposed.sourceGuid), afterPar))
-                        return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
+                    if (proposed.sourceGuid != current->sourceGuid || beforePar != afterPar)
+                        reference = proposed.sourceGuid;
                     if (current->sourceGuid != proposed.sourceGuid || current->externalFile != proposed.externalFile)
                         instanceSource = std::move(proposed);
                 } else if (kind == EntityKind::Cloner) {
                     if (const auto* object = pobj.find("object"); object && object->k == SimpleJson::K::Str) {
-                        clonerTarget = resolveObjectReference(scene, object->s);
-                        if (!clonerTarget)
-                            return {false, "Cloner target object not found", {}, "NOT_FOUND"};
-                        if (*clonerTarget == g)
-                            return {false, "Cloner cannot reference itself (cycle rejected)", {}, "INVALID_ARGUMENT"};
-                        if (clonerTarget->isValid() && !scene.isInstanceLinkValid(id, scene.findByGuid(*clonerTarget), afterPar))
-                            return {false, "Cloner target reference would create a cycle", {}, "INVALID_ARGUMENT"};
+                        reference = resolveObjectReference(scene, object->s);
+                        if (!reference) return {false, "Cloner target object not found", {}, "NOT_FOUND"};
                     }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
                     return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
@@ -2157,11 +2150,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const ParamStateBag beforeBag = editsParams && !pobj.o.empty() ? captureParams(id) : ParamStateBag{};
             HistoryEntry he{};
             he.label = "Update Entity";
-            if (reference) {
+            if (kind == EntityKind::Target && reference) {
                 if (!scene.updateTargetPlacement(id, afterPar, *reference, he))
                     return {false, "Invalid Target parent or constraint", {}, "INVALID_ARGUMENT"};
-            } else if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, true, &he))
-                return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
+            } else if (afterPar != beforePar) {
+                if (!scene.reparentEntity(id, afterPar, true, true, &he, reference))
+                    return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
+            } else if (reference && reference->isValid() && !scene.isInstanceLinkValid(id, scene.findByGuid(*reference))) {
+                return {false, "Object reference would create a dependency cycle", {}, "INVALID_ARGUMENT"};
+            }
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
             std::vector<Guid128> disabledPeerCams;
@@ -2181,7 +2178,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (instanceSource) {
                     scene.setInstanceParams(id, *instanceSource, false);
                     paramsChanged = true;
-                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, pobj, clonerTarget);
+                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, pobj, reference);
                 // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
                 afterName = scene.names()[scene.toDense(id)];
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {
