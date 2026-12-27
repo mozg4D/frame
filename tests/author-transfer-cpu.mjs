@@ -1,6 +1,6 @@
 // G7-03. Exercise the embedded adapter and the current WASM through the actual codec.
 import assert from 'node:assert/strict';
-import {authorRuntime} from './scene-data-runtime.mjs';
+import {authorRuntime,fragment} from './scene-data-runtime.mjs';
 
 const {FrameAuthorData: data} = authorRuntime();
 const [a,b,c,d,e] = [...'abcde'].map(c => c.repeat(32));
@@ -34,4 +34,37 @@ for (const input of [root, retiredOnly]) {
 }
 assert.equal(data.merge(null, retiredOnly, new Map(), new Map()), null);
 assert.deepEqual(data.merge(root, retiredOnly, new Map(), new Map()), root);
-console.log('PASS G7-03 live, retired-only, unresolved, cyclic and large-owner closures');
+// G15-03/04. Exercise both transfer plans up to their first expensive effect.
+const admitted = Error('Reached history capture'), scene = {meshes:[]};
+const remapAuthoring = new Function('FrameAuthorData','tagDefinitions','owner','referenceField',
+  fragment('function remapAuthoring(')+';return remapAuthoring;')(data,{},()=>null,()=>false);
+const host = {FrameAuthorData:data, FramePlugins:{flush:async()=>{},remapAuthoring},
+  FrameHash:{K:{parameters:'root'},address:(id,key)=>id+':'+key,newId:()=>b},
+  scene, renderer:{}, poseObjects:()=>[], objectSelection:[], objectDescendants:id=>[id],
+  snapshotFrames(){throw admitted;}, matchHashMaterials:()=>new Set()};
+const paste = new Function(...Object.keys(host), fragment('async function duplicateGizmoObjects(g){',
+  '    let nativeClipboard=')+';return duplicateGizmoObjects;')(...Object.values(host));
+const merge = new Function(...Object.keys(host), 'plan',
+  'const options={clipboard:true},newTracks=new Map();let specs,importedAuthorData,rootMapping,authorMapping;'+
+  fragment('const {K,T}=FrameHash,get=(h,f)=>plan.records','          for(let i=0;i<plan.objects.length;i++)')+
+  ';return specs;').bind(null,...Object.values(host));
+for (const spare of [9,10]) {
+  // The envelope uses 178 UTF-16 units before text. Adding the key
+  // unresolved to an outbound scene link costs another ten.
+  const value = ['x'.repeat(1048576), 'y'.repeat(1048576 - 178 - spare)];
+  const source = {hash:a,type:1,...owner([ref(d)],value)};
+  data.envelope(source.authoring.authorData);
+  const plan = {roots:[a],objects:[source],records:new Map()};
+  const g = {space:scene, clipboard:plan}, limit = err => err.code === 'LIMIT_EXCEEDED';
+  await assert.rejects(paste(g), spare === 9 ? limit : err => err === admitted);
+  assert.equal(data.busy, false);
+  assert.equal(g.copyBefore, undefined);
+  assert.deepEqual(scene.meshes, []);
+  if (spare === 9) {
+    assert.equal(g.copyMapping, undefined);
+    assert.throws(() => merge(plan), limit);
+  } else {
+    assert.equal(merge(plan)[0].authoring.authorData.records[0].refs[0].unresolved, true);
+  }
+}
+console.log('PASS G7-03 closures and G15-03/04 remapped clipboard and HASH capacities');

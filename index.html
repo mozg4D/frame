@@ -56773,7 +56773,20 @@ fn occupied(p:vec2i,channel:u32)->bool{
         mapping,
         rootMapping
       ) : null;
-      FrameAuthorData.reserveObjects(sources.map(o=>({hash:mapping.get(o.hash),authoring:o.authoring})),g.clipboard?mergedAuthorData:FrameAuthorData.root());
+      function copyAuthoring(authoring) {
+        if (!authoring) return null;
+        const {recordValues, ...metadata} = authoring;
+        const result = FramePlugins.remapAuthoring(metadata, mapping, structuredClone, rootMapping);
+        if (recordValues)
+          result.recordValues = Object.fromEntries(Object.entries(recordValues).map(([key, r]) => [key, {...r}]));
+        return result;
+      }
+      // A clipboard link outside its root closure gains an unresolved flag.
+      // Admit the actual remapped payload before history or GPU copies.
+      const incoming = sources.map(o => ({
+          hash: mapping.get(o.hash), authoring: g.clipboard ? copyAuthoring(o.authoring) : o.authoring
+        }));
+      FrameAuthorData.reserveObjects(incoming, g.clipboard ? mergedAuthorData : FrameAuthorData.root());
       g.copyMapping = mapping;
       g.copyBefore = {
         objects: currentObjects.map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
@@ -56782,25 +56795,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
         authorData: FrameAuthorData.root()
       };
       try{
-        for (const o of sources) {
+        for (const [i, o] of sources.entries()) {
           const n = {
             ...o,
-            hash: mapping.get(o.hash),
+            hash: incoming[i].hash,
             parent: mapping.get(o.parent) || o.parent,
             tags: copyAppearanceTags(o.tags),
             name: o.name,
             spline: o.spline ? structuredClone(o.spline) : null,
-            authoring: o.authoring ? (() => {
-                const { recordValues, ...metadata }= o.authoring;
-                return {
-                  ...FramePlugins.remapAuthoring(metadata, mapping, structuredClone, rootMapping),
-                  ...recordValues ? {
-                    recordValues: Object.fromEntries(Object.entries(recordValues).map(
-                        ([key, r]) => [key, { ...r }]
-                      ))
-                  }: {}
-                };
-              })() : null,
+            authoring: g.clipboard ? incoming[i].authoring : copyAuthoring(o.authoring),
             matrix: o.matrix?.slice(),
             pivot: o.pivot?.slice()
           };
