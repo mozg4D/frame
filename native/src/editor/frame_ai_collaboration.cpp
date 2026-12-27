@@ -1368,9 +1368,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
                     bool touchedName = false, touchedVis = false, touchedParams = false, touchedMeshCrease = false;
                 };
+                // Borrow the parsed request for the duration of this synchronous command.
                 struct WriteRef {
-                    std::string owner;
-                    std::string field;
+                    EntityId eid;
+                    const MiniJson* owner;
+                    const MiniJson* field;
+                    const MiniJson* value;
                 };
                 const u64 curRev = fieldGeneration();
                 const f64 obsFrame = scene.animation().timeline().currentFrame;
@@ -1420,48 +1423,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     return b;
                 };
 
-                // Pre-apply tree param:type changes before other plant fields so
-                // preset defaults never clobber sibling values in the same batch.
-                for (const auto& item : arr.arr) {
-                    if (!jsonKeys(item, {"owner", "field", "value", "epoch", "revision"})) continue;
-                    const MiniJson* ow = item.get("owner");
-                    const MiniJson* fl = item.get("field");
-                    const MiniJson* vl = item.get("value");
-                    const MiniJson* ep = item.get("epoch");
-                    const MiniJson* rv = item.get("revision");
-                    if (!ow || ow->kind != MiniJson::Kind::String || !author_rules::isValidHex32(ow->sVal) ||
-                        !fl || fl->kind != MiniJson::Kind::String || fl->sVal != "param:type" ||
-                        !vl || vl->kind != MiniJson::Kind::String ||
-                        !ep || ep->kind != MiniJson::Kind::String || ep->sVal != state->collabDocEpoch ||
-                        !rv || rv->kind != MiniJson::Kind::Number || std::trunc(rv->nVal) != rv->nVal ||
-                        rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) continue;
-                    const auto g = Guid128::fromHex(ow->sVal);
-                    const EntityId eid = g ? scene.findByGuid(*g) : EntityId::invalid();
-                    if (!eid.isValid() || !scene.isAlive(eid) || !scene.plantParams(eid)) continue;
-                    FieldObservation obs{};
-                    buildFieldDescriptor(ow->sVal, eid, fl->sVal, curRev, obsFrame, obs);
-                    if (!obs.cls.supported || !obs.cls.isReadWrite || !obs.hasRevision ||
-                        static_cast<u64>(rv->nVal) != obs.revision || !valueMatchesEnum(*vl, obs.choices)) continue;
-                    OwnerBag& bag = getBag(eid, *g);
-                    auto& pl = *bag.afterPlant;
-                    const auto pr = plants::parsePlantPreset(vl->sVal);
-                    if (pl.preset != pr) {
-                        const u32 savedSeed = pl.seed;
-                        const f64 savedGrowth = pl.growth, savedDay = pl.dayOfYear, savedDensity = pl.density, savedTwig = pl.twigThickness;
-                        const f64 savedCrease = pl.creaseAngleDeg;
-                        pl = plants::defaultPlantParams(pr, pl.unitScale);
-                        pl.seed = savedSeed; pl.growth = savedGrowth; pl.dayOfYear = savedDay;
-                        pl.density = savedDensity; pl.twigThickness = savedTwig; pl.creaseAngleDeg = savedCrease;
-                        bag.touchedParams = true;
-                    }
-                }
-
                 for (const auto& item : arr.arr) {
                     fields::FieldWriteCheckRow row{};
                     if (!jsonKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
                         row.flags = fields::kWriteFlagOwnerInvalid;
                         checkRows.push_back(row);
-                        refs.push_back({});
                         continue;
                     }
                     const MiniJson* ow = item.get("owner");
@@ -1477,24 +1443,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
                         row.flags |= fields::kWriteFlagOwnerInvalid;
                         checkRows.push_back(row);
-                        refs.push_back({});
                         continue;
                     }
-                    refs.push_back({ownerOk ? ow->sVal : "", fieldOk ? fl->sVal : ""});
                     if (ownerOk && fieldOk) {
                         const std::string tkey = ow->sVal + ":" + fl->sVal;
                         if (!uniqueTargets.insert(tkey).second) row.flags |= fields::kWriteFlagDuplicate;
                     }
                     EntityId eid{};
-                    Guid128 guid{};
                     if (ownerOk) {
-                        if (auto g = Guid128::fromHex(ow->sVal)) {
-                            guid = *g;
-                            eid = scene.findByGuid(guid);
-                        }
+                        if (auto g = Guid128::fromHex(ow->sVal)) eid = scene.findByGuid(*g);
                         if (!eid.isValid() || !scene.isAlive(eid)) row.flags |= fields::kWriteFlagMissingOwner;
                     }
                     if (ownerOk && fieldOk && eid.isValid() && scene.isAlive(eid)) {
+                        refs.push_back({eid, ow, fl, vl});
                         FieldObservation obs{};
                         buildFieldDescriptor(ow->sVal, eid, fl->sVal, curRev, obsFrame, obs);
                         if (!obs.cls.supported) {
@@ -1546,96 +1507,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                     }
                                 }
                             }
-                            if ((row.flags & (fields::kWriteFlagDuplicate | fields::kWriteFlagUnsupported)) == 0u &&
-                                (row.flags & fields::kWriteFlagReadWrite) != 0u &&
-                                (row.flags & fields::kWriteFlagEpochMatch) != 0u &&
-                                (row.flags & fields::kWriteFlagRevisionMatch) != 0u) {
-                                OwnerBag& bag = getBag(eid, guid);
-                                if (fl->sVal == "name" && vl->kind == MiniJson::Kind::String) {
-                                    if (vl->sVal != *bag.beforeName) { bag.afterName = vl->sVal; bag.touchedName = true; }
-                                } else if (fl->sVal == "visible" && vl->kind == MiniJson::Kind::Bool) {
-                                    if (vl->bVal != *bag.beforeVis) { bag.afterVis = vl->bVal; bag.touchedVis = true; }
-                                } else if (fl->sVal.starts_with("param:")) {
-                                    const std::string_view pName = std::string_view(fl->sVal).substr(6);
-                                    if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == MiniJson::Kind::Number) {
-                                        const f64 mm = (vl->nVal == 0.0) ? 0.0 : vl->nVal;
-                                        const f64 metersVal = mm * 0.001;
-                                        auto& ns = *bag.afterSolid;
-                                        if (pName == "size x" && ns.exactSizeX.resolve(ns.sizeX, 1000.0) != mm) {
-                                            ns.sizeX = metersVal; ns.exactSizeX.record(mm, ns.sizeX); bag.touchedParams = true;
-                                        } else if (pName == "size y" && ns.exactSizeY.resolve(ns.sizeY, 1000.0) != mm) {
-                                            ns.sizeY = metersVal; ns.exactSizeY.record(mm, ns.sizeY); bag.touchedParams = true;
-                                        } else if (pName == "size z" && ns.exactSizeZ.resolve(ns.sizeZ, 1000.0) != mm) {
-                                            ns.sizeZ = metersVal; ns.exactSizeZ.record(mm, ns.sizeZ); bag.touchedParams = true;
-                                        }
-                                    } else if (bag.afterPatch) {
-                                        auto& np = *bag.afterPatch;
-                                        if (pName == "mode" && vl->kind == MiniJson::Kind::String) {
-                                            const auto m = (vl->sVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
-                                            if (np.mode != m) { np.mode = m; bag.touchedParams = true; }
-                                        } else if (pName == "subdivision" && vl->kind == MiniJson::Kind::Number) {
-                                            const u32 s = static_cast<u32>(vl->nVal);
-                                            if (np.subdiv != s) { np.subdiv = s; bag.touchedParams = true; }
-                                        } else if (pName == "auto lod" && vl->kind == MiniJson::Kind::Bool) {
-                                            if (np.autoLod != vl->bVal) { np.autoLod = vl->bVal; bag.touchedParams = true; }
-                                        }
-                                    } else if (bag.afterUnite) {
-                                        auto& nu = *bag.afterUnite;
-                                        if (pName == "resolution" && vl->kind == MiniJson::Kind::Number) {
-                                            const u32 r = static_cast<u32>(vl->nVal);
-                                            if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
-                                        } else if (pName == "smoothing" && vl->kind == MiniJson::Kind::Number) {
-                                            if (nu.smoothingMm != vl->nVal) { nu.smoothingMm = vl->nVal; bag.touchedParams = true; }
-                                        } else if (pName == "optimize" && vl->kind == MiniJson::Kind::Number) {
-                                            const u32 op = static_cast<u32>(vl->nVal);
-                                            if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }
-                                        } else if (pName == "fast" && vl->kind == MiniJson::Kind::Bool) {
-                                            if (nu.fast != vl->bVal) { nu.fast = vl->bVal; bag.touchedParams = true; }
-                                        }
-                                    } else if (bag.afterCamera && pName == "samples" && vl->kind == MiniJson::Kind::Number) {
-                                        const u32 smp = static_cast<u32>(vl->nVal);
-                                        if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
-                                    } else if (bag.afterPlant) {
-                                        auto& pl = *bag.afterPlant;
-                                        if (pName == "type" && vl->kind == MiniJson::Kind::String) {
-                                            // Already applied in pre-pass before sibling plant fields.
-                                        } else if (pName == "detail" && vl->kind == MiniJson::Kind::String) {
-                                            if (pl.detail != vl->sVal) { pl.detail = vl->sVal; bag.touchedParams = true; }
-                                        } else if (pName == "height" && vl->kind == MiniJson::Kind::Number && pl.heightMm != vl->nVal) { pl.heightMm = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "trunks" && vl->kind == MiniJson::Kind::Number && pl.trunks != static_cast<u32>(vl->nVal)) { pl.trunks = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
-                                        else if (pName == "spread" && vl->kind == MiniJson::Kind::Number && pl.spread != vl->nVal) { pl.spread = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "conifer shape" && vl->kind == MiniJson::Kind::Number && pl.coniferShape != vl->nVal) { pl.coniferShape = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "branching" && vl->kind == MiniJson::Kind::Number && pl.branching != vl->nVal) { pl.branching = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "crookedness" && vl->kind == MiniJson::Kind::Number && pl.crookedness != vl->nVal) { pl.crookedness = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "trunk thickness" && vl->kind == MiniJson::Kind::Number && pl.trunkThickness != vl->nVal) { pl.trunkThickness = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "seed" && vl->kind == MiniJson::Kind::Number && pl.seed != static_cast<u32>(vl->nVal)) { pl.seed = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
-                                        else if (pName == "growth" && vl->kind == MiniJson::Kind::Number && pl.growth != vl->nVal) { pl.growth = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "day of year" && vl->kind == MiniJson::Kind::Number && pl.dayOfYear != vl->nVal) { pl.dayOfYear = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "twig thickness" && vl->kind == MiniJson::Kind::Number && pl.twigThickness != vl->nVal) { pl.twigThickness = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "leaf density" && vl->kind == MiniJson::Kind::Number && pl.density != vl->nVal) { pl.density = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "leaf slenderness" && vl->kind == MiniJson::Kind::Number && pl.leafSlenderness != vl->nVal) { pl.leafSlenderness = vl->nVal; bag.touchedParams = true; }
-                                        else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                                            const f64 ang = vl->nVal;
-                                            if (pl.creaseAngleDeg != ang) {
-                                                pl.creaseAngleDeg = ang;
-                                                for (auto& mc : bag.afterMeshCrease) {
-                                                    if (mc.second.second != ang) { mc.second.second = ang; bag.touchedMeshCrease = true; }
-                                                }
-                                                bag.touchedParams = true;
-                                            }
-                                        }
-                                    } else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
-                                        const f64 ang = vl->nVal;
-                                        if (bag.afterStock && bag.afterStock->creaseAngleDeg != ang) {
-                                            bag.afterStock->creaseAngleDeg = ang;
-                                            bag.touchedParams = true;
-                                        }
-                                        for (auto& mc : bag.afterMeshCrease) {
-                                            if (mc.second.second != ang) { mc.second.second = ang; bag.touchedParams = true; bag.touchedMeshCrease = true; }
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                     checkRows.push_back(row);
@@ -1663,6 +1534,115 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         }
                     }
                     return {false, errMsg, {}, fields::statusErrorCode(verdict)};
+                }
+                // Stage only validated rows. In particular, never convert a rejected
+                // out-of-range double to u32, even in a temporary owner snapshot.
+                // Apply a tree preset before its sibling fields in either input order.
+                for (const auto& ref : refs) {
+                    if (ref.field->sVal != "param:type" || !scene.plantParams(ref.eid)) continue;
+                    OwnerBag& bag = getBag(ref.eid, scene.guids()[scene.toDense(ref.eid)]);
+                    const MiniJson* vl = ref.value;
+                    auto& pl = *bag.afterPlant;
+                    const auto pr = plants::parsePlantPreset(vl->sVal);
+                    if (pl.preset != pr) {
+                        const u32 savedSeed = pl.seed;
+                        const f64 savedGrowth = pl.growth, savedDay = pl.dayOfYear, savedDensity = pl.density, savedTwig = pl.twigThickness;
+                        const f64 savedCrease = pl.creaseAngleDeg;
+                        pl = plants::defaultPlantParams(pr, pl.unitScale);
+                        pl.seed = savedSeed; pl.growth = savedGrowth; pl.dayOfYear = savedDay;
+                        pl.density = savedDensity; pl.twigThickness = savedTwig; pl.creaseAngleDeg = savedCrease;
+                        bag.touchedParams = true;
+                    }
+                }
+
+                for (const auto& ref : refs) {
+                    OwnerBag& bag = getBag(ref.eid, scene.guids()[scene.toDense(ref.eid)]);
+                    const MiniJson* fl = ref.field;
+                    const MiniJson* vl = ref.value;
+                    if (fl->sVal == "name" && vl->kind == MiniJson::Kind::String) {
+                        if (vl->sVal != *bag.beforeName) { bag.afterName = vl->sVal; bag.touchedName = true; }
+                    } else if (fl->sVal == "visible" && vl->kind == MiniJson::Kind::Bool) {
+                        if (vl->bVal != *bag.beforeVis) { bag.afterVis = vl->bVal; bag.touchedVis = true; }
+                    } else if (fl->sVal.starts_with("param:")) {
+                        const std::string_view pName = std::string_view(fl->sVal).substr(6);
+                        if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == MiniJson::Kind::Number) {
+                            const f64 mm = (vl->nVal == 0.0) ? 0.0 : vl->nVal;
+                            const f64 metersVal = mm * 0.001;
+                            auto& ns = *bag.afterSolid;
+                            if (pName == "size x" && ns.exactSizeX.resolve(ns.sizeX, 1000.0) != mm) {
+                                ns.sizeX = metersVal; ns.exactSizeX.record(mm, ns.sizeX); bag.touchedParams = true;
+                            } else if (pName == "size y" && ns.exactSizeY.resolve(ns.sizeY, 1000.0) != mm) {
+                                ns.sizeY = metersVal; ns.exactSizeY.record(mm, ns.sizeY); bag.touchedParams = true;
+                            } else if (pName == "size z" && ns.exactSizeZ.resolve(ns.sizeZ, 1000.0) != mm) {
+                                ns.sizeZ = metersVal; ns.exactSizeZ.record(mm, ns.sizeZ); bag.touchedParams = true;
+                            }
+                        } else if (bag.afterPatch) {
+                            auto& np = *bag.afterPatch;
+                            if (pName == "mode" && vl->kind == MiniJson::Kind::String) {
+                                const auto m = (vl->sVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                                if (np.mode != m) { np.mode = m; bag.touchedParams = true; }
+                            } else if (pName == "subdivision" && vl->kind == MiniJson::Kind::Number) {
+                                const u32 s = static_cast<u32>(vl->nVal);
+                                if (np.subdiv != s) { np.subdiv = s; bag.touchedParams = true; }
+                            } else if (pName == "auto lod" && vl->kind == MiniJson::Kind::Bool) {
+                                if (np.autoLod != vl->bVal) { np.autoLod = vl->bVal; bag.touchedParams = true; }
+                            }
+                        } else if (bag.afterUnite) {
+                            auto& nu = *bag.afterUnite;
+                            if (pName == "resolution" && vl->kind == MiniJson::Kind::Number) {
+                                const u32 r = static_cast<u32>(vl->nVal);
+                                if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
+                            } else if (pName == "smoothing" && vl->kind == MiniJson::Kind::Number) {
+                                if (nu.smoothingMm != vl->nVal) { nu.smoothingMm = vl->nVal; bag.touchedParams = true; }
+                            } else if (pName == "optimize" && vl->kind == MiniJson::Kind::Number) {
+                                const u32 op = static_cast<u32>(vl->nVal);
+                                if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }
+                            } else if (pName == "fast" && vl->kind == MiniJson::Kind::Bool) {
+                                if (nu.fast != vl->bVal) { nu.fast = vl->bVal; bag.touchedParams = true; }
+                            }
+                        } else if (bag.afterCamera && pName == "samples" && vl->kind == MiniJson::Kind::Number) {
+                            const u32 smp = static_cast<u32>(vl->nVal);
+                            if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
+                        } else if (bag.afterPlant) {
+                            auto& pl = *bag.afterPlant;
+                            if (pName == "type" && vl->kind == MiniJson::Kind::String) {
+                                // Already applied in pre-pass before sibling plant fields.
+                            } else if (pName == "detail" && vl->kind == MiniJson::Kind::String) {
+                                if (pl.detail != vl->sVal) { pl.detail = vl->sVal; bag.touchedParams = true; }
+                            } else if (pName == "height" && vl->kind == MiniJson::Kind::Number && pl.heightMm != vl->nVal) { pl.heightMm = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "trunks" && vl->kind == MiniJson::Kind::Number && pl.trunks != static_cast<u32>(vl->nVal)) { pl.trunks = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
+                            else if (pName == "spread" && vl->kind == MiniJson::Kind::Number && pl.spread != vl->nVal) { pl.spread = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "conifer shape" && vl->kind == MiniJson::Kind::Number && pl.coniferShape != vl->nVal) { pl.coniferShape = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "branching" && vl->kind == MiniJson::Kind::Number && pl.branching != vl->nVal) { pl.branching = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "crookedness" && vl->kind == MiniJson::Kind::Number && pl.crookedness != vl->nVal) { pl.crookedness = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "trunk thickness" && vl->kind == MiniJson::Kind::Number && pl.trunkThickness != vl->nVal) { pl.trunkThickness = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "seed" && vl->kind == MiniJson::Kind::Number && pl.seed != static_cast<u32>(vl->nVal)) { pl.seed = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
+                            else if (pName == "growth" && vl->kind == MiniJson::Kind::Number && pl.growth != vl->nVal) { pl.growth = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "day of year" && vl->kind == MiniJson::Kind::Number && pl.dayOfYear != vl->nVal) { pl.dayOfYear = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "twig thickness" && vl->kind == MiniJson::Kind::Number && pl.twigThickness != vl->nVal) { pl.twigThickness = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "leaf density" && vl->kind == MiniJson::Kind::Number && pl.density != vl->nVal) { pl.density = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "leaf slenderness" && vl->kind == MiniJson::Kind::Number && pl.leafSlenderness != vl->nVal) { pl.leafSlenderness = vl->nVal; bag.touchedParams = true; }
+                            else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
+                                const f64 ang = vl->nVal;
+                                if (pl.creaseAngleDeg != ang) {
+                                    pl.creaseAngleDeg = ang;
+                                    for (auto& mc : bag.afterMeshCrease) {
+                                        if (mc.second.second != ang) { mc.second.second = ang; bag.touchedMeshCrease = true; }
+                                    }
+                                    bag.touchedParams = true;
+                                }
+                            }
+                        } else if (pName == "crease angle" && vl->kind == MiniJson::Kind::Number) {
+                            const f64 ang = vl->nVal;
+                            if (bag.afterStock && bag.afterStock->creaseAngleDeg != ang) {
+                                bag.afterStock->creaseAngleDeg = ang;
+                                bag.touchedParams = true;
+                            }
+                            for (auto& mc : bag.afterMeshCrease) {
+                                if (mc.second.second != ang) { mc.second.second = ang; bag.touchedParams = true; bag.touchedMeshCrease = true; }
+                            }
+                        }
+                    }
                 }
                 // Extra Float32 geometry range guard for Cube dimensions when non-zero.
                 for (const auto& g : bagOrder) {
@@ -1810,9 +1790,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 FieldObservation obs{};
                 for (size_t i = 0u; i < refs.size(); ++i) {
                     if (i > 0u) out.push_back(',');
-                    const auto guid = Guid128::fromHex(refs[i].owner);
-                    const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
-                    buildFieldDescriptor(refs[i].owner, eid, refs[i].field, postRev, postFrame, obs);
+                    const auto& ref = refs[i];
+                    buildFieldDescriptor(ref.owner->sVal, ref.eid, ref.field->sVal, postRev, postFrame, obs);
                     out += obs.descriptorJson;
                 }
                 out.push_back(']');

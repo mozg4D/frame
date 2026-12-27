@@ -57,9 +57,12 @@ async function cpuFields() {
     assert.deepEqual(fields.write([row(after, value)]), [after]);
     assert.throws(() => fields.write([row(before, value)]), {code: 'CONFLICT'});
     const res = fields.read(unite, 'param:resolution');
-    for (const bad of [7, 8.5, 2049, 1e100]) {
+    for (const bad of [-1e100, -1, 7, 8.5, 2049, 1e100]) {
       assert.throws(() => fields.write([row(after, 8), row(res, bad)]), {code: 'INVALID_ARGUMENT'});
     }
+    assert.throws(() => fields.write([row(after, 8), row(res, 1e100), row(before, 0)]),
+      {code: 'INVALID_ARGUMENT', message: 'Parameter outside declared range: resolution'});
+    assert.throws(() => fields.write([row(before, 0), row(res, 1e100)]), {code: 'CONFLICT'});
     assert.throws(() => fields.write([row(after, -1)]), {code: 'INVALID_ARGUMENT'});
     assert.deepEqual(fields.read(unite, smoothing), after);
     assert.deepEqual(fields.write([row(res, 8)]), [res]);
@@ -180,10 +183,14 @@ async function smoothingCases(call) {
   await history('undo');
   const fresh = await checkSmoothing(call, id, .03);
   await assert.rejects(write(row(initial, 8)), {code: 'CONFLICT'});
-  for (const bad of [7, 8.5, 2049, 1e100]) {
+  for (const bad of [-1e100, -1, 7, 8.5, 2049, 1e100]) {
     await assert.rejects(write(row(fresh, 8), row({...fresh, field: 'param:resolution'}, bad)),
       {code: 'INVALID_ARGUMENT'});
   }
+  const res = {...fresh, field: 'param:resolution'};
+  await assert.rejects(write(row(fresh, 8), row(res, 1e100), row(initial, 0)),
+    {code: 'INVALID_ARGUMENT', message: 'Parameter outside declared range: resolution'});
+  await assert.rejects(write(row(initial, 0), row(res, 1e100)), {code: 'CONFLICT'});
   await assert.rejects(write(row(fresh, -1)), {code: 'INVALID_ARGUMENT'});
   assert.deepEqual(await write(row(fresh, .03)), [fresh]);
   await call('scene.update', {id, params: {smoothing: .03}});
