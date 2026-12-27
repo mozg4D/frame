@@ -740,6 +740,21 @@ public:
     void clear();
 
     enum class Insert { Append, Front };
+    // A transfer creates parents first but inserts the original flat authoring
+    // order above the resident rows. A zero count preserves silent import.
+    class TransferRows {
+    public:
+        TransferRows(const SceneStore& scene, size_t count);
+        i32 key(size_t ordinal) const {
+            return first_ == kInvalidSiblingOrder ? first_ : first_ + step_ * static_cast<i32>(ordinal);
+        }
+        void publish(SceneStore& scene, std::span<EntityId> roots, HistoryEntry& history);
+    private:
+        i32 first_ = kInvalidSiblingOrder, step_ = 16;
+        bool wasCustom_ = false;
+        HistorySelection before_;
+        std::shared_ptr<HistoryRowsOp> displaced_;
+    };
     EntityId createEntity(const EntityCreateDesc& desc, Insert insert = Insert::Append);
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
     void     refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs = {});

@@ -203,6 +203,62 @@ void AuthorTransfer::publishRoot(SceneStore& scene, HistoryEntry* history) {
     scene.authorData().restoreEnvelope({}, std::move(*root_));
 }
 
+SceneStore::TransferRows::TransferRows(const SceneStore& scene, size_t count) {
+    if (!count) return;
+    before_ = scene.captureSelection();
+    wasCustom_ = scene.hasCustomSiblingOrder_;
+    const i64 available = static_cast<i64>(scene.firstSiblingOrder_) - kInvalidSiblingOrder - 1;
+    const i64 rows = static_cast<i64>(count);
+    if (available < rows * step_) step_ = 1;
+    if (available >= rows) {
+        first_ = static_cast<i32>(scene.firstSiblingOrder_ - rows * step_);
+        return;
+    }
+    // Only a crowded prefix needs new keys. Keep its original keys for Undo.
+    first_ = kInvalidSiblingOrder + 1;
+    i64 last = kInvalidSiblingOrder + rows;
+    for (const auto slot : scene.authoredSlots()) {
+        const auto prior = scene.siblingOrders_[slot];
+        if (prior > last) break;
+        if (!displaced_) {
+            displaced_ = std::make_shared<HistoryRowsOp>();
+            displaced_->wasCustom = wasCustom_;
+        }
+        displaced_->keys.push_back({scene.guids_[slot], prior, static_cast<i32>(++last)});
+    }
+}
+
+void SceneStore::TransferRows::publish(SceneStore& scene, std::span<EntityId> roots, HistoryEntry& history) {
+    if (roots.empty() || first_ == kInvalidSiblingOrder) return;
+    const auto place = [keys = displaced_, prior = wasCustom_](SceneStore& self, bool inverse) {
+        if (keys) self.writeRowKeys(*keys, inverse);
+        else self.hasCustomSiblingOrder_ = !inverse || prior;
+    };
+    place(scene, false);
+    const auto earlier = [&](EntityId a, EntityId b) { return scene.siblingOrderOf(a) < scene.siblingOrderOf(b); };
+    if (!std::is_sorted(roots.begin(), roots.end(), earlier)) std::sort(roots.begin(), roots.end(), earlier);
+    scene.setSelectionWithPrimary(roots, roots.front());
+    auto after = scene.captureSelection();
+    const auto restore = [place](HistorySelection saved, bool inverse) {
+        return [saved = std::move(saved), place, inverse](SceneStore& self) {
+            place(self, inverse);
+            std::vector<EntityId> ids(saved.ordered.size());
+            EntityId primary;
+            if (editor::writeSelection({saved.ordered, saved.primary}, std::span(ids), primary,
+                                       EntityId::invalid(), [&](Guid128 id, u32) { return self.findByGuid(id); }))
+                self.setSelectionWithPrimary(ids, primary);
+        };
+    };
+    HistoryCustomOp op{};
+    op.approxBytes = vectorHeapBytes(before_.ordered) + vectorHeapBytes(after.ordered);
+    if (displaced_) op.approxBytes += sizeof(HistoryRowsOp) + vectorHeapBytes(displaced_->keys);
+    auto undo = restore(std::move(before_), true), redo = restore(std::move(after), false);
+    op.approxBytes += sizeof(undo) + sizeof(redo);
+    op.sceneUndoFn = std::move(undo);
+    op.sceneRedoFn = std::move(redo);
+    history.ops.push_back(std::move(op));
+}
+
 bool SceneClipboard::copySelected(const SceneStore& scene) {
     entries_.clear();
     frozenMeshes_.clear();
@@ -292,6 +348,21 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         for (size_t ki = kids.size(); ki-- > 0;) {
             captureStack.push_back({kids[ki], false});
         }
+    }
+    // Save the flat source rank independently of parent-first snapshot order.
+    {
+        const auto earlier = [&](const EntitySnapshot& a, const EntitySnapshot& b) {
+            if (a.siblingOrder != b.siblingOrder) return a.siblingOrder < b.siblingOrder;
+            return scene.toDense(scene.findByGuid(a.guid)) < scene.toDense(scene.findByGuid(b.guid));
+        };
+        std::vector<u32> flat;
+        if (!std::is_sorted(entries_.begin(), entries_.end(), earlier)) {
+            flat.resize(entries_.size());
+            for (u32 i = 0; i < flat.size(); ++i) flat[i] = i;
+            std::sort(flat.begin(), flat.end(), [&](u32 a, u32 b) { return earlier(entries_[a], entries_[b]); });
+        }
+        for (size_t i = 0; i < entries_.size(); ++i)
+            entries_[flat.empty() ? i : flat[i]].siblingOrder = static_cast<i32>(i);
     }
     // Capture outgoing transitive root authorData closure referenced by copied objects
     // (skipping unresolved refs, matching Web FrameAuthorData.closure).
@@ -395,7 +466,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                                           ? Mat4d::inverseAffine(scene.liveWorldFrame(scene.toDense(unitePasteTarget)).millimetres())
                                           : Mat4d::identity();
 
-    auto beforeSelection = recordUndo ? scene.captureSelection() : HistorySelection{};
+    SceneStore::TransferRows rows(scene, recordUndo ? entries_.size() : 0);
     HistoryEntry hist{};
     hist.label = "Paste";
 
@@ -531,7 +602,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
     for (const auto& orig : entries_) {
         EntitySnapshot copy = orig;
         copy.guid = guidRemap[orig.guid];
-        copy.siblingOrder = kInvalidSiblingOrder;
+        copy.siblingOrder = rows.key(orig.siblingOrder);
         if (orig.parentGuid.isValid()) {
             if (auto it = guidRemap.find(orig.parentGuid); it != guidRemap.end()) {
                 copy.parentGuid = it->second;
@@ -642,26 +713,9 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
 
     author.publishRoot(scene, recordUndo ? &hist : nullptr);
 
-    if (!newRoots.empty()) {
-        scene.setSelection(newRoots);
-    }
+    if (!recordUndo && !newRoots.empty()) scene.setSelection(newRoots);
     if (recordUndo && !hist.ops.empty()) {
-        auto afterSelection = scene.captureSelection();
-        const auto restore = [](HistorySelection saved) {
-            return [saved = std::move(saved)](SceneStore& self) {
-                std::vector<EntityId> ids(saved.ordered.size());
-                EntityId primary;
-                if (editor::writeSelection({saved.ordered, saved.primary}, std::span(ids), primary,
-                                           EntityId::invalid(), [&](Guid128 id, u32) { return self.findByGuid(id); }))
-                    self.setSelectionWithPrimary(ids, primary);
-            };
-        };
-        HistoryCustomOp selOp{};
-        selOp.approxBytes = 2u * sizeof(HistorySelection) +
-                            (beforeSelection.ordered.capacity() + afterSelection.ordered.capacity()) * sizeof(Guid128);
-        selOp.sceneUndoFn = restore(std::move(beforeSelection));
-        selOp.sceneRedoFn = restore(std::move(afterSelection));
-        hist.ops.push_back(std::move(selOp));
+        rows.publish(scene, newRoots, hist);
         scene.commitHistory(std::move(hist));
     }
     return newRoots;

@@ -1638,6 +1638,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         if (outResult.authorError.code) return false;
     }
 
+    SceneStore::TransferRows transferRows(scene, merge && recordUndo ? doc.objects.size() : 0);
+
     // Atomic rollback watermarks for merge mode so any mid-import failure leaves live scene untouched (C-31).
     const size_t mergeMatsBefore   = merge ? scene.materials().size() : 0u;
     const size_t mergeTexBefore    = merge ? scene.textureAssets().size() : 0u;
@@ -2064,7 +2066,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         EntityCreateDesc desc{};
         // Parent-first construction must not replace the authored flat K::all
         // ordering. Explicit browser reordering still takes precedence later.
-        if (!merge && idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
+        if (merge) desc.siblingOrder = transferRows.key(idx);
+        else if (idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
         desc.name        = obj.name;
         desc.guid = obj.id;
         if (const auto it = author.owners.find(obj.id); it != author.owners.end()) desc.guid = it->second;
@@ -3995,6 +3998,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                  std::make_move_iterator(prefixOps.end()));
         }
         if (!mergeHist.ops.empty()) {
+            transferRows.publish(scene, outResult.rootEntities, mergeHist);
             scene.commitHistory(std::move(mergeHist));
         }
     }

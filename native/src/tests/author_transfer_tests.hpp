@@ -10,12 +10,14 @@ static void testAuthorTransfer() {
     using namespace frame;
     JobSystem jobs(1);
     const auto id = [](u64 n) { return Guid128::fromSeed(n).toHex(); };
-    const auto addGroup = [](SceneStore& scene, std::string name, Guid128 guid, EntityId parent = EntityId::invalid()) {
+    const auto addGroup = [](SceneStore& scene, std::string name, Guid128 guid,
+                             EntityId parent = EntityId::invalid(), i32 rank = kInvalidSiblingOrder) {
         EntityCreateDesc d{};
         d.name = std::move(name);
         d.guid = guid;
         d.kind = EntityKind::Group;
         d.parent = parent;
+        d.siblingOrder = rank;
         return scene.createEntity(d);
     };
     const auto record = [](std::string key, std::string name, std::vector<std::string> refs = {}) {
@@ -75,6 +77,63 @@ static void testAuthorTransfer() {
         CHECK(snapshot(part, doc) && hash::importHashToScene(doc, reopened, meshes, jobs, result) &&
               reopened.authorData().find({}) && reopened.authorData().find({})->retired.contains(retired),
               "G7-03 HASH reopen preserves a retired-only reservation");
+    }
+    {
+        // Authored order differs from both construction and Browser traversal.
+        SceneStore src;
+        const auto other = addGroup(src, "Standalone", Guid128::fromSeed(11), {}, 32);
+        const auto group = addGroup(src, "Assembly", parent, {}, 16);
+        addGroup(src, "Child", child, group, 0);
+        const EntityId requested[] = {other, group};
+        SceneClipboard clip;
+        hash::HashDocument doc;
+        CHECK(src.selectObjectRows(requested) && clip.copySelected(src) && snapshot(src, doc),
+              "G15-03/04 capture a mixed multi-root source");
+        for (bool paste : {true, false}) for (bool crowded : {false, true}) {
+            SceneStore dst;
+            const auto rank = crowded ? kInvalidSiblingOrder + 1 : 16;
+            const auto resident = addGroup(dst, "Resident", Guid128::fromSeed(12), {}, rank);
+            dst.selectSingle(resident);
+            const auto previous = dst.captureSelection();
+            std::vector<CanonicalMesh> meshes;
+            hash::HashImportResult result{};
+            CHECK(paste ? clip.paste(dst).size() == 2 : hash::mergeHashToScene(doc, dst, meshes, jobs, result),
+                  "G15 admit two roots and a child");
+            const auto order = dst.authoredSlots();
+            if (order.size() != 4) { CHECK(false, "G15 expected four rows"); continue; }
+            const auto& names = dst.names();
+            const auto& guids = dst.guids();
+            const auto authored = [&] {
+                std::vector<Guid128> ids;
+                for (const auto slot : dst.authoredSlots()) ids.push_back(dst.guids()[slot]);
+                return ids;
+            };
+            const auto applied = authored();
+            const auto selected = dst.captureSelection();
+            const std::vector<Guid128> expected{guids[order[1]], guids[order[2]]};
+            CHECK(names[order[0]] == "Child" && names[order[1]] == "Assembly" &&
+                  names[order[2]] == "Standalone" && names[order[3]] == "Resident" &&
+                  dst.parentOf(dst.entityIds()[order[0]]) == dst.entityIds()[order[1]] && dst.hasCustomSiblingOrder() &&
+                  selected.ordered == expected && selected.primary == expected.front(),
+                  "G15 prepend in authored order and focus the first inserted root");
+            CHECK(dst.undo() && dst.count() == 1 && dst.siblingOrderOf(resident) == rank && !dst.hasCustomSiblingOrder() &&
+                  dst.captureSelection().ordered == previous.ordered && dst.captureSelection().primary == previous.primary,
+                  "G15 ordered transfer Undo restores original row keys and focus");
+            CHECK(dst.redo() && dst.hasCustomSiblingOrder() && dst.captureSelection().ordered == expected &&
+                  dst.captureSelection().primary == expected.front() && authored() == applied,
+                  "G15 ordered transfer Redo preserves membership, primary and flat order");
+            if (!crowded) {
+                SceneStore silent;
+                const auto kept = addGroup(silent, "Resident", Guid128::fromSeed(13));
+                silent.selectSingle(kept);
+                const bool ok = paste ? !clip.paste(silent, false).empty() :
+                    hash::mergeHashToScene(doc, silent, meshes, jobs, result, 0.001, false);
+                CHECK(ok && silent.undoDepth() == 0 && silent.count() == 4 &&
+                      silent.authoredSlots().front() == silent.toDense(kept) &&
+                      (paste ? silent.selectedCount() == 2 : silent.selectedEntity() == kept),
+                      "G15 silent import retains prior append, focus and history behavior");
+            }
+        }
     }
     for (const u32 count : {1u, 2u}) {
         SceneStore src;
