@@ -7,6 +7,7 @@
 // Add --cpu for the standalone admission oracle only.
 // --ledger leaves one document identity free before localizing several owners.
 // --ledger-rollback admits the file, cancels a batch and spends all spare identities.
+// --unresolved checks that an inert reference cannot pull a host object into the copy.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {mkdtemp, readFile, rm, rmdir, writeFile} from 'node:fs/promises';
@@ -179,6 +180,46 @@ async function exercise(call, install) {
   }
   if (option('read')) return reopen(JSON.parse(await readFile(option('read'),'utf8')));
   await call('scene.new');
+  if (process.argv.includes('--unresolved')) {
+    const foreign = await create('group','Unrelated host object');
+    await replace(foreign,[record(localId,'Host only')]);
+    const destination = await save();
+    await call('scene.new');
+    const source = await create('group','External owner');
+    const edge = {kind:'object',owner:foreign,unresolved:true};
+    await replace(source,[record(localId,'Do not follow',[edge])]);
+    const partBytes = await save();
+    await call('scene.open',{name:'g22-host.hash',base64:destination});
+    const link = await create('instance','Selected file',{params:{file:await install(partBytes)}});
+    const current = async label => {
+      const rows = await objects();
+      const live = rows.find(o => o.name === 'External owner');
+      assert.ok(live?.hash && live.hash !== source);
+      const state = await call('authorData.inspect',{owner:live.hash});
+      compare(label + ' inert owner retained',state.data.records[0]?.refs[0],edge);
+      compare(label + ' inert status',state.references[0]?.status,'unresolved-reference');
+      compare(label + ' original placement',rows.find(o => o.hash === link)?.type,'group');
+      compare(label + ' host object data',(await data(foreign)).records[0]?.name,'Host only');
+    };
+    await call('scene.convert',{id:link});
+    await current('Localized');
+    await history('undo');
+    compare('Undo restores linked placement',(await objects()).find(o => o.hash === link)?.type,'instance');
+    await history('redo');
+    await current('Redo');
+    const standalone = await save(), {H} = await import('./hash-codec-fixture.mjs');
+    const blob = new Blob([Buffer.from(standalone,'base64')]), index = await H.index(blob);
+    const read = key => index.has(key) ? H.read(blob,index.get(key)) : null;
+    const duplicates = [];
+    for (const id of await read(H.K.all)) {
+      const params = await read(H.address(id,'parameters'));
+      if (params?.authorData?.records.some(r => r.name === 'Host only')) duplicates.push(id);
+    }
+    compare('No copy of foreign object in saved HASH',duplicates,[foreign]);
+    await call('scene.open',{name:'g22-isolated.hash',base64:standalone});
+    await current('Reopen');
+    return;
+  }
   const source = await create('group','G22 authored');
   const gone = await create('group','G22 retired',{parent:source});
   const child = await create('group','G22 shared',{parent:source});
