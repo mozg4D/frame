@@ -13940,10 +13940,12 @@ const FrameAuthorData=(()=>{
    return hit;
  }
  function get(value){if(!owner(value))error('Invalid author owner');return {epoch,owner:value,data:(value==='scene'?root():envelope(resolveOwner(value).authorData))||empty(),runtime:'managed'};}
- function expect(value,expected){keys(expected,['epoch','revision']);if(expected.epoch!==epoch||expected.revision!==get(value).data.revision)error('Author data changed; read current revision','CONFLICT');}
  function replace(value, expected, records) {
-   expect(value, expected);
-   const previous = get(value).data, cleanRecords = json(records);
+   keys(expected, ['epoch', 'revision']);
+   const current = expected.epoch === epoch ? get(value) : null;
+   if (!current || expected.revision !== current.data.revision)
+     error('Author data changed; read current revision', 'CONFLICT');
+   const previous = current.data, cleanRecords = json(records);
    const req = {
      previous,
      allocated: [...allocations.get(value) || []],
@@ -13954,7 +13956,7 @@ const FrameAuthorData=(()=>{
    };
    const res = decodeWasm(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(req)));
    if (res.status !== 0) error(res.error, res.code || 'INVALID_ARGUMENT');
-   if (!res.changed) return get(value);
+   if (!res.changed) return current;
    const next = res.next, target = value === 'scene' ? null : resolveOwner(value),
      publish = reservationPlan([[value, previous], [value, next]]);
    commit(() => {
@@ -78388,7 +78390,8 @@ return splinePipelinePromise;
         if (!tool) fail('UNKNOWN_TOOL', 'Unknown Frame tool: ' + name);
         if (tool.authoringData) args = FrameAuthorData.json(args);
         validate(tool.inputSchema, args);
-        const input = copy(args);
+        // Authoring JSON is already a detached snapshot before entering the FIFO.
+        const input = tool.authoringData ? args : copy(args);
         if (nativeIOBusy && ['scene.file', 'scene.file.changes'].includes(name))
           return copy(await tool.run(input));
         if (tool.coordination) {

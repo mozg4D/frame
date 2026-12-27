@@ -76,3 +76,23 @@ test('B2-02 shared WASM key checks scale with distinct property names', () => {
     globalThis.frameWasm = frameWasm;
   }
 });
+
+test('B2-03 CAS uses one detached owner snapshot through an unchanged replacement', () => {
+  let reads = 0, commits = 0, writes = 0;
+  const {FrameAuthorData: store} = authorRuntime({commit(fn) { commits++; fn(); }});
+  const root = {version: 1, revision: 5, records: [row(0)]};
+  store.attach(() => { reads++; return root; }, () => { writes++; });
+  const expected = {epoch: store.epoch, revision: 5};
+  const input = structuredClone(root.records);
+  const result = store.replace('scene', expected, input);
+  assert.equal(reads, 1);
+  assert.deepEqual(result.data, root);
+  result.data.records[0].payload.text = 'changed externally';
+  input[0].refs[0].field = 'visible';
+  assert.deepEqual(root.records, [row(0)]);
+  assert.throws(() => store.replace('scene', {...expected, revision: 4}, input), {code: 'CONFLICT'});
+  assert.throws(() => store.replace('invalid', {...expected, epoch: 'stale'}, []), {code: 'CONFLICT'});
+  assert.equal(reads, 2);
+  assert.equal(commits, 0);
+  assert.equal(writes, 0);
+});

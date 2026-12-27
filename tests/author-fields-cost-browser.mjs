@@ -150,7 +150,67 @@ export async function authorFieldCosts(page) {
   return {checks};
 }
 
+export async function authorFieldIsolation(page) {
+  const states = await page.evaluate(async () => {
+    const call = (name, args = {}) => frameAI.call(name, args);
+    const history = action => call('edit.history', {action});
+    const expect = ({epoch, data}) => ({epoch, revision: data.revision});
+    await call('scene.new');
+    const {hash: owner} = await call('scene.create', {type: 'group', name: 'Initial'});
+    const read = () => call('fields.read', {owner, field: 'name'});
+    const get = () => call('authorData.get', {owner});
+    const write = ({epoch, revision}, value) => ({owner, field: 'name', value, epoch, revision});
+    const input = write(await read(), 'Before queue');
+    const fields = call('fields.write', {writes: [input]});
+    input.value = 'Mutated caller';
+    const [written] = await fields;
+    written.value = 'Mutated receipt';
+    const field = (await read()).value;
+    const record = {id: '1'.repeat(32), revision: 0, name: 'Detached', kind: 'source',
+      refs: [{kind: 'field', owner, field: 'name'}], payload: {language: 'text', text: 'Inert 📐'}};
+    const expected = expect(await get());
+    const pending = call('authorData.replace', {owner, expected, records: [record]});
+    expected.revision++;
+    record.refs[0].field = 'visible';
+    record.payload.text = 'Mutated caller';
+    const saved = await pending;
+    saved.data.records[0].payload.text = 'Mutated receipt';
+    const values = async () => {
+      const {refs, payload} = (await get()).data.records[0];
+      return [refs[0].field, payload.text];
+    };
+    const accepted = await values();
+    await history('undo');
+    const depths = async () => {
+      const {undoDepth, redoDepth} = await history('status');
+      return [undoDepth, redoDepth];
+    };
+    const before = await depths(), old = await get(), current = await read();
+    const reject = promise => promise.then(() => 'accepted', error => error.code);
+    const stale = await reject(call('authorData.replace', {owner, expected: expect(saved), records: []}));
+    const invalid = await reject(call('fields.write', {writes: [
+      write(current, 'Partial edit'), {...write(current, 0), field: 'visible'}
+    ]}));
+    await call('authorData.replace', {owner, expected: expect(old), records: old.data.records});
+    await call('fields.write', {writes: [write(current, current.value)]});
+    const after = await depths(), intact = (await read()).value;
+    await history('redo');
+    return {field, accepted, before, stale, invalid, after, intact, restored: await values()};
+  });
+  assert.equal(states.field, 'Before queue');
+  assert.deepEqual(states.accepted, ['name', 'Inert 📐']);
+  assert.equal(states.before[1], 1);
+  assert.equal(states.stale, 'CONFLICT');
+  assert.equal(states.invalid, 'INVALID_ARGUMENT');
+  assert.deepEqual(states.after, states.before);
+  assert.equal(states.intact, states.field);
+  assert.deepEqual(states.restored, states.accepted);
+  return {checks: ['B2-03 caller and receipt isolation', 'B2-03 refusal and no-op preserve pending Redo']};
+}
+
 if (isMainModule(import.meta.url)) {
-  await runBrowserSuite('author-fields-cost-browser', [{id: 'authorFieldCosts', run: authorFieldCosts}],
-    {cli: true, headless: true});
+  await runBrowserSuite('author-fields-cost-browser', [
+    {id: 'authorFieldCosts', run: authorFieldCosts},
+    {id: 'authorFieldIsolation', run: authorFieldIsolation}
+  ], {cli: true, headless: true});
 }
