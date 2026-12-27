@@ -179,6 +179,16 @@ async function cameraAnimationNavigationChecks(html){
   assert.deepEqual(Array.from(e.authoredPerspective.state),Array.from(e.viewStates[0]));
   assert.notEqual(e.authoredPerspective.state,e.viewStates[0]);
  });
+ await test('A pending wheel pick limits individual pixel, line and page ticks before summing',async()=>{
+  for(const [mode,ticks,pixels] of [[0,[260,260,260,260,260],1300],[1,[-20,-21,-22,-23],-1376],[2,[1,1,1],1800],[0,[1200,-200],800],[0,[310,-310],0]]){
+    const e=fixture(html);let finish,picks=0;
+    e.pickWorldPoint=()=>new Promise(resolve=>{finish=resolve;++picks;});
+    for(const deltaY of ticks)await e.emit('canvas','wheel',{deltaMode:mode,deltaY});
+    assert.equal(picks,1);finish([0,0,0]);await new Promise(r=>setImmediate(r));
+    assert.ok(Math.abs(e.zoom-Math.exp(-pixels*.0015))<1e-10,'Wheel sum '+pixels+' px');
+    assert.equal(e.writes(),pixels?1:0);assert.equal(e.state().wheelBusy,false);
+  }
+ });
  await test('Normal wheel still mutates and commits after asynchronous pick',async()=>{const e=fixture(html),before=e.pose();await e.emit('canvas','wheel',{deltaY:100,deltaMode:0});await new Promise(r=>setImmediate(r));assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);assert.equal(e.state().wheelBusy,false);});
  await test('Blocked held gesture stays blocked when keys disappear until a fresh press',async()=>{const e=fixture(html);e.key();await e.emit('canvas','pointerdown',{button:1});e.channels.clear();const before=e.pose();await e.emit('canvas','pointermove',{button:1,clientX:250});await e.emit('canvas','pointerup',{button:1,clientX:250});assert.equal(e.pose(),before);assert.equal(e.writes(),0);await e.emit('canvas','pointerdown',{button:1});await e.emit('canvas','pointermove',{button:1,clientX:250});await e.emit('canvas','pointerup',{button:1,clientX:250});assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);});
  await test('Repeated denied gestures create no camera writes or retained gesture state',async()=>{const e=fixture(html);e.key();for(let n=0;n<50;n++){await e.emit('canvas','pointerdown');await e.emit('canvas','pointermove',{clientX:220});await e.emit('canvas','pointerup',{clientX:220});}assert.equal(e.state().drag,null);assert.equal(e.writes(),0);assert.equal(e.cameraNavigationRevisions.size,0);});
