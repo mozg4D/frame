@@ -13780,7 +13780,8 @@ const FrameAuthorData=(()=>{
        const d = descriptors[i];
        if (!d || !Object.hasOwn(d, 'value') || !d.enumerable)
          error('Author data accessors and hidden properties are unsupported');
-       bytes += key.length * 2;
+       // Match validateAuthorJsonValue. Array positions are implicit in FrameValue.
+       if (!array) bytes += key.length * 2;
        if (bytes > limits.bytes) error('Author data exceeds text limit');
        out[key] = copy(d.value, depth + 1);
      }

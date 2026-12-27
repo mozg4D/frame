@@ -46,7 +46,8 @@ test('B2-02 refusal never invokes a getter and does not cache acceptance of a sh
   assert.equal(hits, 0);
   const key = '📐'.repeat(128);
   assert.deepEqual(data.json({[key]: true}), {[key]: true});
-  assert.throws(() => data.json(Array(8192).fill({[key]: 0})), /text limit/);
+  assert.equal(data.json(Array(8192).fill({[key]: 0})).length, 8192);
+  assert.throws(() => data.json(Array(8193).fill({[key]: 0})), /text limit/);
   const nested = Array.from({length: data.limits.depth}).reduce(v => [v], null);
   assert.deepEqual(data.json(nested), nested);
   assert.throws(() => data.json([nested]), /structural limit/);
@@ -184,4 +185,49 @@ test('B2-04 ordinary JSON skips binary scratch, exact UTF-8 boundary still check
   // Repeated strings intern on the wire, although every occurrence counts as text.
   assert.deepEqual(json([exact[0], exact[0]]), [exact[0], exact[0]]);
   assert.equal(encodes, 3);
+});
+
+test('G21-01 text budget charges keys and string values at the same Web and WASM boundary', () => {
+  const units = v => {
+    if (typeof v === 'string') return v.length;
+    if (Array.isArray(v)) return v.reduce((n, child) => n + units(child), 0);
+    return v && typeof v === 'object' ?
+      Object.entries(v).reduce((n, [k, child]) => n + k.length + units(child), 0) : 0;
+  };
+  const limit = 2097152;
+  for (const count of [0, 10, 127]) {
+    const retired = Array.from({length: count}, (_, i) => (i + 3).toString(16).padStart(32, '0'));
+    const records = [row(0), row(1)];
+    const value = {version: 1, revision: 2, records, ...(count ? {retired} : {})};
+    records[0].payload.text = records[1].payload.text = '';
+    const available = limit - units(value);
+    records[0].payload.text = 'a'.repeat(Math.floor(available / 2));
+    for (const offset of [-1, 0, 1]) {
+      records[1].payload.text = 'b'.repeat(Math.ceil(available / 2) + offset);
+      assert.equal(units(value), limit + offset);
+      const error = frameWasm.authorValidate(3, FrameValue.encode(value));
+      if (offset > 0) {
+        assert.match(error, /text limit/);
+        assert.throws(() => data.envelope(value), /text limit/);
+      } else {
+        assert.equal(error, '');
+        assert.deepEqual(data.envelope(value), value);
+      }
+    }
+  }
+});
+
+test('G21-01 numeric object keys still count and array shape stays strict', () => {
+  const text = 'z'.repeat(1048576);
+  const object = {0: text, 1: text.slice(1)};
+  assert.deepEqual(data.json([text, text]), [text, text]);
+  assert.equal(frameWasm.authorValidate(0, FrameValue.encode([text, text])), '');
+  assert.throws(() => data.json(object), /text limit/);
+  assert.match(frameWasm.authorValidate(0, FrameValue.encode(object)), /text limit/);
+  object[1] = text.slice(2);
+  assert.deepEqual(data.json(object), object);
+  assert.equal(frameWasm.authorValidate(0, FrameValue.encode(object)), '');
+  for (const a of [[, text], [text, ,], Object.assign([text], {'01': 'x'}),
+    Object.defineProperty([text], '0', {enumerable: false})])
+    assert.throws(() => data.json(a), invalid);
 });
