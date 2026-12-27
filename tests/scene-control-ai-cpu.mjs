@@ -304,6 +304,20 @@ const {creationSanityCPUChecks} = await (async () => {
     assert.equal(edges,0);
     for(const degrees of [angle-1,angle,angle+1])assert.equal(Math.fround(Math.cos(degrees*Math.PI/180))<cos,degrees>angle);
    }
+   // Feed the same Float32 face geometry and angle to the browser threshold and the shared CPU kernel.
+   for (const [fold, ...near] of [[0], [44, 43.999996, 44.000004], [90, 89.99999999999999, 90.00000000000001], [180]]) {
+    const rad = fold * Math.PI / 180;
+    const y = Math.fround(fold === 90 ? 0 : -2 * Math.cos(rad));
+    const z = Math.fround(fold === 180 ? 0 : 2 * Math.sin(rad));
+    const vertices = new Float32Array([0,0,0, 1,0,0, 0,1,0, 0,y,z]), indices = new Uint32Array([0,1,2, 1,0,3]);
+    const dot = Math.fround(-y / Math.hypot(y, z));
+    for (const angle of [fold, ...near]) {
+     const hard = dot < payload(1, angle).cos;
+     assert.equal(hard, fold > angle);
+     const r = globalThis.frameWasm.polygonKernel({op: 'creaseNormals', vertices, indices, angle});
+     assert.equal(r.vertexCount, hard ? 6 : 4, 'Crease Angle ' + angle + ' on ' + fold + ' degree fold');
+    }
+   }
    assert.equal(payload(2,44,Uint32Array.of(0,1,2,3)).edges,2);
   });
   check('Boolean worker uses unified C++23 WASM kernel and strict 44-degree polygon crease threshold',()=>{

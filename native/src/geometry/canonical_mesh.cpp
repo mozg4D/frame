@@ -285,12 +285,10 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     const bool   useCornerUvs = (cornerUvs.size() == cornerCount);
     const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
-    const f64    creaseDegD   = std::clamp(mesh.creaseAngleDeg, 0.0, 180.0);
-    const f64    cosThreshD   = (creaseDegD >= 179.999)
-                                    ? -2.0
-                                    : (creaseDegD <= 1e-6
-                                           ? (1.0 - 1e-9)
-                                           : std::cos((creaseDegD + 1e-5) * (kPiD / 180.0)));
+    // Match writeCreaseSettings and classifyEdgeCrease. Authoring stays in double.
+    // Round only the compared cosines to the shader's precision and keep ties smooth.
+    const f64 degrees = std::clamp(mesh.creaseAngleDeg, 0.0, 180.0);
+    const f32 threshold = degrees == 90.0 ? 0.0f : static_cast<f32>(std::cos(degrees * kPiD / 180.0));
 
     // 1. Group exact coincident Float32 3D positions into logical vertex coordinates (exact index.html parity)
     //    so UV-seam / crease aliases share smooth groups across manifold edges without ever welding distinct
@@ -400,7 +398,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
                 if (useHardEdgePairs) {
                     if (hardEdgeSet.contains(eKey)) continue;
                 } else {
-                    if (dot(faceUnitND[f], faceUnitND[other]) < cosThreshD) continue;
+                    if (static_cast<f32>(dot(faceUnitND[f], faceUnitND[other])) < threshold) continue;
                 }
                 const u32 end = static_cast<u32>(other * 3u + ((e % 3u + 1u) % 3u));
                 if (coords[indices[e]] == ca) {

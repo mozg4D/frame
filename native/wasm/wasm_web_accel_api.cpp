@@ -1929,7 +1929,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_crease_normals(
         mesh.positions[i] = {posPtr[static_cast<size_t>(i) * 3u], posPtr[static_cast<size_t>(i) * 3u + 1u], posPtr[static_cast<size_t>(i) * 3u + 2u]};
     }
     mesh.indices.assign(idxPtr, idxPtr + static_cast<size_t>(triCount) * 3u);
-    mesh.creaseAngleDeg = static_cast<float>(std::clamp(std::isfinite(creaseAngleDeg) ? creaseAngleDeg : 44.0, 0.0, 180.0));
+    mesh.creaseAngleDeg = std::isfinite(creaseAngleDeg) ? creaseAngleDeg : 44.0;
     mesh.computeCreaseNormals({});
     // Pack: [outVertCount, outTriCount] + positions (f32*3*V) + normals (f32*3*V) + indices (u32*3*T)
     const uint32_t outV = static_cast<uint32_t>(mesh.positions.size());

@@ -23170,6 +23170,34 @@ static void testU3uSharedFieldsContract() {
     std::printf("[Test] U3u Shared FrameFields Contract & UTF-16 Boundaries ...\n");
     using namespace frame::editor::fields;
 
+    // G16-03. Exact 90 degrees has a zero dot product even at extreme aspect ratios.
+    {
+        const auto hinge = [](f64 angle, f32 length, f32 height) {
+            CanonicalMesh mesh;
+            mesh.positions = {{0,0,0}, {length,0,0}, {0,height,0}, {0,0,height}};
+            mesh.indices = {0,1,2, 1,0,3};
+            mesh.creaseAngleDeg = angle;
+            mesh.computeCreaseNormals();
+            return mesh;
+        };
+        for (const f64 angle : {std::nextafter(90., 0.), 90., std::nextafter(90., 180.)}) {
+            const auto m = hinge(angle, 1e6f, 1e-9f);
+            CHECK(m.positions.size() == (angle < 90. ? 6u : 4u),
+                  "G16-03 a thin right-angle fold splits only below its exact threshold");
+        }
+        auto seam = hinge(180., 1.f, 1.f);
+        const u32 hard[] = {0, 1};
+        seam.computePatchHardNormals(hard);
+        CHECK(seam.positions.size() == 6, "G16-03 explicit Patch hard edges override a smooth angle");
+        CanonicalMesh disconnected;
+        disconnected.creaseAngleDeg = 180.;
+        disconnected.positions = {{0,0,0}, {1,0,0}, {0,1,0}, {-1,0,0}, {0,0,1}};
+        disconnected.indices = {0,1,2, 0,3,4};
+        disconnected.computeCreaseNormals();
+        CHECK(disconnected.positions.size() == 6,
+              "G16-03 faces meeting at only one vertex do not share a smooth edge");
+    }
+
     CHECK(validateNativeNameUtf8(std::string(4095, 'a')), "UTF-16 name accepts 4095 ASCII");
     CHECK(validateNativeNameUtf8(std::string(4096, 'a')), "UTF-16 name accepts 4096 ASCII");
     CHECK(!validateNativeNameUtf8(std::string(4097, 'a')), "UTF-16 name rejects 4097 ASCII");
