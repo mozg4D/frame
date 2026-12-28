@@ -90,11 +90,11 @@ assert.equal(selected.authorData,undefined);
 const admitted = Error('Reached history capture'), scene = {meshes:[]};
 const remapAuthoring = new Function('FrameAuthorData','tagDefinitions','owner','referenceField',
   fragment('function remapAuthoring(')+';return remapAuthoring;')(data,{},()=>null,()=>false);
-const host = {FrameAuthorData:data, FramePlugins:{flush:async()=>{},remapAuthoring},
+const host = {FrameAuthorData:data, FrameWasmCore:globalThis.frameWasm, FramePlugins:{flush:async()=>{},remapAuthoring},
   FrameHash:{K:{parameters:'root'},address:(id,key)=>id+':'+key,newId:()=>b},
   scene, renderer:{}, poseObjects:()=>[], objectSelection:[], objectDescendants:id=>[id],
   snapshotFrames(){throw admitted;}, matchHashMaterials:()=>new Set()};
-const paste = new Function(...Object.keys(host), fragment('async function duplicateGizmoObjects(g){',
+const paste = new Function(...Object.keys(host), fragment('function planRowCopy(',
   '    let nativeClipboard=')+';return duplicateGizmoObjects;')(...Object.values(host));
 const merge = new Function(...Object.keys(host), 'plan',
   'const options={clipboard:true},newTracks=new Map();let specs,importedAuthorData,rootMapping,authorMapping;'+
@@ -122,7 +122,7 @@ for (const spare of [9,10]) {
 
 // An owner has already reached the ledger when afterCopy or the final history
 // snapshot fails. The old Redo branch and both identity namespaces must survive.
-const transferSource = ['async function duplicateGizmoObjects(', 'function pasteSelection(',
+const transferSource = ['function planRowCopy(', 'async function duplicateGizmoObjects(', 'function pasteSelection(',
   'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function commitObjectCopy(', 'async function mergeFile(']
   .map(name=>fragment(name)).join('\n');
 async function transferFault(paste, fault, populated = false) {

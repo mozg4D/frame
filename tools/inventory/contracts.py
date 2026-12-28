@@ -730,6 +730,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function resolveRowOrder(', 'function resolveGroupSlot(', 'ex.frame_wasm_write_row_order_v1('),
         'Resolve drops, group insertion and promotion by live GUID. Preserve untouched row order and exchange prior neighbors on replay.',
         'U2.2', 'shared')
+    add('scene.duplicate', 'portable duplicate branch plan',
+        locate(sources, 'editor/ungroup.cpp', 'uint32_t duplicateRows(', 'duplicateRows(rows, &preferred)') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities(', 'editor::duplicateRows(rows)', 'copy.members[row.source]') +
+        locate(sources, 'editor/command_bus.cpp', 'scene.duplicateEntities(ids, true, &authorError)') +
+        locate(sources, 'editor/transform_gizmo.cpp', 'scene.duplicateEntities(origRoots, false, nullptr, &pendingCopy_)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::duplicateRows(browserRows(') +
+        locate(sources, WEB, 'planRowCopy(g.clipboard?.objects || currentObjects,', 'FrameWasmCore.moveRows(objects,', 'ex.frame_wasm_duplicate_rows_v1('),
+        'Resolve roots and descendants in place, reject cycles and issue parent-first installation indices while preserving source slots.',
+        'U3', 'shared')
+    add('scene.duplicate', 'host copy payload installation and history',
+        locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
+        'Allocate GUIDs, remap component payloads, clone geometry and publish the copy through the host journal.', 'U3')
     add('scene.update', 'portable Browser copy placement',
         locate(sources, 'editor/ungroup.cpp', 'uint32_t planDrop(', 'uint32_t copyRows(', 'return planDrop(rows, target, zone, true)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copyRows(', 'SceneStore::reparentOrReorderRootsWithUndo(') +

@@ -22794,6 +22794,20 @@ static void testPortableUngroup(JobSystem& jobs) {
             {3, RowRole::Requested}, {noParent, RowRole::Still}, {noParent, RowRole::Still},
             {noParent, RowRole::Requested}, {3, RowRole::Still}
         };
+        auto branch = fixture;
+        CHECK(duplicateRows(branch) == 3 && branch[3].role == RowRole::Root &&
+              branch[0].role == RowRole::Descendant && branch[4].role == RowRole::Descendant &&
+              branch[3].source == 0 && branch[0].source == 1 && branch[4].source == 2 &&
+              branch[3].parent == noParent && branch[0].parent == 3,
+              "Child-first rows install parent first without reordering authored input");
+        branch = fixture;
+        CHECK(copyRows(branch, 1, 0) == 2 && branch[3].parent == 1 &&
+              branch[3].source == 0 && branch[0].source == 1 && branch[4].source == 2,
+              "Drop and ordinary duplication share coverage and installation ranks");
+        branch = fixture;
+        branch[1].parent = 2;
+        branch[2].parent = 1;
+        CHECK(!duplicateRows(branch), "Reject disconnected cycles even outside a duplicate branch");
         auto move = fixture;
         CHECK(moveRows(move, 1, 0) && move[3].parent == 1 && move[0].parent == 3 &&
               move[0].role == RowRole::Descendant && move[3].role == RowRole::Primary &&

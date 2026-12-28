@@ -182,6 +182,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_place_hierarchy_v1
     _frame_wasm_move_rows_v1
     _frame_wasm_copy_rows_v1
+    _frame_wasm_duplicate_rows_v1
     _frame_wasm_instance_source_v1
     _frame_wasm_doc_v1
     _frame_wasm_instance_local_v1

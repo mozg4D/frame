@@ -77,31 +77,31 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
     return size;
 }
 
-static uint32_t planDrop(std::span<MoveRow> rows, uint32_t target, int32_t zone, bool copy) {
-    if (rows.empty() || rows.size() >= newGroup || zone < -1 || zone > 2 ||
-        (zone == 2 ? target != noParent : target >= rows.size())) return noParent;
+uint32_t duplicateRows(std::span<MoveRow> rows, uint32_t* primary) {
+    if (rows.empty() || rows.size() >= newGroup) return 0;
     const auto size = static_cast<uint32_t>(rows.size());
     uint32_t preferred = noParent;
     for (auto& row : rows) {
         if (row.role == RowRole::Primary) {
-            if (preferred != noParent) return noParent;
+            if (preferred != noParent) return 0;
             preferred = static_cast<uint32_t>(&row - rows.data());
             row.role = RowRole::Requested;
         }
         if ((row.parent != noParent && row.parent >= size) ||
-            (row.role != RowRole::Still && row.role != RowRole::Requested)) return noParent;
+            (row.role != RowRole::Still && row.role != RowRole::Requested)) return 0;
         row.source = noParent;
     }
-    // Thread the path through source, then unwind from the first resolved
-    // ancestor. Only a completed path has the done mark. No depth limit.
+    // Thread unfinished paths through source, then unwind from the first
+    // resolved ancestor. Completed rows have a final role or the still mark.
+    // Issuing indices as we unwind installs parents before children.
     constexpr uint32_t done = noParent - 1;
     const auto moving = [&](uint32_t i) { return i != noParent && rows[i].role != RowRole::Still; };
     uint32_t moved = 0;
     for (uint32_t i = 0; i < size; ++i) {
         uint32_t head = noParent, at = i;
-        while (at != noParent && rows[at].source != done) {
+        while (at != noParent && rows[at].source != done && rows[at].role < RowRole::Root) {
             auto& row = rows[at];
-            if (row.source != noParent) return noParent;
+            if (row.source != noParent) return 0;
             row.source = head == noParent ? at : head;
             head = at;
             at = row.parent;
@@ -112,11 +112,21 @@ static uint32_t planDrop(std::span<MoveRow> rows, uint32_t target, int32_t zone,
             if (covered) row.role = RowRole::Descendant;
             else if (row.role == RowRole::Requested) row.role = RowRole::Root;
             covered = moving(head);
-            if (covered) ++moved;
             head = row.source == head ? noParent : row.source;
-            row.source = done;
+            row.source = covered ? moved++ : done;
         }
     }
+    if (primary) *primary = preferred;
+    return moved;
+}
+
+static uint32_t planDrop(std::span<MoveRow> rows, uint32_t target, int32_t zone, bool copy) {
+    if (zone < -1 || zone > 2 ||
+        (zone == 2 ? target != noParent : target >= rows.size())) return noParent;
+    const auto size = static_cast<uint32_t>(rows.size());
+    uint32_t preferred = noParent;
+    const auto moved = duplicateRows(rows, &preferred);
+    const auto moving = [&](uint32_t i) { return i != noParent && rows[i].role != RowRole::Still; };
     if (!moved || moving(target)) return noParent;
     const auto parent = zone == 2 ? noParent : zone == 0 ? target : rows[target].parent;
     // A drop on the background prepends new objects. Moving existing rows

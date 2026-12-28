@@ -1457,23 +1457,13 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
 
     // Frame contract: Ctrl-drag in Object mode copies selected roots & moves the copies in ONE Undo!
     snapshots_.clear();
-    duplicatedCreateSnaps_.clear();
-    preDupSelection_ = {};
+    pendingCopy_ = {};
     if (ctrlDuplicate && !pivotEdit_) {
         const auto origRoots = scene.selectedRoots();
         if (!origRoots.empty()) {
-            preDupSelection_ = scene.captureSelection();
-            const auto newRoots = scene.duplicateEntities(origRoots, false);
-            // Consume a refused copy gesture without ever targeting the originals.
-            if (newRoots.empty()) return true;
+            // Keep the creation snapshots until release or cancellation.
+            if (scene.duplicateEntities(origRoots, false, nullptr, &pendingCopy_).empty()) return true;
             ctrlDuplicated_ = true;
-            for (EntityId r : newRoots) {
-                for (EntityId desc : scene.subtreeOf(r)) {
-                    EntitySnapshot sn = scene.snapshotEntity(desc);
-                    sn.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-                    duplicatedCreateSnaps_.push_back(std::move(sn));
-                }
-            }
         }
     }
 
@@ -1697,17 +1687,6 @@ void TransformGizmo::updateDrag(SceneStore& scene,
     }
 }
 
-static void discardTemporaryCopies(SceneStore& scene, std::span<const EntitySnapshot> copies,
-                                   const HistorySelection& selection) {
-    for (auto it = copies.rbegin(); it != copies.rend(); ++it) {
-        const auto id = scene.findByGuid(it->guid);
-        if (!id.isValid()) continue;
-        scene.authorData().discardOwner(it->guid);
-        scene.destroyEntity(id);
-    }
-    scene.restoreSelection(selection);
-}
-
 void TransformGizmo::endDrag(SceneStore& scene) {
     if (!dragging_ || componentDrag_) return;
     dragging_      = false;
@@ -1716,26 +1695,7 @@ void TransformGizmo::endDrag(SceneStore& scene) {
     hasStartCam_   = false;
 
     if (ctrlDuplicated_) {
-        if (!moved_) {
-            // Zero-motion Ctrl press/release must not retain temporary copies or create Undo!
-            discardTemporaryCopies(scene, duplicatedCreateSnaps_, preDupSelection_);
-        } else {
-            // Commit ONE combined Undo entry containing created copies at their final transforms + selection restore!
-            HistoryEntry hist{};
-            hist.label = "Ctrl-Duplicate";
-            for (auto& sn : duplicatedCreateSnaps_) {
-                EntityId eid = scene.findByGuid(sn.guid);
-                if (eid.isValid()) {
-                    sn.local = scene.localFrames()[scene.toDense(eid)];
-                    sn.pivot = scene.pivotFrames()[scene.toDense(eid)];
-                }
-                hist.ops.emplace_back(HistoryEntityCreateOp{std::move(sn)});
-            }
-            if (!hist.ops.empty()) {
-                hist.ops.emplace_back(HistorySelectionOp{std::move(preDupSelection_), scene.captureSelection()});
-                scene.commitHistory(std::move(hist));
-            }
-        }
+        scene.finishDuplicate(pendingCopy_, moved_);
     } else if (moved_ && !snapshots_.empty()) {
         TransformDeltaEntry entry{};
         entry.items.reserve(snapshots_.size());
@@ -1758,8 +1718,7 @@ void TransformGizmo::endDrag(SceneStore& scene) {
     }
 
     snapshots_.clear();
-    duplicatedCreateSnaps_.clear();
-    preDupSelection_ = {};
+    pendingCopy_ = {};
     ctrlDuplicated_ = false;
     dragPivotEdit_  = false;
     activePart_     = GizmoPart::None;
@@ -1771,7 +1730,7 @@ void TransformGizmo::cancelDrag(SceneStore& scene) {
     if (!dragging_ || componentDrag_) return;
     if (ctrlDuplicated_) {
         // Destroy temporary Ctrl-dragged copies (children first) and restore original selection!
-        discardTemporaryCopies(scene, duplicatedCreateSnaps_, preDupSelection_);
+        scene.finishDuplicate(pendingCopy_, false);
     } else {
         // Restore BOTH authored local transform and local pivot regardless of current Pivot Edit toggle state!
         for (const auto& snap : snapshots_) {
@@ -1781,8 +1740,7 @@ void TransformGizmo::cancelDrag(SceneStore& scene) {
         }
     }
     snapshots_.clear();
-    duplicatedCreateSnaps_.clear();
-    preDupSelection_ = {};
+    pendingCopy_ = {};
     ctrlDuplicated_ = false;
     dragPivotEdit_  = false;
     hasStartCam_    = false;

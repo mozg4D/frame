@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-1hcpDBvKSd401W1/4MoPNYF1YIKJr4N8L2MvNvO1Uec=">
-<meta name="frame-version" content="2026 28 dec 11:45">
+<meta name="frame-wasm" content="sha256-e7Eb+ohA/4GLWiEDshhXWx+ZDxBkSs7YNSDuTPjCCiU=">
+<meta name="frame-version" content="2026 28 dec 12:11">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -23931,8 +23931,11 @@ FrameViewWindows.onWindow('frame-engine-objects',
     nodes = next;
     for (const o of e.detail.objects)
       byHash.get(o.hash).parent = byHash.get(o.parent)?.id || null;
-    selected = new Set(e.detail.selection.map(h => byHash.get(h)?.id).filter(Boolean));
-    focusId = anchorId = [...selected][0] || null;
+    const requested = e.detail.selection.map(h => byHash.get(h)).filter(Boolean);
+    const ordered = requested.length > 1 ? globalThis.frameWasm.orderSelection(nodes, requested, frameLookupNode).objects : requested;
+    selected = new Set(ordered.map(n => n.id));
+    const primary = byHash.get(e.detail.primary)?.id;
+    focusId = anchorId = selected.has(primary) ? primary : requested[0]?.id ?? null;
     renderTree();
     renderAttributes();
     syncHUD();
@@ -38768,7 +38771,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     moveRows(list,ids,target,mode,lookup,copy=false){
       requireReady();
       const count=list.length,bytes=count*12,none=0xffffffff;
-      const key=copy?'hash':'id';
+      const duplicate=copy==='duplicate',key=copy?'hash':'id';
       const zone=target?({before:-1,child:0,after:1})[mode]:2;
       const at=target?lookup(target[key],'slot'):none;
       if(!count||!Number.isInteger(zone)||at==null||target&&list[at]!==target)return null;
@@ -38791,7 +38794,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
           if(!data[i*3+1])data[i*3+1]=first?4:1;
           first=false;
         }
-        const cut=copy?ex.frame_wasm_copy_rows_v1(ptr,count,at,zone)>>>0:null;
+        const cut=duplicate?(ex.frame_wasm_duplicate_rows_v1(ptr,count)?0:none):
+          copy?ex.frame_wasm_copy_rows_v1(ptr,count,at,zone)>>>0:null;
         if(copy?cut===none:!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
         const order=copy?null:new Array(count),roots=[],moving=[];
         let primary;
@@ -38800,7 +38804,15 @@ const {FrameWasmCore,measureClearance}=(()=>{
           const role=data[i*3+1];
           if(role>=2)moving.push(list[i]);
           if(role===4)primary=list[i];
-          if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.[key]??null});
+          if(!duplicate&&(role===2||role===4))roots.push({node:list[i],parent:list[data[i*3]]?.[key]??null});
+        }
+        if(duplicate){
+          // Source rows remain in document order. Selection follows the request.
+          for(const id of ids){
+            const p=lookup(id,'slot')*3+1;
+            if(data[p]===2){roots.push(id);data[p]=4;}
+          }
+          return {cut,roots,objects:moving};
         }
         return copy?{cut,roots,primary,moving}:{order,roots,primary,moving};
       }finally{ex.frame_wasm_free(ptr);}
@@ -56796,14 +56808,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
       canvas.dataset.transform=JSON.stringify({kind:s.kind,translation,scale,angle,matrix:Array.from(matrix),gpu:true,objects:(s.targets||[s]).length});
     }
     function canonicalMeshIndices(){const indices=new Map();for(let i=0;i<scene.meshes.length;i++){const mesh=scene.meshes[i];if(!mesh.replicaMatrix)indices.set(mesh.hashId,i);}return indices;}
-    function notifyObjects(runtime = false) {
+    function notifyObjects(runtime = false, primary) {
       FrameAuthorData.changed(runtime);
       const indices = canonicalMeshIndices();
       window.dispatchEvent(new CustomEvent('frame-engine-objects',
           {
             detail: {
               objects: poseObjects().map(o => ({ ...o, index: indices.get(o.hash) })),
-              selection: [...objectSelection]
+              selection: [...objectSelection], primary
             }
           }
         ));
@@ -56811,7 +56823,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       syncMaterials();
       if(!runtime)globalThis.frameProgramNotifyChange?.({type:'objects',reason:'objects'});
     }
-    async function restoreStructure(objects, selection, preserveCameras = false, runtime = false) {
+    async function restoreStructure(objects, selection, preserveCameras = false, runtime = false, primary) {
       FrameAuthorData.reset(runtime);
       objects = window.frameFiles?.mergeRuntimeObjects(objects, poseObjects()) || objects;
       objects = FrameAuthorData.restoreObjects(objects, poseObjects());
@@ -56827,21 +56839,25 @@ fn occupied(p:vec2i,channel:u32)->bool{
       publishTopology(renderer, []);
       objectSelection = [...selection];
       selectionScope = 'objects';
-      notifyObjects(runtime);
+      notifyObjects(runtime, primary);
       syncReplicas();
-      const hashes = new Set(selection.flatMap(h => objectDescendants(h)));
-      await selectObjects(scene.meshes.map((m, i) => hashes.has(m.hashId) ? i : -1).filter(i => i >= 0),
-        { objectHashes: selection }
-      );
+      const hashes = scene.meshes.length && new Set(selection.flatMap(h => objectDescendants(h)));
+      const indices = scene.meshes.map((m, i) => hashes.has(m.hashId) ? i : -1).filter(i => i >= 0);
+      // Copy replay owns the selection while queued user input is fenced.
+      if (undoBusy) applyObjectSelection(indices, {objectHashes: selection, flash: false});
+      else await selectObjects(indices, {objectHashes: selection});
       draw();
     }
-    function planRowCopy(objects, sources, {target, mode}) {
-      const index = new Map();
+    function planRowCopy(objects, sources, destination, external = false) {
+      const {target, mode} = destination || {}, index = new Map();
       for (let i = 0; i < objects.length; ++i) index.set(objects[i].hash, i);
       const anchor = target == null ? null : objects[index.get(target)];
       if (target != null && !anchor) throw Error('Missing copy destination');
-      const plan = FrameWasmCore.moveRows(objects, sources, anchor, mode, h => index.get(h), true);
+      // An external clipboard parent does not belong to the copied branch.
+      const lookup = h => index.get(h) ?? (external ? 0xffffffff : null);
+      const plan = FrameWasmCore.moveRows(objects, sources, anchor, mode, lookup, destination ? true : 'duplicate');
       if (!plan) throw Error('Invalid copy destination or hierarchy cycle');
+      if (!destination) return plan;
       const changes = new Map();
       frameReadHierarchy(() => {
         for (const {node: {hash}, parent} of plan.roots) {
@@ -56861,13 +56877,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
         for (const hash of g.copySources) FrameAuthorData.resolveOwner(hash, owners);
       }
       const existingMeshes = new Set(scene.meshes), gpu = renderer, currentObjects = poseObjects(),
-        objects = g.clipboard?.objects || currentObjects,
-        drop = g.destination && planRowCopy(objects, g.copySources, g.destination),
-        // A Cloner breaks transform inheritance, but its children are still copied with it.
-        roots = drop?.roots || g.clipboard?.roots || (g.copySources ?
-          frameSelectionRoots(g.copySources, h => nativeValue(h, 'parent')?.[0]) : selectedRoots()),
-        ids = drop ? null : new Set(roots.flatMap(h => objectDescendants(h, objects))),
-        sources = drop?.objects || objects.filter(o => ids.has(o.hash)),
+        implicit = g.clipboard?.roots || (!g.copySources && selectedRoots()),
+        drop = planRowCopy(g.clipboard?.objects || currentObjects, g.copySources || implicit, g.destination, !!g.clipboard),
+        // A Cloner breaks transform inheritance for an implicit drag selection.
+        roots = implicit || drop.roots, sources = drop.objects,
         mapping = new Map(sources.map(o => [o.hash, FrameHash.newId()])), specs = [],
         created = [];
       const importedAuthorData = g.clipboard ?
@@ -56898,6 +56911,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       g.copyBefore = {
         objects: currentObjects.map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
         selection: [...objectSelection],
+        primary: objectSelection.length > 1 ? node(focusId)?.nativeHash : undefined,
         frames: snapshotFrames(),
         authorData: FrameAuthorData.root()
       };
@@ -56914,7 +56928,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             matrix: o.matrix?.slice(),
             pivot: o.pivot?.slice()
           };
-          const change = drop?.changes.get(o.hash);
+          const change = drop.changes?.get(o.hash);
           if (change) Object.assign(n, change);
           if (n.authoring?.instanceCloud)
             for (const row of n.authoring.instanceCloud)
@@ -56969,8 +56983,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
         g.copyCreated = created;
         g.copySpecs = specs;
         const selection = roots.map(h => mapping.get(h));
-        const cut = drop?.cut || 0;
-        await restoreStructure(cut ? [...objects.slice(0, cut), ...specs, ...objects.slice(cut)] :
+        const cut = drop.cut || 0;
+        await restoreStructure(cut ? [...currentObjects.slice(0, cut), ...specs, ...currentObjects.slice(cut)] :
           [...specs, ...currentObjects], selection);
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         frameBatchDepth++;
@@ -57258,12 +57272,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function copySelection(){
       const task=clipboardSerial.then(async()=>{
         await FramePlugins.flush({author:true});await FrameMorph.flush();await selectionQueue;await editSerial;await FrameSpline.flush();frameSyncEngineVisibility();frameSyncMaterials();
-        const gpu = renderer, roots = selectedRoots(),
-          ids = new Set(roots.flatMap(h => objectDescendants(h))),
-          objects = structuredClone(poseObjects().filter(o => ids.has(o.hash))),
+        const gpu = renderer, roots = selectedRoots(), rootSet = new Set(roots),
+          objects = roots.length ? structuredClone(planRowCopy(poseObjects(), roots).objects) : [],
           resources = new Map(),
           next = { gpu, roots, objects, resources, token: crypto.randomUUID() };
-        for(const o of objects)if(roots.includes(o.hash)){o.matrix=FM.pack(objectWorld(o.hash));o.parent=null;}
+        for(const o of objects)if(rootSet.has(o.hash)){o.matrix=FM.pack(objectWorld(o.hash));o.parent=null;}
         gpu.device.pushErrorScope('out-of-memory');let scoped=true;
         try{const e=gpu.device.createCommandEncoder();for(const o of objects)if(o.type===1){
           const source = scene.meshes.find(m => m.hashId === o.hash),
@@ -57393,7 +57406,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         releaseMorphState(mesh.hashId);
       }
       if (g.authorPublished) FrameAuthorData.setRoot(g.copyBefore.authorData || null);
-      await restoreStructure(g.copyBefore.objects, g.copyBefore.selection);
+      await restoreStructure(g.copyBefore.objects, g.copyBefore.selection, false, false, g.copyBefore.primary);
       g.rollbackAuthor?.(g.authorPublished);
       restoreFrames(g.copyBefore.frames);
     }
@@ -57406,6 +57419,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           after: {
             objects: poseObjects().map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
             selection: [...objectSelection],
+            primary: objectSelection.length > 1 ? node(focusId)?.nativeHash : undefined,
             frames: snapshotFrames(),
             authorData: FrameAuthorData.root()
           },
@@ -57642,7 +57656,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (!action.held) for (const m of set) disposeMesh(m);
       action.created = [];
       FrameAuthorData.restoreRoot(action.before.authorData || null);
-      await restoreStructure(action.before.objects, action.before.selection, true);
+      await restoreStructure(action.before.objects, action.before.selection, true, false, action.before.primary);
       restoreFrames(action.before.frames, true, true);
       replayMergedDocumentation(action.before.documentation, true);
     }
@@ -57663,7 +57677,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.created = action.held;
         action.held = null;
         FrameAuthorData.restoreRoot(action.after.authorData || null);
-        await restoreStructure(action.after.objects, action.after.selection, true);
+        await restoreStructure(action.after.objects, action.after.selection, true, false, action.after.primary);
         restoreFrames(action.after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
         return;
@@ -57703,7 +57717,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.created = created;
         action.removed = null;
         FrameAuthorData.restoreRoot(action.after.authorData || null);
-        await restoreStructure(action.after.objects, action.after.selection, true);
+        await restoreStructure(action.after.objects, action.after.selection, true, false, action.after.primary);
         restoreFrames(action.after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
       } catch (error) {

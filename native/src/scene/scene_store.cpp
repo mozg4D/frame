@@ -240,8 +240,9 @@ void SceneStore::TransferRows::publish(SceneStore& scene, std::span<EntityId> ro
     const auto earlier = [&](EntityId a, EntityId b) { return scene.siblingOrderOf(a) < scene.siblingOrderOf(b); };
     if (!std::is_sorted(roots.begin(), roots.end(), earlier)) std::sort(roots.begin(), roots.end(), earlier);
     scene.setSelectionWithPrimary(roots, roots.front());
-    history.ops.emplace_back(HistorySelectionOp{std::move(before_), scene.captureSelection(),
-                                                std::move(displaced_), wasCustom_});
+    auto selection = std::move(*this).takeSelection();
+    selection.after = scene.captureSelection();
+    history.ops.emplace_back(std::move(selection));
 }
 
 bool SceneClipboard::copySelected(const SceneStore& scene) {

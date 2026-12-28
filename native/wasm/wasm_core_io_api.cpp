@@ -936,6 +936,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_instance_source_v1(int32_t object, int32_t
     return InstanceParams::sourceWrites(object, file);
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_duplicate_rows_v1(editor::MoveRow* rows, uint32_t count) {
+    return editor::duplicateRows(browserRows(rows, count));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_copy_rows_v1(editor::MoveRow* rows, uint32_t count,
                                                    uint32_t target, int32_t zone) {
     return editor::copyRows(browserRows(rows, count), target, zone);

@@ -204,6 +204,52 @@ inline void duplicateSelectionHistory(void (*check)(bool, const char*)) {
     const auto count = scene.count();
     check(!scene.undo() && scene.count() == count && matches(after) && scene.undoDepth() == 1,
           "Missing prior selection blocks replay before removing copies");
+
+    // Child-before-parent authoring, two roots in the opposite request order
+    // and no key space left above the first original row.
+    SceneStore branches;
+    EntityCreateDesc group{};
+    group.kind = EntityKind::Group;
+    group.siblingOrder = 30;
+    const auto outer = branches.createEntity(group);
+    group.parent = outer;
+    group.siblingOrder = 20;
+    const auto parent = branches.createEntity(group);
+    group.siblingOrder = 10;
+    const auto peer = branches.createEntity(group);
+    group.parent = parent;
+    group.siblingOrder = kInvalidSiblingOrder + 1;
+    const auto child = branches.createEntity(group);
+    branches.selectSingle(outer);
+    const EntityId requested[] = {child, parent, peer, parent};
+    const auto order = [&] {
+        std::vector<Guid128> result;
+        for (auto s : branches.authoredSlots()) result.push_back(branches.guids()[s]);
+        return result;
+    };
+    const auto original = order();
+    const auto firstKey = branches.siblingOrderOf(child);
+    SceneStore::PendingDuplicate pending;
+    const auto temporary = branches.duplicateEntities(requested, false, nullptr, &pending);
+    check(temporary.size() == 2 && pending.created.size() == 3 && !branches.undoDepth(),
+          "A staged multi-root copy retains one creation per covered row");
+    branches.finishDuplicate(pending, false);
+    check(order() == original && branches.selectedEntity() == outer && !branches.undoDepth() &&
+          branches.siblingOrderOf(child) == firstKey && pending.created.empty(),
+          "Cancelling a copy restores the crowded row prefix and selection");
+    const auto created = branches.duplicateEntities(requested);
+    if (created.size() != 2) return check(false, "Expected two requested roots");
+    const auto copied = order();
+    const auto ordered = branches.authoredSlots();
+    check(ordered.size() == 7 && branches.entityIds()[ordered[1]] == created[1] &&
+          branches.entityIds()[ordered[2]] == created[0] &&
+          branches.parentOf(branches.entityIds()[ordered[0]]) == created[0] &&
+          branches.parentOf(created[0]) == outer && branches.parentOf(created[1]) == outer &&
+          branches.selectedEntity() == created[0] && std::equal(original.begin(), original.end(), copied.begin()+3),
+          "Preserve authored rows, request order, internal and external parents");
+    check(branches.undo() && order() == original && branches.siblingOrderOf(child) == firstKey &&
+          branches.selectedEntity() == outer && branches.redo() && order() == copied,
+          "Duplicate Undo and Redo restore exact GUID order with a displaced prefix");
 }
 
 inline void browserCopySelectionHistory(void (*check)(bool, const char*)) {

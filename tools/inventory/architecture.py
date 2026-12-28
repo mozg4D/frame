@@ -30,6 +30,7 @@ DECISIONS = {
     'portable Browser row order': 'rowOrder',
     'portable Browser drop': 'browserDrop',
     'portable Browser copy placement': 'browserCopy',
+    'portable duplicate branch plan': 'duplicateRows',
     'portable author root merge': 'authorMerge',
     'portable outgoing record traversal': 'authorClosure',
     'portable scoped author references': 'scopedRefs',
@@ -61,6 +62,7 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'scene.duplicate': 'host copy payload installation and history',
     'Spline control drag': 'host input, mesh updates and settlement',
     'animation.seek': 'host timeline mutation and evaluation order',
     'animation.trajectory': 'host motion path assembly and key selection',
@@ -99,6 +101,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3at', WEB, 'ids = new Set(roots.flatMap(h => objectDescendants(h)))', 'Separate clipboard capture traversal'),
+    ('U3at', WEB, 'frameSelectionRoots(g.copySources', 'Browser Duplicate root filtering'),
+    ('U3at', WEB, 'ids = drop ? null : new Set(roots.flatMap', 'Rebuild copy coverage for each root'),
+    ('U3at', 'native/src/scene/scene_hierarchy.cpp', 'SceneStore::duplicateRoots(', 'Separate desktop copy traversal'),
+    ('U3at', 'native/src/scene/scene_hierarchy.cpp', 'rootGuidSet.contains(original)', 'Reconstruct copied root set'),
+    ('U3at', 'native/src/editor/transform_gizmo.cpp', 'duplicatedCreateSnaps_.push_back', 'Walk copied subtrees and snapshot them a second time'),
     ('U3as', WEB, 'owners > reservationLimits.owners', 'Browser document admission guard'),
     ('U3as', WEB, 'ids.size > reservationLimits.ownerIds', 'Browser owner admission guard'),
     ('U3as', 'native/src/io/hash_codec.cpp', 'AuthorDataStore::withinLedgerLimits(owners, ids)', 'Desktop HASH counter guard'),
@@ -294,8 +302,6 @@ def architecture(rows, links, sources, index):
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
                                         'function decode(input,reviver,stringsOnly=false){')
             + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
-        'Duplicate hierarchy materialization': locate(sources, WEB, 'async function duplicateGizmoObjects(')
-            + locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities('),
         'Undo stack dispatch': locate(sources, WEB, 'async function frameUndoUI(')
             + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
     }

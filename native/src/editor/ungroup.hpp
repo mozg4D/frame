@@ -49,11 +49,17 @@ struct MoveRow {
     bool root() const { return role == RowRole::Root || role == RowRole::Primary; }
 };
 
+// An ordinary duplicate retains each root parent and prepends the selected
+// branches in authored order. Return the number of copied rows (zero rejects).
+// Each copied source is its parent-first installation index, independent of
+// the original row position. Drops additionally consume the preferred row.
+uint32_t duplicateRows(std::span<MoveRow> rows, uint32_t* preferred = nullptr);
+
 // Before (-1), first child (0), after (1) or end of document (2).
 // A false result leaves the caller's document untouched. Discard scratch.
 bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
 // Copy each covered row in authored order, starting at the returned cut
-// (zone 2 prepends). The first copied root owns focus. Ignore source.
+// (zone 2 prepends). The first copied root owns focus. Source is the installation index.
 // noParent rejects the whole drop, including drops inside the source.
 uint32_t copyRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
 

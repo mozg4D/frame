@@ -613,6 +613,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         # actual linked algorithm for both modes and the distinct ABI for each.
         'browserDrop': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
                         'frame_wasm_move_rows_v1', 'ungroup.cpp'),
+        'duplicateRows': ('frame::editor::duplicateRows', 'frame::SceneStore::duplicateEntities',
+                          'frame_wasm_duplicate_rows_v1', 'ungroup.cpp'),
         'browserCopy': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
                         'frame_wasm_copy_rows_v1', 'ungroup.cpp'),
     }

@@ -756,6 +756,14 @@ export async function wasmContractMatrix() {
     assert.equal(move(['leaf'],first,'unknown'),null);
     const poses=rows.map(({id:hash,parent})=>({hash,parent}));
     const copy=(ids,anchor,mode)=>core.moveRows(poses,ids,anchor,mode,lookup,true);
+    const duplicate=ids=>core.moveRows(poses,ids,null,null,lookup,'duplicate');
+    assert.deepEqual(duplicate(['leaf','outer','first','first']),{
+      cut:0,roots:['outer','first'],objects:poses
+    });
+    assert.deepEqual(duplicate(['other','leaf']),{cut:0,roots:['other','leaf'],objects:[poses[0],poses[3]]});
+    assert.equal(duplicate(['missing']),null);
+    assert.equal(duplicate([]),null);
+    assert.equal(core.moveRows(poses.map(p=>({...p,parent:p.hash})),['first'],null,null,lookup,'duplicate'),null);
     for(const [mode,cut,parent] of [['before',1,null],['child',2,'first'],['after',2,null]]){
       assert.deepEqual(copy(['leaf','outer','outer'],poses[1],mode),{
         cut,roots:[{node:poses[2],parent}],primary:poses[2],moving:[poses[0],poses[2],poses[3]]
@@ -832,6 +840,7 @@ export async function wasmContractMatrix() {
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]]){
       assert.equal(drop(ptr,n,0,0),0);
       assert.equal(api.exports.frame_wasm_copy_rows_v1(ptr,n,0,0)>>>0,none);
+      assert.equal(api.exports.frame_wasm_duplicate_rows_v1(ptr,n),0);
     }
     const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;
     for(const ptr of [0,end-265,end-256,0xfffffff8])assert.equal(place(ptr,0,42.25,0),0);

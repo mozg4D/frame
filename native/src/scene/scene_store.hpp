@@ -783,6 +783,9 @@ public:
         i32 key(size_t ordinal) const {
             return first_ == kInvalidSiblingOrder ? first_ : first_ + step_ * static_cast<i32>(ordinal);
         }
+        HistorySelectionOp takeSelection() && {
+            return {std::move(before_), {}, std::move(displaced_), wasCustom_};
+        }
         void publish(SceneStore& scene, std::span<EntityId> roots, HistoryEntry& history);
     private:
         i32 first_ = kInvalidSiblingOrder, step_ = 16;
@@ -1190,8 +1193,13 @@ public:
     EntityId              groupSelected(const std::string& name = editor::defaultGroupName, bool recordUndo = true);
     u32                   ungroup(std::span<const EntityId> ids, bool recordUndo = true);
     u32                   ungroupSelected(bool recordUndo = true) { return ungroup(selectedEntities(), recordUndo); }
+    struct PendingDuplicate {
+        std::vector<EntitySnapshot> created;
+        HistorySelectionOp selection;
+    };
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true,
-                                            std::string* authorError = nullptr);
+                                            std::string* authorError = nullptr, PendingDuplicate* pending = nullptr);
+    void finishDuplicate(PendingDuplicate& pending, bool commit, const char* label = "Ctrl-Duplicate");
     bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false,
                                                  std::optional<HistoryCustomOp> selection = {});
     bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
@@ -1758,8 +1766,8 @@ private:
                             const SceneFrame* parentWorld = nullptr);
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
     struct CopyPlacement;
-    std::vector<EntityId> duplicateRoots(std::span<const EntityId> roots, bool recordUndo,
-                                         std::string* authorError, CopyPlacement* placement);
+    std::vector<EntityId> duplicatePlanned(CopyPlacement& placement, bool recordUndo,
+                                          std::string* authorError, PendingDuplicate* pending);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;
         while (key & (orderSpacing_ - 1)) orderSpacing_ >>= 1;

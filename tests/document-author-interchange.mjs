@@ -14,6 +14,7 @@ import {authorReferenceInterchange} from './author-reference-pair.mjs';
 import {authorDuplicateRefusal,authorDuplicateRollback,authorLedgerInterchange,
   authorDuplicateGroups,authorFullHistoryRollback,authorBrowserCopy} from './document-author-ledger.mjs';
 
+import {duplicateOrder} from './scene-duplicate-explicit.mjs';
 import {authorLinkedInterchange} from './document-linked-history.mjs';
 
 // Independently authored cases use the same throwing adapters and clean scenes.
@@ -32,6 +33,7 @@ const checks={
   duplicateRollback:authorDuplicateRollback,
   ledger:authorLedgerInterchange,
   duplicateGroups:authorDuplicateGroups,
+  duplicateOrder,
   subset:authorSubsetInterchange,
   transfers:authorTransferInterchange,
   transferOrder:authorTransferOrder
