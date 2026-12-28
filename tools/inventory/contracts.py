@@ -192,6 +192,19 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    for op in ('render.start', 'render.export'):
+        add(op, 'portable Radiance decoder',
+            locate(sources, 'io/radiance.cpp', 'inspectRadiance(', 'bool decodeRadiance(', 'bool scanlines(', 'bool components(') +
+            locate(sources, 'render/material_system.cpp', 'io::inspectRadiance(', 'io::decodeRadiance(') +
+            locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_decode_rgbe(', 'frame::io::inspectRadiance(', 'frame::io::decodeRadiance(') +
+            locate(sources, WEB, 'globalThis.frameWasm.decodeRGBE(bytes, true)', 'ex.frame_wasm_decode_rgbe('),
+            'Validate all scanlines, honor Y orientation and decode RGBE directly into the requested float grid.', 'U5', 'shared')
+        add(op, 'host environment selection and texture publication',
+            locate(sources, 'app_frame/main.cpp', 'cmdBus.registerCommand({"' + op + '"', 'syncCameraEnvironment(camEnt);', 'scene.findEnvironmentAsset(cp->envImagePath)') +
+            locate(sources, 'scene/scene_store.cpp', 'u32 SceneStore::findEnvironmentAsset(') +
+            locate(sources, 'render/material_system.cpp', 'decodeRadianceHdrBytes(encodedBytes,', 'uploadPrefilteredEnvTexture(*ctx_, w, h,') +
+            locate(sources, WEB, "register('" + op + "'", 'decodeRGBE(envAsset.bytes)', 'globalThis.frameWasm.packEnvF16Cdf('),
+            'Desktop prefilters full-range HDR. The WebGPU camera uses a bounded half-float environment and sampling CDF.', 'U5')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.cpp', 'ClosestPointsResult computeClosestPoints(',
                'SweptClearanceResult computeSweptClearance(') +

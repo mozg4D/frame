@@ -40,6 +40,7 @@ DECISIONS = {
     'portable Curves dependency plot': 'curvePlot',
     'portable Curves value bounds': 'curveBounds',
     'portable mesh clearance': 'meshClearance',
+    'portable Radiance decoder': 'radiance',
     'portable fields contract': 'fieldsContract',
     'portable field response budget': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
@@ -53,6 +54,8 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'render.start': 'host environment selection and texture publication',
+    'render.export': 'host environment selection and texture publication',
     'measure.gap': 'host mesh collection and directional projection',
     'curves.inspect': 'host axis choices, Time mode and rendering',
     'api.batch': 'host result traversal, command execution and journal replay',
@@ -85,6 +88,14 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ak', 'native/src/render/material_system.cpp', 'auto rgbeToFloat =', 'Desktop RGBE mantissa conversion'),
+    ('U3ak', 'native/src/render/material_system.cpp', 'const bool newRle =', 'Desktop Radiance scanline reader'),
+    ('U3ak', 'native/wasm/wasm_web_accel_api.cpp', 'if (readLine().empty()) break;', 'WASM Radiance header scan'),
+    ('U3ak', 'native/wasm/wasm_web_accel_api.cpp', 'Truncated RGBE RLE run', 'WASM RGBE run expander'),
+    ('U3ak', 'native/wasm/wasm_web_accel_api.cpp', 'std::min(60000.0f, static_cast<float>(scan[o + 0u]) * f)', 'WASM RGBE mantissa conversion'),
+    ('U3ak', WEB, 'W = Math.min(512, hdr.width);', 'JavaScript full-size HDR resampling'),
+    ('U3ak', WEB, 'data:new Float32Array(raw.buffer,raw.byteOffset+8,width*height*4).slice()', 'Browser decoded HDR copy'),
+    ('U3ak', 'native/wasm/frame_wasm_loader.mjs', 'data: new Float32Array(raw.buffer, raw.byteOffset + 8, width * height * 4).slice()', 'Module decoded HDR copy'),
     ('U3ai', WEB, 'function buildChildPairBLAS(', 'JavaScript BLAS builder'),
     ('U3ai', WEB, 'function buildTLAS(', 'JavaScript TLAS builder'),
     ('U3ai', WEB, 'function f32ToF16(', 'HDR JavaScript half conversion'),
@@ -242,9 +253,6 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
-        'Radiance RGBE decoder': locate(sources, WEB, 'globalThis.frameWasm.decodeRGBE(bytes)')
-            + locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_decode_rgbe(', 'Malformed RGBE RLE literal run')
-            + locate(sources, 'render/material_system.cpp', 'bool MaterialSystem::decodeRadianceHdrBytes(', 'auto rgbeToFloat ='),
         'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
             + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
         'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')

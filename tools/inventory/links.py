@@ -366,6 +366,17 @@ def require_crease_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=impl in pc, wasmStandalone=impl in web)
 
 
+def require_radiance_links(pc, web, objects, functions, exports, refs):
+    kernel = 'frame::io::(anonymous namespace)::scanlines'
+    desktop = 'frame::render::MaterialSystem::loadEnvironmentImageFromMemory'
+    abi = 'frame_wasm_decode_rgbe'
+    # Both linkers can inline the public wrapper. Require the shared row loop in both maps.
+    if ({'radiance.cpp', 'material_system.cpp'} - objects or kernel not in pc & web or
+            desktop not in pc or abi not in functions & set(exports) & refs):
+        raise ValueError('Missing Radiance scanlines or environment consumer')
+    return dict(implementation=kernel, desktop=desktop, wasmExports=[abi])
+
+
 def require_clearance_links(pc, web, objects, functions, exports, refs):
     impl = {'frame::clearance::computeClosestPoints', 'frame::clearance::computeSweptClearance'}
     abi = {'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
@@ -596,6 +607,9 @@ def link_report(registry, sources, desktop, wasm_dir):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
         merge_helper = merge_helper or author_merge_helper(line)
+        if (' ?scanlines@?A0x' in line and '@io@frame@@' in line and 'RadianceImage@' in line and
+                ' f ' in line and line.endswith(':radiance.cpp.obj')):
+            pc.add('frame::io::(anonymous namespace)::scanlines')
         if (' ?validSceneDocumentation@?A0x' in line and '@hash@frame@@' in line and
                 ' f ' in line and line.endswith(':hash_codec.cpp.obj')):
             pc.add('frame::hash::validSceneDocumentation')
@@ -603,6 +617,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
+    if re.search(r'^\d+:frame::io::\(anonymous namespace\)::scanlines\(frame::io::RadianceImage const&', wasm, re.M):
+        web.add('frame::io::(anonymous namespace)::scanlines')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
     verify_wasm_symbols((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes(), wasm, exports)
     # ICF can give two export names the same implementation address.
@@ -710,6 +726,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    pointProjection=project_links,
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
                    meshClearance=require_clearance_links(pc, web, objects, functions, exports, refs),
+                   radiance=require_radiance_links(pc, web, objects, functions, exports, refs),
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),

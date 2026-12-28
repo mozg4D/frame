@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ak shared Radiance cameras
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/169b3597c46cc451921b7ccb17d13e0fe15e146b) · [Evidence](evidence/U3ak.json) · Source `973e0eb0` · Version `2026 28 dec 06:22` · Core `9d7756e7df6ea6d1181eb5d407085b0cbf6f1ad9b46918c9cb453a5e537e7cda`
+
+Both hosts validate all RGBE scanlines before allocating the output. [Radiance scanline order](https://radsite.lbl.gov/radiance/refer/filefmts.pdf) and the [RLE marker](https://github.com/LBNL-ETA/Radiance/blob/master/src/common/color.c#L570-L606) apply even to short rows. The desktop now uses the same mantissas as WebGPU, removing its previous half-unit offset. Desktop GGX receives full-resolution values. The WebGPU camera requests at most 512 × 256 samples and keeps its 60,000 ceiling.
+
+U3aj lost embedded Camera images on desktop save and rendered a neutral background for both test colors. The desktop now resolves the asset ID first and retains it through history, clipboard and Merge. DXR uses the selected render Camera's environment. WebGPU invalidates a cached texture when new bytes arrive under the same ID. Two documents shared Camera and image IDs. Four DXR renders, both WebGPU returns and the embedded bytes matched after save and reopen. The offline Player also passed.
+
+A 2048 × 1024 RLE Camera change reached the return from WebGPU `writeTexture` in 20.45 ms median, down from 56.40 ms. Four fresh browser sessions ran in ABBA order with one warmup and six changes each. The decoded array fell from 32 to 2 MiB. The WASM heap stayed at 16 MiB instead of growing to 34.44 MiB. The timer excludes GPU completion and presentation.
+
+The shipping builds now emit both maps for inventory. Both link the same scanline loop. Compared with U3aj, JavaScript shrank by 363 bytes, WASM by 1,577, EXE by 11,703 and standalone HTML by 636. The three Brotli files together grew by 1,636 bytes. The inventory records 40 single implementations, 30 partial, six separate, seven adapters and 96 removals. Tests covered 246 native assertions, both hardware hosts at DPR 1 and 30 inventory checks. Physical input, DPR 2 and the full suite remain outside this run.
+
 ## U3aj structured scene identifiers
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/0e294fac087ceba195169d63034c79ad1c6b38bb) · [Evidence](evidence/U3aj.json) · Source `15cdf96c` · Version `2026 28 dec 05:50` · Core `c1f6b589d7e5344ed75245129fdd077e21ee67fba7989242da2e53b0ad70988c`

@@ -8,7 +8,7 @@ import unittest
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_author_links, require_clearance_links, require_curve_links, require_curve_bounds_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -321,6 +321,17 @@ class InventoryTests(unittest.TestCase):
             for name in required:
                 with self.assertRaises(ValueError):
                     check(*args[:i], required - {name}, *args[i+1:])
+
+    def test_radiance_links(self):
+        loop = {'frame::io::(anonymous namespace)::scanlines'}
+        pc = loop | {'frame::render::MaterialSystem::loadEnvironmentImageFromMemory'}
+        abi = {'frame_wasm_decode_rgbe'}
+        args = [pc, loop, {'radiance.cpp', 'material_system.cpp'}, abi, abi, abi]
+        self.assertEqual(set(require_radiance_links(*args)['wasmExports']), abi)
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    require_radiance_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_clearance_links(self):
         pc = {'frame::clearance::computeClosestPoints', 'frame::clearance::computeSweptClearance'}
