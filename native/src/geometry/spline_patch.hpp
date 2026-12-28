@@ -213,6 +213,14 @@ struct SplinePatchOptions {
 
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).
 bool validSplineBoundaries(const SplineCageData& cage);
+// The authoring bridge embeds the SPL1 v4 cell section before its next field.
+bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used);
+// Validate the cell section against compact [a,b] segment indices. During
+// encoding only, vertexCells names single rims staged as vertex indices in
+// five-byte ref slots. Resolve those slots in place before publication.
+// A v3 scratch section instead returns (edge << 1) | reversed per vertex.
+bool resolveSplineCells(u32 vertexCount, std::span<const u32> endpoints, u16 version,
+                        std::span<u8> bytes, std::span<const u32> vertexCells);
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
 bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
                       const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError = nullptr);

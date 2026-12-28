@@ -1674,10 +1674,10 @@ async function main() {
             const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
             const fpOracle = createFastPatchTopologyOracle({ K, wasmCore: core });
             const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
-            const codec = Function('defaults', 'definitions',
+            const codec = Function('globalThis', 'defaults', 'definitions',
                 extractBetween('function frameCellLoops(', '// The cubic kernel') +
                 `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )(f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+            )({frameWasm: core}, f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
 
             const assertIncidenceExact = (actual, expected, label) => {
                 assert.equal(!!actual, !!expected, `${label} incidence presence`);
@@ -2318,10 +2318,10 @@ async function main() {
         // Real 2,304-cell unique-patches.hash cage without sourceCells
         {
             const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
-            const codec = Function('defaults', 'definitions',
+            const codec = Function('globalThis', 'defaults', 'definitions',
                 extractBetween('function frameCellLoops(', '// The cubic kernel') +
                 `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )(f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+            )({frameWasm: core}, f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
             const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
             const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
             const uIdx = await uReader.index();

@@ -284,6 +284,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_carry_handles
     _frame_wasm_spline_tangent_ends
     _frame_wasm_spline_split
+    _frame_wasm_spline_boundaries
     _frame_wasm_spline_copy_plan
     _frame_wasm_spline_stationary_params
     _frame_wasm_spline_turn_integral

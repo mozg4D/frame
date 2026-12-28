@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-xkiMMJonV8+nhH/OdICwis41lLeNo9++Or+oHJ36T7s=">
-<meta name="frame-version" content="2026 28 dec 10:51">
+<meta name="frame-wasm" content="sha256-0FCUmwsjpIKkF0w6WYav5NF6YSJjgyu8BMVPABAuI6I=">
+<meta name="frame-version" content="2026 28 dec 11:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -24192,31 +24192,29 @@ function frameSyncEngineVisibility(){
 }
 
 // SLP1: typed spline authoring data. Local IDs are strings; coordinates and parameters are Float64.
-function frameCellLoops(data, cell, pairs) {
-  let loops;
-  if (cell?.loops)
-    loops = cell.loops;
-  else {
-    if (!pairs || !Array.isArray(cell) || cell.length < 3)
-      throw Error('Invalid authored surface cell');
-    loops = [
-      cell.map((a, i) => {
-          const b = cell[(i + 1) % cell.length], edge = pairs.get([a, b].sort().join('|'));
-          if (!edge) throw Error('Authored surface cell lost a boundary');
-          return { edge, reversed: data.segments[edge].a !== a };
-        })
-    ];
+function frameCellLoops(cells,ids,sids,u32,u8) {
+  const vertexCells=[];
+  for(let i=0;i<cells.length;i++){
+    const cell=cells[i];
+    if(!cell?.loops){
+      if(!Array.isArray(cell))throw Error('Invalid authored surface cell');
+      // Stage one rim of vertex indices in the final five-byte slots. The
+      // portable reader resolves them to oriented edges before publication.
+      vertexCells.push(i);
+      u32(1);u32(cell.length);
+      for(const id of cell){u32(ids.get(id));u8(0);}
+      continue;
+    }
+    u32(cell.loops.length);
+    for(const loop of cell.loops){
+      u32(loop.length);
+      for(const ref of loop){
+        if(ref.reversed!==undefined&&typeof ref.reversed!=='boolean')throw Error('Invalid authored surface boundary');
+        u32(sids.get(ref.edge));u8(+!!ref.reversed);
+      }
+    }
   }
-  if (!loops.length || loops.some(loop => loop.length < 2 || loop.some(
-        (r, i) => {
-          const e = data.segments[r.edge], next = loop[(i + 1) % loop.length], n =
-            data.segments[next.edge];
-          return !e || !n || (r.reversed !== undefined && typeof r.reversed !== 'boolean') ||
-            (r.reversed ? e.a : e.b) !== (next.reversed ? n.b : n.a);
-        }
-      )))
-    throw Error('Invalid authored surface boundary');
-  return loops;
+  return vertexCells;
 }
 
 function createFrameSplineCodec(types){
@@ -24236,7 +24234,7 @@ function createFrameSplineCodec(types){
     return bytes;
   }
   function encode(shape){
-    let buffer=new ArrayBuffer(1024),view=new DataView(buffer),output=new Uint8Array(buffer),at=0,largeCage=false;
+    let buffer=new ArrayBuffer(1024),view=new DataView(buffer),output=new Uint8Array(buffer),at=0,largeCage=false,projected=false;
     const ensure = n => {
       if (at + n <= buffer.byteLength) return;
       const next = new ArrayBuffer(Math.max(at + n, buffer.byteLength * 2));
@@ -24313,11 +24311,14 @@ function createFrameSplineCodec(types){
         vector(p);
       }
       const segments = Object.entries(d.segments), sids = new Map(segments.map(([id], i) => [id, i]));
+      const ends=d.sourceCells?.length?new Uint32Array(segments.length*2):null;
+      let endpoint=0;
       u32(segments.length);
       for (const [id, s] of segments) {
         string(id);
-        u32(ids.get(s.a));
-        u32(ids.get(s.b));
+        const a=ids.get(s.a),b=ids.get(s.b);
+        u32(a);u32(b);
+        if(ends){ends[endpoint++]=a;ends[endpoint++]=b;}
         vector(s.ha);
         vector(s.hb);
         string(s.sequence || '');
@@ -24343,22 +24344,19 @@ function createFrameSplineCodec(types){
         vector(h.out);
       }
       if (d.sourceCells || d.version >= 3) {
-        let pairs;
-        u32(d.sourceCells?.length || 0);
-        for (const cell of d.sourceCells || []) {
-          if (!cell?.loops) pairs ??= new Map(segments.map(([id, e]) => [[e.a, e.b].sort().join('|'), id]));
-          const loops = frameCellLoops(d, cell, pairs);
-          u32(loops.length);
-          for (const loop of loops) {
-            u32(loop.length);
-            for (const ref of loop) {
-              u32(sids.get(ref.edge));
-              u8(+ref.reversed);
-            }
-          }
+        const start=at;
+        u32(d.sourceCells?.length||0);
+        if(ends){
+          const vertexCells=frameCellLoops(d.sourceCells,ids,sids,u32,u8);
+          projected=vertexCells.length>0;
+          globalThis.frameWasm.splineBoundaries(vertices.length,ends,4,output.subarray(start,at),vertexCells);
         }
       }
-    }const bytes=new Uint8Array(buffer.slice(0,at));cache.set(bytes,shape);return bytes;
+    }
+    const bytes=new Uint8Array(buffer.slice(0,at));
+    // Vertex-only input and the oriented cage in these bytes differ.
+    if(!projected)cache.set(bytes,shape);
+    return bytes;
   }
   function decode(bytes) {
     if (cache.has(bytes)) return cache.get(bytes);
@@ -24447,12 +24445,15 @@ function createFrameSplineCodec(types){
         if (i >= vids.length) throw Error('Unknown spline vertex');
         return vids[i];
       };
-      for (let i = 0, n = count(); i < n; i++) {
+      const segmentCount=count();
+      need(segmentCount*61);
+      const ends=version>=3?new Uint32Array(2*segmentCount):null;
+      for (let i = 0; i < segmentCount; i++) {
         const id = string();
         if (!id || Object.hasOwn(segments, id))
           throw Error('Duplicate spline segment');
-        const a = vertex(u32()), b = vertex(u32()), ha = vector(), hb = vector(), sequence = string(), flags =
-          u8();
+        const ai=u32(),bi=u32(),a=vertex(ai),b=vertex(bi),ha=vector(),hb=vector(),sequence=string(),flags=u8();
+        if(ends){ends[i*2]=ai;ends[i*2+1]=bi;}
         if (a === b || flags > 31) throw Error('Invalid spline segment');
         const s = { id, a, b, ha, hb, sequence };
         if (flags & 1) s.soft = !!(flags & 2);
@@ -24497,34 +24498,34 @@ function createFrameSplineCodec(types){
       shape.data = {
         version, approximation: { angle }, next, vertices, segments, sequences, freeHandles
       };
-      if (version >= 4) {
-        const cells = [];
-        for (let i = 0, n = count(); i < n; i++) {
-          const loops = [];
-          for (let j = 0, n = count(); j < n; j++) {
-            const loop = [];
-            for (let k = 0, n = count(); k < n; k++) {
-              const edge = sids[u32()];
-              if (!edge) throw Error('Unknown surface boundary');
-              loop.push({ edge, reversed: boolean() });
+      if(version>=3){
+        const start=at,n=count(),cells=[];
+        const legacy=n&&globalThis.frameWasm.splineBoundaries(vids.length,ends,version,bytes.subarray(start));
+        if(legacy){
+          let k=1;
+          for(let i=0;i<n;i++){
+            const loop=[];
+            for(let j=legacy[k++];j;j--){
+              const ref=legacy[k++];
+              loop.push({edge:sids[ref>>>1],reversed:!!(ref&1)});
             }
-            loops.push(loop);
+            cells.push({loops:[loop]});
           }
-          cells.push({ loops });
+          at=bytes.length;
+        }else{
+          for(let i=0;i<n;i++){
+            const loops=[];
+            for(let j=u32();j;j--){
+              const loop=[];
+              for(let k=u32();k;k--)loop.push({edge:sids[u32()],reversed:!!u8()});
+              loops.push(loop);
+            }
+            cells.push({loops});
+          }
         }
-        shape.data.sourceCells = cells;
-        for (const cell of cells) frameCellLoops(shape.data, cell);
-      } else if (version >= 3) {
-        const pairs = new Set(Object.values(segments).map(e => [e.a, e.b].sort().join(':'))), cells = [];
-        for (let i = 0, n = count(); i < n; i++) {
-          const cell = [];
-          for (let j = 0, n = count(); j < n; j++) cell.push(vertex(u32()));
-          if (cell.length < 3 || new Set(cell).size !== cell.length ||
-              cell.some((v, k) => !pairs.has([v, cell[(k + 1) % cell.length]].sort().join(':'))))
-            throw Error('Invalid surface cell');
-          cells.push(cell);
-        }
-        if (cells.length) shape.data.sourceCells = cells;
+        if(at!==bytes.length)throw Error('Trailing surface boundary data');
+        if(version===3)shape.data.version=4;
+        shape.data.sourceCells=cells;
       }
     }cache.set(bytes,shape);return shape;
   }
@@ -24646,7 +24647,7 @@ const FrameGeometry=(()=>{
         if(boolean)w=acquireBooleanWorker(false);
         else{
           const body = (globalThis.frameWasm?.splineWorkerRuntimeSource?.() || '') + ';\n' +
-            text('frame-spline-kernel') + '\n' + frameCellLoops.toString() +
+            text('frame-spline-kernel') +
             '\n' + text('frame-geometry-kernel') + `;const K=FrameSplineKernel(),G=FrameGeometryKernel(K);let base,ids,prepared;onmessage=({data:d})=>{if(d.op==='init-wasm'){globalThis.frameWasm=createWorkerSplineBridge(createWorkerWasmRuntime(d.module));K.attachWasm(globalThis.frameWasm);return;}const send=r=>{delete r.outline;const transfers=[];if(r.parts&&d.op==='recognize'){r.source={vertices:d.positions,indices:d.indices};transfers.push(d.positions.buffer,d.indices.buffer);for(const part of r.parts)transfers.push(part.faces.buffer);}postMessage({result:r,wasmStats:globalThis.frameWasm?.takeStats?.()},transfers);};try{const r=d.op==='distribute'?G.distribute(d.positions,d.indices,d.count,d.seed):d.op==='bevel'?G.bevel(d):d.op==='recognize'?G.recognize(d.positions,d.indices,d.options):(()=>{if(d.data){base=d.data;ids=d.segments;prepared=G.prepareOutline(base,ids,d.options);}return G.outline(base,ids,{...d.options,prepared});})();send(r);}catch(e){postMessage({error:e.message});}};`;
           url=URL.createObjectURL(new Blob([body],{type:'text/javascript'}));
           w=new Worker(url);
@@ -26853,8 +26854,6 @@ window.FrameSpline=(()=>{
           (globalThis.frameWasm?.splineWorkerRuntimeSource?.() || '') + ';\n',
           'const frameCubicNumber=' + frameCubicNumber.toString() + ';\n',
           source(),
-          ';\n',
-          frameCellLoops.toString(),
           ';\n',
           frameSplineLineCut.toString(),
           ';\n',
@@ -35950,6 +35949,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     surfaceBuilds: 0,
     sourceAccuracies: 0,
     splineAuthorOps: 0,
+    splineBoundaryChecks: 0,
     normalMapOps: 0,
     uniteOps: 0,
     booleanOps: 0,
@@ -38890,6 +38890,35 @@ const {FrameWasmCore,measureClearance}=(()=>{
     splineSplit(a,ha,hb,b,t,motion=false){
       requireReady();ensureSplineScratch(16);stats.splineAuthorOps++;
       return spHelpers.splineSplit(ex,mem,spTPtr,a,ha,hb,b,t,motion);
+    },
+    splineBoundaries(vertices,ends,version,cells,vertexCells=[]){
+      requireReady();
+      const offset=ends.byteLength+vertexCells.length*4,bytes=offset+cells.byteLength;
+      if(!Number.isInteger(vertices)||vertices<0||vertices>0xffffffff||!Number.isInteger(version)||
+          version<3||version>65535||ends.length%2||Object.prototype.toString.call(ends)!=='[object Uint32Array]'||
+          Object.prototype.toString.call(cells)!=='[object Uint8Array]'||!Number.isSafeInteger(bytes)||bytes>0xffffffff)
+        throw Error('Invalid spline boundary table');
+      const large=bytes>65536;
+      if(!large)ensureSplineScratch(Math.ceil(bytes/8));
+      const p=large?ex.frame_wasm_alloc(bytes):spTPtr;
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        syncMemViews();
+        memU32.set(ends,p>>>2);
+        if(vertexCells.length)memU32.set(vertexCells,(p+ends.byteLength)>>>2);
+        memU8.set(cells,p+offset);
+        stats.splineBoundaryChecks++;
+        if(!ex.frame_wasm_spline_boundaries(p,bytes,vertices,ends.length/2,vertexCells.length,version))
+          throw Error('Invalid authored surface boundary');
+        if(version===3){
+          syncMemViews();
+          return memU32.slice((p+offset)>>>2,(p+bytes)/4);
+        }
+        if(vertexCells.length){
+          syncMemViews();
+          cells.set(memU8.subarray(p+offset,p+bytes));
+        }
+      }finally{if(large)ex.frame_wasm_free(p);}
     },
     splineCopyPlan(rows){
       requireReady();stats.splineAuthorOps++;

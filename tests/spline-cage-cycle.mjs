@@ -4,11 +4,13 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween} from './source-extract.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const codec=Function('defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
-  +';return createFrameSplineCodec(["spline"]);')(fields=>({...fields}),{spline:['Spline','',{'angle approximation':10}]});
+const frameWasm=await loadActualBrowserFrameWasmCore();
+const codec=Function('globalThis','defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
+  +';return createFrameSplineCodec(["spline"]);')({frameWasm},fields=>({...fields}),{spline:['Spline','',{'angle approximation':10}]});
 const id='123456789abcdef0123456789abcdef0';
 const expected={
   version:2,next:73,approximation:{angle:13},vertices:{v1:[1.123456789012345,0,0],v2:[8,0,0]},
@@ -19,6 +21,61 @@ const expected={
 const equal=structuredClone(expected);
 equal.segments.s1.ha=[3,0,0];
 equal.freeHandles.v1.in=[-3,0,0];
+function aliasCage(sep='|'){
+ const data={version:3,next:78,approximation:{angle:10},vertices:{},segments:{},sequences:[],freeHandles:{},sourceCells:[]};
+ const rings=[['a','b'+sep+'c','d'],['a'+sep+'b','c','e']];
+ for(const [i,vertices] of rings.entries()){
+  for(const [j,a] of vertices.entries()){
+   const b=vertices[(j+1)%3],id='s'+i+j,sequence='q'+i+j;
+   data.vertices[a]=[10*i+(j===1?3:0),j===2?4:0,0];
+   data.segments[id]={id,a,b,ha:[0,0,0],hb:[0,0,0],sequence};
+   data.sequences.push({id:sequence,first:a,segments:[id],closed:false});
+  }
+  data.sourceCells.push(vertices);
+ }
+ return data;
+}
+function vertexRecord(data) {
+  // v3 used vertex indices. Replace only the v4 version and empty cell count.
+  const prefix=codec.encode({type:'spline',params:{},data:{...data,sourceCells:[]}}).slice(0,-4);
+  const h=new DataView(prefix.buffer);
+  assert.equal(h.getUint16(8,true),4);
+  h.setUint16(8,3,true);
+  const ids=Object.keys(data.vertices);
+  const words=[data.sourceCells.length,...data.sourceCells.flatMap(c=>[c.length,...c.map(v=>ids.indexOf(v))])];
+  const bytes=new Uint8Array(prefix.length+4*words.length);
+  bytes.set(prefix);
+  const block=new DataView(bytes.buffer,prefix.length);
+  words.forEach((w,i)=>block.setUint32(4*i,w,true));
+  return bytes;
+}
+function checkIndexedRims() {
+  const data=aliasCage(),put=d=>codec.encode({type:'spline',params:{},data:d});
+  const expected=data.sourceCells.map((c,i)=>({loops:[c.map((_,j)=>({edge:'s'+i+j,reversed:false}))]}));
+  const bytes=put(data);
+  const get=b=>codec.decode(b.slice()).data.sourceCells;
+  assert.deepEqual(get(bytes),expected);
+  assert.deepEqual(get(vertexRecord(data)),expected);
+  assert.deepEqual(codec.decode(bytes).data.sourceCells,expected);
+  const mixed=structuredClone(data);
+  mixed.sourceCells[1]=expected[1];
+  assert.deepEqual(put(mixed),bytes);
+  const missing=aliasCage(':');
+  delete missing.segments.s00;
+  missing.sequences.shift();
+  assert.throws(()=>get(vertexRecord(missing)),/boundary/);
+  assert.throws(()=>put(missing),/boundary/);
+  const invalid=bytes.slice();
+  invalid[invalid.length-1]=2;
+  assert.throws(()=>get(invalid),/boundary/);
+  assert.throws(()=>get(bytes.slice(0,-1)),/boundary/);
+  const long={...data,sourceCells:Array(4096).fill(data.sourceCells[0])};
+  const stats=()=>frameWasm.diagnostics().stats.splineBoundaryChecks;
+  const start=stats(),last=get(put(long)).at(-1);
+  assert.deepEqual(last,expected[0]);
+  assert.equal(stats()-start,2,'One bounded pass per encode or decode, independent of cell count');
+  checks+=10;
+}
 function cellCage() {
   const loops=[], d={version:4,next:73,approximation:{angle:13},vertices:{},segments:{},sequences:[],freeHandles:{},sourceCells:[{loops}]};
   // Opposite windings for the rim and hole. Each loop traverses its last edge backwards.
@@ -37,7 +94,7 @@ function cellCage() {
 }
 async function seed(data=expected,breakHole=false) {
   const {K,T,address}=H;
-  const bytes=codec.encode({type:'spline',params:{},data});
+  const bytes=data instanceof Uint8Array?data:codec.encode({type:'spline',params:{},data});
   if(breakHole) {
     // Last field in this v4 shape is the orientation of the hole closing edge.
     assert.equal(bytes.at(-1),1);
@@ -91,6 +148,7 @@ verify('fixture',await decode(fixture));
 assert.deepEqual(errors,[]);
 const cells=pair||process.argv.includes('--cells')?cellCage():null;
 if(cells) {
+  checkIndexedRims();
   const typed=await decode(await seed(cells));
   const prepare=Function('n',extractBetween(html,"if(n.type==='spline'&&n.splineData){",
     'const editingNow = isEditing(), version = liveVersions.get(n)'));
@@ -131,10 +189,21 @@ function checkCellWire(core) {
   checks+=8;
 }
 if(process.argv.includes('--wire')) {
-  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
   const {loadFrameWasm}=await import('../native/wasm/frame_wasm_loader.mjs');
-  checkCellWire(await loadActualBrowserFrameWasmCore());
-  checkCellWire(await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url))));
+  checkCellWire(frameWasm);
+  const loader=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  checkCellWire(loader);
+  const ex=loader.exports,p=ex.frame_wasm_alloc(32);
+  assert(p);
+  try {
+    new Uint32Array(loader.memory.buffer,p,8).fill(0);
+    const call=(ptr,bytes,n,legacy,v)=>ex.frame_wasm_spline_boundaries(ptr,bytes,5,n,legacy,v);
+    for(const args of [[0,4,0,0,4],[p+1,4,0,0,4],[p,3,0,0,4],[p,32,0xffffffff,0,4],
+      [p,32,0,0xffffffff,4],[p,4,0,0,2],[loader.memory.buffer.byteLength-4,8,0,0,4]])
+      assert.equal(call(...args),0);
+    assert.equal(call(p,4,0,0,4),1);
+    checks+=8;
+  } finally {ex.frame_wasm_free(p);}
 }
 async function exercise(write,read=write) {
   let call;
@@ -226,6 +295,34 @@ async function exercise(write,read=write) {
       await open(returned);
       checkLoops('returned cell reopen',await inspect());
     }
+    // Both vertex pairs stringify to the same delimiter key. Start from an
+    // actual v3 wire record, edit the projected v4 cage and return it to the writer.
+    const input=aliasCage();
+    await open(await seed(vertexRecord(input)));
+    const edited=await inspect();
+    const expectedEdges=[['s00','s01','s02'],['s10','s11','s12']];
+    const checkEdges=d=>assert.deepEqual(d.sourceCells.map(c=>c.loops[0].map(r=>r.edge)),expectedEdges);
+    assert.equal(edited.version,4);
+    const untouched=await call('scene.export',{format:'hash',includeData:true});
+    checkEdges(await decode(untouched.base64));
+    checkEdges(edited);
+    edited.vertices.a[2]=.375;
+    await call('spline.replace',{id,data:edited});
+    await call('edit.history',{action:'undo'});
+    const undone=await inspect();
+    assert.equal(undone.vertices.a[2],0);
+    checkEdges(undone);
+    const invalid=structuredClone(edited);
+    invalid.sourceCells[0].loops[0][0].edge='s10';
+    await assert.rejects(call('spline.replace',{id,data:invalid}));
+    await call('edit.history',{action:'redo'});
+    const saved=await call('scene.export',{format:'hash',includeData:true});
+    checkEdges(await decode(saved.base64));
+    await open(saved.base64,read);
+    const actual=await inspect();
+    checkEdges(actual);
+    assert.equal(actual.vertices.a[2],.375);
+    checks+=9;
   }
 }
 let session;

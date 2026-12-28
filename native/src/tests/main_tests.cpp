@@ -695,6 +695,73 @@ static void testSplinePatchGenerator() {
     CHECK(decoded.data->segments.size() == 12, "SPL1 12 cube segments preserved");
     CHECK(decoded.data->sourceCells.size() == 6, "SPL1 6 quad cells preserved");
 
+    {
+        SplineAuthoringBlob source{};
+        source.type = SplineShapeType::Spline;
+        source.data = *blob.data;
+        const auto& rim = source.data->sourceCells.front().loops.front();
+        std::vector<u32> words{1u, static_cast<u32>(rim.size())};
+        for (const auto ref : rim) {
+            const auto& e = source.data->segments[ref.edge];
+            words.push_back(ref.reversed ? e.b : e.a);
+        }
+        source.data->sourceCells.clear();
+        source.data->version = 4;
+        std::vector<u8> bytes;
+        CHECK(encodeSplineBlob(source, bytes, &err) && bytes.size() >= 14, "Build parameter-free v3 input prefix");
+        bytes[8] = 3;
+        const size_t start = bytes.size() - 4;
+        bytes.resize(start + words.size() * sizeof(u32));
+        std::memcpy(bytes.data() + start, words.data(), words.size() * sizeof(u32));
+        SplineAuthoringBlob result{};
+        CHECK(decodeSplineBlob(bytes, result, &err) && result.data && result.data->version == 4 &&
+              result.data->sourceCells.size() == 1 && validSplineBoundaries(*result.data),
+              "Legacy rims are editable as oriented references immediately after import");
+    }
+
+    // A legacy vertex rim and a typed digon project to the same directed
+    // edge records as the desktop reader. Last parallel edge wins on v3.
+    {
+        constexpr u32 endpoints[] = {0,1, 1,2, 0,2, 0,1, 3,4, 3,4};
+        constexpr u32 implicit[] = {0};
+        const std::vector<u8> legacy{1,0,0,0, 3,0,0,0, 0,0,0,0, 1,0,0,0, 2,0,0,0};
+        auto v3 = legacy;
+        CHECK(resolveSplineCells(5, endpoints, 3, v3, {}) && v3[8] == 6 && v3[12] == 2 && v3[16] == 5,
+              "Vertex slots resolve to the last parallel edge and a reversed closing edge");
+        const std::vector<u8> wire{
+            2,0,0,0, 1,0,0,0, 3,0,0,0, 0,0,0,0,0, 1,0,0,0,0, 2,0,0,0,0,
+            1,0,0,0, 2,0,0,0, 4,0,0,0,0, 5,0,0,0,1};
+        auto projected = wire;
+        CHECK(resolveSplineCells(5, endpoints, 4, projected, implicit) && projected[12] == 3 && projected[26] == 1 &&
+              resolveSplineCells(5, endpoints, 4, projected, {}), "Indexed rims project once and keep parallel edges distinct");
+        SplineCageData cage;
+        cage.vertices.resize(5);
+        for (size_t i = 0; i < std::size(endpoints); i += 2) {
+            auto& edge = cage.segments.emplace_back();
+            edge.a = endpoints[i];
+            edge.b = endpoints[i+1];
+        }
+        size_t used = 0;
+        auto packet = projected;
+        packet.push_back(93);
+        CHECK(readSplineCells(packet, cage, used) && used == projected.size() && cage.sourceCells.size() == 2 &&
+              validSplineBoundaries(cage), "Edit packet stops at the first byte after the last cell");
+        CHECK(!resolveSplineCells(5, endpoints, 4, packet, {}), "Persisted cell section must end at the last reference");
+        bool truncation = true;
+        for (size_t i = 0; i < projected.size(); ++i)
+            truncation &= !resolveSplineCells(5, endpoints, 4, std::span(projected).first(i), {});
+        CHECK(truncation, "Every truncated prefix refuses admission");
+        for (u8 flag : {u8{0},u8{2}}) {
+            auto invalid = projected;
+            invalid.back() = flag;
+            CHECK(!resolveSplineCells(5, endpoints, 4, invalid, {}) && !readSplineCells(invalid, cage, used),
+                  "Disconnected and non-boolean references fail in both routes");
+        }
+        auto doubled = wire;
+        constexpr u32 duplicate[] = {0,0};
+        CHECK(!resolveSplineCells(5, endpoints, 4, doubled, duplicate), "Projection ordinals cannot alias");
+    }
+
     // 2. Pure data-only IGeometryGenerator contract (AuthoringBlob -> CanonicalMesh)
     SplinePatchGenerator gen;
     GeneratorInputBlob genIn{};

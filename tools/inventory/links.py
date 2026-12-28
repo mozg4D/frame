@@ -330,7 +330,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
                         ['tangent_ends', 'set_soft']),
         'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
                          ['carry_handles']),
-        'splineBoundary': ('validSplineBoundaries', 'decodeSplineBlob', ['delete_elements', 'set_sequence']),
+        'splineBoundary': ('(anonymous namespace)::readBoundaries', 'decodeSplineBlob', ['boundaries', 'delete_elements', 'set_sequence']),
     }
     result = {}
     for key, (decision, caller, names) in operations.items():
@@ -341,6 +341,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
         # source contract also checks the actual call in each adapter.
         if key == 'splineSplit':
             proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
+        elif key == 'splineBoundary':
+            proof = {decision, caller, 'frame::validSplineBoundaries'} <= pc and decision in web
         else:
             proof = {decision, caller} <= pc
         if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'} - objects or
@@ -350,6 +352,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
                            desktopStandalone=decision in pc, wasmStandalone=decision in web)
         if key == 'splineSplit':
             result[key]['desktopEntry'] = 'frame::spline_edit::subdivideSegmentAt'
+        if key == 'splineBoundary':
+            result[key]['typedCheck'] = 'frame::validSplineBoundaries'
     return result
 
 
@@ -666,6 +670,9 @@ def link_report(registry, sources, desktop, wasm_dir):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
         merge_helper = merge_helper or author_merge_helper(line)
+        if (' ?readBoundaries@?A0x' in line and '@frame@@' in line and 'BoundaryEdges@' in line and
+                ' f ' in line and line.endswith(':spline_patch.cpp.obj')):
+            pc.add('frame::(anonymous namespace)::readBoundaries')
         if (' ?scanlines@?A0x' in line and '@io@frame@@' in line and 'RadianceImage@' in line and
                 ' f ' in line and line.endswith(':radiance.cpp.obj')):
             pc.add('frame::io::(anonymous namespace)::scanlines')
@@ -676,6 +683,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
+    if re.search(r'^\d+:frame::\(anonymous namespace\)::readBoundaries\(.*?::ByteReader&', wasm, re.M):
+        web.add('frame::(anonymous namespace)::readBoundaries')
     if re.search(r'^\d+:frame::io::\(anonymous namespace\)::scanlines\(frame::io::RadianceImage const&', wasm, re.M):
         web.add('frame::io::(anonymous namespace)::scanlines')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))

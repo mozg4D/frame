@@ -98,6 +98,10 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ar', WEB, 'data.segments[next.edge]', 'Web cell continuity over named edges'),
+    ('U3ar', WEB, "pairs.get([a, b].sort().join('|'))", 'Web delimiter-based cell projection'),
+    ('U3ar', WEB, "pairs.has([v, cell[(k + 1) % cell.length]].sort().join(':'))", 'Web v3 boundary lookup'),
+    ('U3ar', 'native/wasm/wasm_web_accel_api.cpp', 'cell.loops[li][ri] = {eIdx, rev != 0u}', 'WASM editing packet cell reader'),
     ('U3ap', 'native/src/editor/frame_ai_tools.cpp', 'self.setInstanceParams(eid, *b.instance, false)',
      'Desktop Instance source restore through a generic parameter capture'),
     ('U3ao', WEB, 'function containsNewSource(', 'Web Cloner adoption walk'),
@@ -282,8 +286,6 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
-        'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
-            + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
         'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
             + locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger('),
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',

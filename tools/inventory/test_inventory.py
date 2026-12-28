@@ -33,8 +33,10 @@ class InventoryTests(unittest.TestCase):
               'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence', 'split', 'line_cut', 'copy_plan')}
-        web = {'frame::spline_authoring::splitSpan'}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'line_cut', 'copy_plan')}
+        reader = 'frame::(anonymous namespace)::readBoundaries'
+        pc.add(reader)
+        web = {'frame::spline_authoring::splitSpan', reader}
         rows = require_spline_links(pc, web, objects, abi, abi, abi)
         self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut', 'splineCopy'})
         for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_edit::appendSplineCopies']:
@@ -54,6 +56,11 @@ class InventoryTests(unittest.TestCase):
             require_spline_links(pc - {'frame::editor::cutSplineInView'}, web, objects, abi, abi, abi)
         with self.assertRaisesRegex(ValueError, 'splineBoundary'):
             require_spline_links(pc - {'frame::validSplineBoundaries'}, web, objects, abi, abi, abi)
+        with self.assertRaisesRegex(ValueError, 'splineBoundary'):
+            require_spline_links(pc, web, objects, abi, abi, abi - {'frame_wasm_spline_boundaries'})
+        for native, browser in ((pc - {reader}, web), (pc, web - {reader})):
+            with self.assertRaisesRegex(ValueError, 'splineBoundary'):
+                require_spline_links(native, browser, objects, abi, abi, abi)
 
     def test_names_and_exports_do_not_prove_one_implementation(self):
         links = dict(summary=dict(sameCode=True, sameWasm=True, position=True), units=[])

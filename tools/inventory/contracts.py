@@ -561,13 +561,17 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_spline_carry_handles('),
         'Rotate and scale sibling handles from the latched source. Include reversals and free ends.', 'U4', 'shared')
     add('spline.delete', 'portable oriented boundary check',
-        locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries(', 'if (!validSplineBoundaries(cage))',
-               'if (!validSplineBoundaries(*cage))') +
+        locate(sources, 'geometry/spline_patch.cpp', 'struct BoundaryPath {', 'bool readBoundaries(',
+               'bool validSplineBoundaries(', 'if (!validSplineBoundaries(*cage))',
+               '!readBoundaries(br, cage.version,', 'return readBoundaries(br, version,') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'if (!validSplineBoundaries(next.cage))') +
-        locate(sources, wire, 'return frame::validSplineBoundaries(c)', 'Malformed SDL1 cells', 'Malformed SSQ1 cells') +
-        locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements(', 'ex.frame_wasm_spline_set_sequence('),
-        'Check directed continuity before WASM topology edits and native replacement, import and export. '
-        'The standalone Web codec still checks its own edge records.', 'U4', 'shared')
+        locate(sources, wire, 'frame::readSplineCells(', 'frame::resolveSplineCells(',
+               'frame_wasm_spline_boundaries(', 'Malformed SDL1 cells', 'Malformed SSQ1 cells') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements(', 'ex.frame_wasm_spline_set_sequence(',
+               'globalThis.frameWasm.splineBoundaries(vertices.length,', 'globalThis.frameWasm.splineBoundaries(vids.length,',
+               'ex.frame_wasm_spline_boundaries('),
+        'Resolve vertex rims and check oriented outer boundaries and holes on SPL1 import and export, '
+        'WASM topology edits and native cage replacement.', 'U4', 'shared')
     patch_file = 'geometry/fast_patch_topology.cpp'
     ribbon = 'geometry/rmf_ribbon_plan.cpp'
     add('Spline control drag', 'portable patch incident ranges',

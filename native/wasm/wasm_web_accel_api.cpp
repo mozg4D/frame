@@ -3862,6 +3862,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split(double* row, double t, uint32
     return 1u;
 }
 
+// One contiguous scratch block: compact [a,b] indices, vertex-rim ordinals
+// (only for projection), then the exact SPL1 cell section.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_boundaries(uint32_t* rows, uint32_t bytes,
+        uint32_t vertices, uint32_t segments, uint32_t vertexCells, uint32_t version) {
+    const uint64_t words = uint64_t(segments) * 2 + vertexCells;
+    if (version < 3 || version > UINT16_MAX || words * 4 + 4 > bytes ||
+        !readableRange(rows, bytes, 1u, alignof(uint32_t))) return 0u;
+    const size_t start = static_cast<size_t>(words);
+    return frame::resolveSplineCells(vertices, {rows, size_t(segments)*2}, static_cast<uint16_t>(version),
+        {reinterpret_cast<uint8_t*>(rows+start), bytes - start*4},
+        {rows + size_t(segments)*2, vertexCells}) ? 1u : 0u;
+}
+
 // Compact local endpoint pairs in, ordered copy slots and flags out.
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_copy_plan(uint32_t* rows, uint32_t count) {
     if (!count || !readableRange(rows, count, 2u * sizeof(uint32_t), alignof(uint32_t))) return 0u;
@@ -5388,29 +5401,10 @@ bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
     c.sourceCells.clear();
     if (mode == 0u) return true;
     if (mode == 1u) {
-        uint32_t cellCount = 0u;
-        if (!r.u32v(cellCount) || cellCount > 2000000u || !r.canReadCount(cellCount, 4u)) return false;
-        c.sourceCells.reserve(cellCount);
-        const uint32_t sCount = static_cast<uint32_t>(c.segments.size());
-        for (uint32_t ci = 0; ci < cellCount; ++ci) {
-            frame::SplineCell cell{};
-            uint32_t loopCount = 0u;
-            if (!r.u32v(loopCount) || loopCount > 100000u || !r.canReadCount(loopCount, 4u)) return false;
-            cell.loops.resize(loopCount);
-            for (uint32_t li = 0; li < loopCount; ++li) {
-                uint32_t refCount = 0u;
-                if (!r.u32v(refCount) || refCount > 1000000u || !r.canReadCount(refCount, 5u)) return false;
-                cell.loops[li].resize(refCount);
-                for (uint32_t ri = 0; ri < refCount; ++ri) {
-                    uint32_t eIdx = 0u;
-                    uint8_t rev = 0u;
-                    if (!r.u32v(eIdx) || !r.u8v(rev) || rev > 1 || eIdx >= sCount) return false;
-                    cell.loops[li][ri] = {eIdx, rev != 0u};
-                }
-            }
-            c.sourceCells.push_back(std::move(cell));
-        }
-        return frame::validSplineBoundaries(c);
+        size_t used = 0;
+        if (!frame::readSplineCells({r.ptr+r.pos, r.len-r.pos}, c, used)) return false;
+        r.pos += used;
+        return true;
     }
     if (mode == 2u) {
         uint32_t triCount = 0u;
