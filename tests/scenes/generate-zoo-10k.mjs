@@ -1,23 +1,19 @@
 // Deterministic native authoring workload; generated display polygons are not saved.
-import {mkdir,readFile,writeFile,stat} from 'node:fs/promises';
-import {createHash,webcrypto} from 'node:crypto';
-import {deflateSync} from 'node:zlib';
-import {dirname,resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {createHash} from 'node:crypto';
+import {isMainModule} from '../test-policy.mjs';
+import {ensureZoo, rgbaPNG, zooCLI} from './zoo-fixture.mjs';
 
-globalThis.crypto??=webcrypto;
-const defaultOutput=new URL('stress-zoo-10k.hash',import.meta.url);
-const supported=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'];
-import {extractBetween} from '../source-extract.mjs';
 const stableId=(space,index)=>createHash('sha256').update('frame-native-zoo-v1:'+space+':'+index).digest('hex').slice(0,32);
 const matrix=(x=0,y=0,z=0)=>Float64Array.from([1,0,0,0,1,0,0,0,1,x,y,z]);
 
-function crc32(bytes){let crc=0xffffffff;for(const byte of bytes){crc^=byte;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^(0xedb88320&-(crc&1));}return (crc^0xffffffff)>>>0;}
-function texturePNG(index,size=128){
- const chunk=(name,data)=>{const type=Buffer.from(name),out=Buffer.alloc(12+data.length);out.writeUInt32BE(data.length);type.copy(out,4);Buffer.from(data).copy(out,8);out.writeUInt32BE(crc32(Buffer.concat([type,data])),8+data.length);return out;};
- const raw=Buffer.alloc((size*4+1)*size),header=Buffer.alloc(13);header.writeUInt32BE(size);header.writeUInt32BE(size,4);header[8]=8;header[9]=6;
- for(let y=0;y<size;y++)for(let x=0;x<size;x++){const at=y*(size*4+1)+1+x*4,checker=((x>>3)+(y>>3)+index)%2;raw[at]=(index*31+x*2+checker*45)%256;raw[at+1]=(index*67+y*2)%256;raw[at+2]=(index*19+(x^y)*3)%256;raw[at+3]=255;}
- return new Uint8Array(Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]));
+function texturePNG(index, size = 128) {
+ return rgbaPNG(size, (raw, at, x, y) => {
+  const checker = ((x >> 3) + (y >> 3) + index) % 2;
+  raw[at] = (index * 31 + x * 2 + checker * 45) % 256;
+  raw[at + 1] = (index * 67 + y * 2) % 256;
+  raw[at + 2] = (index * 19 + (x ^ y) * 3) % 256;
+  raw[at + 3] = 255;
+ });
 }
 
 export function gridCage(columns=1,rows=1,size=40,variant=0){
@@ -96,36 +92,9 @@ export function buildZooScene({count=10000}={}){
  return {objects,materials,textures:Array.from({length:textureCount},(_,i)=>({uid:stableId('texture',i),bytes:texturePNG(i)})),tags,metadata};
 }
 
-export async function ensureZooScene({output,metadataOutput,count=10000,force=false}={}){
- output??=count===10000?defaultOutput:new URL('stress-zoo-'+count+'.hash',import.meta.url);
- const outputPath=output instanceof URL?fileURLToPath(output):resolve(output),metaPath=metadataOutput instanceof URL?fileURLToPath(metadataOutput):metadataOutput?resolve(metadataOutput):outputPath.replace(/\.hash$/i,'.json');
- if(!force)try{const metadata=JSON.parse(await readFile(metaPath,'utf8'));if(metadata.count===count&&metadata.version===2){await stat(outputPath);return {existing:true,output:outputPath,path:outputPath,metadataPath:metaPath,metadata};}}catch{}
- const html=await readFile(new URL('../../index.html',import.meta.url),'utf8');
- const hashSource=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();');
- const defs=extractBetween(html,'const approximation = ','const generatorTypes =');
- const codec=extractBetween(html,'function createFrameSplineCodec(types){','// The cubic kernel, workers and GPU pipelines are lazy');
- const H=Function(hashSource+';return createFrameHashCodec()')(),S=Function('types','const boltLabels={DIN912:"DIN 912"};'+defs+';const defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));'+codec+';return createFrameSplineCodec(types)')(supported),{K,T}=H;
- const scene=buildZooScene({count}),records=[],put=(id,type,value)=>records.push({id,type,value}),field=(id,key,type,value)=>put(H.address(id,key),type,value);
- put(K.version,T.uint32,new Uint32Array([1]));put(K.all,T.ids,scene.objects.map(n=>n.hash));
- put(K.parameters,T.value,{version:1,frame:0,total:120,materials:[],documentation:'# Native Zoo\n\n'+count+' editable authored objects, '+scene.metadata.materials+' materials and '+scene.metadata.textures+' embedded textures. Generated display polygons are intentionally omitted from this file. Dense Patches each contain 64 editable child splines and 32 per-cell material assignments.\n'});
- for(const n of scene.objects){
-  const isSurface=['cube','cylinder','tube','sphere','capsule','nut','washer','bolt','spline_patch','extrude','lathe','sweep','boolean'].includes(n.type),nativeType=n.type==='infinite'?2:isSurface?1:0;
-  field(n.hash,'type',T.bytes,new Uint8Array([nativeType]));field(n.hash,'name',T.text,n.name);if(n.parent)field(n.hash,'parent',T.ids,[n.parent]);field(n.hash,'matrix',T.float64,n.matrix);field(n.hash,'flags',T.bytes,new Uint8Array([n.enabled===false?5:7]));
-  if(supported.includes(n.type))field(n.hash,'spline',T.bytes,S.encode({type:n.type,params:n.params,...n.data?{data:n.data}:{}}));
-  if(['car','tree','human'].includes(n.type))field(n.hash,'parameters',T.value,{version:1,tags:[],animation:[],library:{type:n.type,...n.type==='car'?{asset:'car-hatchback-2'}:{},params:n.params,slots:[]}});
-  if(n.type==='infinite')field(n.hash,'light',T.float64,Float64Array.from([100,6500,30]));
-  if(n.tags.length)field(n.hash,'tags',T.ids,n.tags.map(t=>t.uid));
- }
- put(K.materials,T.ids,scene.materials.map(m=>m.uid));put(K.assets,T.ids,scene.textures.map(t=>t.uid));
- for(const m of scene.materials){field(m.uid,'name',T.text,m.name);field(m.uid,'parameters',T.float64,m.values);field(m.uid,'maps',T.ids,m.maps.map(id=>id||K.zero));}
- for(const t of scene.textures)field(t.uid,'image',T.bytes,t.bytes);
- for(const t of scene.tags){field(t.uid,'material',T.ids,[t.material]);if(t.mask)field(t.uid,'faces',T.bytes,t.mask);}
- await mkdir(dirname(outputPath),{recursive:true});const blobs=[];for(let i=0;i<records.length;i+=128)blobs.push(...await Promise.all(records.slice(i,i+128).map(async r=>(await H.pack(r)).blob)));
- const bytes=new Uint8Array(await new Blob(blobs).arrayBuffer());await writeFile(outputPath,bytes);scene.metadata.bytes=bytes.length;scene.metadata.sha256=createHash('sha256').update(bytes).digest('hex');await mkdir(dirname(metaPath),{recursive:true});await writeFile(metaPath,JSON.stringify(scene.metadata,null,2)+'\n');
- return {existing:false,output:outputPath,path:outputPath,metadataPath:metaPath,metadata:scene.metadata};
+export function ensureZooScene(options) {
+  return ensureZoo('stress', buildZooScene, metadata =>
+    '# Native Zoo\n\n'+metadata.count+' editable authored objects, '+metadata.materials+' materials and '+metadata.textures+' embedded textures. Generated display polygons are intentionally omitted from this file. Dense Patches each contain 64 editable child splines and 32 per-cell material assignments.\n', options);
 }
 
-if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- const value=name=>process.argv.find(a=>a.startsWith('--'+name+'='))?.split('=').slice(1).join('='),count=Number(value('count')||10000),output=value('output')||new URL('stress-zoo-'+(count===10000?'10k':count)+'.hash',import.meta.url);
- const r=await ensureZooScene({count,output,force:process.argv.includes('--force')});console.log(JSON.stringify({path:r.path,metadataPath:r.metadataPath,count:r.metadata.count,counts:r.metadata.counts,bytes:r.metadata.bytes,sha256:r.metadata.sha256}));
-}
+if (isMainModule(import.meta.url)) await zooCLI(ensureZooScene);

@@ -17,20 +17,19 @@ const plain = x => JSON.parse(JSON.stringify(x));
 const f = Math.fround;
 const I = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-const NEP_SHADER_TOKEN_SHA256 = 'b4806d8877a0e459beda923502a756548724cfe848c3af04e7b571dd8d218866';
+const NEP_SHADER_TOKEN_SHA256 = '19b000138aea24d73e39a6daa611574b08bffd557e9d845436ce523c32e01114';
 const NEP_MODEL_BASE64_SHA256 = '0e6f3c1c8dd10330e5ee08eee2693b2c51df3d264a92c628c7f87af62074b274';
 
-const LEGACY_LAYOUT_ENTRIES = Array.from({ length: 11 }, (_, binding) => ({
+const PHYSICS_LAYOUT_ENTRIES = Array.from({ length: 10 }, (_, binding) => ({
   binding,
   visibility: 4,
-  type: binding === 6 || binding === 9 || binding === 10
+  type: binding === 6 || binding === 9
     ? 'uniform'
     : binding === 8 ? 'read-only-storage' : 'storage',
 }));
 
-const LEGACY_SERIAL_SIGNATURES = [
+const SERIAL_SIGNATURES = [
   'beginForces[]',
-  'beginGrabForces[]',
   'beginStep[]',
   'beginVisual[]',
   'buildDrawArgs[]',
@@ -44,7 +43,6 @@ const LEGACY_SERIAL_SIGNATURES = [
   'directedForces[["CACHE_FORCES",1],["INTERPOLATE_RADIAL",1]]',
   'driftAtoms[]',
   'endStep[]',
-  'filterGrab[]',
   'findNeighbors[]',
   'finishKick[]',
   'finishNeighbors[]',
@@ -52,16 +50,14 @@ const LEGACY_SERIAL_SIGNATURES = [
   'gatherChemicalCoop[["CACHE_FORCES",1],["INTERPOLATE_RADIAL",1]]',
   'gatherForces[["CACHE_FORCES",0],["INTERPOLATE_RADIAL",1]]',
   'gatherForces[["CACHE_FORCES",1],["INTERPOLATE_RADIAL",1]]',
-  'grabForces[]',
   'initRadialTable[]',
   'initialRest[]',
   'insertGrid[]',
-  'poseSelected[]',
   'visualize[]',
 ];
 
-const LEGACY_ALL_VARIANT_SIGNATURES = [
-  ...LEGACY_SERIAL_SIGNATURES,
+const ALL_VARIANT_SIGNATURES = [
+  ...SERIAL_SIGNATURES,
   'applyForcesCoop[["CACHE_FORCES",0],["INTERPOLATE_RADIAL",1]]',
   'applyForcesCoop[["CACHE_FORCES",1],["INTERPOLATE_RADIAL",1]]',
   'descriptorsCoop[["CACHE_FORCES",0],["INTERPOLATE_RADIAL",1]]',
@@ -395,7 +391,7 @@ export async function atomicMaterialReadinessChecks({
   }
 
   try {
-    await test('Borrowed-device layout/module contracts and NEP model/shader identities remain unchanged', async () => {
+    await test('Borrowed device uses the pinned solver layout, model and shader', async () => {
       const C = klass(proposed), d = readinessDevice(), g = await create(C, d);
       assert.equal(d.moduleInfoCalls, 1);
       assertNepShaderAndModelIdentity(proposed);
@@ -403,7 +399,7 @@ export async function atomicMaterialReadinessChecks({
         Array.from(g.layout.descriptor.entries, e => ({
           binding: e.binding, visibility: e.visibility, type: e.buffer.type,
         })),
-        LEGACY_LAYOUT_ENTRIES
+        PHYSICS_LAYOUT_ENTRIES
       );
       assert.equal(g.pipelineLayout.descriptor.bindGroupLayouts[0], g.layout);
       for (const r of d.requests) {
@@ -413,10 +409,10 @@ export async function atomicMaterialReadinessChecks({
       assert.equal(d.destroyCalls, 0);
     });
 
-    await test('Small cold world has 29 ready serial/common pipelines and no six additional cooperative entries', async () => {
+    await test('Small cold world prepares 25 serial/common pipelines and defers all six cooperative entries', async () => {
       const C = klass(proposed), d = readinessDevice(), g = await small(C, d);
-      assert.equal(d.requests.length, 29);
-      assert.deepEqual(signatures(d), LEGACY_SERIAL_SIGNATURES);
+      assert.equal(d.requests.length, SERIAL_SIGNATURES.length);
+      assert.deepEqual(signatures(d), SERIAL_SIGNATURES);
       assert.equal(
         d.requests.filter(r => ['descriptorsCoop', 'directedForcesCoop', 'applyForcesCoop'].includes(r.entryPoint)).length,
         0
@@ -434,7 +430,7 @@ export async function atomicMaterialReadinessChecks({
       assert.deepEqual(d.passes.flat(), ['initRadialTable']);
       assert.equal(g.dirtyPhysics, true);
       assert.equal(g.stepsDone, 0);
-      await g.evaluate(false, true);
+      await g.evaluate(true);
       assert.deepEqual(
         d.passes.flat().slice(1),
         [...g.forceSequence, 'initialRest', 'beginVisual', 'visualize', 'buildDrawArgs']
@@ -444,14 +440,14 @@ export async function atomicMaterialReadinessChecks({
     await test('Two concurrent worlds share serial readiness/cache/module/layout and load model once; another device stays independent', async () => {
       const C = klass(proposed), d = readinessDevice();
       const [a, b] = await Promise.all([create(C, d), create(C, d)]);
-      assert.equal(d.requests.length, 29);
+      assert.equal(d.requests.length, SERIAL_SIGNATURES.length);
       assert.equal(C.modelLoads, 1);
       for (const key of ['variants', 'kernelLoads', 'pipelineCache', 'shaderModule', 'layout', 'pipelineLayout']) {
         assert.equal(a[key], b[key]);
       }
       assert.notEqual(a, b);
       const other = readinessDevice(), c = await create(C, other);
-      assert.equal(other.requests.length, 29);
+      assert.equal(other.requests.length, SERIAL_SIGNATURES.length);
       assert.notEqual(c.shaderModule, a.shaderModule);
       assert.notEqual(c.variants, a.variants);
     });
@@ -477,7 +473,7 @@ export async function atomicMaterialReadinessChecks({
         mutation(g);
         const before = d.passes.length;
         await g.tuneKernels();
-        assert.equal(d.requests.length, 29);
+        assert.equal(d.requests.length, SERIAL_SIGNATURES.length);
         assert.equal(d.passes.length, before);
       }
     });
@@ -486,7 +482,7 @@ export async function atomicMaterialReadinessChecks({
       const C = klass(proposed), d = readinessDevice({ hold: true }), g = await small(C, d);
       prepareTune(g);
       const before = d.passes.length, a = g.tuneKernels(), b = g.tuneKernels();
-      await spin(() => d.requests.length === 35, 200);
+      await spin(() => d.requests.length === ALL_VARIANT_SIGNATURES.length, 200);
       assert.equal(d.passes.length, before);
       assert.equal(g.tuned, false);
       d.releaseHeld();
@@ -495,7 +491,7 @@ export async function atomicMaterialReadinessChecks({
       assert.equal(d.passes.length - before, 12);
       assert.equal(g.yields, 12);
       assert.deepEqual(g.evaluateArgs, [[]]);
-      assert.equal(d.requests.length, 35);
+      assert.equal(d.requests.length, ALL_VARIANT_SIGNATURES.length);
       for (const p of Object.values(g.kernelProfiles)) {
         assert.equal(p.serial.length, 2);
         assert.equal(p.cooperative.length, 2);
@@ -514,7 +510,7 @@ export async function atomicMaterialReadinessChecks({
         const C = klass(proposed), d = readinessDevice({ hold: true }), g = await small(C, d);
         prepareTune(g);
         const before = d.passes.length, p = g.tuneKernels();
-        await spin(() => d.requests.length === 35, 200);
+        await spin(() => d.requests.length === ALL_VARIANT_SIGNATURES.length, 200);
         mutation(g);
         d.releaseHeld();
         await p;
@@ -527,17 +523,17 @@ export async function atomicMaterialReadinessChecks({
       const C = klass(proposed), d = readinessDevice({ hold: true });
       const [a, b] = await Promise.all([create(C, d), create(C, d)]);
       const x = a.ensureMaterialKernels(true), y = b.ensureMaterialKernels(true);
-      await spin(() => d.requests.length === 35, 200);
+      await spin(() => d.requests.length === ALL_VARIANT_SIGNATURES.length, 200);
       assert.equal(a.kernelLoads.nepCooperative, b.kernelLoads.nepCooperative);
       d.releaseHeld();
       await Promise.all([x, y]);
-      assert.equal(d.requests.length, 35);
+      assert.equal(d.requests.length, ALL_VARIANT_SIGNATURES.length);
       for (const v of ['cached', 'stream', 'coopCached', 'coopStream']) {
         for (const n of ['descriptors', 'directedForces', 'gatherChemical', 'gatherForces']) {
           assert(a.variants[v][n]?.request?.settled);
         }
       }
-      assert.deepEqual(signatures(d), LEGACY_ALL_VARIANT_SIGNATURES);
+      assert.deepEqual(signatures(d), ALL_VARIANT_SIGNATURES);
       assert(Number.isFinite(a.pipelineCount) && Number.isFinite(b.pipelineCount));
     });
 
@@ -554,7 +550,7 @@ export async function atomicMaterialReadinessChecks({
       assert(good);
       await g.tuneKernels();
       assert.equal(g.tuned, true);
-      assert.equal(d.requests.length, 36);
+      assert.equal(d.requests.length, ALL_VARIANT_SIGNATURES.length + 1);
       assert.equal(g.pipelineCache.get(key), good);
       assert(Number.isFinite(g.pipelineCount));
       assert.equal(d.destroyCalls, 0);
@@ -575,7 +571,7 @@ export async function atomicMaterialReadinessChecks({
       const C = klass(proposed), d = readinessDevice(), g = await small(C, d);
       await g.growCapacity(16);
       assert.equal(g.cacheForces, false);
-      assert.equal(d.requests.length, 29);
+      assert.equal(d.requests.length, SERIAL_SIGNATURES.length);
       await g.execute([...g.forceSequence, 'initialRest']);
       await g.ensureMaterialKernels(true);
       for (const cache of [true, false]) {
@@ -595,7 +591,7 @@ export async function atomicMaterialReadinessChecks({
       await g.growCapacity(16);
       assert.equal(g.cacheForces, false);
       await g.execute([...g.forceSequence, 'initialRest']);
-      assert.equal(d.requests.length, 35);
+      assert.equal(d.requests.length, ALL_VARIANT_SIGNATURES.length);
       assert.equal(d.destroyCalls, 0);
     });
 
@@ -609,7 +605,7 @@ export async function atomicMaterialReadinessChecks({
       await g.growCapacity(1);
       assert.equal(g.stride, 96);
       assert.equal(g.cacheForces, false);
-      assert.equal(d.requests.length, 29);
+      assert.equal(d.requests.length, SERIAL_SIGNATURES.length);
       await g.execute([...g.forceSequence, 'initialRest']);
       assert.equal(d.destroyCalls, 0);
     });

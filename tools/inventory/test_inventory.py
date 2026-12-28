@@ -31,6 +31,10 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(receipt_for('U2.2e')['stage'], 'U2.2e')
             with self.assertRaises(ValueError):
                 receipt_for('../U0')
+            with self.assertRaises(ValueError):
+                receipt_for('U3bh-cleanup/other')
+            with patch.object(Path, 'read_bytes', return_value=b'{"stage":"U3bh-cleanup"}'):
+                self.assertEqual(receipt_for('U3bh-cleanup')['stage'], 'U3bh-cleanup')
             with patch.object(Path, 'read_bytes', return_value=b'{'):
                 with self.assertRaises(ValueError):
                     receipt_for('U3w')

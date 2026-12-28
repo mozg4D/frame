@@ -1,16 +1,13 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
 import {extractFunction} from "./source-extract.mjs";
 import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
-// --- unite-deviation.mjs ---
-const {surfaceDeviation} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Unite deviation
   // Compare the actual published surfaces. Samples are deterministic and stratified
 // by triangle area. A query bin only indexes samples; distances are to triangles.
-function surfaceDeviation({from,to,pitch,count=2048}){
+export function surfaceDeviation({from,to,pitch,count=2048}){
   if(typeof from==='string')from=window.__uniteMeasurements[from];
   if(typeof to==='string')to=window.__uniteMeasurements[to];
   const p=from.vertices,t=from.indices,area=(i)=>{
@@ -78,14 +75,9 @@ function surfaceDeviation({from,to,pitch,count=2048}){
   return {samples:samples.length,distanceMm:stats(samples.map(q=>Math.sqrt(q.dist))),
     normalDegrees:stats(samples.map(q=>Math.acos(Math.max(-1,Math.min(1,q.cos)))*180/Math.PI))};
 }
-  return {surfaceDeviation};
-})();
-export {surfaceDeviation};
 
-// --- boolean-kernel.mjs ---
-const {booleanKernelChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function booleanKernelChecks(){
+// Boolean kernel
+export async function booleanKernelChecks(){
   const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
   const checks=[];
   function check(name,run){run();checks.push({name,pass:true});}
@@ -166,16 +158,11 @@ const {booleanKernelChecks} = await (async () => {
   });
   return {pass:true,checks};
 }
-  return {booleanKernelChecks};
-})();
-export {booleanKernelChecks};
 
-// --- boolean-material-groups.mjs ---
+// Boolean material groups
 export async function booleanMaterialGroupsChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const boolMaterialsSrc=extractFunction(html,'installBooleanMaterials');
 const mesh={hashId:'result'},copy={replicaSource:mesh},other={},sets=new Map(),released=[];
@@ -204,7 +191,7 @@ for(const count of [0,1,31,32,33,11349,0]){
  assert.deepEqual(result.report.materials,histogram);
 }
 console.log('Boolean material coverage, mask order, histogram and retirement match exhaustive face scans.');
-    return finalizeCapturedScript("booleanMaterialGroups", _logs, _exitCode);
+    return finalizeCapturedScript("booleanMaterialGroups", _logs);
   })();
 }
 

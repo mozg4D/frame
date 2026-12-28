@@ -4,7 +4,7 @@
 
 ## Tags
 
-[core](../Models-core.md), [testing](../Models-testing.md)
+[core](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/Models-core.md), [testing](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/Models-testing.md)
 
 ## Summary
 
@@ -12,35 +12,35 @@ Tests an engine's ability to load supplied tangent vectors for a normal map.
 
 ## Operations
 
-* [Display](https://github.khronos.org/glTF-Sample-Viewer-Release/?model=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/./Models/NormalTangentMirrorTest/glTF-Binary/NormalTangentMirrorTest.glb) in SampleViewer
-* [Download GLB](https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/./Models/NormalTangentMirrorTest/glTF-Binary/NormalTangentMirrorTest.glb)
-* [Model Directory](./)
+* [Display](https://github.khronos.org/glTF-Sample-Viewer-Release/?model=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/glTF-Binary/NormalTangentMirrorTest.glb) in SampleViewer
+* [Download GLB](https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/glTF-Binary/NormalTangentMirrorTest.glb)
+* [Model Directory](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest)
 
 ## Screenshot
 
-![screenshot](screenshot/screenshot-larger.png)
+[screenshot](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/screenshot/screenshot-larger.png)
 
 ## Description
 
-This model compares normal maps of various orientations to actual geometry, to test if the model's supplied tangent vectors are being imported and used correctly.  Note that this model (`NormalTangentMirrorTest`) supplies tangent vectors, and specifically tests a rendering engine's ability to use the supplied vectors as opposed to generating them automatically.  To test automatic generation of tangent vectors, see [`NormalTangentTest`](../NormalTangentTest/README.md).
+This model compares normal maps of various orientations to actual geometry, to test if the model's supplied tangent vectors are being imported and used correctly.  Note that this model (`NormalTangentMirrorTest`) supplies tangent vectors, and specifically tests a rendering engine's ability to use the supplied vectors as opposed to generating them automatically.  To test automatic generation of tangent vectors, see [`NormalTangentTest`](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentTest/README.md).
 
 This test is best performed with an environment map that contains a clear horizon line, so it is easy to spot if the reflection of the horizon is level.  The screenshot above shows a successful render of this model from the front.  All of the test blocks show similar reflections.
 
 ## Top Down
 
-![Top-down View](screenshot/top-down.png)
+[Top-down View](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/screenshot/top-down.png)
 
 Viewing off-axis, such as top-down in this case, breaks the illusion provided by normal-mapping.  From this angle, the viewer can see the difference between real geometry on the left test cells, and normal-mapped quads on the rest.  Normal-mapping works best when viewed face-on.
 
 ## Back Side
 
-![Back-side View](screenshot/back-side.png)
+[Back-side View](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/screenshot/back-side.png)
 
 The back of the model shows concave geometry and normal maps, like looking into a set of mirror-bowls.  It is expected to see the sky below the ground in the reflections.  Above is a correct rendering of the back.
 
 ## Problem: Supplied Tangent Vectors Not Used
 
-![Supplied Tangents Ignored](screenshot/supplied-tangents-ignored.png)
+[Supplied Tangents Ignored](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/screenshot/supplied-tangents-ignored.png)
 
 The above image was taken in a different rendering engine with a different environment map, but the results should still be clear.  A red border has been added for emphasis on the incorrect results.  Here, the horizon line appears level in all the test blocks, but the two "Mirror" sets of tests show inverted reflections, as if seen from the back instead of the front.
 
@@ -48,7 +48,7 @@ This problem is typically caused by a rendering engine that ignores the supplied
 
 ## Problem: Flipped Y Axis (or flipped green channel)
 
-![Incorrect flipped Y](screenshot/incorrect-flipped-y.png)
+[Incorrect flipped Y](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/NormalTangentMirrorTest/screenshot/incorrect-flipped-y.png)
 
 In the above image, note the test cells on the right three blocks of each set.  A red border has been added for emphasis on the incorrect results.  Here, the real geometry reflects level horizon lines, but the normal-mapped geometry appears to reflect several different orientations.
 

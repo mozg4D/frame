@@ -493,7 +493,7 @@ ARCHIVE = '38b61e421742d13dc57330692f6a157432fa7efe'
 
 def receipt_for(stage):
     """Read current measurements from the checkout and older ones from the same Git history."""
-    if not re.fullmatch(r'U[0-9]+(?:\.[0-9]+)?[a-z]*(?:-catalogue)?', stage):
+    if not re.fullmatch(r'U[0-9]+(?:\.[0-9]+)?[a-z]*(?:-catalogue|-cleanup)?', stage):
         raise ValueError(f'Invalid stage {stage!r}')
     path = Path('native/evidence', stage + '.json')
     try:

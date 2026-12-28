@@ -1,6 +1,7 @@
 // Comprehensive head-to-head parity, error-contract, memory-stability, and performance
 // benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
 import assert from 'node:assert/strict';
+import {convertBinarySTL} from './reference/stl.mjs';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
 import {createFastPatchTopologyOracle} from './reference/fast_patch_topology.mjs';
 import {H as FrameHash} from './hash-codec-fixture.mjs';
@@ -131,12 +132,6 @@ function extractJsReferences() {
     const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
     const jsUv = new Function(uvSrc + '\nreturn {uvComputeStats, uvProjectPoints3D};')();
 
-    // 6. STL reference parser (PLY / VTK / OBJ legacy JS parsers retired in Phase 5b-1)
-    const stlSrc = extractBetween('function convertBinarySTL(buffer,scalar=false) {', 'const computeCommon =');
-    const jsParsers = new Function(
-        stlSrc + '\nreturn {convertBinarySTL};'
-    )();
-
     // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
     const plantsSrc = fs.readFileSync(new URL('./reference/plants.js', import.meta.url), 'utf8');
     const plantsSandbox = {
@@ -167,7 +162,7 @@ function extractJsReferences() {
         jsPolygonKernel,
         jsUvComputeStats: jsUv.uvComputeStats,
         jsUvProjectPoints3D: jsUv.uvProjectPoints3D,
-        jsParseSTL: jsParsers.convertBinarySTL,
+        jsParseSTL: convertBinarySTL,
         jsPlants: plantsSandbox.__plants,
     };
 }

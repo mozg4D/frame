@@ -148,7 +148,6 @@ public:
     // Screen-edge pointer lock for infinite held orbit/pan/zoom/scrub (Raw Input, zero synthetic cursor warps!)
     void updateEdgePointerLock(bool gestureHeld);
     void releasePointerLock();
-    bool isPointerLocked() const { return pointerLocked_; }
     static bool isQualifyingMiddleClick(f64 elapsedMs, f32 maxDistDip);
 
     // Native Win32 Open/Merge/Save/Export/Texture/HDRI file dialogs
@@ -165,7 +164,6 @@ public:
     static bool showOpenHdriDialog(HWND owner, std::filesystem::path& outPath);
 
     void setCursor(CursorKind kind);
-    CursorKind cursorKind() const { return cursorKind_; }
 
 private:
     static HCURSOR resolveCursorHandle(CursorKind kind);

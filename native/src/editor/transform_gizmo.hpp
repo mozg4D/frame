@@ -126,9 +126,8 @@ public:
     void setDpiScale(f32 s) { dpiScale_ = std::max(s, 0.5f); }
     f32  dpiScale() const { return dpiScale_; }
     void recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale = 1.0f);
-    void resetOrthoQuantStep() { hasLastOrthoQuantStep_ = false; lastOrthoQuantStep_ = 0.0; }
+    void resetOrthoQuantStep() { hasLastOrthoQuantStep_ = false; }
     bool hasLastOrthoQuantStep() const { return hasLastOrthoQuantStep_; }
-    f64  lastOrthoQuantStep() const { return lastOrthoQuantStep_; }
     static f64 computeOrthoGridMinorStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale = 1.0f);
 
     void setTempComponentPivot(Vec3d posWorld, const Mat4d& basis) {
@@ -486,7 +485,6 @@ private:
     GizmoOp lastGizmoOp_           = GizmoOp::Move;
     f64     displayUnitScale_      = 1000.0;
     f32     dpiScale_              = 1.0f;
-    f64     lastOrthoQuantStep_    = 0.0;
     bool    hasLastOrthoQuantStep_ = false;
 
     bool      dragging_      = false;

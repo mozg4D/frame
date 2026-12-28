@@ -1,5 +1,5 @@
 // Extra plugins and DPR2 are opt-in. The normal verification scope is core + Atomic.
-import {mkdir, writeFile, readFile} from 'node:fs/promises';
+import {mkdir, writeFile, readFile, stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
@@ -76,6 +76,22 @@ export function finalizeCapturedScript(id, logs, exitCode) {
   }
   if (last) return {pass: true, ...last, checks: last.checks ?? last.assertions ?? (passLines || 1)};
   return {pass: true, checks: passLines || 1};
+}
+
+// Authored local scenes take priority. Automatic builds share one disposable file per fixture.
+export async function localSceneFixture(name, output) {
+  const candidates = output ? [output] : [new URL('scenes/' + name, import.meta.url), new URL('results/' + name, import.meta.url)];
+  for (const file of candidates) {
+    try {
+      if (!(await stat(file)).isFile()) throw Error('Expected a scene file at ' + file);
+      const url = output ? undefined : 'tests/' + (file === candidates[0] ? 'scenes/' : 'results/') + name;
+      return {existing: true, path: fileURLToPath(file), url};
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  if (!output) await mkdir(new URL('results/', import.meta.url), {recursive: true});
+  return {existing: false, path: fileURLToPath(candidates.at(-1)), url: output ? undefined : 'tests/results/' + name};
 }
 
 export function isMainModule(metaUrl) {
@@ -303,7 +319,7 @@ export async function runBrowserSuite(suiteName, stages, {
   const selected = only ? stages.filter(s => only.includes(s.id)) : stages;
   if (only && !selected.length) throw Error(`No stages in ${suiteName} matched --only=${only.join(',')}`);
 
-  const {launch, serve, ready: readyDefault, readyWithDiagnostics: ready, root} = await import('../tools/browser.mjs');
+  const {launch, ready: readyDefault, readyWithDiagnostics: ready, root, hardwareAdapter} = await import('../tools/browser.mjs');
   const {chromium} = await import('playwright');
   const dpr = Number(process.env.FRAME_DPR || 1);
   const report = {
@@ -355,14 +371,7 @@ export async function runBrowserSuite(suiteName, stages, {
         if (m.type() === 'error') report.consoleErrors.push(m.text());
       });
       await ready(sess.page);
-      const adapter = await sess.page.evaluate(() => {
-        const a = frameEngine.renderer.device.adapterInfo;
-        return a ? {vendor: a.vendor, architecture: a.architecture, device: a.device, description: a.description, isFallbackAdapter: a.isFallbackAdapter ?? null} : null;
-      });
-      if (!adapter || adapter.isFallbackAdapter === true || /swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter))) {
-        throw Error('Hardware WebGPU adapter is required: ' + JSON.stringify(adapter));
-      }
-      report.adapter = adapter;
+      report.adapter = await hardwareAdapter(sess.page);
       await sess.page.evaluate(() => {
         const d = frameEngine.renderer.device;
         window.__suiteGPUDevice = d;
@@ -392,7 +401,7 @@ export async function runBrowserSuite(suiteName, stages, {
     const lockSession = nativeLock && !headless ? await launch({headless: true}) : null;
     const activeSession = lockSession || baseSession;
     const context = await activeSession.browser.newContext({viewport: {width: 1280, height: 900}, deviceScaleFactor: dpr});
-    let fixture, origReload, armed = false, reloads = 0;
+    let fixture, origReload, armed = false;
     const documents = [], fixtureConsole = [];
     try {
       if (datasetDiagnostics) await context.addInitScript(() => { window.frameDatasetDiagnostics = true; });
@@ -431,13 +440,13 @@ export async function runBrowserSuite(suiteName, stages, {
         await collect();
         if (documents.length && failed(documents.at(-1))) throw Error('GPU validation before reload: ' + JSON.stringify(documents.at(-1)));
         const res = await origReload.apply(fixture, opts);
-        reloads++;
         await ready(fixture);
         await arm();
         return res;
       };
       await fixture.goto(activeSession.url + '/index.html');
       await (datasetDiagnostics ? ready : readyDefault)(fixture);
+      report.adapter = await hardwareAdapter(fixture);
       await arm();
       const out = (await (delegateReload ? fn(fixture, {reloadPage: async () => { await fixture.reload(); return documents.at(-1); }, session: activeSession}) : fn(fixture, {session: activeSession}))) ?? {pass: true};
       await collect();

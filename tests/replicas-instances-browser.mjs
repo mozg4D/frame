@@ -5,8 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {startFileHost} from "../tools/file-host.mjs";
 import {createHash} from "node:crypto";
-import {fileURLToPath} from "node:url";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
+import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
 
 // Exercise the actual Object drop target and two levels of GPU instances.
 export async function instanceBindingChecks(page){
@@ -56,8 +55,8 @@ export async function instanceBindingChecks(page){
   return {pass:true,checks};
 }
 
-// --- instance-files-browser.mjs ---
-const {instanceFileChecks} = await (async () => {
+// Instance files
+const {instanceFileChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function instanceFileChecks(page){
 const report={pass:false,checks:[],errors:[],timings:[],sourceSHA256:createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex')};
@@ -263,10 +262,8 @@ try{
 })();
 export {instanceFileChecks};
 
-// --- instance-extrude.mjs ---
-const {instanceExtrudeChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function instanceExtrudeChecks(page){
+// Instance extrude
+export async function instanceExtrudeChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,limit,fn)=>{const at=performance.now(),result=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed-operation budget',ms<limit,{ms,limit});return result;},state=async id=>(await call('scene.inspect')).objects.find(n=>n.hash===id),mesh=id=>call('diagnostics.mesh',{id,geometry:true}),near=(a,b,eps=.02)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<eps),expectError=async(name,tool,args)=>{const error=await page.evaluate(async([tool,args])=>{try{await frameAI.call(tool,args);return null;}catch(e){return {code:e.code,message:e.message};}},[tool,args]);check(name,error?.code==='INVALID_ARGUMENT',error);};
  const rectangle=(w,h)=>({version:2,approximation:{angle:10},next:10,vertices:{a:[0,0,0],b:[w,0,0],c:[w,h,0],d:[0,h,0]},segments:{ab:{id:'ab',a:'a',b:'b',ha:[0,0,0],hb:[0,0,0],sequence:'q'},bc:{id:'bc',a:'b',b:'c',ha:[0,0,0],hb:[0,0,0],sequence:'q'},cd:{id:'cd',a:'c',b:'d',ha:[0,0,0],hb:[0,0,0],sequence:'q'},da:{id:'da',a:'d',b:'a',ha:[0,0,0],hb:[0,0,0],sequence:'q'}},sequences:[{id:'q',closed:true,first:'a',segments:['ab','bc','cd','da']}],freeHandles:{}});
  // Affine fixture setup uses native frame publication and normal Undo, not a second geometry model.
@@ -294,7 +291,7 @@ const {instanceExtrudeChecks} = (() => {
   const tag=(await state(panels[0])).tags.find(t=>t.kind==='material').uid;await timed('Remove generator material tag',1500,()=>call('material.remove',{id:panels[0],tag}));check('Only the addressed material tag is removed',!(await state(panels[0])).tags.some(t=>t.uid===tag)&&(await state(panels[1])).tags.some(t=>t.kind==='material'));await call('edit.history',{action:'undo'});check('Undo restores material tag identity',(await state(panels[0])).tags.some(t=>t.uid===tag));await call('edit.history',{action:'redo'});check('Redo removes material tag',(await state(panels[0])).tags.length===0);
   await call('material.assign',{id:sheet.hash,material:material.uid});await call('material.remove',{id:sheet.hash});check('Material tags can also be removed from groups',!(await state(sheet.hash)).tags.some(t=>t.kind==='material'));await call('edit.history',{action:'undo'});check('Group tag removal uses native Undo',(await state(sheet.hash)).tags.some(t=>t.kind==='material'));
   const surface=await call('scene.create',{type:'cube'});await call('scene.convert',{id:surface.hash});await call('scene.convert',{id:surface.hash});const meshCopy=await call('scene.create',{type:'instance',params:{object:surface.hash}});const ignored=await call('scene.create',{type:'extrude',inputs:[meshCopy.hash],params:{offset:21}});check('Polygon-only Instance input leaves a healthy empty Extrude',!ignored.mesh&&!ignored.buildError);await call('scene.update',{id:meshCopy.hash,parent:panels[0]});check('Polygon-only Instance reparent is ignored by spline extrusion',!(await state(panels[0])).buildError);await call('scene.delete',{ids:[ignored.hash]});await call('scene.delete',{ids:[meshCopy.hash,surface.hash]});
-  const stable=await call('scene.export');await expectError('Reject instance pointing at its consuming Extrude','scene.update',{id:copies[0],params:{object:panels[0]}});await expectError('Reject source group containing its own Instance','scene.update',{id:copies[0],parent:sheet.hash,params:{object:sheet.hash}});const nested=await call('scene.create',{type:'instance',params:{object:copies[1]}});await expectError('Reject chained Instance cycle','scene.update',{id:copies[1],params:{object:nested.hash}});await call('scene.delete',{ids:[nested.hash]});check('Rejected cycle does not change the six original source references',(await state(copies[0])).params.object===source.hash&&(await state(copies[1])).params.object===source.hash);
+  await call('scene.export');await expectError('Reject instance pointing at its consuming Extrude','scene.update',{id:copies[0],params:{object:panels[0]}});await expectError('Reject source group containing its own Instance','scene.update',{id:copies[0],parent:sheet.hash,params:{object:sheet.hash}});const nested=await call('scene.create',{type:'instance',params:{object:copies[1]}});await expectError('Reject chained Instance cycle','scene.update',{id:copies[1],params:{object:nested.hash}});await call('scene.delete',{ids:[nested.hash]});check('Rejected cycle does not change the six original source references',(await state(copies[0])).params.object===source.hash&&(await state(copies[1])).params.object===source.hash);
   // Native affine frame/pivot parity against the renderer's occurrence, including shear/reflection.
   const affine=[-2,0,0,.4,3,0,0,0,.5,120,230,340];await timed('Apply affine occurrence frame and source pivot',2500,()=>place(copies[0],affine));const oracle=await page.evaluate(({copy,panel,source})=>{const occurrence=frameEngine.scene.curveReplicas.find(m=>m.hashId===copy),p=nodes.find(n=>n.nativeHash===panel),s=nodes.find(n=>n.nativeHash===source),generated=FrameSpline.states.get(p.id).data,points=Object.values(generated.vertices),d=s.splineData,M=frameEngine.pluginMath,matrix=M.mul(M.inv(frameEngine.pluginWorld(panel)),M.mul(frameEngine.pluginWorld(copy),occurrence.replicaMatrix)),expected=Object.values(d.vertices).map(p=>M.point(matrix,p));return {expected,points,match:expected.every(p=>points.some(q=>p.every((v,k)=>Math.abs(v-q[k])<.01)))};},{copy:copies[0],panel:panels[0],source:source.hash});
   check('Generator profile matches independently evaluated renderer occurrence corners',oracle.match,oracle);
@@ -309,14 +306,9 @@ const {instanceExtrudeChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {instanceExtrudeChecks};
-})();
-export {instanceExtrudeChecks};
 
-// --- instance-generator-children.mjs ---
-const {instanceGeneratorChildrenChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function instanceGeneratorChildrenChecks(page){
+// Instance generator children
+export async function instanceGeneratorChildrenChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const replicas=id=>call('diagnostics.replicas',{id}),sources=r=>r.copies.map(c=>c.source).sort();
@@ -359,11 +351,8 @@ const {instanceGeneratorChildrenChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {instanceGeneratorChildrenChecks};
-})();
-export {instanceGeneratorChildrenChecks};
 
-// --- instance-symmetry-copy.mjs ---
+// Instance symmetry copy
 const {instanceSymmetryCopyChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function instanceSymmetryCopyChecks(page){
@@ -416,7 +405,7 @@ try{
 })();
 export {instanceSymmetryCopyChecks};
 
-// --- symmetry-selection.mjs ---
+// Symmetry selection
 const {symmetrySelectionChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function symmetrySelectionChecks(page){
@@ -475,10 +464,8 @@ const {symmetrySelectionChecks} = (() => {
 })();
 export {symmetrySelectionChecks};
 
-// --- replica-feedback.mjs ---
-const {replicaFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function replicaFeedbackChecks(page){
+// Replica feedback
+export async function replicaFeedbackChecks(page){
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
   await clear();const mesh=await call('mesh.create',{vertices:[0,0,0,40,0,0,0,40,0,0,0,40],indices:[0,2,1,0,1,3,0,3,2,1,2,3]});
@@ -523,20 +510,18 @@ const {replicaFeedbackChecks} = (() => {
   check('Shorter run uses scene bundles and clears packed counters',copies.count===255&&
     bundleState.scene&&bundleState.executions>0&&d?.instances===0&&d.calls===0&&!d.packed,{resources:copies.resources,bundleState});
   await clear();const triangle=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]});await call('view.set',{single:true,index:2,mode:'polygon',focus:triangle.hash});await call('scene.select',{ids:[triangle.hash],mode:'polygon'});await page.waitForTimeout(500);await page.evaluate(()=>{window._flashes=0;window._flashWatch=new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&(n.matches?.('.frame-bounds-flash')||n.querySelector?.('.frame-bounds-flash')))_flashes++;});_flashWatch.observe(document.body,{childList:true,subtree:true});});const p=(await call('view.project',{point:[0,0,0]})).screen;await call('mesh.edit',{id:triangle.hash,op:'addPoint',face:0,barycentric:[.3,.3,.4]});await page.waitForTimeout(100);check('Add Point avoids selection bounding flash',await page.evaluate(()=>{_flashWatch.disconnect();return _flashes===0;}));
-  await clear();const offscreen=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]}),longRow=await call('scene.create',{type:'cloner',inputs:[offscreen.hash],params:{'count x':1000,'count y':1,'count z':1,'spacing x':100}});await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms',focus:offscreen.hash});await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:3});await page.evaluate(()=>{window._replicaIndexed=[];window._replicaDrawIndexed=GPURenderPassEncoder.prototype.draw;GPURenderPassEncoder.prototype.draw=function(...args){_replicaIndexed.push(args);return _replicaDrawIndexed.apply(this,args);};});let indexed;try{await call('diagnostics.frame',{frames:3});}finally{indexed=await page.evaluate(()=>{GPURenderPassEncoder.prototype.draw=_replicaDrawIndexed;return _replicaIndexed;});}check('Solid Isoparms culls offscreen polygon wire draws',indexed.some(a=>a[0]===3)&&indexed.filter(a=>a[0]===3).length<100,indexed.length);
+  await clear();const offscreen=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]});
+  await call('scene.create',{type:'cloner',inputs:[offscreen.hash],params:{'count x':1000,'count y':1,'count z':1,'spacing x':100}});await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms',focus:offscreen.hash});await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:3});await page.evaluate(()=>{window._replicaIndexed=[];window._replicaDrawIndexed=GPURenderPassEncoder.prototype.draw;GPURenderPassEncoder.prototype.draw=function(...args){_replicaIndexed.push(args);return _replicaDrawIndexed.apply(this,args);};});let indexed;try{await call('diagnostics.frame',{frames:3});}finally{indexed=await page.evaluate(()=>{GPURenderPassEncoder.prototype.draw=_replicaDrawIndexed;return _replicaIndexed;});}check('Solid Isoparms culls offscreen polygon wire draws',indexed.some(a=>a[0]===3)&&indexed.filter(a=>a[0]===3).length<100,indexed.length);
   await clear();const dense=await page.evaluate(async()=>{const vertices=[],indices=[],n=96;for(let axis=0;axis<3;axis++)for(const sign of [-1,1]){const start=vertices.length/3,u=(axis+1)%3,v=(axis+2)%3;for(let y=0;y<=n;y++)for(let x=0;x<=n;x++){const p=[0,0,0];p[axis]=sign*100;p[u]=(x/n-.5)*200;p[v]=(y/n-.5)*200;vertices.push(...p);}for(let y=0;y<n;y++)for(let x=0;x<n;x++){const a=start+y*(n+1)+x,b=a+1,c=a+n+1,d=c+1;indices.push(...(sign>0?[a,b,c,b,d,c]:[a,c,b,b,c,d]));}}return frameAI.call('mesh.create',{vertices,indices});});
   const cutter=await call('scene.create',{type:'cube',params:{'size x':120,'size y':120,'size z':280}});await call('scene.select',{ids:[cutter.hash]});for(const [axis,value]of [[0,10],[1,-60],[2,-140]])await call('transform.set',{channel:'position',axis,value});const boolean=await call('scene.create',{type:'boolean',inputs:[dense.hash,cutter.hash],params:{op:'subtract'}});check('Dense operand and sparse cutter produce validated closed Boolean',!boolean.buildError&&boolean.evaluation?.report.trusted&&boolean.evaluation.report.watertight,{error:boolean.buildError,report:boolean.evaluation?.report});
   await clear();return {pass:true,checks};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {replicaFeedbackChecks};
-})();
-export {replicaFeedbackChecks};
 
-// --- witch.mjs ---
+// Witch
 export async function witchChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready, root} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -557,10 +542,10 @@ try{
   })();
 }
 
-// --- object-cloner-witch.mjs ---
+// Object cloner witch
 export async function objectClonerWitchChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready, root} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });

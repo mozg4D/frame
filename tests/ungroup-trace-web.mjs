@@ -39,7 +39,7 @@ export function instrumentShell(html, wasm) {
   const tag = source.match(/<meta name="frame-wasm" content="sha256-[^"]+">/)[0];
   replace(tag,'<meta name="frame-wasm" content="sha256-'+createHash('sha256').update(wasm).digest('base64')+'">');
   before('function commitHierarchy(op,ids){','('+install.toString().replaceAll('\r\n','\n')+')();');
-  after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
+  after('compiled=mod;ex=inst.exports;mem=inst.exports.memory;',
     'window.testPlannerEntries = ex.frame_test_ungroup_entries; window.testGestureCount=ex.frame_test_gesture_count; '+
     'window.testHistoryEntry=ex.frame_test_history; window.testSelectionApplied=ex.frame_test_selection_applied;');
   after('if (selectionWrite) anchorId = focusId;', 'if(selectionWrite)window.testSelectionApplied();');

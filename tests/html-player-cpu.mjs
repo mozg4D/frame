@@ -1,28 +1,18 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {execFileSync} from "node:child_process";
 import {randomBytes, createHash, webcrypto} from "node:crypto";
 import vm from "node:vm";
 import {H} from "./hash-codec-fixture.mjs";
 import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 import {extractFunction, extractBetween, extractStatement, findCode, hasCode} from "./source-extract.mjs";
 
-// --- html-player-package-cpu.mjs ---
+// HTML player package
 export async function htmlPlayerPackageCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the shipped packager/bootstrap with native Blob/URL/crypto and a small HTML DOM adapter.
 // HTML parsing uses Python's stdlib parser. Browser CSP, ESM, Workers and WebGPU are separate gates.
-
-
-
-
-
-
-
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const packagerSource = extractFunction(html, 'createFrameHTMLPackage');
@@ -174,22 +164,15 @@ const full = await packager.build({source: html, sourceURL, scene, expectedIdent
 check('The complete current Frame shell can be packaged', full.type === 'text/html' && full.size > html.length);
 report.pass = true;
 console.log(JSON.stringify(report, null, 2));
-    return finalizeCapturedScript("htmlPlayerPackageCPU", _logs, _exitCode);
+    return finalizeCapturedScript("htmlPlayerPackageCPU", _logs);
   })();
 }
 
-// --- html-player-runtime-cpu.mjs ---
+// HTML player runtime
 export async function htmlPlayerRuntimeCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the shipped Player host/startup/camera/link helpers with CPU host fixtures.
-
-
-
-
-
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const extract = (first, next, from = 0) => extractBetween(html, first, next, from);
@@ -450,23 +433,16 @@ const cancelled = saveFileHarness('cancel');await cancelled.run({as: true, forma
 check('Cancelled HTML picker preserves binding and performs no serialization', cancelled.calls.saved === 0 && cancelled.host.sceneFileHandle === cancelled.original && cancelled.errors[0]?.name === 'AbortError');
 
 console.log(JSON.stringify({pass: true, scope: 'CPU host fixtures; no browser or native GPU claim', indexSHA256: createHash('sha256').update(html).digest('hex'), checks}, null, 2));
-    return finalizeCapturedScript("htmlPlayerRuntimeCPU", _logs, _exitCode);
+    return finalizeCapturedScript("htmlPlayerRuntimeCPU", _logs);
   })();
 }
 
-// --- html-player-environment-cpu.mjs ---
+// HTML player environment
 export async function htmlPlayerEnvironmentCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the shipped environment loader/decoder with Blob and image host fixtures.
 // This checks format routing, bounded reads and cleanup, not browser image decoding.
-
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const decodeRGBESource=extractFunction(html,'decodeRGBE');
@@ -510,7 +486,7 @@ check('Environment loader converts LDR image sRGB pixels to linear float and cap
 check('Default studio environment builds procedural sky/fill lighting without external fetch',hasCode(envSource,"envMode === 'default'")&&hasCode(envSource,'studioPanels'));
 
 console.log(JSON.stringify({pass:true,scope:'CPU HDR codec and path-tracer environment loader contract; no browser or GPU claim',indexSHA256:createHash('sha256').update(html).digest('hex'),checks},null,2));
-    return finalizeCapturedScript("htmlPlayerEnvironmentCPU", _logs, _exitCode);
+    return finalizeCapturedScript("htmlPlayerEnvironmentCPU", _logs);
   })();
 }
 

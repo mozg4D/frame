@@ -1,19 +1,16 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled, testDprs} from "./test-policy.mjs";
-import {launch, readyWithDiagnostics as ready, serve, root} from "../tools/browser.mjs";
-import {readFile, writeFile, mkdir, mkdtemp, rm} from "node:fs/promises";
+import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
+import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {fileURLToPath, pathToFileURL} from "node:url";
+import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
 import {chromium} from "playwright";
-import {resolve, sep} from "node:path";
 import {currentReleaseFixture, installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion} from "./file-io-browser.mjs";
 import {buffer} from "node:stream/consumers";
 import {installTestSavePicker} from "./file-io-cpu.mjs";
 
-// --- viewport-status.mjs ---
-const {viewportStatusChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewportStatusChecks(page){
+// Viewport status
+export async function viewportStatusChecks(page){
   const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
   const hud=await page.evaluate(()=>({fps:!!document.querySelector('#frame-engine-fps'),memory:!!document.querySelector('#frame-engine-memory').getClientRects().length}));
   check('Viewport has no diagnostic FPS or VRAM row',!hud.fps&&!hud.memory,hud);
@@ -52,13 +49,9 @@ const {viewportStatusChecks} = (() => {
     return {checks,timings};
   }finally{await page.evaluate(()=>{__statusObserver.disconnect();delete window.__statusObserver;delete window.__statusRows;});}
 }
-  return {viewportStatusChecks};
-})();
-export {viewportStatusChecks};
 
-// --- numeric-display-browser.mjs ---
+// Numeric display
 const {numericDisplayBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Exercise the shipped controls with browser-local trusted input, not private handlers.
 // Capture loss is initiated through the DOM capture API; its resulting event is native.
 async function trustedNumericInteractions(page,call,check,timed){
@@ -131,7 +124,8 @@ async function numericDisplayBrowserChecks(page){
   const beforeEdit=pose(await selected(square.hash)),px=page.locator('#px');await px.fill('0.001');await px.press('Enter');check('Explicit small position remains visible and is a real edit',(await state()).fields.px==='0.001');await call('edit.history',{action:'undo'});check('Explicit numeric edit is exactly one Undo',pose(await selected(square.hash))===beforeEdit);await call('edit.history',{action:'redo'});check('Explicit small position supports Redo',Math.abs((await state()).position[0]-.001)<1e-12);
   await px.fill('9e-5');await px.press('Escape');check('Escape cancels a typed expression',Math.abs((await state()).position[0]-.001)<1e-12);
   const saved=await call('scene.export',{includeData:true}),beforeSave=pose(await selected(square.hash));await call('scene.open',{name:'numeric-display.hash',base64:saved.base64});await call('view.set',{mode:'object',coordinates:'world'});await call('scene.select',{ids:[square.hash]});check('HASH preserves exact geometry and pose while displaying planar zero',pose(await selected(square.hash))===beforeSave&&JSON.stringify((await call('spline.inspect',{id:square.hash})).data)===cage&&(await state()).fields.sy==='0');
-  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object',coordinates:'world'});const tiny=await call('scene.create',{type:'square',params:{'side 1':1e-6,'side 2':2e-6}}),small=await state();check('A genuinely tiny independent source keeps both meaningful dimensions',Number(small.fields.sx)>0&&Number(small.fields.sy)>0,small);await call('transform.set',{channel:'rotation',axis:0,value:90});const smallRotated=await state();check('Tiny planar dimensions use their own scale rather than a fixed threshold',Number(smallRotated.fields.sx)>0&&Number(smallRotated.fields.sz)>0&&smallRotated.fields.sy==='0',smallRotated);
+  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object',coordinates:'world'});await call('scene.create',{type:'square',params:{'side 1':1e-6,'side 2':2e-6}});
+  const small=await state();check('A genuinely tiny independent source keeps both meaningful dimensions',Number(small.fields.sx)>0&&Number(small.fields.sy)>0,small);await call('transform.set',{channel:'rotation',axis:0,value:90});const smallRotated=await state();check('Tiny planar dimensions use their own scale rather than a fixed threshold',Number(smallRotated.fields.sx)>0&&Number(smallRotated.fields.sz)>0&&smallRotated.fields.sy==='0',smallRotated);
   await call('scene.new');const light=await call('scene.create',{type:'infinite'});await page.locator('#tabAttributes').click();const intensity=page.locator('input[data-field="intensity"]');await intensity.fill('1e-16');await intensity.press('Enter');check('An authored tiny scalar is not mistaken for transform roundoff',(await selected(light.hash)).params.intensity===1e-16&&await intensity.inputValue()==='1e-16');await intensity.focus();await intensity.press('Enter');check('Viewing the tiny scalar preserves it exactly',(await selected(light.hash)).params.intensity===1e-16);await intensity.fill('0');await intensity.press('Enter');check('Typing zero is still an explicit scalar edit',(await selected(light.hash)).params.intensity===0);await call('edit.history',{action:'undo'});check('Tiny scalar Undo restores its full value',(await selected(light.hash)).params.intensity===1e-16);
   await trustedNumericInteractions(page,call,check,timed);
   await call('scene.new');
@@ -165,10 +159,8 @@ async function numericDisplayBrowserChecks(page){
 })();
 export {numericDisplayBrowserChecks};
 
-// --- pointer-lock.mjs ---
-const {pointerLockChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function pointerLockChecks(page){
+// Pointer lock
+export async function pointerLockChecks(page){
  const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),cdp=await page.context().newCDPSession(page),initial=await cdp.send('Browser.getWindowForTarget');
  const measure=async(name,fn)=>{const t=performance.now();await fn();const ms=performance.now()-t;timings.push({name,ms,limit:2000});check(name+' latency',ms<2000,{ms});};
  // Native headless acquisition/release and trusted browser input do not certify
@@ -205,22 +197,15 @@ const {pointerLockChecks} = (() => {
  }catch(e){return {pass:false,checks,timings,error:e.stack,debug:await page.evaluate(()=>({lock:framePointerLock&&{pending:framePointerLock.pending,x:framePointerLock.x,y:framePointerLock.y},trace:window.__lockTrace,requests:window.__requests,locked:document.pointerLockElement?.id}))};}
  finally{await page.evaluate(()=>{document.exitPointerLock();if(window.__capturePointer)document.removeEventListener('pointermove',__capturePointer,true);window.__restoreRequest?.();delete window.__restoreRequest;delete window.__capturePointer;delete window.__lastPointer;}).catch(()=>{});await page.mouse.up().catch(()=>{});await page.mouse.up({button:'right'}).catch(()=>{});await cdp.send('Browser.setWindowBounds',{windowId:initial.windowId,bounds:{left:initial.bounds.left,top:initial.bounds.top,width:initial.bounds.width,height:initial.bounds.height}}).catch(()=>{});await cdp.detach();}
 }
-  return {pointerLockChecks};
-})();
-export {pointerLockChecks};
 
-// --- selection-gizmo-browser.mjs ---
+// Selection gizmo
 export async function selectionGizmoBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Isolated native selection/overlay regression. Explicit headless; no plugin discovery or geometry kernels.
-
-
-
-
 
 if(!process.argv.includes('--headless'))throw Error('This regression requires explicit --headless');
 const report={pass:false,checks:[],timings:[],errors:[],consoleErrors:[],dpr:Number(process.env.FRAME_DPR||1)};
@@ -270,10 +255,8 @@ finally{await browser?.close();await server.close();report.sourcesAfter=await so
   })();
 }
 
-// --- selection-bounds-flash-browser.mjs ---
-const {selectionBoundsFlashBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function selectionBoundsFlashBrowserChecks(page){
+// Selection bounds flash
+export async function selectionBoundsFlashBrowserChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));},measure=async(name,fn,budgetMs=3000)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budgetMs});check(name+' latency',ms<budgetMs,{ms,budgetMs});return r;};
  const flash=async(target=page)=>{await target.keyboard.press('Control+a');await call('scene.inspect');};
  const inspect=async()=>{await page.waitForFunction(()=>[...new Set([...frameViewSections.values()].map(e=>e.ownerDocument))].some(d=>d.querySelector('.frame-bounds-flash')),{},{timeout:2000});return page.evaluate(()=>[...new Set([...frameViewSections.values()].map(e=>e.ownerDocument))].flatMap(d=>[...d.querySelectorAll('.frame-bounds-flash')]).map(p=>({d:p.getAttribute('d'),view:p.parentElement.dataset.view,w:p.parentElement.viewBox.baseVal.width,h:p.parentElement.viewBox.baseVal.height})));},bounded=(name,paths)=>{check(name+' has feedback',paths.length>0,paths);for(const p of paths){const a=(p.d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/ig)||[]).map(Number);check(name+' finite viewport-bounded segments',a.every((v,i)=>Number.isFinite(v)&&v>=-1e-6&&v<=(i%2?p.h:p.w)+1e-6),{view:p.view,values:a.length,max:Math.max(...a)});}};
@@ -299,21 +282,11 @@ const {selectionBoundsFlashBrowserChecks} = (() => {
   return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}
 }
-  return {selectionBoundsFlashBrowserChecks};
-})();
-export {selectionBoundsFlashBrowserChecks};
 
-// --- object-marquee-browser.mjs ---
-const {objectMarqueeBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Object marquee
   // Isolated hardware-WebGPU regression; optional private input stays outside the repository.
 
-
-
-
-
-
-async function objectMarqueeBrowserChecks(page){
+export async function objectMarqueeBrowserChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const measure=async(name,fn,budgetMs=3000)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budgetMs});check(name+' latency',ms<budgetMs,{ms,budgetMs});return r;};
@@ -352,14 +325,9 @@ async function objectMarqueeBrowserChecks(page){
   return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}
 }
-  return {objectMarqueeBrowserChecks};
-})();
-export {objectMarqueeBrowserChecks};
 
-// --- object-browser-marquee.mjs ---
-const {objectBrowserMarqueeChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function objectBrowserMarqueeChecks(page,{fixture}={}){
+// Object browser marquee
+export async function objectBrowserMarqueeChecks(page,{fixture}={}){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const inspect=()=>call('scene.inspect'),same=(a,b)=>a.length===b.length&&a.every((x,i)=>Math.abs(x-b[i])<1e-7),ids=ns=>ns.map(n=>n.hash),sorted=a=>[...a].sort().join(),matrices=s=>Object.fromEntries(s.objects.map(o=>[o.hash,o.worldMatrix]));
  const timed=async(name,fn,budgetMs=1000)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budgetMs});check(name+' completed latency',ms<budgetMs,{ms,budgetMs});return r;};
@@ -405,14 +373,11 @@ const {objectBrowserMarqueeChecks} = (() => {
   const frames=await call('diagnostics.frame',{frames:3});return {pass:true,checks,timings,frames};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {objectBrowserMarqueeChecks};
-})();
-export {objectBrowserMarqueeChecks};
 
-// --- object-click-selection.mjs ---
+// Object click selection
 export async function objectClickSelectionChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -484,9 +449,8 @@ result.indexSHA256=createHash('sha256').update(await readFile(new URL('../index.
   })();
 }
 
-// --- object-enable.mjs ---
-const {objectEnableChecks, objectEnableArtworkChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Object enable
+const {objectEnableChecks, objectEnableArtworkChecks} = (() => {
   const out=new URL('results/',import.meta.url),source=new URL('../index.html',import.meta.url);
 const record=(rows,name,pass,detail)=>{rows.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
 async function objectEnableChecks(page){
@@ -518,10 +482,8 @@ async function objectEnableArtworkChecks(){
 })();
 export {objectEnableChecks, objectEnableArtworkChecks};
 
-// --- viewport-connected-browser.mjs ---
-const {viewportConnectedBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewportConnectedBrowserChecks(page){
+// Viewport connected
+export async function viewportConnectedBrowserChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const total=s=>s.selection.counts.reduce((a,b)=>a+b,0),history=()=>page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length}));
  try{
@@ -568,13 +530,9 @@ const {viewportConnectedBrowserChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:e.stack};}
 }
-  return {viewportConnectedBrowserChecks};
-})();
-export {viewportConnectedBrowserChecks};
 
-// --- panel-layout-browser.mjs ---
+// Panel layout
 const {panelLayoutBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Measure the actual text fragments. A fixed-height row alone cannot reveal a wrapped or clipped caption.
 function attributeButtonLayout(){
  const host=document.getElementById('attrContent'),panel=host.getBoundingClientRect(),issues=[],buttons=[];
@@ -669,10 +627,10 @@ async function panelLayoutBrowserChecks(page,{setZoom,reloadPage}={}){
 })();
 export {panelLayoutBrowserChecks};
 
-// --- attributes-choice-browser.mjs ---
+// Attributes choice
 export async function attributesChoiceBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -726,18 +684,14 @@ console.log(JSON.stringify({pass:report.pass,checks:report.checks.length,adapter
   })();
 }
 
-// --- navigation-dropdown-feedback.mjs ---
+// Navigation dropdown feedback
 export async function navigationDropdownChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Isolated native input regressions for Camera navigation, dropdown release and mobile view opening.
-
-
-
-
 
 const session=await launch({headless:true}),{page,context}=session;
 const report={pass:false,checks:[],errors:[],timings:[]};
@@ -820,13 +774,11 @@ console.log(JSON.stringify({pass:report.pass,checks:report.checks.map(({name,pas
   })();
 }
 
-// --- axis-consistency.mjs ---
-const {axisConsistencyChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function axisConsistencyChecks(page){
+// Axis consistency
+export async function axisConsistencyChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},near=(a,b)=>a?.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-5),project=async p=>(await call('view.project',{point:p})).screen;
  try{
-  const legacyGuide=await page.evaluate(()=>{const c=frameEngine.viewState,r=document.querySelector('#frame-engine-canvas').getBoundingClientRect(),scene=frameEngine.scene,cy=Math.cos(c[0]),sy=Math.sin(c[0]),cx=Math.cos(c[1]),sx=Math.sin(c[1]),f=1/Math.tan(Math.PI/8),project=p=>{p=[p[0]-c[8],p[1]-c[9],p[2]+c[10]];const x=cy*p[0]+sy*p[2],y=sx*sy*p[0]+cx*p[1]-sx*cy*p[2],z=-cx*sy*p[0]+sx*p[1]+cx*cy*p[2],scale=r.height*.5*f/(-z);return [r.left+r.width/2+x*scale,r.top+r.height/2-y*scale];};return [[0,0,0],[80,0,0],[0,80,0],[0,0,-80]].map(project);});
+  const legacyGuide=await page.evaluate(()=>{const c=frameEngine.viewState, r=document.querySelector('#frame-engine-canvas').getBoundingClientRect(), cy=Math.cos(c[0]), sy=Math.sin(c[0]), cx=Math.cos(c[1]), sx=Math.sin(c[1]), f=1/Math.tan(Math.PI/8), project=p=>{p=[p[0]-c[8],p[1]-c[9],p[2]+c[10]];const x=cy*p[0]+sy*p[2],y=sx*sy*p[0]+cx*p[1]-sx*cy*p[2],z=-cx*sy*p[0]+sx*p[1]+cx*cy*p[2],scale=r.height*.5*f/(-z);return [r.left+r.width/2+x*scale,r.top+r.height/2-y*scale];};return [[0,0,0],[80,0,0],[0,80,0],[0,0,-80]].map(project);});
   const axes=[[0,0,0],[80,0,0],[0,80,0],[0,0,80]],actual=[];for(const a of axes)actual.push(await project(a));check('All three Perspective guide screen directions remain exactly as before',actual.every((p,i)=>near(p,legacyGuide[i])),{actual,legacyGuide});
   const cameraFrame=(await state()).view.frame,cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);check('Perspective world camera basis reports the corrected parity',cameraFrame.parity===-1&&Math.abs(dot(cross(cameraFrame.right,cameraFrame.up),cameraFrame.forward)-1)<1e-10,cameraFrame);
   await call('view.set',{single:false});
@@ -853,14 +805,9 @@ const {axisConsistencyChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {axisConsistencyChecks};
-})();
-export {axisConsistencyChecks};
 
-// --- component-feedback.mjs ---
-const {componentFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function componentFeedbackChecks(page){
+// Component feedback
+export async function componentFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name:'Component feedback: '+name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},frames=()=>page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)))),project=async(id,point)=>(await call('view.project',{id,point})).screen;
  const open=async()=>{await page.keyboard.press('Escape');const s=await call('scene.open',{url:'tests/scenes/component-square.hash'}),n=s.objects.find(n=>n.type==='spline'),data=(await call('spline.inspect',{id:n.hash})).data,vs=['v2l','v2m','v2n','v2o'],es=Object.values(data.segments).filter(e=>vs.includes(e.a)&&vs.includes(e.b)).map(e=>e.id);await call('view.set',{index:1,single:true,mode:'vertex',focus:n.hash,coordinates:'world',snap:false,quantize:false,pivot:false,shading:'solid-wire'});return {n,data,vs,es};};
  const select=async(n,mode,components)=>{await call('scene.select',{ids:[n.hash],mode,components});await frames();};
@@ -883,18 +830,13 @@ const {componentFeedbackChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:e.stack};}
 }
-  return {componentFeedbackChecks};
-})();
-export {componentFeedbackChecks};
 
-// --- viewport-feedback.mjs ---
-const {viewportFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewportFeedbackChecks(page){
+// Viewport feedback
+export async function viewportFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),near=(a,b,e=1e-5)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<e),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit:2500});check(name+' latency',ms<2500,{ms});return r;},clear=async()=>{await call('render.stop');await call('view.set',{snap:false,quantize:false,pivot:false,coordinates:'world'});const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},project=async(id,p)=>(await call('view.project',{...(id?{id}:{}),point:p})).screen,drag=async(a,b)=>{await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:8});await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();},gizmo=async()=>{await call('diagnostics.frame',{frames:1});return page.evaluate(()=>frameEngine.gizmoState);},handle=async(part)=>{const g=await gizmo(),h=g.handles.find(h=>h.part===part);if(!h)throw Error('Missing '+part+': '+JSON.stringify(g));return h.suggested;};
  try{
   await clear();await page.locator('#tabMaterials').click();check('Reserved Default has no Materials Library card',await page.locator('.mat-card[aria-label="Default material"]').count()===0);await page.locator('#tabAttributes').click();const tab=await page.locator('#tabAttributes').evaluate(el=>({background:getComputedStyle(el).backgroundColor,panel:getComputedStyle(document.querySelector('#panels')).backgroundColor,shadow:getComputedStyle(el).boxShadow}));check('Pressed tab matches panel and retains only its top blue border',tab.background===tab.panel&&tab.shadow.includes('0px 1px'),tab);
-  const control=await call('scene.create',{type:'extrude'});let cube=await call('scene.create',{type:'cube'});for(const cls of ['ob-show','ob-enable']){const style=await page.locator('.'+cls).first().evaluate(el=>({shadow:getComputedStyle(el).boxShadow,background:getComputedStyle(el).backgroundColor}));check(cls+' has no blue pressed border',style.shadow==='none',style);}
+  await call('scene.create',{type:'extrude'});let cube=await call('scene.create',{type:'cube'});for(const cls of ['ob-show','ob-enable']){const style=await page.locator('.'+cls).first().evaluate(el=>({shadow:getComputedStyle(el).boxShadow,background:getComputedStyle(el).backgroundColor}));check(cls+' has no blue pressed border',style.shadow==='none',style);}
   const persistedMaterial=await call('material.create',{name:'Persisted material'}),savedMaterials=await call('scene.export',{includeData:true}),reopened=await page.context().newPage();try{await reopened.goto(page.url());await ready(reopened);await reopened.evaluate(data=>frameAI.call('scene.open',{name:'persisted-materials.hash',base64:data}),savedMaterials.base64);check('A separate session keeps persisted Default hidden and real materials visible',await reopened.locator('.mat-card[aria-label="Default material"]').count()===0&&await reopened.locator('.mat-card[aria-label="Persisted material material"]').count()===1);const reopenedState=await reopened.evaluate(()=>frameAI.call('scene.inspect'));check('Reopening the library preserves authored material identity',reopenedState.materials.some(m=>m.uid===persistedMaterial.uid));}finally{await reopened.close();}
   await call('view.set',{index:2,single:true,mode:'object',focus:cube.hash});for(const mode of ['vertex','edge','polygon','object']){await call('view.set',{mode});check('Changing to '+mode+' has no yellow bounding flash',await page.locator('.frame-bounds-flash').count()===0);}
   for(const [frame,value]of [[0,[-100,0,0]],[10,[0,60,0]],[20,[100,0,0]]])await call('animation.key',{id:cube.hash,path:'position',frame,value,interpolation:'soft'});await call('animation.seek',{frame:0});const path=page.locator('.frame-motion[data-view="2"]'),key=path.locator('[data-frame="10"]:not([data-side])');await key.click();let trajectory=await call('animation.trajectory',{id:cube.hash}),g=await gizmo();check('Trajectory key click places gizmo at the key',near(g.pivot,trajectory.keys[1].world),g);check('A single trajectory point has only move handles',g.parts.every(p=>p.startsWith('move')),g.parts);check('Trajectory is purple',await path.locator('[data-motion-owner]').getAttribute('stroke')==='#aa86e8');
@@ -915,14 +857,9 @@ const {viewportFeedbackChecks} = (() => {
   await clear();return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {viewportFeedbackChecks};
-})();
-export {viewportFeedbackChecks};
 
-// --- modeling-viewport-feedback.mjs ---
-const {modelingViewportChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function modelingViewportChecks(page){
+// Modeling viewport feedback
+export async function modelingViewportChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit:3000});check(name+' latency',ms<3000,{ms});return r;},clear=async()=>{await page.keyboard.press('Escape');await page.waitForFunction(()=>!frameEngine.transforming);await call('render.stop');await call('view.set',{snap:false,quantize:false,pivot:false});await page.evaluate(()=>{if(document.querySelector('#btnSpline').classList.contains('on'))document.querySelector('#btnSpline').click();});const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},project=async(id,point)=>(await call('view.project',{...(id?{id}:{}),point})).screen,drag=async(a,b,modifier)=>{if(modifier)await page.keyboard.down(modifier);await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:8});await page.mouse.up();if(modifier)await page.keyboard.up(modifier);await page.waitForFunction(()=>!frameEngine.transforming);await state();},handle=async(part)=>{await call('diagnostics.frame',{frames:1});return page.evaluate(part=>{const g=frameEngine.gizmoState,h=g?.handles.find(h=>h.part===part);if(!h)throw Error('Missing '+part+': '+JSON.stringify(g));return h.suggested;},part);},menu=async(at)=>{await page.mouse.click(...at,{button:'right'});await page.waitForTimeout(60);return page.locator('#menu button').allTextContents();},square=async(center,size=100)=>page.evaluate(([center,size])=>{const K=FrameSpline.K(),d=K.createSplineData(),vs=[[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y])=>K.addSplineVertex(d,[center[0]+x*size/2,center[1]+y*size/2,center[2]])),q=K.addSplineSequence(d,true);vs.forEach((v,i)=>K.addSplineSegment(d,q,v,vs[(i+1)%4]));return d;},[center,size]);
  const selectEdge=async mesh=>{await call('scene.select',{ids:[mesh.hash],mode:'edge'});const p=await project(mesh.hash,[0,-50,0]);return call('selection.pick',{x:p[0],y:p[1]});};
  try{
@@ -946,21 +883,16 @@ const {modelingViewportChecks} = (() => {
   await clear();const cages=await page.evaluate(()=>{const K=FrameSpline.K(),all=[];for(const cx of [-120,120])for(const size of [140,50]){const d=K.createSplineData(),q=K.addSplineSequence(d,true),vs=[[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y])=>K.addSplineVertex(d,[cx+x*size/2,y*size/2,0]));vs.forEach((v,i)=>{const id=K.addSplineSegment(d,q,v,vs[(i+1)%4]);d.segments[id].boundary=size===50;});all.push(d);}return K.merge(all);});spline=await call('scene.create',{type:'spline'});await call('spline.replace',{id:spline.hash,data:cages});patch=await call('scene.create',{type:'spline_patch',inputs:[spline.hash]});const multi=(await call('spline.inspect',{id:patch.hash})).report;check('One spline resolves multiple disconnected cages with independent borders',multi.cells===2&&multi.diagnostics.planarHoles===2,multi);
   await clear();spline=await call('scene.create',{type:'spline'});data=await square([0,0,0]);await call('spline.replace',{id:spline.hash,data});patch=await call('scene.create',{type:'spline_patch',inputs:[spline.hash]});await call('scene.select',{ids:[spline.hash],mode:'polygon',components:['cell:0']});await call('view.set',{index:2,single:true,mode:'polygon',focus:patch.hash});at=await project(spline.hash,[0,0,0]);await menu(at);await page.getByRole('menuitem',{name:'Outline',exact:true}).click();const vp=await page.locator('#frame-engine-canvas').boundingBox(),start=[vp.x+vp.width*.6,vp.y+vp.height*.6];await measure('Shift Outline viewport inner extrusion',()=>drag(start,[start[0]-30,start[1]+30],'Shift'));d=(await call('spline.inspect',{id:spline.hash})).data;check('Shift Outline gesture creates the inset ring connectors',Object.keys(d.vertices).length===8&&Object.keys(d.segments).length===12,d);await page.keyboard.press('Enter');
   // Depth-aware cage picking uses the same path for UI and the public API.
-  await clear();cube=await call('scene.create',{type:'cube'});cube=await call('scene.convert',{id:cube.hash});const c=await call('spline.inspect',{id:cube.hash});await call('scene.select',{ids:[cube.hash],mode:'edge',components:[]});await call('view.set',{index:2,single:true,mode:'edge',shading:'solid-wire',focus:cube.hash});const occluder=await call('mesh.create',{vertices:[-50,-50,150,150,-50,150,150,150,150,-50,150,150],indices:[0,1,2,0,2,3]});await call('scene.select',{ids:[cube.hash],mode:'edge',components:[]});const sample=Object.values(c.data.segments).map(e=>c.data.vertices[e.a].map((v,k)=>(v+c.data.vertices[e.b][k])/2)),visible=await page.evaluate(([hash,points])=>frameEngine.visibleSplinePoints(hash,points),[c.id,sample]);check('Solid Wire rejects cage edges hidden behind another surface',visible.every(v=>v===0),visible);at=await project(c.id,sample[0]);await call('selection.pick',{x:at[0],y:at[1]});check('API picking also rejects an occluded cage edge',!(await state()).selection.splines.some(r=>r.components.length));await call('view.set',{shading:'wireframe'});const wire=await page.evaluate(([hash,points])=>frameEngine.visibleSplinePoints(hash,points),[c.id,sample]);check('Wireframe permits through-surface cage edge selection',wire.every(Boolean),wire);
+  await clear();cube=await call('scene.create',{type:'cube'});cube=await call('scene.convert',{id:cube.hash});const c=await call('spline.inspect',{id:cube.hash});await call('scene.select',{ids:[cube.hash],mode:'edge',components:[]});await call('view.set',{index:2,single:true,mode:'edge',shading:'solid-wire',focus:cube.hash});await call('mesh.create',{vertices:[-50,-50,150,150,-50,150,150,150,150,-50,150,150],indices:[0,1,2,0,2,3]});await call('scene.select',{ids:[cube.hash],mode:'edge',components:[]});const sample=Object.values(c.data.segments).map(e=>c.data.vertices[e.a].map((v,k)=>(v+c.data.vertices[e.b][k])/2)),visible=await page.evaluate(([hash,points])=>frameEngine.visibleSplinePoints(hash,points),[c.id,sample]);check('Solid Wire rejects cage edges hidden behind another surface',visible.every(v=>v===0),visible);at=await project(c.id,sample[0]);await call('selection.pick',{x:at[0],y:at[1]});check('API picking also rejects an occluded cage edge',!(await state()).selection.splines.some(r=>r.components.length));await call('view.set',{shading:'wireframe'});const wire=await page.evaluate(([hash,points])=>frameEngine.visibleSplinePoints(hash,points),[c.id,sample]);check('Wireframe permits through-surface cage edge selection',wire.every(Boolean),wire);
   // Center scale retains its original priority for a meaningful group selection.
   await clear();spline=await call('scene.create',{type:'spline'});data=await square([0,0,0]);await call('spline.replace',{id:spline.hash,data});await call('view.set',{index:0,single:true,mode:'vertex',focus:spline.hash});const vs=Object.keys(data.vertices);await call('scene.select',{ids:[spline.hash],mode:'vertex',components:vs.slice(0,2)});at=await handle('scale');await page.mouse.move(...at);await page.mouse.down();check('Central white square starts scale for spline point groups',await page.evaluate(()=>frameEngine.dragOperation)==='scale');await page.mouse.move(at[0]+20,at[1]-20,{steps:5});await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();d=(await call('spline.inspect',{id:spline.hash})).data;check('Central scale changes point separation',Math.abs(Math.hypot(...d.vertices[vs[0]].map((v,k)=>v-d.vertices[vs[1]][k]))-100)>1e-4);await page.keyboard.press('KeyE');
   await call('scene.select',{ids:[spline.hash],mode:'vertex',components:vs.slice(0,2)});await call('view.set',{snap:true,coordinates:'world'});at=await handle('move01');await page.mouse.move(...at);await page.mouse.down();await page.mouse.move(at[0]+25,at[1]-20,{steps:4});await call('diagnostics.frame',{frames:1});let lines=await page.locator('[data-gizmo-feedback="move"] path').count();check('Perspective plane snap guide is bounded to three cells each way',lines<=15,lines);await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();at=await handle('move0');await page.mouse.move(...at);await page.mouse.down();await page.mouse.move(at[0]+25,at[1]);await call('diagnostics.frame',{frames:1});lines=await page.locator('[data-gizmo-feedback="move"] path').count();check('Perspective axis snap guide has at most seven ticks',lines<=8,lines);await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();
   await clear();return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {modelingViewportChecks};
-})();
-export {modelingViewportChecks};
 
-// --- modeling-feedback.mjs ---
-const {modelingFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function modelingFeedbackChecks(page){
+// Modeling feedback
+export async function modelingFeedbackChecks(page){
   const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
   const clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
@@ -992,7 +924,7 @@ const {modelingFeedbackChecks} = (() => {
     await call('scene.select',{ids:[curve.hash],mode:'vertex',components:['h:'+h.id+':'+h.side]});await drag(from,[from[0]+22,from[1]-28]);let d=(await call('spline.inspect',{id:curve.hash})).data,a=d.segments[h.id][h.side],b=d.segments[other.id][other.side];check('Opposite tangent mirrors both direction and magnitude',a.every((x,k)=>Math.abs(x+b[k])<1e-8),{a,b});
     for(const modifier of ['Shift','Control']){await call('spline.replace',{id:curve.hash,data:original});await call('scene.select',{ids:[curve.hash],mode:'vertex',components:['h:'+h.id+':'+h.side]});await drag(from,[from[0]+22,from[1]-28],modifier);d=(await call('spline.inspect',{id:curve.hash})).data;check(modifier+' tangent drag is independent',JSON.stringify(d.segments[other.id][other.side])===JSON.stringify(original.segments[other.id][other.side]));}
     await call('spline.replace',{id:curve.hash,data:original});await call('scene.select',{ids:[curve.hash],mode:'vertex',components:[v]});const point=await project(curve.hash,original.vertices[v]);await drag(point,[point[0]+30,point[1]-20],'Control');d=(await call('spline.inspect',{id:curve.hash})).data;check('Ctrl point drag moves without growing topology',Object.keys(d.vertices).length===Object.keys(original.vertices).length&&Object.keys(d.segments).length===Object.keys(original.segments).length&&d.vertices[v].some((x,k)=>x!==original.vertices[v][k]),d);
-    for(const [modifier,extra]of [['Control',1],['Shift',3]]){await call('spline.replace',{id:curve.hash,data:original});await call('scene.select',{ids:[curve.hash],mode:'edge',components:[h.id]});const e=original.segments[h.id],mid=await page.evaluate(([data,id])=>{const samples=FrameSpline.K().sampleSplineSegment(data,id);return samples[Math.floor(samples.length*.3)].position;},[original,h.id]),at=await project(curve.hash,mid);await drag(at,[at[0]+28,at[1]-22],modifier);d=(await call('spline.inspect',{id:curve.hash})).data;check(modifier+' segment drag '+(modifier==='Control'?'copies':'extrudes'),Object.keys(d.segments).length===Object.keys(original.segments).length+extra,d);}
+    for(const [modifier,extra]of [['Control',1],['Shift',3]]){await call('spline.replace',{id:curve.hash,data:original});await call('scene.select',{ids:[curve.hash],mode:'edge',components:[h.id]});const mid=await page.evaluate(([data,id])=>{const samples=FrameSpline.K().sampleSplineSegment(data,id);return samples[Math.floor(samples.length*.3)].position;},[original,h.id]), at=await project(curve.hash,mid);await drag(at,[at[0]+28,at[1]-22],modifier);d=(await call('spline.inspect',{id:curve.hash})).data;check(modifier+' segment drag '+(modifier==='Control'?'copies':'extrudes'),Object.keys(d.segments).length===Object.keys(original.segments).length+extra,d);}
     for(const modifier of ['Control','Shift']){await call('spline.replace',{id:curve.hash,data:original});await call('scene.select',{ids:[curve.hash],mode:'edge',components:[h.id]});const samples=await page.evaluate(([d,id])=>FrameSpline.K().sampleSplineSegment(d,id),[original,h.id]),at=await project(curve.hash,samples[Math.floor(samples.length*.3)].position);await drag(at,[at[0]+35,at[1]-25],modifier);await call('edit.history',{action:'undo'});check(modifier+' segment topology Undo restores the exact cage',JSON.stringify((await call('spline.inspect',{id:curve.hash})).data)===JSON.stringify(original));await call('scene.select',{ids:[curve.hash],mode:'edge',components:[h.id]});await page.keyboard.down(modifier);await page.mouse.move(...at);await page.mouse.down();await page.mouse.move(at[0]+35,at[1]-25,{steps:5});await page.keyboard.press('Escape');await page.mouse.up();await page.keyboard.up(modifier);const canceled=await call('spline.inspect',{id:curve.hash});check(modifier+' segment topology Cancel restores the exact cage',JSON.stringify(canceled.data)===JSON.stringify(original));check(modifier+' topology Cancel restores valid selection',(await call('scene.inspect')).selection.components.every(k=>original.segments[k]||original.vertices[k]));}
     await clear();const mesh=await call('mesh.create',{vertices:[-80,-40,0,-20,-40,0,-80,40,0,20,-40,0,80,-40,0,80,40,0],indices:[0,1,2,3,4,5]});await call('view.set',{index:2,single:true,focus:mesh.hash,shading:'wireframe'});
     for(const mode of ['vertex','edge','polygon']){await call('scene.select',{ids:[mesh.hash],mode});const ps=mode==='vertex'?[[-80,-40,0],[80,40,0]]:mode==='edge'?[[-50,-40,0],[80,0,0]]:[[-60,-20,0],[60,-20,0]],p=await Promise.all(ps.map(q=>project(mesh.hash,q)));let selection=await click(p[0]);check('Mesh '+mode+' plain click selects one',selection.counts.reduce((a,b)=>a+b,0)===1,selection);selection=await click(p[1],'Shift');check('Mesh '+mode+' Shift adds',selection.counts.reduce((a,b)=>a+b,0)===2,selection);selection=await click(p[0],'Control');check('Mesh '+mode+' Ctrl toggles',selection.counts.reduce((a,b)=>a+b,0)===1,selection);}
@@ -1012,14 +944,9 @@ const {modelingFeedbackChecks} = (() => {
     return {pass:true,checks};
   }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {modelingFeedbackChecks};
-})();
-export {modelingFeedbackChecks};
 
-// --- interaction-feedback.mjs ---
-const {interactionFeedbackChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function interactionFeedbackChecks(page){
+// Interaction feedback
+export async function interactionFeedbackChecks(page){
  const checks=[],timings=[],workers=[];page.on('worker',w=>workers.push(w.url()));
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const timed=async(name,fn)=>{const t=performance.now();try{return await fn();}finally{timings.push({name,ms:performance.now()-t});}};
@@ -1041,7 +968,7 @@ const {interactionFeedbackChecks} = await (async () => {
   await timed('spline.ctrlInsert',()=>page.mouse.click(xy[0]+3,xy[1]+2));await page.keyboard.up('Control');let data=(await call('spline.inspect',{id:n.hash})).data,newVertex=Object.keys(data.vertices).find(v=>!original.vertices[v]);
   check('Ctrl click in Vertex mode splits exactly one spline segment',Object.keys(data.segments).length===keys.length+1&&!!newVertex,{segments:Object.keys(data.segments),newVertex});
   const newAt=await project(n.hash,data.vertices[newVertex]);check('Inserted vertex matches the hover marker',Math.hypot(newAt[0]-marker.x-marker.width/2,newAt[1]-marker.y-marker.height/2)<.03,{newAt,marker});
-  const exact=await page.evaluate(([a,b,id,v])=>{const K=FrameSpline.K(),left=b.segments[id],right=Object.values(b.segments).find(e=>e.a===v),cp=K.segmentPoints(a,id),p=b.vertices[v];let lo=0,hi=1;for(let i=0;i<45;i++){const x=lo+(hi-lo)/3,y=hi-(hi-lo)/3,dist=t=>Math.hypot(...K.cubicPoint(cp,t).map((x,k)=>x-p[k]));if(dist(x)<dist(y))hi=y;else lo=x;}const split=(lo+hi)/2;return Math.max(...Array.from({length:51},(_,i)=>{const t=i/50,q=K.cubicPoint(cp,t),r=K.cubicPoint(K.segmentPoints(b,t<=split?id:right.id),t<=split?t/split:(t-split)/(1-split));return Math.hypot(...q.map((x,k)=>x-r[k]));}));},[original,data,keys[0],newVertex]);
+  const exact=await page.evaluate(([a,b,id,v])=>{const K=FrameSpline.K(), right=Object.values(b.segments).find(e=>e.a===v), cp=K.segmentPoints(a,id), p=b.vertices[v];let lo=0,hi=1;for(let i=0;i<45;i++){const x=lo+(hi-lo)/3,y=hi-(hi-lo)/3,dist=t=>Math.hypot(...K.cubicPoint(cp,t).map((x,k)=>x-p[k]));if(dist(x)<dist(y))hi=y;else lo=x;}const split=(lo+hi)/2;return Math.max(...Array.from({length:51},(_,i)=>{const t=i/50,q=K.cubicPoint(cp,t),r=K.cubicPoint(K.segmentPoints(b,t<=split?id:right.id),t<=split?t/split:(t-split)/(1-split));return Math.hypot(...q.map((x,k)=>x-r[k]));}));},[original,data,keys[0],newVertex]);
   check('Ctrl insertion preserves the cubic shape',exact<1e-4,exact);await call('edit.history',{action:'undo'});check('Ctrl insertion Undo restores exact authored data',JSON.stringify((await call('spline.inspect',{id:n.hash})).data)===JSON.stringify(original));
   await call('view.set',{index:0,single:false,focus:n.hash});const inactive=await project(n.hash,point);await call('view.set',{index:2});await page.mouse.move(...inactive);await page.keyboard.down('Control');await page.waitForTimeout(40);const quadMarker=await page.locator('#frame-spline-insert').boundingBox();check('Ctrl insertion preview uses the hovered inactive view camera',!!quadMarker&&Math.hypot(quadMarker.x+quadMarker.width/2-inactive[0],quadMarker.y+quadMarker.height/2-inactive[1])<2,{inactive,quadMarker});await page.keyboard.up('Control');await call('view.set',{index:2,single:true,focus:n.hash});
   // Break both angle and length symmetry, then move the handle normally.
@@ -1077,14 +1004,9 @@ const {interactionFeedbackChecks} = await (async () => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {interactionFeedbackChecks};
-})();
-export {interactionFeedbackChecks};
 
-// --- pivot-feedback.mjs ---
-const {pivotFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function pivotFeedbackChecks(page){
+// Pivot feedback
+export async function pivotFeedbackChecks(page){
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{pivot:false});},near=(a,b)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-5),point=(m,p)=>p.map((_,i)=>m[i]*p[0]+m[i+4]*p[1]+m[i+8]*p[2]+m[i+12]);
  try{
   await clear();let cube=await call('scene.create',{type:'cube'});await call('view.set',{index:2,single:true,mode:'object',focus:cube.hash});await page.locator('#frame-engine-canvas').focus();for(const key of ['l','д']){await page.evaluate(key=>document.querySelector('#frame-engine-canvas').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyL',key,bubbles:true})),key);check('Physical L enters pivot in '+key,await page.locator('#btnPivot').getAttribute('aria-pressed')==='true');await page.evaluate(key=>document.querySelector('#frame-engine-canvas').dispatchEvent(new KeyboardEvent('keyup',{code:'KeyL',key,bubbles:true})),key);await call('view.set',{pivot:false});}
@@ -1105,14 +1027,9 @@ const {pivotFeedbackChecks} = (() => {
   await clear();return {pass:true,checks};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {pivotFeedbackChecks};
-})();
-export {pivotFeedbackChecks};
 
-// --- gesture-feedback.mjs ---
-const {gestureFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function gestureFeedbackChecks(page){
+// Gesture feedback
+export async function gestureFeedbackChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},drag=async(a,b)=>{await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:6});await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();},clear=async()=>{await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},partPoint=part=>page.evaluate(part=>{for(const el of document.querySelectorAll('#frame-gizmo [data-part="'+part+'"]')){const b=el.getBoundingClientRect();for(let y=b.top+1;y<b.bottom;y+=2)for(let x=b.left+1;x<b.right;x+=2)if(document.elementFromPoint(x,y)?.closest('[data-part]')?.dataset.part===part)return [x,y];}return null;},part);
  try{
  await clear();const n=await call('scene.create',{type:'cube'});await call('view.set',{index:2,single:true,mode:'object',coordinates:'object',focus:n.hash,snap:false,quantize:false});
@@ -1127,20 +1044,15 @@ const {gestureFeedbackChecks} = (() => {
  return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {gestureFeedbackChecks};
-})();
-export {gestureFeedbackChecks};
 
-// --- user-feedback.mjs ---
-const {userFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function userFeedbackChecks(page){
+// User feedback
+export async function userFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const start=performance.now(),r=await fn(),ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},project=async(id,point)=>(await call('view.project',{id,point})).screen,drag=async(a,b,mod)=>{if(mod)await page.keyboard.down(mod);await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:8});await page.mouse.up();if(mod)await page.keyboard.up(mod);await state();};
  try{
   await clear();const cube=await call('scene.create',{type:'cube'});await call('view.set',{index:0,single:true,mode:'object',focus:cube.hash});const camera=await measure('Camera creation',1500,()=>call('scene.create',{type:'render'}));check('Camera defaults to realtime on',camera.params.realtime==='on');await call('scene.update',{id:camera.hash,params:{realtime:'off'}});await call('render.stop');await page.locator('#tabObjects').click();check('Camera is absent from Objects Library',await page.locator('#objectsPanel [data-type="render"]').count()===0);await page.locator('#tabAttributes').click();check('Camera restores environment choices and view image video',await page.locator('#attrContent [data-field="environment"][data-value]').allTextContents().then(v=>v.join()==='off,default,image')&&(await page.locator('#frameRenderToggle').textContent())==='view'&&!await page.locator('#attrContent button').getByText('start',{exact:true}).count());
   const forward=await project(camera.hash,[100,0,0]),rect=await page.locator('#frame-engine-canvas').boundingBox();check('Camera projects its positive X forward on the view center',Math.abs(forward[0]-rect.x-rect.width/2)<.01&&Math.abs(forward[1]-rect.y-rect.height/2)<.01,{forward,rect});
   await call('scene.select',{ids:[cube.hash]});await call('transform.set',{channel:'position',axis:0,value:500,coordinates:'world'});const light=await measure('Infinite light creation',1200,()=>call('scene.create',{type:'infinite'}));check('Infinite light starts at world origin',light.worldMatrix.slice(12,15).every(v=>Math.abs(v)<1e-9),light.worldMatrix);
-  const source=await call('scene.create',{type:'group'});await call('transform.set',{channel:'rotation',axis:0,value:37,coordinates:'world'});const prior=(await state()).objects.find(n=>n.hash===source.hash).worldMatrix;const target=await call('scene.create',{type:'target',params:{object:source.hash}});await call('transform.set',{channel:'position',axis:0,value:100,coordinates:'world'});let s=await state(),aimed=s.objects.find(n=>n.hash===source.hash).worldMatrix;check('Target aims X without adding roll when already aimed',aimed.slice(0,12).every((v,i)=>Math.abs(v-prior[i])<1e-9),{prior,aimed});
+  const source=await call('scene.create',{type:'group'});await call('transform.set',{channel:'rotation',axis:0,value:37,coordinates:'world'});const prior=(await state()).objects.find(n=>n.hash===source.hash).worldMatrix;await call('scene.create',{type:'target',params:{object:source.hash}});await call('transform.set',{channel:'position',axis:0,value:100,coordinates:'world'});let s=await state(),aimed=s.objects.find(n=>n.hash===source.hash).worldMatrix;check('Target aims X without adding roll when already aimed',aimed.slice(0,12).every((v,i)=>Math.abs(v-prior[i])<1e-9),{prior,aimed});
   await call('view.set',{snap:true});check('Snapping disables quantization',!(await state()).view.quantize&&(await state()).view.snapping);await call('view.set',{quantize:true});check('Quantization disables snapping',(await state()).view.quantize&&!(await state()).view.snapping);await call('view.set',{quantize:false});
   await clear();const parent=await call('scene.create',{type:'group',name:'Parent'}),a=await call('scene.create',{type:'cube',parent:parent.hash,name:'A'}),b=await call('scene.create',{type:'cube',parent:parent.hash,name:'B'}),child=await call('scene.create',{type:'circle',parent:a.hash,name:'Child'});await call('scene.select',{ids:[a.hash]});await call('transform.set',{channel:'position',axis:0,value:70,coordinates:'world'});const beforeGroup=(await state()).objects;const group=await measure('Group selected objects',1500,()=>call('scene.group',{ids:[a.hash,b.hash]}));s=await state();check('Group uses first parent and preserves branches and world frames',group.parent===parent.hash&&s.objects.find(n=>n.hash===a.hash).parent===group.hash&&s.objects.find(n=>n.hash===b.hash).parent===group.hash&&s.objects.find(n=>n.hash===child.hash).parent===a.hash&&[a,b,child].every(n=>s.objects.find(q=>q.hash===n.hash).worldMatrix.every((v,i)=>Math.abs(v-beforeGroup.find(q=>q.hash===n.hash).worldMatrix[i])<1e-8)),s.objects.map(n=>[n.name,n.parent]));
   await clear();const rowObjects=[];for(let i=0;i<6;i++)rowObjects.push(await call('scene.create',{type:'group',name:'Row '+i}));const rows=await page.locator('.ob-row').evaluateAll(els=>els.map(el=>el.dataset.id));await page.locator('#row-'+rows[1]+' .ob-name').click();await page.locator('#row-'+rows[4]+' .ob-name').click({modifiers:['Shift']});s=await state();check('Browser Shift click selects the inclusive range',s.objects.filter(n=>n.selected).length===4);
@@ -1152,18 +1064,13 @@ const {userFeedbackChecks} = (() => {
   // A marquee updates controls belonging to all selected editable splines.
   await clear();await call('view.set',{index:2,single:true});const curves=[];for(let i=0;i<2;i++){let n=await call('scene.create',{type:'square'});n=await call('scene.convert',{id:n.hash});await call('transform.set',{channel:'position',axis:0,value:i?90:-90,coordinates:'world'});curves.push(n);}await call('scene.select',{ids:curves.map(n=>n.hash)});await call('view.set',{index:2,single:true,mode:'vertex',focus:curves[0].hash});await call('scene.select',{ids:curves.map(n=>n.hash),mode:'vertex'});await page.evaluate(()=>frameEngine.focusSelection());const vp=await page.locator('#frame-engine-canvas').boundingBox();await measure('Multi spline Alt marquee',1500,()=>drag([vp.x+5,vp.y+5],[vp.x+vp.width-5,vp.y+vp.height-5],'Alt'));s=await state();check('Alt marquee selects controls on every selected spline',s.selection.splines.length===2&&s.selection.splines.every(n=>n.components.length>=4),s.selection);
   await clear();first=await call('scene.create',{type:'cube'});await measure('Native glTF Merge',2500,()=>call('scene.merge',{url:'tests/scenes/material-selects.gltf'}));s=await state();check('Merge retains the original scene and imported material sets',s.objects.some(n=>n.hash===first.hash)&&s.objects.some(n=>n.hash!==first.hash&&n.mesh&&n.tags.length>=2));await call('edit.history',{action:'undo'});check('Merge is undoable',(await state()).objects.length===1);await call('edit.history',{action:'redo'});check('Merge redo restores the imported objects',(await state()).objects.length===2);
-  await clear();await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});const oracleMesh=(await state()).objects.find(n=>n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'));await call('morph.edit',{id:oracleMesh.hash,action:'set',values:{Proximal:50}});const oracleDigest=(await call('diagnostics.mesh',{id:oracleMesh.hash,geometry:true})).positionsSHA256;await clear();first=await call('scene.create',{type:'cube'});const oldCamera=(await state()).view.camera;await measure('Native HASH Merge',3500,()=>call('scene.merge',{url:'tests/scenes/morph-fingers.hash'}));s=await state();check('HASH Merge remaps identities and keeps the current view',s.objects.some(n=>n.hash===first.hash)&&s.objects.some(n=>n.tags.some(t=>t.kind==='morph'))&&s.view.camera.every((v,i)=>v===oldCamera[i]));const mergedMorph=s.objects.find(n=>n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'));await call('morph.edit',{id:mergedMorph.hash,action:'set',values:{Proximal:50}});check('HASH Merge preserves region Morphs after remapping IDs',(await call('diagnostics.mesh',{id:mergedMorph.hash,geometry:true})).positionsSHA256===oracleDigest);
+  await clear();await call('scene.open',{url:'tests/scenes/morph-hands.hash'});const oracleMesh=(await state()).objects.find(n=>n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'));await call('morph.edit',{id:oracleMesh.hash,action:'set',values:{Proximal:50}});const oracleDigest=(await call('diagnostics.mesh',{id:oracleMesh.hash,geometry:true})).positionsSHA256;await clear();first=await call('scene.create',{type:'cube'});const oldCamera=(await state()).view.camera;await measure('Native HASH Merge',3500,()=>call('scene.merge',{url:'tests/scenes/morph-hands.hash'}));s=await state();check('HASH Merge remaps identities and keeps the current view',s.objects.some(n=>n.hash===first.hash)&&s.objects.some(n=>n.tags.some(t=>t.kind==='morph'))&&s.view.camera.every((v,i)=>v===oldCamera[i]));const mergedMorph=s.objects.find(n=>n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'));await call('morph.edit',{id:mergedMorph.hash,action:'set',values:{Proximal:50}});check('HASH Merge preserves region Morphs after remapping IDs',(await call('diagnostics.mesh',{id:mergedMorph.hash,geometry:true})).positionsSHA256===oracleDigest);
   return {pass:true,checks,timings};
  }catch(e){try{await page.keyboard.up('Control');await page.keyboard.up('Alt');await page.mouse.up();}catch{}return {pass:false,checks,timings,error:e.stack};}
 }
-  return {userFeedbackChecks};
-})();
-export {userFeedbackChecks};
 
-// --- editor-revision.mjs ---
-const {editorRevisionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function editorRevisionChecks(page){
+// Editor revision
+export async function editorRevisionChecks(page){
  const checks=[],timings=[],check=(n,p,d)=>{checks.push({name:n,pass:!!p,detail:d});if(!p)throw Error(n+': '+JSON.stringify(d));},call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},open=()=>call('scene.open',{url:'tests/scenes/material-models/BoxTextured.glb'});
  try{
   await open();let s=await state(),mesh=s.objects.find(n=>n.mesh);await call('view.set',{single:true,index:0,shading:'solid',mode:'object',focus:mesh.hash});const cameras=[];
@@ -1188,14 +1095,9 @@ const {editorRevisionChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){try{await page.mouse.up();}catch{}return {pass:false,checks,timings,error:e.stack};}
 }
-  return {editorRevisionChecks};
-})();
-export {editorRevisionChecks};
 
-// --- editor-final-feedback.mjs ---
-const {editorFinalChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function editorFinalChecks(page){
+// Editor final feedback
+export async function editorFinalChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
   const initial=await call('scene.inspect');if(initial.objects.length)await call('scene.delete',{ids:initial.objects.filter(n=>!n.parent).map(n=>n.hash)});
@@ -1209,14 +1111,9 @@ const {editorFinalChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {editorFinalChecks};
-})();
-export {editorFinalChecks};
 
-// --- ui.mjs ---
-const {uiChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function uiChecks(page){
+// UI
+export async function uiChecks(page){
   const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);};
   try{
     await call('scene.new');await page.locator('#tabObjects').click();
@@ -1238,17 +1135,12 @@ const {uiChecks} = (() => {
     return {pass:true,checks,timings:[...timings,...status.timings]};
   }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {uiChecks};
-})();
-export {uiChecks};
 
-// --- feedback.mjs ---
-const {feedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function feedbackChecks(page){
+// Feedback
+export async function feedbackChecks(page){
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
-  await clear();const camera=await call('scene.create',{type:'render'});await page.locator('#tabAttributes').click();check('Camera restores explicit environment choices',(await page.locator('#attrContent [data-field="environment"][data-value]').allTextContents()).join()==='off,default,image');await clear();
+  await clear();await call('scene.create',{type:'render'});await page.locator('#tabAttributes').click();check('Camera restores explicit environment choices',(await page.locator('#attrContent [data-field="environment"][data-value]').allTextContents()).join()==='off,default,image');await clear();
   const a=await call('scene.create',{type:'cube'}),b=await call('scene.create',{type:'cube'});await call('scene.select',{ids:[b.hash]});await call('transform.set',{channel:'position',axis:0,value:50});const original=await call('diagnostics.mesh',{id:a.hash,geometry:true});await call('scene.select',{ids:[a.hash,b.hash]});await page.locator('#btnBoolean').click();let s=await call('scene.inspect'),n=s.objects.find(x=>x.type==='boolean');check('Boolean library button leaves selection hierarchy intact',!s.objects.find(x=>x.hash===a.hash).parent&&!s.objects.find(x=>x.hash===b.hash).parent&&n.sources.length===0,s.objects);
   await call('scene.update',{id:a.hash,parent:n.hash});await call('scene.update',{id:b.hash,parent:n.hash});await call('scene.select',{ids:[a.hash]});await call('view.set',{single:true,index:0,mode:'object',focus:n.hash});check('Consumed Boolean child retains transform gizmo',await page.locator('#frame-gizmo [data-part="move0"]').isVisible());
   await call('scene.update',{id:n.hash,enabled:false});s=await call('scene.inspect');check('Disabled Boolean shows both operands',s.objects.filter(x=>[a.hash,b.hash].includes(x.hash)).every(x=>x.mesh.visible)&&!s.objects.find(x=>x.hash===n.hash).mesh.visible,s.objects.map(x=>({type:x.type,mesh:x.mesh})));
@@ -1273,14 +1165,9 @@ const {feedbackChecks} = (() => {
   return {pass:true,checks};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {feedbackChecks};
-})();
-export {feedbackChecks};
 
-// --- next-interaction.mjs ---
-const {nextInteractionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function nextInteractionChecks(page){
+// Next interaction
+export async function nextInteractionChecks(page){
  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);};
  try{
   const old=await call('scene.inspect');if(old.objects.length)await call('scene.delete',{ids:old.objects.filter(n=>!n.parent).map(n=>n.hash)});const mesh=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,-50,50,0,50,50,0],indices:[0,1,2,2,1,3]});await call('view.set',{index:2,single:true,focus:mesh.hash,shading:'solid',mode:'edge'});await call('scene.select',{ids:[mesh.hash],mode:'edge'});const mid=(await call('view.project',{point:[-20,-10,0]})).screen,base=(await call('diagnostics.pixels',{points:[mid]})).colors[0];await page.locator('#frame-engine-canvas').focus();await page.keyboard.press('Control+a');let selected=(await call('diagnostics.pixels',{points:[mid]})).colors[0];check('Edge Ctrl+A leaves face interior unfilled',selected.slice(0,3).every((v,i)=>Math.abs(v-base[i])<=1),{base,selected});
@@ -1292,25 +1179,22 @@ const {nextInteractionChecks} = (() => {
   return {pass:true,checks};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {nextInteractionChecks};
-})();
-export {nextInteractionChecks};
 
-// --- revisions.mjs ---
-const {restoredShadingChecks, revisionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function restoredShadingChecks(page,check){
+// Revisions
+export async function restoredShadingChecks(page,check){
  const view=await page.evaluate(async()=>(await frameAI.call('scene.inspect')).view);
  check('HASH Open restores Isoparms with independent Solid off',view.index===1&&view.shading==='isoparms'&&view.shadings.join()==='solid-isoparms,isoparms,isoparms,isoparms'&&await page.locator('#btnShading').getAttribute('title')==='Lines: Isoparms'&&await page.locator('#btnShading').getAttribute('aria-label')==='Lines: Isoparms'&&await page.locator('#btnShading').getAttribute('aria-pressed')==='true'&&await page.locator('#btnSolid').getAttribute('aria-pressed')==='false',view);
 }
-async function revisionChecks(page){
+export async function revisionChecks(page){
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('animation.seek',{frame:0});};
  try{
   await clear();let sphere=await call('scene.create',{type:'sphere'});await call('view.set',{index:0,single:true,shading:'solid-isoparms',mode:'object',focus:sphere.hash});check('New selected object has gizmo',await page.locator('#frame-gizmo [data-part="move0"]').isVisible());await page.keyboard.press('Control+d');let s=await call('scene.inspect'),copy=s.objects.find(n=>n.hash!==sphere.hash);check('Copy creates independent sphere at top',copy?.type==='sphere'&&s.objects[0].hash===copy.hash&&s.stats.independentPositions===2,s);check('Copied sphere has native isoparms',await page.evaluate(h=>frameEngine.splineDisplays.get(h)?.count>0,copy.hash));await call('edit.history',{action:'undo'});check('Native copy Undo removes copied object',(await call('scene.inspect')).objects.length===1);await call('edit.history',{action:'redo'});check('Native copy Redo restores isoparms',await page.evaluate(()=>[...frameEngine.splineDisplays.values()].filter(d=>d.count>0).length===2));
   const bool=await call('scene.create',{type:'boolean'});s=await call('scene.inspect');check('Boolean added to top without parenting selection',s.objects[0].hash===bool.hash&&!s.objects.find(n=>n.hash===sphere.hash).parent&&!('method' in bool.params));const schema=await call('app.describe');check('Volume Boolean removed from schema',!('method' in schema.objects.boolean.parameters)&&!('resolution' in schema.objects.boolean.parameters));
-  await clear();const front=await call('mesh.create',{vertices:[-100,-100,10,100,-100,10,-100,100,10,100,100,10],indices:[0,1,2,2,1,3]}),back=await call('mesh.create',{vertices:[-30,-30,0,30,-30,0,-30,30,0,30,30,0],indices:[0,1,2,2,1,3]});await call('scene.select',{ids:[]});await call('view.set',{index:2,single:true,shading:'solid',focus:front.hash,mode:'object'});const point=(await call('view.project',{point:[-30,0,0]})).screen,solid=(await call('diagnostics.pixels',{points:[point]})).colors[0];await call('view.set',{shading:'solid-isoparms'});const wire=(await call('diagnostics.pixels',{points:[point]})).colors[0];check('Solid Isoparms hides occluded polygon edges',wire.every((v,i)=>Math.abs(v-solid[i])<=1),{solid,wire});
+  await clear();const front=await call('mesh.create',{vertices:[-100,-100,10,100,-100,10,-100,100,10,100,100,10],indices:[0,1,2,2,1,3]});
+  await call('mesh.create',{vertices:[-30,-30,0,30,-30,0,-30,30,0,30,30,0],indices:[0,1,2,2,1,3]});await call('scene.select',{ids:[]});await call('view.set',{index:2,single:true,shading:'solid',focus:front.hash,mode:'object'});const point=(await call('view.project',{point:[-30,0,0]})).screen,solid=(await call('diagnostics.pixels',{points:[point]})).colors[0];await call('view.set',{shading:'solid-isoparms'});const wire=(await call('diagnostics.pixels',{points:[point]})).colors[0];check('Solid Isoparms hides occluded polygon edges',wire.every((v,i)=>Math.abs(v-solid[i])<=1),{solid,wire});
   await clear();let curve=await call('scene.create',{type:'circle'});curve=await call('scene.convert',{id:curve.hash});await call('view.set',{index:0,single:true,mode:'object',focus:curve.hash});await call('scene.select',{ids:[]});let d=(await call('spline.inspect',{id:curve.hash})).data,vertex=Object.keys(d.vertices)[0],at=(await call('view.project',{id:curve.hash,point:d.vertices[vertex]})).screen,camera=(await call('scene.inspect')).view.camera;await page.mouse.move(...at);await page.mouse.down();await page.mouse.move(at[0]+35,at[1]-20,{steps:6});await page.mouse.up();s=await call('scene.inspect');check('Object drag navigates without selecting spline',s.selection.objects.length===0&&JSON.stringify(s.view.camera)!==JSON.stringify(camera));await call('view.set',{index:2,focus:curve.hash});at=(await call('view.project',{id:curve.hash,point:d.vertices[vertex]})).screen;await page.mouse.click(...at);s=await call('scene.inspect');check('Short click selects a standalone spline',s.selection.objects.includes(curve.hash));
-  await clear();sphere=await call('scene.create',{type:'sphere'});const instance=await call('scene.create',{type:'instance',params:{object:sphere.hash}}),cloner=await call('scene.create',{type:'cloner',inputs:[sphere.hash],params:{'count x':10,'count y':1,'count z':1}});s=await call('scene.inspect');check('Instance and Cloner share geometry',s.stats.replicas===11&&s.stats.independentPositions===1&&s.stats.independentIndices===1,s.stats);await call('scene.update',{id:sphere.hash,params:{diameter:120}});s=await call('scene.inspect');check('Shared source parameter change updates copies',s.stats.independentPositions===1&&s.stats.replicas===11&&s.objects.every(n=>!n.buildError),s.stats);await call('scene.update',{id:cloner.hash,enabled:false});s=await call('scene.inspect');check('Disabled Cloner exposes original source',s.objects.find(n=>n.hash===sphere.hash).mesh.visible);await call('scene.update',{id:cloner.hash,enabled:true});
+  await clear();sphere=await call('scene.create',{type:'sphere'});await call('scene.create',{type:'instance',params:{object:sphere.hash}});
+  const cloner=await call('scene.create',{type:'cloner',inputs:[sphere.hash],params:{'count x':10,'count y':1,'count z':1}});s=await call('scene.inspect');check('Instance and Cloner share geometry',s.stats.replicas===11&&s.stats.independentPositions===1&&s.stats.independentIndices===1,s.stats);await call('scene.update',{id:sphere.hash,params:{diameter:120}});s=await call('scene.inspect');check('Shared source parameter change updates copies',s.stats.independentPositions===1&&s.stats.replicas===11&&s.objects.every(n=>!n.buildError),s.stats);await call('scene.update',{id:cloner.hash,enabled:false});s=await call('scene.inspect');check('Disabled Cloner exposes original source',s.objects.find(n=>n.hash===sphere.hash).mesh.visible);await call('scene.update',{id:cloner.hash,enabled:true});
   await call('animation.key',{id:cloner.hash,path:'position',frame:0,value:[0,0,0]});await call('animation.key',{id:cloner.hash,path:'position',frame:60,value:[120,0,0]});await call('animation.seek',{frame:30});s=await call('scene.inspect');check('PSR curves update native transform',Math.abs(s.objects.find(n=>n.hash===cloner.hash).matrix[9]-60)<1e-6,s.objects.find(n=>n.hash===cloner.hash));const exported=await call('scene.export',{includeData:true});await call('scene.open',{name:'replicas-animation.hash',base64:exported.base64});s=await call('scene.inspect');check('Compact HASH restores replicas and Cloner default semantics',s.stats.independentPositions===1&&s.stats.replicas===11&&s.objects.find(n=>n.hash===cloner.hash).params.type==='matrix',s.stats);await call('animation.seek',{frame:60});s=await call('scene.inspect');check('HASH restores animation curves',(await call('animation.inspect',{id:cloner.hash})).channels.length===1&&Math.abs(s.objects.find(n=>n.hash===cloner.hash).matrix[9]-120)<1e-6);
   await clear();const path=await call('scene.create',{type:'circle'}),seed=await call('scene.create',{type:'cube'}),pathCloner=await call('scene.create',{type:'cloner',inputs:[seed.hash],params:{type:'object',object:path.hash,step:30,align:'tangent'}});s=await call('scene.inspect');check('Spline Cloner uses arc length placement',s.stats.replicas>=9&&s.stats.replicas<=11&&!s.objects.find(n=>n.hash===pathCloner.hash).buildError,s.stats);await call('scene.update',{id:pathCloner.hash,params:{object:seed.hash}}).catch(()=>{});
   await clear();const nestedCube=await call('scene.create',{type:'cube'}),nestedSphere=await call('scene.create',{type:'sphere'});await call('transform.set',{channel:'position',axis:0,value:300});const inner=await call('scene.create',{type:'cloner',inputs:[nestedCube.hash,nestedSphere.hash],params:{'count x':2,'count y':1,'count z':1,'spacing x':200}}),outer=await call('scene.create',{type:'cloner',inputs:[inner.hash],params:{'count x':1,'count y':2,'count z':1,'spacing y':400}}),outerDraws=await call('diagnostics.replicas',{id:outer.hash}),innerDraws=await call('diagnostics.replicas',{id:inner.hash});check('Nested Cloner preserves every source occurrence without double drawing',outerDraws.count===4&&outerDraws.visible===4&&innerDraws.count===2&&innerDraws.visible===0,outerDraws);const nestedCopy=await call('scene.create',{type:'instance',params:{object:outer.hash}}),copyDraws=await call('diagnostics.replicas',{id:nestedCopy.hash});check('Instance of Cloner preserves child placement and geometry identity',copyDraws.count===4&&new Set(copyDraws.copies.map(c=>c.source+JSON.stringify(c.matrix))).size===4&&copyDraws.copies.every((c,i)=>JSON.stringify(c.matrix)===JSON.stringify(outerDraws.copies[i].matrix)),copyDraws);await call('scene.update',{id:nestedCopy.hash,visible:false});await call('view.set',{index:0,single:true,focus:outer.hash});await call('scene.create',{type:'render',params:{'resolution x':240,'resolution y':160}});const cameraImage=await call('render.export',{kind:'image',download:false});check('Camera exports the nested Cloner',cameraImage.bytes>0&&cameraImage.width===240,cameraImage);await call('render.stop');
@@ -1333,14 +1217,9 @@ async function revisionChecks(page){
   await clear();return {pass:true,checks};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {restoredShadingChecks, revisionChecks};
-})();
-export {restoredShadingChecks, revisionChecks};
 
-// --- release.mjs ---
-const {releaseChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function releaseChecks(page){
+// Release
+export async function releaseChecks(page){
  const skipped=[],exists=async name=>{try{return (await (await import('node:fs/promises')).stat(new URL('./scenes/'+name,import.meta.url))).isFile();}catch{return false;}};
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,...detail===undefined?{}:{detail}});if(!pass)throw Error(name);},clear=async()=>{await call('view.solo',{enabled:false});await call('selection.soft',{enabled:false});const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},geometry=h=>page.evaluate(async hash=>{const r=await frameEngine.readGeometry(hash);return {vertices:Array.from(r.vertices),indices:Array.from(r.indices)};},h);
  try{
@@ -1357,7 +1236,7 @@ const {releaseChecks} = await (async () => {
   await call('view.set',{index:2,single:true,mode:'polygon',focus:n.hash});const a=(await call('view.project',{point:[-10,-30,0]})).screen,b=(await call('view.project',{point:[-10,30,0]})).screen,cut=await call('mesh.edit',{id:n.hash,op:'lineCut',line:[a,b]});check('Line Cut inserts shared mesh vertices and triangles',cut.changed&&cut.vertices>6&&cut.triangles>4,cut);
   await clear();n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,-50,50,0],indices:[0,1,2]});await call('view.set',{index:2,single:true,mode:'vertex',focus:n.hash,shading:'solid'});let at=(await call('view.project',{point:[-20,-20,0]})).screen;await page.mouse.click(...at,{button:'right'});check('Polygon menus omit Add Point',await page.locator('#menu').getByText('Add Point',{exact:true}).count()===0);await page.keyboard.press('Escape');await page.keyboard.down('Control');await page.mouse.click(...at);await page.keyboard.up('Control');s=await call('scene.inspect');check('Real Ctrl click on a polygon edits the native mesh',s.objects.find(n=>n.type==='mesh').mesh.triangles===3);await page.mouse.click(...at,{button:'right'});await page.locator('#menu').getByText('Line Cut',{exact:true}).click();await page.mouse.click(at[0]-20,at[1]);await page.mouse.move(at[0]+20,at[1]+20);check('Line Cut shows a transient screen guide',await page.locator('#frame-polygon-guide').isVisible());await page.keyboard.press('Escape');check('Escape removes the Line Cut guide without editing',(await page.locator('#frame-polygon-guide').count())===0&&(await call('scene.inspect')).objects.find(n=>n.mesh)?.mesh.triangles===3);await page.mouse.click(...at,{button:'right'});await page.locator('#menu').getByText('Line Cut',{exact:true}).click();await page.mouse.click(at[0]-20,at[1]);await call('scene.open',{url:'tests/scenes/material-selects.gltf'});check('Opening a scene clears transient polygon tools and guides',await page.locator('#frame-polygon-guide').count()===0);
   for(const mode of ['edge','polygon']){await clear();n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,-50,50,0],indices:[0,1,2]});await call('view.set',{index:2,single:true,focus:n.hash,mode,coordinates:'world'});await call('scene.select',{ids:[n.hash],mode});const picked=(await call('view.project',{point:mode==='edge'?[-20,-50,0]:[-20,-20,0]})).screen;const pickStarted=performance.now();await call('selection.pick',{x:picked[0],y:picked[1]});const pickedState=await call('scene.inspect'),pickMs=performance.now()-pickStarted;check('Fresh '+mode+' picking waits for valid GPU maps within 1 s',pickedState.selection.counts.reduce((sum,n)=>sum+n,0)===1&&pickMs<1000,{selection:pickedState.selection,ms:pickMs});const box=await page.locator('#frame-gizmo [data-part="move0"]').boundingBox();if(!box)throw Error('Missing Shift drag gizmo');const x=box.x+box.width*.6,y=box.y+box.height*.5;await page.keyboard.down('Shift');await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+30,y,{steps:4});await page.mouse.up();await page.keyboard.up('Shift');s=await call('scene.inspect');check('Real Shift drag extrudes '+mode,s.objects.find(q=>q.hash===n.hash&&q.mesh)?.mesh.triangles===(mode==='edge'?3:7),s.stats);await call('edit.history',{action:'undo'});check('Shift drag '+mode+' Undo restores topology',(await call('scene.inspect')).objects.find(n=>n.mesh)?.mesh.triangles===1);}
-  await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});s=await call('scene.inspect');const hands=s.objects.filter(n=>['mesh','spline_patch'].includes(n.type));check('Anatomy fixture has horizontal patch and polygon fingers plus an elbow',hands.length===3&&hands.every(n=>n.tags.some(t=>t.kind==='morph'&&t.poses.length===(n.name.startsWith('Elbow')?1:3)))&&hands.find(n=>n.type==='mesh').mesh.triangles===26);
+  await call('scene.open',{url:'tests/scenes/morph-hands.hash'});s=await call('scene.inspect');const hands=s.objects.filter(n=>['mesh','spline_patch'].includes(n.type));check('Anatomy fixture has horizontal patch and polygon fingers plus an elbow',hands.length===3&&hands.every(n=>n.tags.some(t=>t.kind==='morph'&&t.poses.length===(n.name.startsWith('Elbow')?1:3)))&&hands.find(n=>n.type==='mesh').mesh.triangles===26);
   for(const hand of hands){const base=await call('diagnostics.mesh',{id:hand.hash,geometry:true}),name=hand.tags.find(t=>t.kind==='morph').poses[0].name;for(const value of [25,50,75]){await call('morph.edit',{id:hand.hash,action:'set',values:{[name]:value}});const pose=await call('diagnostics.mesh',{id:hand.hash,geometry:true});check('Anatomy '+name+' '+value+' deforms '+hand.type,base.positionsSHA256!==pose.positionsSHA256&&pose.finite&&pose.indicesValid);}await call('morph.edit',{id:hand.hash,action:'set',values:{[name]:0}});check('Anatomy neutral pose restores '+hand.type,(await call('diagnostics.mesh',{id:hand.hash,geometry:true})).positionsSHA256===base.positionsSHA256);}
   if(await exists('test.stl')){
   await call('scene.open',{url:'tests/scenes/test.stl'});s=await call('scene.inspect');const original=s.objects[0],originalBounds=JSON.stringify(original.bounds),sphere=await call('scene.create',{type:'sphere',params:{diameter:.3,'angle approximation':15}});for(const [axis,value]of [-1.6,.22,-1.2].entries())await call('transform.set',{channel:'position',axis,value});const sourceVolume=(await call('diagnostics.mesh',{id:original.hash,geometry:true,volumeOrigin:[0,0,0]})).signedVolume,volumes={};let boolean;for(const op of ['subtract','union','intersect']){boolean=boolean?await call('scene.update',{id:boolean.hash,params:{op}}):await call('scene.create',{type:'boolean',inputs:[original.hash,sphere.hash],params:{op}});volumes[op]=boolean.mesh?(await call('diagnostics.mesh',{id:boolean.hash,geometry:true,volumeOrigin:[0,0,0]})).signedVolume:null;const report=boolean.evaluation?.report;check('Actual test.stl / sphere Boolean '+op,!boolean.buildError&&boolean.mesh?.triangles>0&&report?.trusted&&report.newDefectCount===0&&report.inheritedDefects>0&&report.watertight===false,{triangles:boolean.mesh?.triangles,report});}check('STL Boolean volume partitions agree across subtraction and intersection',Math.abs(volumes.subtract+volumes.intersect-sourceVolume)<Math.abs(sourceVolume)*1e-4,{sourceVolume,volumes});check('Tolerant Boolean preserves original STL dimensions',JSON.stringify((await call('scene.inspect')).objects.find(n=>n.hash===original.hash).bounds)===originalBounds);
@@ -1367,14 +1246,9 @@ const {releaseChecks} = await (async () => {
   await clear();return {pass:true,checks,skipped};
  }catch(e){return {pass:false,checks,skipped,error:e.stack};}
 }
-  return {releaseChecks};
-})();
-export {releaseChecks};
 
-// --- followup.mjs ---
-const {followupChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function followupChecks(page,{heavy=true}={}){
+// Followup
+export async function followupChecks(page,{heavy=true}={}){
  const finishDrag=async()=>{await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await page.evaluate(()=>frameEngine.draw(false));};
  const skipped=[],exists=async name=>{try{return (await (await import('node:fs/promises')).stat(new URL('./scenes/'+name,import.meta.url))).isFile();}catch{return false;}};
  const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,...detail===undefined?{}:{detail}});if(!pass)throw Error(name);},clear=async()=>{await call('render.stop');await call('view.solo',{enabled:false});const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},handle=async part=>{const p=await page.evaluate(part=>frameEngine.gizmoState?.handles.find(h=>h.part===part)?.suggested,part);if(!p)throw Error('Missing gizmo part '+part);return p;};
@@ -1392,21 +1266,16 @@ const {followupChecks} = await (async () => {
   await clear();n=await call('scene.create',{type:'cube'});const clay=await call('material.create',{name:'Object material',params:{rough:37}});await call('material.assign',{id:n.hash,material:clay.uid});await page.locator('#tabMaterials').click();const count=(await call('scene.inspect')).materials.length,lib=await page.locator('#matList').boundingBox();await page.mouse.dblclick(lib.x+lib.width-10,lib.y+lib.height-15);check('Double click empty material library creates one material',(await call('scene.inspect')).materials.length===count+1);await page.locator('[data-material="1"] canvas').dblclick();check('Double click a material opens its editor without creating one',await page.locator('#matEditorPanel').isVisible()&&(await call('scene.inspect')).materials.length===count+1);await page.locator(`[data-id="${n.id}"] .ob-name`).click();await page.locator('#tabMaterialMgr').click();check('Clicking an object selects its assigned material in the editor',Math.abs(+(await page.locator('#inpRough').inputValue())-37)<1e-6);
   await clear();n=await call('scene.create',{type:'sphere',params:{'angle approximation':5}});const mat=await call('material.create',{name:'Reflection probe',params:{h:0,s:0,l:50,rough:50,metal:0}});await call('material.assign',{id:n.hash,material:mat.uid});await call('view.set',{index:2,single:true,shading:'solid',mode:'object',focus:n.hash});const points=Array.from({length:49},(_,i)=>[.5+(i%7-3)*.055,.5+(Math.floor(i/7)-3)*.055]),rough50=await pixels(points);await page.locator('#tabMaterialMgr').click();await page.locator('#inpRough').fill('100');await page.locator('#inpRough').press('Enter');const rough100=await pixels(points),peak=Math.max(...rough50.pixels.map((p,i)=>p.rgba[0]-rough100.pixels[i].rgba[0]));check('Roughness 50 retains visible softbox reflections',peak>3/255,{peak,rough50:rough50.pixels,rough100:rough100.pixels});await page.screenshot({path:fileURLToPath(new URL('./results/roughness-100.png',import.meta.url))});await page.locator('#inpRough').fill('50');await page.locator('#inpRough').press('Enter');await pixels([[.5,.5]]);await page.screenshot({path:fileURLToPath(new URL('./results/roughness-50.png',import.meta.url))});let rejected=false;try{await pixels([[2,0]]);}catch(e){rejected=true;}check('Viewport pixel diagnostics rejects out of range coordinates',rejected);
   await clear();n=await call('scene.create',{type:'cube',params:{'size x':120,'size y':80,'size z':40}});for(const [axis,value]of [12,24,36].entries())await call('transform.set',{channel:'position',axis,value});await call('transform.set',{channel:'rotation',axis:1,value:30});const before=(await call('scene.inspect')).objects.find(o=>o.hash===n.hash),stl=await call('scene.export',{format:'stl',includeData:true});check('STL export produces binary triangle records',stl.bytes===84+12*50);await call('scene.open',{name:'roundtrip.stl',base64:stl.base64});const after=(await call('scene.inspect')).objects[0];check('STL round trip preserves millimeter world axes and transformed bounds',after.mesh.triangles===12&&after.bounds.min.every((v,i)=>Math.abs(v-before.bounds.min[i])<.001)&&after.bounds.max.every((v,i)=>Math.abs(v-before.bounds.max[i])<.001));
-  await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});state=await call('scene.inspect');const finger=state.objects.find(o=>o.type==='mesh'),tagIndex=finger.tags.findIndex(t=>t.kind==='morph');await page.locator(`[data-id="${finger.id}"] [data-tag="${tagIndex}"]`).click();check('Morph mode buttons match the original order',(await page.locator('[data-morph-modes] button').allTextContents()).join(',')==='Solve,Modelling,Edit');check('Morph Solve has no Add or Capture buttons',await page.locator('#morph-add,#morph-capture').count()===0);await page.locator('[data-mode="Modelling"]').click();await page.locator('[data-pose-value]').first().waitFor({state:'hidden'});check('Morph Modelling hides all pose fields',await page.locator('[data-pose-value]').count()===0);await page.locator('[data-mode="Edit"]').click();await page.locator('#morph-add').waitFor({state:'visible'});await call('animation.inspect');check('Morph Edit starts its own timeline at 50 like the original',(await call('animation.inspect')).frame===50&&await page.locator('#morph-add').isVisible()&&await page.locator('#tlTotal').isDisabled());const first=page.locator('[data-pose-value]').first();await first.fill('25');await first.press('Enter');check('Morph Edit value scrubs the pose time',(await call('animation.inspect')).frame===25);await page.locator('[data-mode="Solve"]').click();await page.waitForTimeout(400);await call('diagnostics.frame',{frames:1});const value=page.locator('[data-pose-value]').first();await value.fill('60');await value.press('Enter');await call('diagnostics.frame',{frames:1});check('Morph value change retains tag attributes without a yellow bounds flash',await page.locator('[data-morph-modes]').isVisible()&&await page.locator('[data-pose-value]').count()===3&&await page.locator('.frame-bounds-flash:visible').count()===0);
-  await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});state=await call('scene.inspect');const patch=state.objects.find(n=>n.type==='spline_patch'&&n.name.startsWith('Finger')),source=state.objects.find(n=>n.parent===patch.hash&&n.type==='spline');await page.locator(`[data-id="${patch.id}"] [data-tag="${patch.tags.findIndex(t=>t.kind==='morph')}"]`).click();await page.locator('[data-mode="Edit"]').click();await page.locator('#morph-add').waitFor({state:'visible'});const patchState=await call('scene.inspect');check('Patch Morph Edit selects its editable source child',patchState.objects.find(n=>n.hash===source.hash).selected&&patchState.selection.mode==='vertex');const cage=(await call('spline.inspect',{id:patch.hash})).data,firstKey=Object.keys(cage.vertices)[0],at=(await call('view.project',{id:source.hash,point:cage.vertices[firstKey]})).screen;await page.mouse.click(...at);await call('diagnostics.frame',{frames:1});check('Selecting patch control points retains the Morph tag Attributes',await page.locator('[data-morph-modes]').isVisible()&&await page.locator('[data-pose-value]').count()===3);
-  await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});state=await call('scene.inspect');const polygonFinger=state.objects.find(n=>n.type==='mesh');await call('morph.edit',{id:polygonFinger.hash,action:'set',values:{'Proximal':50}});const sourcePose=await call('diagnostics.mesh',{id:polygonFinger.hash,geometry:true});await call('scene.select',{ids:[polygonFinger.hash]});await call('edit.copy');await call('morph.edit',{id:polygonFinger.hash,action:'set',values:{'Proximal':75}});const pasted=(await call('edit.paste')).objects[0],pastedPose=await call('diagnostics.mesh',{id:pasted.hash,geometry:true});check('Polygon Morph clipboard retains source-time pose without applying it twice',pastedPose.positionsSHA256===sourcePose.positionsSHA256&&pasted.tags.find(t=>t.kind==='morph').params['Proximal']===50);await call('edit.history',{action:'undo'});await call('edit.history',{action:'redo'});check('Polygon Morph copy Redo restores the neutral GPU reference and pose',(await call('diagnostics.mesh',{id:pasted.hash,geometry:true})).positionsSHA256===sourcePose.positionsSHA256);const authored=await call('scene.export',{includeData:true});await call('scene.open',{name:'posed-fingers.hash',base64:authored.base64});check('Posed polygon Morph copy round trips through HASH',(await call('diagnostics.mesh',{id:pasted.hash,geometry:true})).positionsSHA256===sourcePose.positionsSHA256);
-  if(heavy&&await exists('release-1000-10m.hash')){await call('scene.open',{url:await currentReleaseFixture()});state=await call('scene.inspect');const root=state.objects.find(n=>!n.parent);await call('scene.select',{ids:[root.hash]});await call('view.set',{single:true,shading:'solid',mode:'object',focus:root.hash});const whole=await call('diagnostics.frame',{frames:4}),cpu=whole.frames.map(f=>f.cpuMs).sort((a,b)=>a-b);check('1000 object grouped selection avoids quadratic material and hierarchy scans',cpu[2]<80,{frames:whole});const mesh=state.objects.filter(n=>n.type==='mesh').at(-1);await call('scene.select',{ids:[mesh.hash]});await call('view.solo',{enabled:true});await call('view.set',{single:true,shading:'solid',mode:'object',focus:mesh.hash});const frames=await call('diagnostics.frame',{frames:6}),times=frames.frames.map(f=>f.cpuMs).sort((a,b)=>a-b);check('1000 object Solo renders one mesh without rescanning all authoring records',state.objects.length===1000&&+(await page.locator('#frame-engine-canvas').getAttribute('data-visible-meshes'))===1&&times[3]<50,{frames});await call('view.solo',{enabled:false});}else if(heavy)skipped.push({fixture:'release-1000-10m.hash',reason:'Run node tests/scenes/generate-release.mjs --stress to generate the local heavy scene'});
+  await call('scene.open',{url:'tests/scenes/morph-hands.hash'});state=await call('scene.inspect');const finger=state.objects.find(o=>o.type==='mesh'),tagIndex=finger.tags.findIndex(t=>t.kind==='morph');await page.locator(`[data-id="${finger.id}"] [data-tag="${tagIndex}"]`).click();check('Morph mode buttons match the original order',(await page.locator('[data-morph-modes] button').allTextContents()).join(',')==='Solve,Modelling,Edit');check('Morph Solve has no Add or Capture buttons',await page.locator('#morph-add,#morph-capture').count()===0);await page.locator('[data-mode="Modelling"]').click();await page.locator('[data-pose-value]').first().waitFor({state:'hidden'});check('Morph Modelling hides all pose fields',await page.locator('[data-pose-value]').count()===0);await page.locator('[data-mode="Edit"]').click();await page.locator('#morph-add').waitFor({state:'visible'});await call('animation.inspect');check('Morph Edit starts its own timeline at 50 like the original',(await call('animation.inspect')).frame===50&&await page.locator('#morph-add').isVisible()&&await page.locator('#tlTotal').isDisabled());const first=page.locator('[data-pose-value]').first();await first.fill('25');await first.press('Enter');check('Morph Edit value scrubs the pose time',(await call('animation.inspect')).frame===25);await page.locator('[data-mode="Solve"]').click();await page.waitForTimeout(400);await call('diagnostics.frame',{frames:1});const value=page.locator('[data-pose-value]').first();await value.fill('60');await value.press('Enter');await call('diagnostics.frame',{frames:1});check('Morph value change retains tag attributes without a yellow bounds flash',await page.locator('[data-morph-modes]').isVisible()&&await page.locator('[data-pose-value]').count()===3&&await page.locator('.frame-bounds-flash:visible').count()===0);
+  await call('scene.open',{url:'tests/scenes/morph-hands.hash'});state=await call('scene.inspect');const patch=state.objects.find(n=>n.type==='spline_patch'&&n.name.startsWith('Finger')),source=state.objects.find(n=>n.parent===patch.hash&&n.type==='spline');await page.locator(`[data-id="${patch.id}"] [data-tag="${patch.tags.findIndex(t=>t.kind==='morph')}"]`).click();await page.locator('[data-mode="Edit"]').click();await page.locator('#morph-add').waitFor({state:'visible'});const patchState=await call('scene.inspect');check('Patch Morph Edit selects its editable source child',patchState.objects.find(n=>n.hash===source.hash).selected&&patchState.selection.mode==='vertex');const cage=(await call('spline.inspect',{id:patch.hash})).data,firstKey=Object.keys(cage.vertices)[0],at=(await call('view.project',{id:source.hash,point:cage.vertices[firstKey]})).screen;await page.mouse.click(...at);await call('diagnostics.frame',{frames:1});check('Selecting patch control points retains the Morph tag Attributes',await page.locator('[data-morph-modes]').isVisible()&&await page.locator('[data-pose-value]').count()===3);
+  await call('scene.open',{url:'tests/scenes/morph-hands.hash'});state=await call('scene.inspect');const polygonFinger=state.objects.find(n=>n.type==='mesh');await call('morph.edit',{id:polygonFinger.hash,action:'set',values:{'Proximal':50}});const sourcePose=await call('diagnostics.mesh',{id:polygonFinger.hash,geometry:true});await call('scene.select',{ids:[polygonFinger.hash]});await call('edit.copy');await call('morph.edit',{id:polygonFinger.hash,action:'set',values:{'Proximal':75}});const pasted=(await call('edit.paste')).objects[0],pastedPose=await call('diagnostics.mesh',{id:pasted.hash,geometry:true});check('Polygon Morph clipboard retains source-time pose without applying it twice',pastedPose.positionsSHA256===sourcePose.positionsSHA256&&pasted.tags.find(t=>t.kind==='morph').params['Proximal']===50);await call('edit.history',{action:'undo'});await call('edit.history',{action:'redo'});check('Polygon Morph copy Redo restores the neutral GPU reference and pose',(await call('diagnostics.mesh',{id:pasted.hash,geometry:true})).positionsSHA256===sourcePose.positionsSHA256);const authored=await call('scene.export',{includeData:true});await call('scene.open',{name:'posed-fingers.hash',base64:authored.base64});check('Posed polygon Morph copy round trips through HASH',(await call('diagnostics.mesh',{id:pasted.hash,geometry:true})).positionsSHA256===sourcePose.positionsSHA256);
+  if(heavy&&await exists('release-1000-10m.hash')){await call('scene.open',{url:await currentReleaseFixture()});state=await call('scene.inspect');const root=state.objects.find(n=>!n.parent);await call('scene.select',{ids:[root.hash]});await call('view.set',{single:true,shading:'solid',mode:'object',focus:root.hash});const whole=await call('diagnostics.frame',{frames:4}),cpu=whole.frames.map(f=>f.cpuMs).sort((a,b)=>a-b);check('1000 object grouped selection avoids quadratic material and hierarchy scans',cpu[2]<80,{frames:whole});const mesh=state.objects.filter(n=>n.type==='mesh').at(-1);await call('scene.select',{ids:[mesh.hash]});await call('view.solo',{enabled:true});await call('view.set',{single:true,shading:'solid',mode:'object',focus:mesh.hash});const frames=await call('diagnostics.frame',{frames:6}),times=frames.frames.map(f=>f.cpuMs).sort((a,b)=>a-b);check('1000 object Solo renders one mesh without rescanning all authoring records',state.objects.length===1000&&+(await page.locator('#frame-engine-canvas').getAttribute('data-visible-meshes'))===1&&times[3]<50,{frames});await call('view.solo',{enabled:false});}else if(heavy)skipped.push({fixture:'release-1000-10m.hash',reason:'Missing local reference tests/scenes/release-1000-10m.hash'});
   await clear();return {pass:true,checks,skipped};
  }catch(error){await page.screenshot({path:fileURLToPath(new URL('./results/followup-failure.png',import.meta.url))}).catch(()=>{});return {pass:false,checks,skipped,error:error.stack};}
 }
-  return {followupChecks};
-})();
-export {followupChecks};
 
-// --- october-regressions.mjs ---
-const {octoberChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function octoberChecks(page){
+// October regressions
+export async function octoberChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),inspect=id=>call('spline.inspect',{id}),project=async(id,point)=>(await call('view.project',{id,point})).screen;
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;};
  const clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},editable=async(type,params={})=>{if(['square','circle'].includes(type))await call('view.set',{index:2,single:true});const n=await call('scene.create',{type,params});return call('scene.convert',{id:n.hash});},choose=(n,mode,components=[])=>call('scene.select',{ids:[n.hash],mode,...components.length?{components}:{}});
@@ -1440,14 +1309,9 @@ const {octoberChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.keyboard.up('Control');await page.keyboard.up('Shift');await page.keyboard.up('Alt');await page.mouse.up();}
 }
-  return {octoberChecks};
-})();
-export {octoberChecks};
 
-// --- october23-feedback.mjs ---
-const {october23Checks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october23Checks(page){
+// October23 feedback
+export async function october23Checks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,limit,fn)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return result;};
@@ -1520,14 +1384,9 @@ const {october23Checks} = (() => {
   await clear();return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {october23Checks};
-})();
-export {october23Checks};
 
-// --- october24-precision.mjs ---
-const {october24PrecisionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24PrecisionChecks(page){
+// October24 precision
+export async function october24PrecisionChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await page.keyboard.press('Escape');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{mode:'object',quantize:false,snap:false,pivot:false});},frames=()=>page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok))));
  const image=()=>page.evaluate(async()=>{await frameEngine.draw(true);const r=frameEngine.renderer,d=r.device,pitch=Math.ceil(r.width*4/256)*256,b=d.createBuffer({size:pitch*r.height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const e=d.createCommandEncoder();e.copyTextureToBuffer({texture:r.cachedColor},{buffer:b,bytesPerRow:pitch},[r.width,r.height]);d.queue.submit([e.finish()]);await b.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(b.getMappedRange()),hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');b.unmap();return hash;}finally{b.destroy();}});
  try{
@@ -1546,13 +1405,9 @@ const {october24PrecisionChecks} = await (async () => {
   const rendered=await call('diagnostics.frame',{frames:6});check('Precision revision has bounded native CPU and GPU frame times',rendered.timestampQueries&&rendered.frames.every(f=>f.cpuMs<100&&f.gpuMs<100),rendered);timings.push({name:'Precision revision native frames',...rendered});await clear();return {pass:true,checks,timings};
  }catch(e){await page.mouse.up();return {pass:false,checks,timings,error:e.stack};}
 }
-  return {october24PrecisionChecks};
-})();
-export {october24PrecisionChecks};
 
-// --- october24-interaction.mjs ---
+// October24 interaction
 const {october24InteractionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   async function october24InteractionChecks(page){
 const checks=[],timings=[];
 const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
@@ -1573,10 +1428,10 @@ try{
  await run('Single soft vertex exposes rotation and scaling',async()=>{const {n,vs}=await spline();await call('view.set',{index:2,single:true,focus:n.hash});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[vs[0]]});let g=await gizmo();check('Hard point remains move only',g.parts.every(p=>p.startsWith('move')),g.parts);await call('spline.tangents',{id:n.hash,vertices:[vs[0]],action:'soft'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[vs[0]]});g=await gizmo();check('Soft point exposes scale and rotation',g.parts.some(p=>p.startsWith('scale'))&&g.parts.some(p=>p.startsWith('rotate')),g.parts);const a=await handle('scale0');const before=(await call('spline.inspect',{id:n.hash})).data;await drag(a,[a[0]+25,a[1]]);const after=(await call('spline.inspect',{id:n.hash})).data;check('Scaling changes tangents without moving the vertex',near(before.vertices[vs[0]],after.vertices[vs[0]])&&JSON.stringify(before.segments)!==JSON.stringify(after.segments),{before,after});await call('edit.history',{action:'undo'});await page.keyboard.press('KeyE');const p=await project(n.hash,before.vertices[vs[0]]);await drag(p,[p[0]+20,p[1]-15]);const moved=(await call('spline.inspect',{id:n.hash})).data;check('Soft vertex drag keeps priority over center scale',!near(before.vertices[vs[0]],moved.vertices[vs[0]])&&JSON.stringify(before.segments)===JSON.stringify(moved.segments),{before:before.vertices[vs[0]],after:moved.vertices[vs[0]]});});
  await run('Perspective axis tick snapping',async()=>{for(const components of [false,true]){await clear();let n;if(components){const s=await spline();n=s.n;await call('scene.select',{ids:[n.hash],mode:'vertex',components:s.vs.slice(0,2)});}else n=await call('scene.create',{type:'cube'});await call('view.set',{index:0,single:true,focus:n.hash,snap:true,coordinates:'world'});const g=await gizmo(),a=await handle('move0'),axis=g.basis[0].map(v=>v*g.signs[0]),major=10**Math.ceil(Math.log10(120*g.unit)),minor=major/10,step=minor/g.unit>=10?minor:major;const goal=g.pivot.map((v,k)=>v+axis[k]*step*2),p=await project(null,g.pivot),q=await project(null,goal),length=Math.hypot(q[0]-p[0],q[1]-p[1]),b=[a[0]+q[0]-p[0]+(q[0]-p[0])/length*2,a[1]+q[1]-p[1]+(q[1]-p[1])/length*2];await drag(a,b);const after=await gizmo();check((components?'Vertex':'Object')+' snaps to a displayed axis tick',near(after.pivot,goal,.001),{actual:after.pivot,goal,step});}});
  await run('Symmetry disabled axes preserve source frame',async()=>{const n=await call('scene.create',{type:'cube'});await call('transform.set',{channel:'position',axis:0,value:170});await call('view.set',{pivot:true});await call('transform.set',{channel:'position',axis:0,value:210});await call('view.set',{pivot:false});const before=(await call('scene.inspect')).objects.find(o=>o.hash===n.hash);const sym=await call('scene.create',{type:'symmetry',inputs:[n.hash],params:{X:false,Y:false,Z:false}});const d=await call('diagnostics.replicas',{id:sym.hash});check('Unreflected copy keeps source bounds',near(d.copies[0].worldMatrix,before.worldMatrix),{before,replicas:d});});
- await run('Z frames hovered view',async()=>{const n=await call('scene.create',{type:'cube'});await call('view.set',{index:0,single:false});const r=await page.locator('.view[data-view="1"]').boundingBox();await page.mouse.move(r.x+r.width*.7,r.y+r.height*.7);await page.keyboard.press('KeyZ');await call('scene.inspect');check('Hovered Top view receives Z',(await call('scene.inspect')).view.index===1,(await call('scene.inspect')).view);});
+ await run('Z frames hovered view',async()=>{await call('scene.create',{type:'cube'});await call('view.set',{index:0,single:false});const r=await page.locator('.view[data-view="1"]').boundingBox();await page.mouse.move(r.x+r.width*.7,r.y+r.height*.7);await page.keyboard.press('KeyZ');await call('scene.inspect');check('Hovered Top view receives Z',(await call('scene.inspect')).view.index===1,(await call('scene.inspect')).view);});
  await run('Empty click clears spline components and owner',async()=>{for(const mode of ['vertex','edge']){await clear();const {n,data,vs,es}=await spline();await call('view.set',{index:2,single:true,focus:n.hash});await call('scene.select',{ids:[n.hash],mode,components:[mode==='vertex'?vs[0]:es[0]]});const r=await page.locator('#frame-engine-canvas').boundingBox();await page.mouse.click(r.x+25,r.y+25);let st=await call('scene.inspect');check(mode+' empty click clears the complete selection',!st.objects.some(o=>o.selected)&&!st.selection.splines.some(e=>e.components.length),st.selection);const at=await project(n.hash,mode==='vertex'?data.vertices[vs[0]]:[0,-50,0]);await page.mouse.click(...at);st=await call('scene.inspect');check(mode+' first click selects only the owner',st.objects.some(o=>o.hash===n.hash&&o.selected)&&!st.selection.splines.some(e=>e.components.length),st.selection);await page.mouse.click(...at);st=await call('scene.inspect');check(mode+' next click selects the component',st.selection.splines.some(e=>e.components.length),st.selection);}});
  await run('Polygon mode treats standalone spline as object',async()=>{const {n}=await spline();await call('view.set',{mode:'polygon',focus:n.hash});await call('scene.select',{ids:[n.hash],mode:'polygon'});await page.mouse.click(...await project(n.hash,[0,-50,0]));const st=await call('scene.inspect');check('Raw spline never selects a polygon cell',st.objects.some(o=>o.hash===n.hash&&o.selected)&&!st.selection.splines.some(e=>e.components.length),st.selection);});
- await run('Perspective tangent uses click then drag',async()=>{const {n,data,vs,es}=await spline();await call('spline.tangents',{id:n.hash,vertices:[vs[0]],action:'soft'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[vs[0]]});await call('view.set',{index:0,single:true,focus:n.hash});const before=(await call('spline.inspect',{id:n.hash})).data,e=before.segments[es[0]],key='h:'+es[0]+':ha',point=before.vertices[e.a].map((v,k)=>v+e.ha[k]*(.5/.5522847498307936));let a=await project(n.hash,point);await drag(a,[a[0]+20,a[1]+12]);let after=(await call('spline.inspect',{id:n.hash})).data;check('First press selects the tangent without modifying it',near(before.segments[es[0]].ha,after.segments[es[0]].ha),{selection:(await call('scene.inspect')).selection});a=await project(n.hash,point);await page.mouse.click(...a);await call('scene.inspect');a=await project(n.hash,point);await drag(a,[a[0]+20,a[1]+12]);after=(await call('spline.inspect',{id:n.hash})).data;check('Selected tangent drags on the next press',!near(before.segments[es[0]].ha,after.segments[es[0]].ha),{before:before.segments[es[0]].ha,after:after.segments[es[0]].ha});});
+ await run('Perspective tangent uses click then drag',async()=>{const {n,data,vs,es}=await spline();await call('spline.tangents',{id:n.hash,vertices:[vs[0]],action:'soft'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[vs[0]]});await call('view.set',{index:0,single:true,focus:n.hash});const before=(await call('spline.inspect',{id:n.hash})).data, e=before.segments[es[0]], point=before.vertices[e.a].map((v,k)=>v+e.ha[k]*(.5/.5522847498307936));let a=await project(n.hash,point);await drag(a,[a[0]+20,a[1]+12]);let after=(await call('spline.inspect',{id:n.hash})).data;check('First press selects the tangent without modifying it',near(before.segments[es[0]].ha,after.segments[es[0]].ha),{selection:(await call('scene.inspect')).selection});a=await project(n.hash,point);await page.mouse.click(...a);await call('scene.inspect');a=await project(n.hash,point);await drag(a,[a[0]+20,a[1]+12]);after=(await call('spline.inspect',{id:n.hash})).data;check('Selected tangent drags on the next press',!near(before.segments[es[0]].ha,after.segments[es[0]].ha),{before:before.segments[es[0]].ha,after:after.segments[es[0]].ha});});
  await run('Touch gizmo transforms the selected object',async()=>{const n=await call('scene.create',{type:'cube'});await call('view.set',{index:2,single:true,mode:'object',focus:n.hash});const a=await handle('move0'),before=(await gizmo()).pivot,cdp=await page.context().newCDPSession(page);try{await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:a[0],y:a[1],id:7}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:a[0]+36,y:a[1],id:7}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await page.waitForFunction(()=>!frameEngine.transforming);await call('scene.inspect');const after=(await gizmo()).pivot;check('Native touch drag moves gizmo owner',after[0]>before[0]+1,{before,after});}finally{await cdp.detach();}});
  await run('Top projection and inverse pointer agree',async()=>{const n=await call('scene.create',{type:'cube'});await call('view.set',{index:1,single:true,mode:'object',focus:n.hash});const origin=await project(null,[0,0,0]),x=await project(null,[20,0,0]),z=await project(null,[0,0,20]);check('Top has +X right and +Z up',x[0]>origin[0]&&z[1]<origin[1],{origin,x,z});await page.keyboard.press('KeyE');const a=await handle('move2'),before=(await gizmo()).pivot;await drag(a,[a[0],a[1]-30]);const after=(await gizmo()).pivot;check('Dragging blue axis upward increases world Z',after[2]>before[2]&&Math.abs(after[1]-before[1])<1e-8,{before,after});const printer=pluginEnabled('3d-printer')?await call('scene.create',{type:'printer'}):n;const p=await project(printer.hash,[0,0,0]),q=await project(printer.hash,[0,0,100]);check('Owner local +Z shares the upward Top direction',q[1]<p[1],{p,q});});
  await run('Native marker pixel size and picking radius',async()=>{const {n,data,vs,es}=await spline();await call('view.set',{index:2,single:true,mode:'vertex',focus:n.hash});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[vs[0]]});await page.mouse.move(20,20);const at=await project(n.hash,data.vertices[vs[0]]),size=await markerSize(page,at,'yellow');check('Selected spline vertex is a 5 CSS px square',Math.abs(size.width/size.dpr-5)<.1&&Math.abs(size.height/size.dpr-5)<.1,size);const hits=await page.evaluate(([x,y])=>[9,11].map(dx=>!!frameEngine.hitSpline(x-dx,y,false,true)),at);check('Spline vertex uses 10px radius independently of sprite size',hits[0]&&!hits[1],hits);await call('spline.tangents',{id:n.hash,vertices:[vs[0]],action:'soft'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:['h:'+es[0]+':ha']});const d=(await call('spline.inspect',{id:n.hash})).data,e=d.segments[es[0]],point=d.vertices[e.a].map((v,k)=>v+e.ha[k]*(.5/.5522847498307936)),tangent=await markerSize(page,await project(n.hash,point),'yellow');check('Selected tangent is a 5 CSS px square',Math.abs(tangent.width/tangent.dpr-5)<.1&&Math.abs(tangent.height/tangent.dpr-5)<.1,tangent);});
@@ -1596,8 +1451,6 @@ async function splineData(n){return (await call('spline.inspect',{id:n.hash})).d
 }
 async function markerSize(page,at,color){return page.evaluate(async([at,color])=>{await frameEngine.draw(true);const r=frameEngine.renderer,texture=r.cachedColor,rect=document.querySelector('#frame-engine-canvas').getBoundingClientRect(),dpr=texture.width/rect.width,x=Math.floor((at[0]-rect.left)*dpr)-12,y=Math.floor((at[1]-rect.top)*dpr)-12,buffer=r.device.createBuffer({size:256*24,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),encoder=r.device.createCommandEncoder();encoder.copyTextureToBuffer({texture,origin:[x,y]},{buffer,bytesPerRow:256},[24,24]);r.device.queue.submit([encoder.finish()]);await buffer.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(buffer.getMappedRange()),xs=[],ys=[],bgra=texture.format.startsWith('bgra');for(let j=0;j<24;j++)for(let i=0;i<24;i++){const k=j*256+i*4,R=bytes[k+(bgra?2:0)],G=bytes[k+1],B=bytes[k+(bgra?0:2)];if(R>240&&(color==='orange'?G>110&&G<140:G>170&&G<220)&&B<35){xs.push(i);ys.push(j);}}buffer.unmap();buffer.destroy();return {width:xs.length?Math.max(...xs)-Math.min(...xs)+1:0,height:ys.length?Math.max(...ys)-Math.min(...ys)+1:0,count:xs.length,dpr};},[at,color]);}
 
-
-
 async function nativeHoverSize(page,at){
  return page.evaluate(async ([x,y])=>{
   const canvas=document.getElementById('frame-engine-canvas'),rect=canvas.getBoundingClientRect();
@@ -1614,10 +1467,8 @@ async function nativeHoverSize(page,at){
 })();
 export {october24InteractionChecks};
 
-// --- october24-geometry.mjs ---
-const {october24GeometryChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24GeometryChecks(page){
+// October24 geometry
+export async function october24GeometryChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await page.keyboard.press('Escape');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},raw=id=>page.evaluate(id=>frameEngine.readGeometry(id).then(r=>({vertices:Array.from(r.vertices),indices:Array.from(r.indices)})),id),topology=g=>{const counts=new Map();for(let i=0;i<g.indices.length;i+=3)for(let j=0;j<3;j++){const a=g.indices[i+j],b=g.indices[i+(j+1)%3],key=Math.min(a,b)+':'+Math.max(a,b);counts.set(key,(counts.get(key)||0)+1);}return {boundary:[...counts.values()].filter(n=>n===1).length,nonmanifold:[...counts.values()].filter(n=>n>2).length};};
  try{
   await clear();let n=await call('scene.create',{type:'cube'});n=await call('scene.convert',{id:n.hash});let d=(await call('spline.inspect',{id:n.hash})).data;await call('spline.tangents',{id:n.hash,vertices:Object.keys(d.vertices),action:'soft'});d=(await call('spline.inspect',{id:n.hash})).data;
@@ -1631,14 +1482,9 @@ const {october24GeometryChecks} = await (async () => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {october24GeometryChecks};
-})();
-export {october24GeometryChecks};
 
-// --- october24-editor.mjs ---
-const {october24EditorChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24EditorChecks(page){
+// October24 editor
+export async function october24EditorChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},flush=()=>page.evaluate(async()=>{await FrameSpline.flush();await frameEngine.selectionQueue;await frameEngine.draw(true);}),clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});};
  try{
   for(const view of [0,1,2,3]){await clear();await call('view.set',{index:view,single:true,mode:'object'});await page.locator('#btnSpline').click();check('Draw activation creates no object '+view,(await state()).objects.length===0);await page.keyboard.press('Escape');check('Empty Draw cancel creates no object '+view,(await state()).objects.length===0);await page.locator('#btnSpline').click();await page.mouse.move(400,350);await page.mouse.down();await page.mouse.move(430,325,{steps:4});await page.mouse.up();check('Draft point and tangent have no document object '+view,(await state()).objects.length===0&&await page.locator('#frame-spline-draft rect').count()===3);await page.keyboard.press('Escape');check('Draft cancel clears preview '+view,(await state()).objects.length===0&&await page.locator('#frame-spline-draft').count()===0);await page.locator('#btnSpline').click();await page.mouse.move(400,350);await page.mouse.down();await page.mouse.move(430,325,{steps:4});await page.mouse.up();await measure('Publish first Draw segment '+view,1800,async()=>{await page.mouse.click(600,450);await flush();});let s=await state(),n=s.objects.find(o=>o.type==='spline');check('First segment creates one selected spline '+view,s.objects.length===1&&n.selected&&n.spline.segments===1&&n.spline.vertices===2,s);let d=(await call('spline.inspect',{id:n.hash})).data,first=Object.keys(d.vertices)[0];check('Draft outgoing tangent becomes segment handle '+view,Object.values(d.segments).some(e=>e.a===first&&Math.hypot(...e.ha)>0),d);await page.keyboard.press('Escape');s=await state();check('Draw finish keeps Vertex mode and owner '+view,s.selection.mode==='vertex'&&s.objects[0].selected&&s.selection.bounds,s.selection);await page.mouse.move(500,400);await page.keyboard.press('Control+a');await page.keyboard.press('Delete');await flush();check('Deleting last segment removes spline '+view,(await state()).objects.length===0);await call('edit.history',{action:'undo'});check('Undo restores last deleted spline '+view,(await state()).objects.length===1);await call('edit.history',{action:'undo'});check('First segment creation is one Undo '+view,(await state()).objects.length===0);await call('edit.history',{action:'redo'});check('Redo restores first segment '+view,(await state()).objects[0]?.spline.segments===1);}
@@ -1649,14 +1495,9 @@ const {october24EditorChecks} = (() => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.keyboard.up('Control');await page.mouse.up();}
 }
-  return {october24EditorChecks};
-})();
-export {october24EditorChecks};
 
-// --- october24-latency.mjs ---
-const {october24LatencyChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24LatencyChecks(page){
+// October24 latency
+export async function october24LatencyChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{mode:'object',snap:false,quantize:false,pivot:false,coordinates:'world'});},frames=()=>page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)))),gizmo=async()=>{await frames();return page.evaluate(()=>frameEngine.gizmoState);};
  try{
   await clear();const text=await call('scene.create',{type:'text',params:{text:'Frame modeling'}}),spline=await call('scene.convert',{id:text.hash}),base=(await call('spline.inspect',{id:spline.hash})).data,vertices=Object.keys(base.vertices);await call('scene.select',{ids:[spline.hash],mode:'vertex',components:vertices});
@@ -1673,14 +1514,9 @@ const {october24LatencyChecks} = await (async () => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.mouse.up();}
 }
-  return {october24LatencyChecks};
-})();
-export {october24LatencyChecks};
 
-// --- october25-feedback.mjs ---
-const {october25Checks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october25Checks(page){
+// October25 feedback
+export async function october25Checks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},frames=()=>page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)))),project=async(id,point)=>(await call('view.project',{id,point})).screen;
  const clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{index:1,single:true,mode:'object',coordinates:'object',snap:false,quantize:false,pivot:false});};
  const drag=async(a,b,key)=>{if(key)await page.keyboard.down(key);try{await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:6});await page.mouse.up();await state();await frames();}finally{if(key)await page.keyboard.up(key);}};
@@ -1730,14 +1566,9 @@ const {october25Checks} = await (async () => {
   const native=await call('diagnostics.frame',{frames:5});check('Revised viewport retains native CPU and GPU frame budgets',native.timestampQueries&&native.frames.every(f=>f.cpuMs<100&&f.gpuMs<100),native);timings.push({name:'October25 native frames',...native});await clear();return {pass:true,checks,timings};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:e.stack};}
 }
-  return {october25Checks};
-})();
-export {october25Checks};
 
-// --- october25-workflow-details.mjs ---
-const {workflowDetailChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function workflowDetailChecks(page){const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{index:2,single:true,mode:'object',snap:false,quantize:false,pivot:false,uv:false,shading:'solid-wire'});},project=async(id,point)=>(await call('view.project',{id,point})).screen,drag=async(a,b,button='left',key)=>{if(key)await page.keyboard.down(key);try{await page.mouse.move(...a);await page.mouse.down({button});await page.mouse.move(...b,{steps:6});await page.mouse.up({button});await state();}finally{if(key)await page.keyboard.up(key);}},gizmo=async()=>{await call("diagnostics.frame",{frames:1});return page.evaluate(()=>frameEngine.gizmoState);},handle=async(part)=>(await gizmo()).handles.find(h=>h.part===part).suggested;
+// October25 workflow details
+export async function workflowDetailChecks(page){const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{index:2,single:true,mode:'object',snap:false,quantize:false,pivot:false,uv:false,shading:'solid-wire'});},project=async(id,point)=>(await call('view.project',{id,point})).screen,drag=async(a,b,button='left',key)=>{if(key)await page.keyboard.down(key);try{await page.mouse.move(...a);await page.mouse.down({button});await page.mouse.move(...b,{steps:6});await page.mouse.up({button});await state();}finally{if(key)await page.keyboard.up(key);}},gizmo=async()=>{await call("diagnostics.frame",{frames:1});return page.evaluate(()=>frameEngine.gizmoState);},handle=async(part)=>(await gizmo()).handles.find(h=>h.part===part).suggested;
 try{
  await clear();let a=await call('scene.create',{type:'spline'});const data=await page.evaluate(()=>{const K=FrameSpline.K(),d=K.createSplineData(),v=[[-40,-40,0],[40,-40,0],[40,40,0],[-40,40,0]].map(p=>K.addSplineVertex(d,p)),q=K.addSplineSequence(d,true);v.forEach((a,i)=>K.addSplineSegment(d,q,a,v[(i+1)%4]));return d;});await call('spline.replace',{id:a.hash,data});const patch=await call('scene.create',{type:'spline_patch',inputs:[a.hash]});let mat=await call('material.create',{name:'Cell green',params:{h:120,s:80,l:50}});await call('view.set',{index:0,mode:'polygon',focus:patch.hash});await call('scene.select',{ids:[a.hash],mode:'polygon',components:['cell:0']});await page.evaluate(async([hash,uid])=>frameAssignMaterial(nodes.find(n=>n.nativeHash===hash).id,materials.findIndex(m=>m.uid===uid)),[a.hash,mat.uid]);await state();let app=await call('diagnostics.appearance',{id:patch.hash});check('Selected authored spline cell creates a masked material on its Patch owner',app.materials.find(m=>m.material===mat.uid)?.triangles===2,app);
  for(const modifier of ['Control','Shift']){await call('scene.select',{ids:[a.hash],mode:'polygon',components:['cell:0']});let at=await handle('move2');await measure(modifier+' spline-cell material propagation',2000,()=>drag(at,[at[0]+20,at[1]-25],'left',modifier));const s=await state(),owner=s.objects.find(o=>o.hash===patch.hash);app=await call('diagnostics.appearance',{id:patch.hash});check(modifier+' spline topology carries the material to all derived cells',app.materials.find(m=>m.material===mat.uid)?.triangles===owner.mesh.triangles,{app,mesh:owner.mesh});await call('edit.history',{action:'undo'});app=await call('diagnostics.appearance',{id:patch.hash});check(modifier+' spline Undo restores original polygon material mask',app.materials.find(m=>m.material===mat.uid)?.triangles===2,app);}
@@ -1746,7 +1577,7 @@ try{
  await clear();const V=[-50,-50,-50,50,-50,-50,50,50,-50,-50,50,-50,-50,-50,50,50,-50,50,50,50,50,-50,50,50],I=[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,0,4,7,0,7,3,1,2,6,1,6,5];a=await call('mesh.create',{vertices:V,indices:I});await call('view.set',{index:0,mode:'edge',focus:a.hash});await call('scene.select',{ids:[a.hash],mode:'edge'});let at=await project(a.hash,[0,50,50]);await page.evaluate(()=>frameEngine.polygonTool('closeHole'));await page.mouse.move(...at);await page.waitForFunction(()=>!!document.querySelector('#frame-polygon-guide path'));c=(await state()).view.camera;await page.mouse.down();await page.mouse.move(at[0]+35,at[1]+25,{steps:6});check('Close Hole ghost hides during view navigation',await page.locator('#frame-polygon-guide path').count()===0);await page.mouse.up();await state();check('Close Hole highlighted boundary allows orbit without filling',(await state()).view.camera.some((v,i)=>v!==c[i])&&(await call('diagnostics.mesh',{id:a.hash})).triangles===10&&(await state()).selection.tool==='closeHole');await call('view.set',{index:2,focus:a.hash});at=await project(a.hash,[0,50,50]);await page.mouse.move(...at);await page.waitForFunction(()=>!!document.querySelector('#frame-polygon-guide path'));c=(await state()).view.camera;await drag(at,[at[0]+25,at[1]+20]);check('Close Hole boundary drag pans an orthographic view',(await state()).view.camera.some((v,i)=>v!==c[i])&&(await call('diagnostics.mesh',{id:a.hash})).triangles===10);await page.locator('#btnVertexMode').click();await state();check('Any mode action exits Close Hole',!(await state()).selection.tool);for(const tool of ['loop','closeHole','lineCut']){for(const action of ['Escape','right']){await page.evaluate(tool=>frameEngine.polygonTool(tool),tool);if(action==='Escape')await page.keyboard.press('Escape');else await page.mouse.click(150,150,{button:'right'});await state();check(tool+' exits on '+action,!(await state()).selection.tool);await page.keyboard.press('Escape');}}
  await clear();await call('scene.open',{url:'tests/scenes/material-models/BoxTextured.glb'});let s=await state();a=s.objects.find(o=>o.mesh);const image=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=c.height=16;const x=c.getContext('2d');for(let i=0;i<16;i++){x.fillStyle=i%4<2?'#ddd':'#222';x.fillRect(i,0,1,16);}return c.toDataURL().split(',')[1];});mat=await call('material.create',{name:'Signed bump',params:{heightBump:-125,bump:100}});await call('material.assign',{id:a.hash,material:mat.uid});await call('material.texture',{material:mat.uid,slot:'baseColor',base64:image});await call('material.texture',{material:mat.uid,slot:'normal',base64:image});await page.locator('#tabMaterialMgr').click();check('Bump row is absent while Normal remains available',await page.locator('#heightLab').count()===0&&await page.locator('#inpBump').isVisible());let saved=await call('scene.export',{includeData:true});await call('scene.open',{base64:saved.base64,name:'signed-bump.hash'});check('Signed Bump survives native HASH roundtrip',(await state()).materials.find(m=>m.uid===mat.uid)?.heightBump===-125);await call('material.texture',{material:mat.uid,slot:'baseColor',remove:true});await page.locator('#tabMaterialMgr').click();const normalOnly=await page.locator('#bumpLab').boundingBox(),aoOnly=await page.locator('#aoLab').boundingBox();check('Absent Bump leaves AO adjacent to Normal',Math.abs(aoOnly.y-normalOnly.y-19)<.1,{normalOnly,aoOnly});await call('material.texture',{material:mat.uid,slot:'baseColor',base64:image});await call('scene.select',{ids:[a.hash],mode:'polygon'});await page.mouse.move(150,150);await page.keyboard.press('Control+a');await state();const uvBefore=await call('diagnostics.appearance',{id:a.hash,corners:Array.from({length:36},(_,i)=>i)});await call('view.set',{index:0,focus:a.hash});let uvAt=await handle('move2');await measure('Copy textured polygons',2000,()=>drag(uvAt,[uvAt[0]+20,uvAt[1]-20],'left','Control'));const uvAfter=await call('diagnostics.appearance',{id:a.hash,corners:Array.from({length:36},(_,i)=>i)});check('Copied polygons retain original UV corners and receive new UV storage',uvAfter.uv?.corners===uvBefore.uv.corners*2&&JSON.stringify(uvAfter.uv.samples)===JSON.stringify(uvBefore.uv.samples),{before:uvBefore.uv,after:uvAfter.uv});await call('edit.history',{action:'undo'});check('Textured topology Undo restores original UV bytes',(await call('diagnostics.appearance',{id:a.hash})).uv.sha256===uvBefore.uv.sha256);await call('edit.history',{action:'redo'});check('Textured topology Redo restores copied UV bytes',(await call('diagnostics.appearance',{id:a.hash})).uv.sha256===uvAfter.uv.sha256);await clear();await call('scene.open',{url:'tests/scenes/material-models/BoxTextured.glb'});s=await state();check('Cleanup fixture really has a user material at index zero',s.materials[0].name!=='Default',s.materials.map(m=>m.name));await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});check('Deleting imported owners prunes their unused index-zero material',!(await state()).materials.some(m=>m.name!=="Default"));await call('material.create',{name:'Unused palette entry'});await page.locator('#tabMaterials').click();await measure('Remove unused including imported index-zero material',1000,async()=>{await page.locator('#tabDelUnused').click();await state();});check('Cleanup leaves no unused library material cards',await page.locator('.mat-card').count()===0,(await state()).materials);
  await clear();a=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,40,40,0,-40,40,0],indices:[0,1,2,0,2,3]});await call('view.set',{index:2,mode:'polygon',focus:a.hash});await call('scene.select',{ids:[a.hash],mode:'polygon'});let faceAt=await project(a.hash,[20,-20,0]);await call('selection.pick',{x:faceAt[0],y:faceAt[1]});const unused=await call('material.create',{name:'Deleted face material',params:{h:35,s:90,l:50}});await call('scene.select',{ids:[a.hash],mode:'polygon'});await call('selection.pick',{x:faceAt[0],y:faceAt[1]});await page.evaluate(async([hash,uid])=>frameAssignMaterial(nodes.find(n=>n.nativeHash===hash).id,materials.findIndex(m=>m.uid===uid)),[a.hash,unused.uid]);await state();const deleted=await call('mesh.edit',{id:a.hash,op:'delete',mode:'polygon',faces:[0]});a={...a,hash:deleted.id};check('Deleting selected faces retains the now-empty selection tag for history',(await call('diagnostics.appearance',{id:a.hash})).materials.some(m=>m.material===unused.uid&&m.triangles===0));await page.locator('#tabMaterials').click();await measure('Cleanup empty face-material selection',1000,async()=>{await page.locator('#tabDelUnused').click();await state();});check('Explicit cleanup removes materials referenced only by empty masks',!(await state()).materials.some(m=>m.uid===unused.uid)&&!(await state()).objects.find(o=>o.hash===a.hash).tags.some(t=>t.mask));
- await clear();a=await call('scene.create',{type:'cube'});await call('view.set',{index:0,focus:a.hash});const camera=await call('scene.create',{type:'render',params:{realtime:'off'}});await call('scene.create',{type:'infinite'});await call('scene.create',{type:'target'});await call('scene.select',{ids:[a.hash]});const helpers=page.locator('.frame-light-helpers[data-view="0"]');check('Light/Target helpers are visible before rendering',await helpers.isVisible());await call('render.start');check('Camera preview hides helper SVGs',!await helpers.isVisible());check('Camera preview keeps object transform gizmos visible',await page.locator('.frame-gizmo[data-view="0"]').isVisible());await call('render.stop');await state();check('Stopping render restores helpers',await helpers.isVisible());
+ await clear();a=await call('scene.create',{type:'cube'});await call('view.set',{index:0,focus:a.hash});await call('scene.create',{type:'render',params:{realtime:'off'}});await call('scene.create',{type:'infinite'});await call('scene.create',{type:'target'});await call('scene.select',{ids:[a.hash]});const helpers=page.locator('.frame-light-helpers[data-view="0"]');check('Light/Target helpers are visible before rendering',await helpers.isVisible());await call('render.start');check('Camera preview hides helper SVGs',!await helpers.isVisible());check('Camera preview keeps object transform gizmos visible',await page.locator('.frame-gizmo[data-view="0"]').isVisible());await call('render.stop');await state();check('Stopping render restores helpers',await helpers.isVisible());
  // Perspective quantStep depends on camera-to-gizmo distance, independent of Top ortho zoom.
  await clear();const qc=await call('scene.create',{type:'cube',params:{'size x':20,'size y':20,'size z':20}});
  await call('view.set',{index:1,single:true,focus:qc.hash});const orthoBase=(await state()).view.camera.slice();
@@ -1762,18 +1593,13 @@ try{
  check('Perspective quantStep ignores Top ortho zoom changes',Math.abs(qAfterOrtho-qFar)<1e-12,{qFar,qAfterOrtho});
  await clear();return {pass:true,checks,timings};
 }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack};}}
-  return {workflowDetailChecks};
-})();
-export {workflowDetailChecks};
 
-// --- october26-editor.mjs ---
-const {october26EditorChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october26EditorChecks(page){
+// October26 editor
+export async function october26EditorChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},near=(a,b,t=1e-6)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<t),clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{index:2,single:true,mode:'object',coordinates:'world',pivot:false,snap:false,quantize:false,shading:'solid-wire'});},project=async(id,point)=>(await call('view.project',{id,point})).screen,drag=async(a,b,key)=>{if(key)await page.keyboard.down(key);try{await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:6});await page.mouse.up();await state();}finally{if(key)await page.keyboard.up(key);}},handle=async(part)=>{await call('diagnostics.frame',{frames:1});return page.evaluate(part=>frameEngine.gizmoState.handles.find(h=>h.part===part)?.suggested,part);},square=async()=>{let n=await call('scene.create',{type:'square'});n=await call('scene.convert',{id:n.hash});return n;},quad=()=>call('mesh.create',{vertices:[-40,-40,0,40,-40,0,40,40,0,-40,40,0],indices:[0,1,2,0,2,3]});
  try{
-  await clear();let n=await quad();const larger=await call('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0,30,0,0,40,0,0,30,10,0],indices:[0,1,2,3,4,5]});await call('view.set',{index:2,focus:n.hash,mode:'vertex'});await call('scene.select',{ids:[n.hash],mode:'vertex'});let at=await project(n.hash,[-40,-40,0]);await page.mouse.dblclick(...at);check('Connected selection survives a larger shared frontier allocation',(await state()).selection.counts.reduce((a,b)=>a+b,0)===4,(await state()).selection);
-  await clear();n=await square();let data=(await call('spline.inspect',{id:n.hash})).data,vs=Object.keys(data.vertices),es=Object.keys(data.segments),edge=data.segments[es[0]],mid=data.vertices[edge.a].map((v,k)=>(v+data.vertices[edge.b][k])/2);await call('view.set',{index:2,mode:'edge',focus:n.hash});await call('scene.select',{ids:[n.hash],mode:'edge',components:[]});await page.evaluate(()=>{window.__doubleTargets=[];document.addEventListener('dblclick',e=>__doubleTargets.push(e.target.id||e.target.tagName),true);});at=await project(n.hash,mid);await measure('Double click through newly appearing spline gizmo',1000,async()=>{await page.mouse.dblclick(...at);await state();});check('Double click selects only authored connected spline edges',(await state()).selection.components.length===4,{selection:(await state()).selection,targets:await page.evaluate(()=>__doubleTargets)});
+  await clear();let n=await quad();await call('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0,30,0,0,40,0,0,30,10,0],indices:[0,1,2,3,4,5]});await call('view.set',{index:2,focus:n.hash,mode:'vertex'});await call('scene.select',{ids:[n.hash],mode:'vertex'});let at=await project(n.hash,[-40,-40,0]);await page.mouse.dblclick(...at);check('Connected selection survives a larger shared frontier allocation',(await state()).selection.counts.reduce((a,b)=>a+b,0)===4,(await state()).selection);
+  await clear();n=await square();let data=(await call('spline.inspect',{id:n.hash})).data, es=Object.keys(data.segments), edge=data.segments[es[0]], mid=data.vertices[edge.a].map((v,k)=>(v+data.vertices[edge.b][k])/2);await call('view.set',{index:2,mode:'edge',focus:n.hash});await call('scene.select',{ids:[n.hash],mode:'edge',components:[]});await page.evaluate(()=>{window.__doubleTargets=[];document.addEventListener('dblclick',e=>__doubleTargets.push(e.target.id||e.target.tagName),true);});at=await project(n.hash,mid);await measure('Double click through newly appearing spline gizmo',1000,async()=>{await page.mouse.dblclick(...at);await state();});check('Double click selects only authored connected spline edges',(await state()).selection.components.length===4,{selection:(await state()).selection,targets:await page.evaluate(()=>__doubleTargets)});
   await call('view.set',{mode:'vertex'});for(const key of ['Control','Shift'])for(const vertices of [[edge.a],[edge.a,edge.b]]){await call('scene.select',{ids:[n.hash],mode:'vertex',components:vertices});const before=(await call('spline.inspect',{id:n.hash})).data;at=await handle('move0');await measure(key+' '+vertices.length+' spline vertex drag',1500,()=>drag(at,[at[0]+35,at[1]],key));const after=(await call('spline.inspect',{id:n.hash})).data,addedV=Object.keys(after.vertices).filter(v=>!before.vertices[v]),addedE=Object.keys(after.segments).filter(e=>!before.segments[e]);check(key+' lone vertex moves without topology',vertices.length!==1||addedV.length===0&&addedE.length===0&&!near(before.vertices[vertices[0]],after.vertices[vertices[0]]),{addedV,addedE});check(key+' vertex-defined edge '+(key==='Control'?'copies detached segment':'extrudes with two walls'),vertices.length!==2||(key==='Control'?addedV.length===2&&addedE.length===1:addedV.length===2&&addedE.length===3&&Object.values(after.segments).filter(e=>addedE.includes(e.id)&&addedV.includes(e.a)!==addedV.includes(e.b)).length===2),{addedV,addedE});await call('edit.history',{action:'undo'});check(key+' drag exact single Undo',JSON.stringify((await call('spline.inspect',{id:n.hash})).data)===JSON.stringify(before));}
   await clear();n=await quad();await call('view.set',{index:2,mode:'vertex',focus:n.hash});for(const key of ['Control','Shift'])for(const vertices of [[0],[0,1]]){await call('scene.select',{ids:[n.hash],mode:'vertex',components:vertices});const before=await call('diagnostics.mesh',{id:n.hash,geometry:true});at=await handle('move0');await measure(key+' '+vertices.length+' polygon vertex drag',2000,()=>drag(at,[at[0]+35,at[1]],key));const after=await call('diagnostics.mesh',{id:n.hash,geometry:true});check(key+' polygon vertex topology follows edge selection',vertices.length===1?after.vertices===4&&after.triangles===2&&after.positionsSHA256!==before.positionsSHA256:after.vertices===6&&after.triangles===4,{before,after});await call('edit.history',{action:'undo'});check(key+' polygon drag exact Undo',(await call('diagnostics.mesh',{id:n.hash,geometry:true})).positionsSHA256===before.positionsSHA256);}
   await call('scene.select',{ids:[n.hash],mode:'vertex',components:[0]});await page.mouse.click(...await project(n.hash,[15,0,0]));let selection=(await state()).selection;check('Clicking an empty part of the surface clears vertices and retains the owner',selection.counts.reduce((a,b)=>a+b,0)===0&&selection.objects.includes(n.hash),selection);
@@ -1811,14 +1637,9 @@ const {october26EditorChecks} = (() => {
   await clear();n=await quad();await call('view.set',{index:2,focus:n.hash});const A=await project(n.hash,[-15,-30,0]),B=await project(n.hash,[-15,30,0]);const cut=await measure('Finite Line Cut',1500,()=>call('mesh.edit',{id:n.hash,op:'lineCut',line:[A,B]}));check('Line Cut preserves geometry validity',(await call('diagnostics.mesh',{id:cut.id,geometry:true})).indicesValid);await clear();return {pass:true,checks,timings};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:e.stack};}
 }
-  return {october26EditorChecks};
-})();
-export {october26EditorChecks};
 
-// --- october28-feedback.mjs ---
-const {october28Checks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october28Checks(page){
+// October28 feedback
+export async function october28Checks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await call('animation.pause');const s=await state(),ids=s.objects.filter(n=>!n.parent).map(n=>n.hash);if(ids.length)await call('scene.delete',{ids});},cmd=(id,operation,args={})=>call('plugins.command',{id,operation,args});
  try{
   await clear();let rejected=false;try{await call('animation.loop',{enabled:'yes'});}catch{rejected=true;}check('Loop validates before mutation',rejected&&!(await call('animation.inspect')).loop);await call('animation.loop',{enabled:true});check('Loop API uses the native pressed toggle',await page.locator('#tlLoop').getAttribute('aria-pressed')==='true');await call('animation.loop',{enabled:false});check('Save As button is removed',await page.locator('#btnSaveAs').count()===0);await call('mesh.create',{vertices:[-60,-20,0,-20,-20,0,-60,20,0,20,-20,0,60,-20,0,20,20,0],indices:[0,1,2,3,4,5]});
@@ -1832,20 +1653,15 @@ const {october28Checks} = await (async () => {
   const forces=await timed('Confinement evaluates constant radial forces',15000,()=>cmd(h,'inspect',{forces:true,runtime:true}));let badForce=false;try{await cmd(h,'settings',{Confinement:-1});}catch{badForce=true;}check('Negative Confinement rejects before mutation',badForce&&(await state()).objects.find(n=>n.hash===h).params.Confinement===.001);check('Each atom has the same inward force magnitude',forces.atoms.every(atom=>{const f=atom.force,p=atom.position;return Math.abs(Math.hypot(...f)-.001)<1e-7&&f.every((v,k)=>Math.abs(v+.001*p[k]/Math.hypot(...p))<1e-7);}),forces);await cmd(h,'step',{timeFs:20});const moved=await cmd(h,'inspect',{runtime:true});check('Confinement moves free atoms toward the pivot',moved.atoms[0].position[0]>-10&&moved.atoms[1].position[0]<10&&moved.atoms[2].position[1]<10,moved);
   await cmd(h,'settings',{Confinement:0});const disabled=await cmd(h,'inspect',{forces:true});check('Zero Confinement adds no force',disabled.atoms.every(atom=>Math.hypot(...atom.force)<1e-9));await cmd(h,'settings',{Confinement:.002});const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'confinement.hash',base64:saved.base64});check('Confinement and pivot survive HASH',(await state()).objects.find(o=>o.hash===h).params.Confinement===.002);
   await call('animation.seek',{frame:0});await page.locator('#tlTotal').fill('1');await page.locator('#tlTotal').press('Enter');await page.locator('#tlLoop').click();await page.locator('#tlPlay').click();await page.waitForFunction(()=>timelineSpeed>0&&document.querySelector('#tlSpeed').textContent.includes('×'));await page.waitForTimeout(500);const looping=await call('animation.inspect'),physical=await cmd(h,'status');check('Loop continues physics past the timeline end',looping.playing&&physical.timeFs>2,{looping,physical});check('Speed replaces frame while playing',await page.locator('#tlSpeed').textContent()!=='frame');await page.locator('#tlPlay').click();await call('animation.pause');check('Pause restores the frame label',await page.locator('#tlSpeed').textContent()==='frame');await page.locator('#tlLoop').click();await call('animation.seek',{frame:0});await page.locator('#tlPlay').click();await page.waitForFunction(()=>document.querySelector('#tlPlay').getAttribute('aria-pressed')==='false');check('Without Loop simulation stops at the final frame',!(await call('animation.inspect')).playing);
-  const cold=await page.context().newPage();try{await cold.goto(new URL('index.html',page.url()).href);await ready(cold);const openTime=performance.now();await cold.locator('#frameSceneFile').setInputFiles(fileURLToPath(new URL('./scenes/atomic-tube-impact.hash',import.meta.url)));await cold.waitForFunction(()=>document.querySelector('#obInner .ob-row[data-type="atomic"]')&&!document.querySelector('#app').inert);await cold.waitForTimeout(600);const initial=await cold.locator('#frame-engine-canvas').screenshot();await cold.evaluate(()=>frameEngine.draw(true));await cold.waitForTimeout(100);const redrawn=await cold.locator('#frame-engine-canvas').screenshot();check('Cold Atomic Open renders before navigation or API settlement',initial.equals(redrawn),{initial:initial.length,redrawn:redrawn.length,ms:performance.now()-openTime});timings.push({name:'Cold Atomic file input to visible settled atoms',ms:performance.now()-openTime,budget:3000});}finally{await cold.close();}
+  const cold=await page.context().newPage();try{await cold.goto(new URL('index.html',page.url()).href);await ready(cold);const openTime=performance.now();await cold.locator('#frameSceneFile').setInputFiles(fileURLToPath(new URL('../scenes/atomic-tube-impact.hash',import.meta.url)));await cold.waitForFunction(()=>document.querySelector('#obInner .ob-row[data-type="atomic"]')&&!document.querySelector('#app').inert);await cold.waitForTimeout(600);const initial=await cold.locator('#frame-engine-canvas').screenshot();await cold.evaluate(()=>frameEngine.draw(true));await cold.waitForTimeout(100);const redrawn=await cold.locator('#frame-engine-canvas').screenshot();check('Cold Atomic Open renders before navigation or API settlement',initial.equals(redrawn),{initial:initial.length,redrawn:redrawn.length,ms:performance.now()-openTime});timings.push({name:'Cold Atomic file input to visible settled atoms',ms:performance.now()-openTime,budget:3000});}finally{await cold.close();}
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {october28Checks};
-})();
-export {october28Checks};
 
-// --- november3-feedback.mjs ---
-const {solidLinesChecks, november3Checks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// November3 feedback
   // The public nine modes encode two independent controls: Surface (solid/render/off) x Lines (isoparms/wire/off).
 // Keep this oracle separate from the runtime's mode mapping and click handlers.
-async function solidLinesChecks(page,check){
+export async function solidLinesChecks(page,check){
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const mode=(surface,lines)=>surface==='render'?({wire:'render-wire',isoparms:'render-isoparms',off:'render'})[lines]:({wire:surface==='solid'?'solid-wire':'wireframe',isoparms:surface==='solid'?'solid-isoparms':'isoparms',off:surface==='solid'?'solid':'off'})[lines];
  const inspect=async()=>({view:(await call('scene.inspect')).view,ui:await page.evaluate(()=>({solid:document.querySelector('#btnSolid').getAttribute('aria-pressed'),surface:document.querySelector('#btnSolid').dataset.surface,title:document.querySelector('#btnSolid').title,lines:document.querySelector('#btnShading').getAttribute('aria-label'),pressed:document.querySelector('#btnShading').getAttribute('aria-pressed')}))});
@@ -1882,7 +1698,7 @@ async function solidLinesChecks(page,check){
  await call('scene.delete',{ids:[light.hash,mesh.hash]});await call('view.set',{index:0,single:true,mode:'object',shading:'solid'});
 }
 
-async function november3Checks(page){
+export async function november3Checks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect');
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;};
@@ -1950,7 +1766,7 @@ async function november3Checks(page){
    await measure((adjacent?'Triangle':'Quad')+' Bridge gesture',1200,async()=>{await page.mouse.down();await page.mouse.move(...b,{steps:6});await page.waitForTimeout(60);check('Bridge highlights both edges',await page.locator('#frame-polygon-guide path').getAttribute('d').then(d=>(d.match(/M/g)||[]).length===2));await page.mouse.up();await state();});n=(await state()).objects.find(o=>o.type==='mesh');check('Bridge creates expected triangle count',n.mesh.triangles===before+(adjacent?1:2),n.mesh);check('Bridge disables after release',!(await state()).selection.tool);await call('edit.history',{action:'undo'});check('Bridge Undo restores original topology',(await state()).objects.find(o=>o.type==='mesh').mesh.triangles===before);
   }
   // Viewing navigation is independent of both UI history and component geometry history.
-  await clear();n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,0,50,0],indices:[0,1,2]});await call('view.set',{index:0,single:true,focus:n.hash});const camera=await call('scene.create',{type:'render',params:{realtime:'off'}});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[2]});await call('transform.set',{channel:'position',axis:0,value:20});
+  await clear();n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,0,50,0],indices:[0,1,2]});await call('view.set',{index:0,single:true,focus:n.hash});await call('scene.create',{type:'render',params:{realtime:'off'}});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[2]});await call('transform.set',{channel:'position',axis:0,value:20});
   await page.mouse.move(280,300);await page.mouse.down({button:'middle'});await page.mouse.move(330,325,{steps:5});await page.mouse.up({button:'middle'});await state();const view=(await state()).view.camera;await call('edit.history',{action:'undo'});check('Geometry Undo preserves navigated camera',(await state()).view.camera.every((v,i)=>Math.abs(v-view[i])<1e-8),{view,after:(await state()).view.camera});await call('edit.history',{action:'redo'});check('Geometry Redo preserves navigated camera',(await state()).view.camera.every((v,i)=>Math.abs(v-view[i])<1e-8));
   await call('scene.update',{id:n.hash,name:'renamed'});await page.mouse.move(280,300);await page.mouse.down({button:'middle'});await page.mouse.move(310,320,{steps:4});await page.mouse.up({button:'middle'});await state();const uiView=(await state()).view.camera;await call('edit.history',{action:'undo'});check('UI Undo preserves camera navigation',(await state()).view.camera.every((v,i)=>Math.abs(v-uiView[i])<1e-8));
   await page.evaluate(()=>window.__pendingHistory=snapshot());await page.mouse.move(280,300);await page.mouse.down({button:'middle'});await page.mouse.move(315,330,{steps:4});await page.mouse.up({button:'middle'});await state();const during=(await state()).view.camera;await page.evaluate(h=>{nodes.find(n=>n.nativeHash===h).name='after navigation';checkpoint(__pendingHistory);render();delete window.__pendingHistory;},n.hash);await call('edit.history',{action:'undo'});check('Navigation during a pending transaction stays outside Undo',(await state()).view.camera.every((v,i)=>Math.abs(v-during[i])<1e-8));
@@ -1962,9 +1778,6 @@ async function november3Checks(page){
   await clear();return {pass:true,checks,timings};
  }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack,debug:await page.evaluate(()=>({creases:document.querySelector('#frame-engine-canvas').dataset.creases,meshes:frameEngine.scene.meshes.map(m=>({hash:m.hashId,copy:!!m.replicaMatrix,n:m.normalCount,parts:m.parts?.length,matching:!m.replicaSource||m.replicaParts===m.replicaSource.parts,normals:m.normals===m.replicaSource?.normals,alias:m.renderIndices===m.replicaSource?.renderIndices}))}))};}
 }
-  return {solidLinesChecks, november3Checks};
-})();
-export {solidLinesChecks, november3Checks};
 
 export const viewportGizmoBrowserStages = [
   {id: "numericDisplayBrowser", run: numericDisplayBrowserChecks},

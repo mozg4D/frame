@@ -175,7 +175,6 @@ public:
     void resetPlaybackClock() { playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; }
     bool lastAdvanceWrappedLoop() const { return lastAdvanceWrappedLoop_; }
     bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }
-    f64  lastPlaybackSpeed() const { return lastPlaybackSpeed_; }
 
     // Evaluates animated parent / entity world transform chain at `frame` read-only (preserving shear & reflection)
     Mat4d evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
@@ -260,7 +259,6 @@ private:
     PointBindingMap               pointBindings_;
     u64                           revision_ = 1;
     f64                           playbackAccumSec_ = 0.0;
-    f64                           lastPlaybackSpeed_ = 1.0;
     bool                          lastAdvanceWrappedLoop_ = false;
     bool                          lastAdvanceSteppedFrame_ = false;
 };

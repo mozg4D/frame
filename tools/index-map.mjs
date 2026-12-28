@@ -28,7 +28,7 @@ const LANDMARKS = [
   ['createFrameHTMLPackage', /\bfunction\s+createFrameHTMLPackage\s*\(/, 'HTML Player packager'],
   ['FrameHash / createFrameHashCodec', /\bfunction\s+createFrameHashCodec\s*\(/, 'Binary HASH & FrameValue codec'],
   ['FrameNormalMaps', /\bconst\s+FrameNormalMaps\s*=/, 'WGSL normal-from-albedo estimator'],
-  ['frameObjectPalette / NUMERIC_CONSTANTS', /\bconst\s+frameObjectPalette\s*=/, 'Palette, gizmo opacity & numeric parser'],
+  ['frameObjectPalette / numericExpressionValue', /\bconst\s+frameObjectPalette\s*=/, 'Palette, gizmo opacity & numeric parser'],
   ['frameChannels / frameEvaluateAnimation', /\blet\s+frameChannels\s*=/, 'Animation tracks, transactions & evaluator'],
   ['CURVE_GIZMO / framePaintCurves', /\bconst\s+CURVE_GIZMO\s*=/, 'Curves editor, gizmo & 2D/3D dependency views'],
   ['framePopupDocumentURL / Doc window', /\bfunction\s+framePopupDocumentURL\s*\(/, 'Popup shell URLs & Doc window geometry/host'],

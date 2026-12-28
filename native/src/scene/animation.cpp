@@ -524,7 +524,6 @@ void AnimationSystem::clear() {
     pointBindings_.clear();
     timeline_ = TimelineState{};
     playbackAccumSec_ = 0.0;
-    lastPlaybackSpeed_ = 1.0;
     lastAdvanceWrappedLoop_ = false;
     lastAdvanceSteppedFrame_ = false;
     ++revision_;
@@ -1342,7 +1341,6 @@ bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     if (playbackAccumSec_ + 1e-6 < stepSec) {
         return false; // Fixed-step 60 fps cadence: wait until next 1/60s tick
     }
-    lastPlaybackSpeed_ = std::clamp(stepSec / std::max(playbackAccumSec_, 1e-6), 0.01, 1.0);
     // Advance strictly 1 integer frame per step without skipping physical frames on heavy load
     playbackAccumSec_ = std::min(playbackAccumSec_ - stepSec, stepSec * 0.5);
     if (playbackAccumSec_ < 0.0) playbackAccumSec_ = 0.0;

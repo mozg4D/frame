@@ -1,18 +1,14 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {webcrypto, createHash} from "node:crypto";
 import {extractCommandCatalog, extractBetween, extractStatement, extractFunction, replaceCode} from "./source-extract.mjs";
-import {readFile, readdir, writeFile, mkdir} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
+import {readFile, readdir} from "node:fs/promises";
 
-// --- texture-history-fixture.mjs ---
+// Texture history fixture
 const {textureHistoryFixture} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // CPU-only DOM/render adapters; codec, transactions, material records and Undo are extracted from the tested main-based runtime.
-
-
-
 
 const id=i=>i.toString(16).padStart(32,'0');
 const line=(html,start)=>extractStatement(html,start);
@@ -38,15 +34,9 @@ function textureHistoryFixture(html){
 })();
 export {textureHistoryFixture};
 
-// --- texture-dnd-source-contract.mjs ---
-const {textureDndSourceContractChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Texture dnd source contract
+const {textureDndSourceContractChecks} = (() => {
   // Structural verification of save/history/material entry points and shipped texture inputs.
-
-
-
-
-
 
 const root=new URL('../',import.meta.url),sha=value=>createHash('sha256').update(value).digest('hex');
 const REQUIRED_FUNCTIONS=[
@@ -79,9 +69,8 @@ async function textureDndSourceContractChecks(){
 })();
 export {textureDndSourceContractChecks};
 
-// --- texture-slot-drag.mjs ---
-const {textureSlotDragChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Texture slot drag
+const {textureSlotDragChecks} = (() => {
   const line=(s,a)=>extractStatement(s,a);
 const range=(s,a,b)=>extractBetween(s,a,b);
 const plain=v=>JSON.parse(JSON.stringify(v)),slots={map:'colorAsset',opacityMap:'opacityAsset',emissionAsset:'emissionAsset',roughAsset:'roughAsset',metalAsset:'metalAsset',normalAsset:'normalAsset',aoAsset:'aoAsset'};
@@ -246,7 +235,9 @@ async function textureSlotDragChecks(){
   const c=fixture(html),m=c.materials[1],other=c.addMaterial();c.renderTextures();c.run(line(html,'textureInput.onchange='));let release;c.textureTarget={slot:'roughAsset',material:m};c.textureInput.files=[{name:'picker.png',type:'image/png',arrayBuffer:()=>new Promise(r=>release=()=>r(new Uint8Array([1]).buffer))}];const task=c.textureInput.onchange();assert.equal(c.$('texGrid').children[0].title,'picker.png');c.activeMaterial=2;c.textureTarget={slot:'normalAsset',material:other};release();await task;assert.ok(m.roughAsset);assert.equal(other.normalAsset,undefined);assert.equal(c.frameMaterialAssets.size,1);
  });
  await test('Cached but undecoded library image waits before object assignment, preserving one image',async()=>{
-  const c=fixture(html),owner=c.object(1,1),card=c.textureCard('textures/loading.png','Loading'),img=c.textureImages.get('textures/loading.png');img.complete=false;img.naturalWidth=0;let release;c.decodeWait=new Promise(r=>release=r);const before=c.snapshot();c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth);return false;};const task=c.assignTexture(owner.id,'textures/loading.png');await Promise.resolve();assert.equal(c.decodes,1);assert.deepEqual(c.snapshot(),before);assert.equal(c.undoStack.length,0);release();await task;assert.equal(c.materials[owner.tags[0].material].map,img);assert.equal(c.imageCreates,1);assert.equal(c.undoStack.length,1);
+  const c=fixture(html), owner=c.object(1,1);
+  c.textureCard('textures/loading.png','Loading');
+  const img=c.textureImages.get('textures/loading.png');img.complete=false;img.naturalWidth=0;let release;c.decodeWait=new Promise(r=>release=r);const before=c.snapshot();c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth);return false;};const task=c.assignTexture(owner.id,'textures/loading.png');await Promise.resolve();assert.equal(c.decodes,1);assert.deepEqual(c.snapshot(),before);assert.equal(c.undoStack.length,0);release();await task;assert.equal(c.materials[owner.tags[0].material].map,img);assert.equal(c.imageCreates,1);assert.equal(c.undoStack.length,1);
  });
  await test('Historical cached-image assignment without decode is rejected by the readiness oracle',async()=>{
   const c=fixture(html);c.run(replaceCode(range(html,'async function assignTexture(','const textureInput='),'const img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);','let img=textureImages.get(url);if(!img){img=new Image();img.src=url;await img.decode();textureImages.set(url,img);}'));const owner=c.object(1,1),img=c.frameMaterialImage('textures/loading.png');img.complete=false;img.naturalWidth=0;c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth,'Undecoded image reached material transaction');return false;};await assert.rejects(c.assignTexture(owner.id,'textures/loading.png'),/Undecoded image/);assert.equal(c.decodes,0);

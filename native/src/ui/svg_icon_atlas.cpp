@@ -180,7 +180,6 @@ void SvgIconAtlas::shutdown() {
     cpuAtlas_.clear();
     entries_.fill({});
     currentScale_      = 0.0f;
-    rasterizedCount_   = 0;
     dirty_             = false;
     atlasUploadedOnce_ = false;
     ctx_               = nullptr;
@@ -313,7 +312,6 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         cpuAtlas_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4u, 0u);
     }
     convertPbgraToStraightRgba(ptr, stride, cpuAtlas_.data(), kAtlasSize, kAtlasSize);
-    rasterizedCount_ = count;
     return count > 0;
 }
 

@@ -65,8 +65,6 @@ public:
     u32  materialCount() const { return materialCount_; }
     u64  syncedRevision() const { return syncedRevision_; }
     u32  decodedTextureCount() const { return static_cast<u32>(texturesByGuid_.size()); }
-    bool hasTransparentMaterials() const { return hasTransparentMaterials_; }
-    bool hasAlphaCutoutMaterials() const { return hasAlphaCutoutMaterials_; }
     bool isMaterialTransparent(u32 matId) const { return matId < matKindFlags_.size() && (matKindFlags_[matId] & 1u) != 0u; }
     bool isMaterialCutout(u32 matId) const { return matId < matKindFlags_.size() && (matKindFlags_[matId] & 2u) != 0u; }
 
@@ -89,8 +87,6 @@ private:
     u32               materialCapacity_ = 0;
     u32               materialCount_    = 0;
     u64               syncedRevision_   = 0;
-    bool              hasTransparentMaterials_ = false;
-    bool              hasAlphaCutoutMaterials_ = false;
     std::vector<u8>   matKindFlags_; // bit 0 = transparent, bit 1 = cutout
 
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;

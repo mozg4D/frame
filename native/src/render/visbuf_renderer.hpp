@@ -264,7 +264,6 @@ public:
     bool                 lastPickHasMeta() const { return lastPickMeta_.valid; }
     const CullStats&     lastCullStats() const { return lastCullStats_; }
     u32                  uploadedInstanceCount() const { return uploadedInstanceCount_; }
-    u32                  activeLightCount() const { return activeLightCount_; }
 
     // Overrides per-page worklist capacities (0 restores full hardware caps) for deterministic multi-page parity testing.
     void setWorklistLimitsForTest(u32 maxDrawMeshlets, u32 maxLargeItems, u32 maxOccluded) {

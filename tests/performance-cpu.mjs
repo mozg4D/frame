@@ -1,9 +1,9 @@
+import {zooFixture} from './scenes/zoo-fixture.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {webcrypto, createHash} from "node:crypto";
 import {extractBetween, extractFunction, extractStatement, replaceCode, hasCode, extractValue, countCode, extractScript, findCode} from "./source-extract.mjs";
-import {fileURLToPath} from "node:url";
 import {panelCage, beamCage} from "./scenes/generate-engineering-zoo.mjs";
 import {H, keySource} from "./hash-codec-fixture.mjs";
 import vm from "node:vm";
@@ -18,12 +18,10 @@ function actualSyncSource(html){
   ].join('\n');
 }
 
-// --- hash-address-cache.mjs ---
+// HASH address cache
 export async function hashAddressCacheChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const maps=[];let watching=false,lookups=0,longKeys=0;
 class ObservedMap extends Map{constructor(...args){super(...args);maps.push(this);}get(key){if(watching){lookups++;if(typeof key==='string'&&key.length>32)longKeys++;}return super.get(key);}}
@@ -48,20 +46,15 @@ check('Scoped address calculation reuses exact known masks and validates arbitra
  for(const bad of ['',null,'u'.repeat(32),'A'.repeat(32),id(0)+'0']){assert.throws(()=>H.addressOwner(bad),/Invalid HASH identifier/);assert.throws(()=>H.addressOwner(id(10))(bad),/Invalid HASH identifier/);}
 });
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/hash-address-cache.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("hashAddressCache", _logs, _exitCode);
+    return finalizeCapturedScript("hashAddressCache", _logs);
   })();
 }
 
-// --- hash-identifier-codec.mjs ---
+// HASH identifier codec
 export async function hashIdentifierCodecChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Source-executed identifier hot path; persisted HASH bytes remain identical.
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();'),exposed=replaceCode(source,'return Object.freeze({K,T,ZIP,PREDICT,address,addressOwner,newId,','return Object.freeze({idBytes,hex,K,T,ZIP,PREDICT,address,addressOwner,newId,');
 const H=Function(exposed+';return createFrameHashCodec();')(),checks=[];
@@ -70,22 +63,14 @@ await check('Every byte and10000 mixed lowercase identifiers preserve the native
 await check('Invalid types, uppercase, whitespace, nonhex and wrong lengths keep exact rejection',()=>{for(const id of [null,undefined,0,{},new String('0'.repeat(32)),'','0'.repeat(31),'0'.repeat(33),'A'.repeat(32),'g'.repeat(32),'0'.repeat(31)+'\n',' '.repeat(32),'１'.repeat(32)])assert.throws(()=>H.idBytes(id),/^Error: Invalid HASH identifier$/);});
 await check('Real HASH headers and record payloads remain byte-for-byte compatible with the previous codec',async()=>{const hexDecl=extractStatement(source,"const hex=bytes=>{let value='';"),idBytesFn=extractFunction(source,'idBytes');const legacy=Function(source.replace(hexDecl,"const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');").replace(idBytesFn,"function idBytes(id){if(typeof id!=='string'||!/^[0-9a-f]{32}$/.test(id))throw Error('Invalid HASH identifier');return Uint8Array.from({length:16},(_,i)=>parseInt(id.slice(i*2,i*2+2),16));}")+';return createFrameHashCodec();')();for(const record of [{id:H.K.all,type:H.T.ids,value:[H.K.matrix,H.K.spline,H.K.all]},{id:H.K.parameters,type:H.T.value,value:{x:-0,unicode:'Ковш 🚜',path:['panel','hose'],nested:{size:12.5}}},{id:H.K.name,type:H.T.text,value:'Engineering workload'}]){const a=await H.pack(record),b=await legacy.pack(record);assert.deepEqual(new Uint8Array(await a.blob.arrayBuffer()),new Uint8Array(await b.blob.arrayBuffer()));const index=await H.index(a.blob);assert.deepEqual(await H.read(a.blob,index.get(record.id)),record.value);}});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/hash-identifier-codec.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
-    return finalizeCapturedScript("hashIdentifierCodec", _logs, _exitCode);
+    return finalizeCapturedScript("hashIdentifierCodec", _logs);
   })();
 }
 
-// --- spline-codec-text-cache.mjs ---
-const {splineCodecTextCacheChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline codec text cache
   // Actual SLP1 codec: immutable UTF-8 caching must preserve every persisted byte.
 
-
-
-
-
-
-
-async function splineCodecTextCacheChecks(){
+export async function splineCodecTextCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),defs=extractBetween(html,'const approximation =','const generatorTypes ='),source=extractFunction(html,'createFrameSplineCodec'),loops=extractFunction(html,'frameCellLoops'),types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'],checks=[],details=[];assert(source.includes('splineTextBytes'));
  function codec(uncached=false){const counts={calls:0,bytes:0},native=new TextEncoder(),Encoder=class{encode(value){counts.calls++;const b=native.encode(value);counts.bytes+=b.length;return b;}};let code=replaceCode(source,'return {encode,decode};','return {encode,decode,readText:splineTextBytes,stats:()=>({entries:strings.size,bytes:stringBytes})};');if(uncached)code=replaceCode(replaceCode(code,'function splineTextBytes(value){','function splineTextBytes(value){return utf8.encode(value);'),'largeCage=vertices.length>4096','largeCage=false');const api=Function('types','TextEncoder','FrameParameters','const boltLabels={DIN912:"DIN 912"};'+defs+';const defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));'+loops+'\n'+code+';return createFrameSplineCodec(types);')(types,Encoder,{validate:()=>{}});return {api,counts};}
  async function check(name,fn){await fn();checks.push({name,pass:true});}
@@ -104,16 +89,28 @@ async function splineCodecTextCacheChecks(){
  await check('The committed engineering1k native authoring records re-encode byte-for-byte without fixture regeneration',async()=>{const blob=new Blob([await readFile(new URL('scenes/engineering-zoo-1000.hash',import.meta.url))]),index=await H.index(blob),ids=await H.read(blob,index.get(H.K.all)),f=codec();let count=0;for(const id of ids){const record=index.get(H.address(id,'spline'));if(!record)continue;const bytes=await H.read(blob,record),shape=f.api.decode(bytes);assert.deepEqual(f.api.encode(shape),bytes);count++;}assert(count>800);details.push({frozenAuthoringRecords:count,stringCache:f.api.stats()});});
  return {pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks,details};
 }
-  return {splineCodecTextCacheChecks};
-})();
-export {splineCodecTextCacheChecks};
 
-// --- zoo-metadata-work.mjs ---
+// Zoo metadata work
+async function zooReferenceChecks() {
+  const checks = [];
+  for (const kind of ['engineering', 'stress']) {
+    for (const count of [1000, 10000]) {
+      const {path, metadata} = await zooFixture(kind, count);
+      const bytes = await readFile(path);
+      assert.equal(bytes.length, metadata.bytes);
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), metadata.sha256);
+      const file = new Blob([bytes]), index = await H.index(file);
+      const ids = await H.read(file, index.get(H.K.all));
+      assert.equal(new Set(ids).size, count);
+      checks.push({name: kind + ' ' + count + ' frozen HASH bytes and unique owners', pass: true});
+    }
+  }
+  return {pass: true, checks};
+}
+
 export async function zooMetadataWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const take=(start,end)=>extractBetween(html,start,end);
 const checks=[];
@@ -151,14 +148,12 @@ check('Canonical object notifications and structure restore index 10000 mesh row
 });
 
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/zoo-metadata-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("zooMetadataWork", _logs, _exitCode);
+    return finalizeCapturedScript("zooMetadataWork", _logs);
   })();
 }
 
-// --- node-lookup.mjs ---
-const {nodeLookupChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function nodeLookupChecks(){
+// Node lookup
+export async function nodeLookupChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
@@ -197,16 +192,11 @@ const {nodeLookupChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {nodeLookupChecks};
-})();
-export {nodeLookupChecks};
 
-// --- transform-metadata-work.mjs ---
+// Transform metadata work
 export async function transformMetadataWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
 const take=(a,b)=>extractBetween(html,a,b);
 check('Camera-only and identical transform-option requests preserve cached measurements and emit no frame-change work',()=>{
@@ -255,16 +245,14 @@ check('Transform dependency notifications share one synchronous hierarchy read a
 });
 
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/transform-metadata-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("transformMetadataWork", _logs, _exitCode);
+    return finalizeCapturedScript("transformMetadataWork", _logs);
   })();
 }
 
-// --- transform-notification-work.mjs ---
+// Transform notification work
 export async function transformNotificationWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),commit=extractFunction(html,'commitFrames'),notify=extractBetween(html,'let previousTransformNotice=null;','function transformPoseScope('),finish=extractBetween(html,'function finishNumeric(','async function rescaleScene('),checks=[];
 const FrameWasmCore=await loadActualBrowserFrameWasmCore();
 function fixture(legacy=false){const env={FrameWasmCore,value:1,scene:null,poseEpoch:0,componentPivot:null,coreNumeric:{active:true},coordinateCache:{},metaUndo:[],firstSerial:FrameWasmCore.journal.last(),events:[],plugins:[],draws:[],trimmed:0,redoReleased:0,editSerial:Promise.resolve(),editDrag:{},snapshotFrames:()=>({value:env.value,pivot:env.componentPivot}),frameSnapshotsEqual:(a,b)=>a.value===b.value&&a.pivot===b.pivot,trimMetadataHistory:()=>env.trimmed++,releaseRedo:()=>env.redoReleased++,CustomEvent:class{constructor(type){this.type=type;}},FramePlugins:{dispatch:kind=>env.plugins.push(kind)},window:{dispatchEvent:e=>env.events.push({type:e.type,value:env.value,numeric:env.coreNumeric,pivot:env.componentPivot})},draw:dirty=>env.draws.push(dirty),FrameSpline:{finishTransform:()=>env.finishedSpline=true},finishMotion:()=>env.finishedMotion=true,editError:e=>{throw e;}};let api;env.restoreFrames=before=>{env.value=before.value;env.componentPivot=before.pivot;api.notifyTransformUI();};env.endTransform=()=>api.commitFrames({value:0,pivot:null});let body=finish;if(legacy)body=replaceCode(body,'if(!notified)notifyTransformUI();','notifyTransformUI();');api=Function('env','with(env){'+commit+'\n'+notify+'\n'+body+';return {commitFrames,notifyTransformUI,finishNumeric};}')(env);return {env,api};}
@@ -278,14 +266,12 @@ await check('Pending geometry completion retains immediate and eventual frame pu
 await check('Frame commit reports actual publication and an equal frame preserves Redo',()=>{const {env,api}=fixture();assert.equal(api.commitFrames({value:1,pivot:null}),false);assert.equal(env.redoReleased,0);assert.equal(api.commitFrames({value:0,pivot:null}),true);assert.equal(env.events.length,1);});
 await check('Actual scene rescale and automatic object/component pivots publish their final frame once',async()=>{const frameWasm=await loadActualBrowserFrameWasmCore(),FM=Function('return ('+extractValue(html,'const FM=')+')')(),wrappers=extractBetween(html,'async function rescaleScene(','let gpuEpoch=0;');for(const operation of ['rescale','objectPivot','componentPivot']){const {env}=fixture();Object.assign(env,{FM,FrameWasmCore:frameWasm,scene:{scale:1,center:[0,0,0]},editDrag:null,editFinishing:false,nativeIOBusy:false,selected:new Set(['id']),node:()=>({nativeHash:'hash'}),poseObjects:()=>[{hash:'hash',parent:null}],transformParent:()=>null,objectOccurrenceTransform:()=>null,objectLocal:()=>FM.I(),objectWorld:()=>FM.I(),objectPivot:()=>FM.I(),freezePivots(){},putFrame:()=>env.value++,syncPoseWorld(){},syncReplicas:()=>false,objectBoundsUnion:()=>({min:[0,0,0],max:[1,1,1]}),selectionBox:{min:[0,0,0],max:[1,1,1]},selectionFrame:()=>FM.I(),cameraRay:()=>({origin:[0,0,10]}),canvas:{clientWidth:100,clientHeight:100,getBoundingClientRect:()=>({left:0,top:0})},selectionScope:operation==='componentPivot'?'components':'objects',selectedRoots:()=>['hash']});const api=Function('env','with(env){'+commit+'\n'+notify+'\n'+wrappers+';return {rescaleScene,autoPivot};}')(env);if(operation==='rescale')await api.rescaleScene(.1);else api.autoPivot();assert.equal(env.events.length,1,operation);assert.equal(env.metaUndo.length,1,operation);assert.equal(env.draws.length,1,operation);assert.equal(env.events[0].pivot,env.componentPivot);}});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/transform-notification-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
-    return finalizeCapturedScript("transformNotificationWork", _logs, _exitCode);
+    return finalizeCapturedScript("transformNotificationWork", _logs);
   })();
 }
 
-// --- scene-bounds-reduction.mjs ---
-const {sceneBoundsReductionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function sceneBoundsReductionChecks(){
+// Scene bounds reduction
+export async function sceneBoundsReductionChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],source=extractFunction(html,'updateSceneBounds'),run=scene=>Function('scene',source+';updateSceneBounds();return scene;')(scene),check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   check('An empty scene preserves its last bounds',()=>{const scene={meshes:[],boundsMin:[1,2,3],boundsMax:[4,5,6]},lo=scene.boundsMin,hi=scene.boundsMax;run(scene);assert.equal(scene.boundsMin,lo);assert.equal(scene.boundsMax,hi);assert.equal(run(null),null);});
@@ -296,20 +282,11 @@ const {sceneBoundsReductionChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {sceneBoundsReductionChecks};
-})();
-export {sceneBoundsReductionChecks};
 
-// --- material-binding-cache.mjs ---
-const {materialBindingFixture, materialBindingCacheChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Material binding cache
+const {materialBindingFixture, materialBindingCacheChecks} = (() => {
   // CPU regression over the owning runtime functions. GPU resources below only
 // record writes/copies/bindings; this test makes no native GPU timing claim.
-
-
-
-
-
 
 function fixture(html){
  const extract=(name,next)=>extractBetween(html,'function '+name+'(','function '+next+'(');
@@ -401,10 +378,8 @@ async function materialBindingCacheChecks(root=new URL('../',import.meta.url)){
 })();
 export {materialBindingFixture, materialBindingCacheChecks};
 
-// --- mesh-render-group-cache.mjs ---
-const {meshRenderGroupCacheChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function meshRenderGroupCacheChecks(){
+// Mesh render group cache
+export async function meshRenderGroupCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const source=extractBetween(html,'function meshRenderGroups(','function releaseBorrowed('),poseSource=extractFunction(html,'poseUniform');
@@ -441,14 +416,9 @@ const {meshRenderGroupCacheChecks} = await (async () => {
   return {pass:true,native:false,checks,details};
  }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
 }
-  return {meshRenderGroupCacheChecks};
-})();
-export {meshRenderGroupCacheChecks};
 
-// --- render-material-frame-cache.mjs ---
-const {renderMaterialFrameCacheChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function renderMaterialFrameCacheChecks(){
+// Render material frame cache
+export async function renderMaterialFrameCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
   const range=(a,b)=>extractBetween(html,a,b),scope=range('let renderMaterialCache=','function appearanceId('),appearance=range('function appearanceId(','function appearanceTags('),uv=range('function appearanceUVTag(','function uploadImportedUV('),transparent=range('function materialTransparent(','function clearMaterialTransparency('),frame=range('let renderClipCache=','function renderFrameNow(');
@@ -466,14 +436,9 @@ const {renderMaterialFrameCacheChecks} = await (async () => {
   return {pass:true,native:false,checks,details};
  }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
 }
-  return {renderMaterialFrameCacheChecks};
-})();
-export {renderMaterialFrameCacheChecks};
 
-// --- material-thumbnail-cache.mjs ---
-const {materialThumbnailCacheChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function materialThumbnailCacheChecks(){
+// Material thumbnail cache
+export async function materialThumbnailCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const thumbSrc=extractFunction(html,'frameMaterialThumbnailStamp')+'\n'+extractFunction(html,'materialThumbnail');let encodes=0,draws=0;
@@ -496,20 +461,12 @@ const {materialThumbnailCacheChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {materialThumbnailCacheChecks};
-})();
-export {materialThumbnailCacheChecks};
 
-// --- instance-uv-bindings.mjs ---
+// Instance UV bindings
 export async function instanceUvBindingsChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Native-owner resolution and exact GPU copy commands; no hardware GPU executed.
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const uvBlock=extractBetween(html,'function appearanceUVTag(','function uploadImportedUV(');
@@ -527,14 +484,12 @@ copy.count=12;const resized=ensure(nested);assert.equal(resized.count,24);assert
 assert.equal(ensure(nested),resized);assert.equal(allocations.length,1,'subsequent occurrences reuse resized owner resource');
 tags.delete('copy');source.count=9;const sourceResized=ensure(copy);assert.equal(sourceResized.count,18);assert.equal(source.uvSource,sourceResized);assert.equal(ensure(nested),sourceResized);assert.equal(released.length,2);assert.equal(copies.length,2);
 console.log('PASS: Instance and nested UV ownership, nearest override precedence, canonical topology resizing, exact prefix GPU copy, zero tail and unchanged resource sharing (CPU only)');
-    return finalizeCapturedScript("instanceUvBindings", _logs, _exitCode);
+    return finalizeCapturedScript("instanceUvBindings", _logs);
   })();
 }
 
-// --- spline-display-lookup.mjs ---
-const {splineDisplayLookupChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function splineDisplayLookupChecks(){
+// Spline display lookup
+export async function splineDisplayLookupChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
@@ -556,20 +511,12 @@ const {splineDisplayLookupChecks} = await (async () => {
   return {pass:true,checks};
  }catch(error){return {pass:false,checks,error:error.stack};}
 }
-  return {splineDisplayLookupChecks};
-})();
-export {splineDisplayLookupChecks};
 
-// --- spline-highlight-work.mjs ---
+// Spline highlight work
 export async function splineHighlightWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the owning selection/highlight synchronizer without a native GPU.
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'let splineHighlightState=null;','function clearSplineWire('),checks=[];
 function fixture(count=10000){
@@ -584,20 +531,14 @@ check('Edge selection uploads highlights and switching back clears exactly befor
 check('New and same-count replacement displays allocate their current line flags in inactive modes',()=>{const f=fixture(3);f.sync();const before=f.counters.allocations;const next=f.display(1);f.displays.set('1',next);f.sync();assert.equal(f.counters.allocations,before+1);assert(next.lineFlags);const added=f.display(9);f.displays.set('9',added);f.sync();assert.equal(f.counters.allocations,before+2);assert(added.lineFlags);});
 check('Selected hover states remain exact in edge and polygon modes',()=>{const f=fixture(1);f.env.elementMode='polygon';f.env.objectSelection=['0'];f.env.splineHover={hash:'0',key:'edge',cell:true};const d=f.displays.get('0');d.selection.add('edge');f.sync();assert.equal(d.lineStates[0],3);f.env.splineHover=null;d.selectionRevision++;f.sync();assert.equal(d.lineStates[0],1);});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/spline-highlight-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("splineHighlightWork", _logs, _exitCode);
+    return finalizeCapturedScript("splineHighlightWork", _logs);
   })();
 }
 
-// --- spline-navigation-bounds.mjs ---
-const {splineNavigationBoundsChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline navigation bounds
+const {splineNavigationBoundsChecks} = (() => {
   // Exact owning navigation loop versus the same loop with its broadphase omitted.
 // No browser/GPU, fixtures on disk, alternate sampling or polygon scene.
-
-
-
-
-
 
 function runtime(html,FrameWasmCore){
  const FM=Function('return ('+extractValue(html,'const FM=')+')')();
@@ -678,10 +619,8 @@ async function splineNavigationBoundsChecks(){
 })();
 export {splineNavigationBoundsChecks};
 
-// --- replica-source-hierarchy.mjs ---
-const {replicaSourceHierarchyChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function replicaSourceHierarchyChecks(){
+// Replica source hierarchy
+export async function replicaSourceHierarchyChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const source=actualSyncSource(html),I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
@@ -699,14 +638,9 @@ const {replicaSourceHierarchyChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {replicaSourceHierarchyChecks};
-})();
-export {replicaSourceHierarchyChecks};
 
-// --- replica-visibility-work.mjs ---
-const {replicaVisibilityWorkChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function replicaVisibilityWorkChecks({html:providedHTML}={}){
+// Replica visibility work
+export async function replicaVisibilityWorkChecks({html:providedHTML}={}){
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const FrameWasmCore=await loadActualBrowserFrameWasmCore();
  const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
@@ -725,14 +659,9 @@ const {replicaVisibilityWorkChecks} = await (async () => {
   return {pass:true,native:false,checks,details};
  }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
 }
-  return {replicaVisibilityWorkChecks};
-})();
-export {replicaVisibilityWorkChecks};
 
-// --- selected-roots.mjs ---
-const {selectedRootsChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function selectedRootsChecks(){
+// Selected roots
+export async function selectedRootsChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const rootsBlock=extractBetween(html,'function roots(ids){','function treeOrder(');
@@ -757,14 +686,9 @@ const {selectedRootsChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {selectedRootsChecks};
-})();
-export {selectedRootsChecks};
 
-// --- selection-hierarchy-work.mjs ---
-const {selectionHierarchyChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function selectionHierarchyChecks(){
+// Selection hierarchy work
+export async function selectionHierarchyChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});},take=(start,end)=>extractBetween(html,start,end);
  try{
   let reads=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,nativeHash:'h'+i,parent:i?'n'+((i-1)>>1):null})),nodes=new Proxy(rows,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),selected=new Set(rows.map(n=>n.id));let call;
@@ -793,26 +717,19 @@ const {selectionHierarchyChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {selectionHierarchyChecks};
-})();
-export {selectionHierarchyChecks};
 
-// --- ai-selection-work.mjs ---
+// AI selection work
 export async function aiSelectionWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),line=extractFunction(extractFunction(html,'initializeFrameAI'),'choose');assert(line);
 const events=[],env={selected:new Set(['old']),focusId:'old',anchorId:'old',selectedTag:{owner:'old'},selectedTags:new Set(['old:0']),selectionArea:'viewport',FrameSpline:{setSelection:(...a)=>events.push(['spline',...a])},clearMotionSelection:()=>events.push(['motion']),refreshSelection:()=>events.push(['selection']),frameSyncMaterialUV:()=>events.push(['uv']),frameRefreshAnimationUI:()=>events.push(['animation']),frameSelectEngineObjects:()=>{events.push(['engine']);return 'selected';},render:()=>{throw Error('Selection must not dispatch documentChanged or request full-scene serialization/evaluation');}};vm.createContext(env);vm.runInContext(line,env);assert.equal(env.choose([{id:'a'},{id:'b'}]),'selected');assert.deepEqual([...env.selected],['a','b']);assert.equal(env.focusId,'a');assert.equal(env.anchorId,'a');assert.equal(env.selectedTag,null);assert.equal(env.selectedTags.size,0);assert.equal(env.selectionArea,'objects');assert.deepEqual(events.map(e=>e[0]),['motion','spline','selection','uv','animation','engine']);events.length=0;env.choose([]);assert.equal(env.selected.size,0);assert.equal(env.focusId,null);assert.equal(env.anchorId,null);assert.deepEqual(events.map(e=>e[0]),['motion','spline','selection','uv','animation','engine']);console.log('PASS: API object selection refreshes native selection, attributes, UV and animation state without a document mutation/evaluator sweep; empty selection clears focus and tags. CPU only.');
-    return finalizeCapturedScript("aiSelectionWork", _logs, _exitCode);
+    return finalizeCapturedScript("aiSelectionWork", _logs);
   })();
 }
 
-// --- baked-cloner-selection.mjs ---
-const {bakedClonerSelectionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function bakedClonerSelectionChecks(){
+// Baked cloner selection
+export async function bakedClonerSelectionChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  try{
   const bakeBody=extractFunction(html,'bakeCloner'),fragment=extractFunction(html,'retainBorrowed')+'\n'+extractBetween(bakeBody,'const token=canonical.cowToken','scene.meshes.push(mesh)'),connectedSource=extractBetween(html,'function createConnectedState(','let selectionGeneration');
@@ -835,16 +752,11 @@ const {bakedClonerSelectionChecks} = await (async () => {
   return {pass:true,checks};
  }catch(error){return {pass:false,checks,error:error.stack};}
 }
-  return {bakedClonerSelectionChecks};
-})();
-export {bakedClonerSelectionChecks};
 
-// --- affine-source-invalidation.mjs ---
+// Affine source invalidation
 export async function affineSourceInvalidationChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),FM=Function('return ('+extractValue(html,'const FM=')+')')(),locals=new Map(),parents=new Map(),types=new Map(),refs=new Map(),pivots=new Map(),constraints=new Map(),worldOverrides=new Map();
 const add=(hash,parent,matrix=FM.I(),type='group')=>{locals.set(hash,matrix);parents.set(hash,parent);types.set(hash,type);return hash;},parent=hash=>types.get(parents.get(hash))==='cloner'?null:parents.get(hash),world=hash=>worldOverrides.get(hash)||(parent(hash)?FM.mul(world(parent(hash)),locals.get(hash)):locals.get(hash))||FM.I(),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<=2e-8*Math.max(1,Math.abs(v),Math.abs(b[i]))));
 add('root',null);add('stock','root',FM.translation([1000,20,-5]));add('family','stock',FM.translation([30,40,50]));add('source','family',FM.translation([4,5,6]),'spline');add('target','root',FM.translation([-80,7,13]));add('outer','target',FM.translation([21,-12,4]),'instance');add('inner','stock',FM.translation([17,2,3]),'instance');refs.set('familyRef',{nativeHash:'family'});refs.set('stockRef',{nativeHash:'stock'});pivots.set('family',FM.translation([2,3,4]));pivots.set('stock',FM.translation([5,6,7]));pivots.set('source',FM.translation([1,2,3]));
@@ -870,21 +782,15 @@ const boolBody=extractFunction(html,'evaluateBoolean'),signatureSource=extractBe
 const signature=Function('n','roots','descendants','node','scene','FrameSpline','objectLocal','objectRelativeFrame','pluginIdentity','frameValueKey','let frameReadNodeIndex=null;const nodes=roots;'+hierarchySource+'\n'+extractBetween(html,'let replicaPublicationPending=','function cancelReplicaPublication(')+'\n'+signatureSource+';return signature;')(n,[a,b],()=>[],id=>[a,b].find(n=>n.id===id),scene,{shape:()=>null},hash=>locals.get(hash)||FM.I(),api.relative,object=>{let value=identities.get(object);if(!value)identities.set(object,value=++serial);return value;},value=>JSON.stringify(value));
 const original=signature();meshes.forEach(m=>{m.version++;m.frameRevision++;});locals.set('root',FM.rotation([0,1,0],.37));assert.equal(signature(),original,'whole-root affine frame revisions cannot rebuild Boolean geometry');meshes[0].version++;assert.notEqual(signature(),original,'real canonical geometry revision invalidates Boolean');meshes[0].version--;meshes[0].positions={};assert.notEqual(signature(),original,'replacement geometry invalidates even with equal counts/revision');
 console.log('PASS: exact local/LCA signature invariance through64common-root transforms, nested Instances/pivots, Cloner links, Target/Camera world fallbacks and affine-independent Boolean revisions');
-    return finalizeCapturedScript("affineSourceInvalidation", _logs, _exitCode);
+    return finalizeCapturedScript("affineSourceInvalidation", _logs);
   })();
 }
 
-// --- boolean-signature-work.mjs ---
+// Boolean signature work
 export async function booleanSignatureWorkChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Exact Boolean operand metadata and work bounds, using the owning signature.
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],take=(a,b)=>extractBetween(html,a,b),signatureSource=extractBetween(extractFunction(html,'evaluateBoolean'),'const signature=()=>frameReadHierarchy(','const key=signature();');
 function fixture(extra=10000){let meshReads=0,ownerReads=0;const I=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],rows=[{id:'bool',nativeHash:'B',parent:null,params:{op:'subtract'}},{id:'left',nativeHash:'L',parent:'bool',enabled:true,visible:true,tags:[]},{id:'child',nativeHash:'C',parent:'left',enabled:true,visible:false,tags:[{uid:'paint'}]},{id:'right',nativeHash:'R',parent:'bool',enabled:true,visible:true,tags:[]}],byId=new Map(rows.map(n=>[n.id,n])),canonical={version:10,frameRevision:3,positions:{},indices:{}},meshes=[{hashId:'L',appearanceKey:'left',version:4,frameRevision:2,positions:{},indices:{},vertexCount:3,triangleCount:1},{hashId:'C',replicaKey:'first',appearanceKey:'masked',replicaSource:canonical,replicaMatrix:I,vertexCount:4,triangleCount:2},{hashId:'C',replicaKey:'second',appearanceKey:'override',replicaSource:canonical,replicaMatrix:I,vertexCount:4,triangleCount:2},...Array.from({length:extra},(_,i)=>({hashId:'unrelated'+i}))],ids=new WeakMap();let next=0;
@@ -895,23 +801,16 @@ check('10000 unrelated surfaces are indexed once per synchronous signature witho
 check('Subsequent topology, occurrence order, parentage, material and true geometry changes are observed on the next signature read',()=>{const f=fixture(0),first=JSON.stringify(f.read());f.canonical.version++;assert.notEqual(JSON.stringify(f.read()),first);f.canonical.version--;assert.equal(JSON.stringify(f.read()),first);[f.meshes[1],f.meshes[2]]=[f.meshes[2],f.meshes[1]];assert.notEqual(JSON.stringify(f.read()),first);[f.meshes[1],f.meshes[2]]=[f.meshes[2],f.meshes[1]];f.rows[2].parent='right';const changed=f.read();assert.equal(changed[1][0][1].length,1);assert.equal(changed[1][1][1][1][0],'C');f.rows[2].parent='left';f.rows[2].tags=[];assert.notEqual(JSON.stringify(f.read()),first);f.rows[2].tags=[{uid:'paint'}];assert.equal(JSON.stringify(f.read()),first);});
 check('Affine-only source version changes retain the same signature while resource replacement invalidates it',()=>{const f=fixture(0),first=JSON.stringify(f.read());f.canonical.version++;f.canonical.frameRevision++;assert.equal(JSON.stringify(f.read()),first);f.canonical.positions={};assert.notEqual(JSON.stringify(f.read()),first);});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/boolean-signature-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("booleanSignatureWork", _logs, _exitCode);
+    return finalizeCapturedScript("booleanSignatureWork", _logs);
   })();
 }
 
-// --- boolean-material-signature.mjs ---
+// Boolean material signature
 export async function booleanMaterialSignatureChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Boolean operand material identities survive catalogue maintenance while all
 // effective tag, occurrence, mask, frame and geometry dependencies remain exact.
-
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
 const take=(a,b)=>extractBetween(html,a,b);
@@ -944,12 +843,12 @@ check('Occurrence overrides and their masks remain independent from canonical-so
 check('Geometry resources, canonical geometry revision and occurrence-relative placement retain independent invalidation',()=>{for(const mutate of [f=>f.source.positions={},f=>f.source.indices={},f=>f.source.version++,f=>f.occurrence.replicaMatrix[12]=2,f=>f.occurrence.triangleCount++]){const f=fixture(),before=f.read();mutate(f);assert.notEqual(f.read(),before);}const f=fixture(),before=f.read();f.source.version++;f.source.frameRevision++;assert.equal(f.read(),before);});
 check('Nonmaterial authoring tags are not canonicalized or discarded',()=>{const f=fixture(),before=f.read();f.rows[3].tags.push({uid:'morph',kind:'morph',params:{mode:'Modelling',weight:1},material:7});assert.notEqual(f.read(),before);const added=f.read();f.rows[3].tags.at(-1).material=8;assert.notEqual(f.read(),added);});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/boolean-material-signature.json',import.meta.url),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("booleanMaterialSignature", _logs, _exitCode);
+    return finalizeCapturedScript("booleanMaterialSignature", _logs);
   })();
 }
 
-// --- spline-sample-cache-exact.mjs ---
-const {splineSampleCacheExactChecks} = await (async () => {
+// Spline sample cache exact
+const {splineSampleCacheExactChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function splineSampleCacheExactChecks(){
  const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
@@ -1010,8 +909,8 @@ const {splineSampleCacheExactChecks} = await (async () => {
 })();
 export {splineSampleCacheExactChecks};
 
-// --- spline-worker-fanout.mjs ---
-const {splineWorkerFanoutChecks} = await (async () => {
+// Spline worker fanout
+const {splineWorkerFanoutChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function splineWorkerFanoutChecks(){
  const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
@@ -1037,8 +936,8 @@ const {splineWorkerFanoutChecks} = await (async () => {
 })();
 export {splineWorkerFanoutChecks};
 
-// --- spline-worker-single-message.mjs ---
-const {splineWorkerSingleMessageChecks} = await (async () => {
+// Spline worker single message
+const {splineWorkerSingleMessageChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function splineWorkerSingleMessageChecks(){
  const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
@@ -1083,9 +982,8 @@ const {splineWorkerSingleMessageChecks} = await (async () => {
 })();
 export {splineWorkerSingleMessageChecks};
 
-// --- worker-batch-profiling.mjs ---
-const {instrumentSplineWorkerBatches, workerBatchProfilingChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Worker batch profiling
+const {instrumentSplineWorkerBatches, workerBatchProfilingChecks} = (() => {
   // Test-only worker timing. It annotates each returned chunk once and sums only
 // newly supplied parts, so cached cell records cannot count an old build twice.
 const batchAnchor='function buildBatch(state,indices){',reportAnchor='result.report.affectedCells=state.dirty.length;';
@@ -1109,16 +1007,10 @@ async function workerBatchProfilingChecks(){
 })();
 export {instrumentSplineWorkerBatches, workerBatchProfilingChecks};
 
-// --- spline-evaluation-session.mjs ---
-const {splineEvaluationSessionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline evaluation session
   // Own native evaluator/session guards; no GPU is destroyed by this CPU test.
 
-
-
-
-
-async function splineEvaluationSessionChecks(){
+export async function splineEvaluationSessionChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],line=extractFunction(html,'requireEvaluationScene');assert(line);const requireCurrent=Function(line+';return requireEvaluationScene;')(),check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  await check('Active evaluation keeps its scene while replacements and retired GPU sessions abort with the primary loss message',()=>{const space={gpu:{dead:false}},engine={scene:space};requireCurrent(engine,space);engine.scene={gpu:{}};assert.throws(()=>requireCurrent(engine,space),e=>e.name==='AbortError'&&/scene changed/.test(e.message));engine.scene=space;space.gpu.dead=true;space.gpu.loss={reason:'unknown',message:'Descriptor heap allocation failed'};assert.throws(()=>requireCurrent(engine,space),e=>e.name==='AbortError'&&e.message===space.gpu.loss.message);engine.scene=null;assert.throws(()=>requireCurrent(engine,space),e=>e.name==='AbortError'&&e.message===space.gpu.loss.message);});
  const body='let checkedAll=false;const syncedAtEntry=true,dirty=false,publicationChanged=true;'+extractBetween(html,'const finishRecordBatch=engine.beginSplineRecordBatch();','if(!drawing');
@@ -1127,21 +1019,11 @@ async function splineEvaluationSessionChecks(){
  await check('The owning device-loss callback records its reason before session disposal and ignores a stale renderer',async()=>{const handler=extractStatement(html,'device.lost.then(info=>{if(renderer!==session)return;session.loss=');assert(handler);for(const stale of [false,true]){let resolve,resets=0;const session={},device={lost:new Promise(r=>resolve=r)},canvas={dataset:{}},info={reason:'unknown',message:'D3D12 descriptor heap exhausted'};Function('device','renderer','session','resetGPUSession','canvas',handler)(device,stale?{}:session,session,gpu=>{assert.equal(gpu,session);assert.deepEqual(gpu.loss,info);resets++;},canvas);resolve(info);await device.lost;await Promise.resolve();assert.equal(resets,stale?0:1);assert.equal(canvas.dataset.operationError,stale?undefined:info.message);}});
  return {pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};
 }
-  return {splineEvaluationSessionChecks};
-})();
-export {splineEvaluationSessionChecks};
 
-// --- spline-live-admission.mjs ---
-const {splineLiveAdmissionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline live admission
+const {splineLiveAdmissionChecks} = (() => {
   // Owning evaluateNode admission/state creation plus the actual preview and
 // finishTransform handlers. Geometry work is an inert admission counter.
-
-
-
-
-
-
 
 function fixture(html,{legacy=false,type='spline_patch'}={}){
  const splineBlock=extractBetween(html,'window.FrameSpline=(()=>{','</script>');
@@ -1180,9 +1062,8 @@ async function splineLiveAdmissionChecks(){
 })();
 export {splineLiveAdmissionChecks};
 
-// --- cold-construction-pipeline.mjs ---
-const {coldConstructionPipelineChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Cold construction pipeline
+const {coldConstructionPipelineChecks} = (() => {
   const deferred=()=>{let resolve,reject;const promise=new Promise((ok,no)=>{resolve=ok;reject=no;});return {promise,resolve,reject};};
 async function coldConstructionPipelineChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
@@ -1216,8 +1097,8 @@ async function coldConstructionPipelineChecks(){
 })();
 export {coldConstructionPipelineChecks};
 
-// --- cold-construction-groups.mjs ---
-const {coldConstructionGroupChecks} = await (async () => {
+// Cold construction groups
+const {coldConstructionGroupChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
 async function bounded(promise){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('Construction scheduler did not settle')),3000))]);}finally{clearTimeout(timer);}}
@@ -1269,18 +1150,12 @@ async function coldConstructionGroupChecks(){
 })();
 export {coldConstructionGroupChecks};
 
-// --- cold-construction-token-ownership.mjs ---
-const {coldConstructionTokenOwnershipChecks} = await (async () => {
+// Cold construction token ownership
+const {coldConstructionTokenOwnershipChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Execute the native workers and native GPU delta publisher against byte-array
 // buffers. This distinguishes a valid local plan token from an equal number
 // that belongs to a different worker's already-published geometry.
-
-
-
-
-
-
 
 async function coldConstructionTokenOwnershipChecks({witnessOnly=false}={}){
  const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
@@ -1310,16 +1185,11 @@ async function coldConstructionTokenOwnershipChecks({witnessOnly=false}={}){
 })();
 export {coldConstructionTokenOwnershipChecks};
 
-// --- spline-record-batch.mjs ---
+// Spline record batch
 export async function splineRecordBatchChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Actual record-batch coordinator and surface publication; no native GPU executed.
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const source=extractStatement(html,'let splineRecordBatch=null;')+'\n'+extractFunction(html,'beginSplineRecordBatch')+'\n'+extractFunction(html,'installSplineSurface'),checks=[];
@@ -1348,20 +1218,14 @@ await check('Unchanged evaluation flushes replicas once; publication and failure
  }
 });
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/spline-record-batch.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("splineRecordBatch", _logs, _exitCode);
+    return finalizeCapturedScript("splineRecordBatch", _logs);
   })();
 }
 
-// --- replica-authoring-index.mjs ---
-const {replicaAuthoringIndexChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Replica authoring index
+const {replicaAuthoringIndexChecks} = (() => {
   // Execute the owning authoring-index helper against the original synchronous
 // preparation, retaining exact identity and lifecycle negative controls.
-
-
-
-
-
 
 const sha=s=>createHash('sha256').update(s).digest('hex');
 // Exact original syncReplicas authoring preparation, retained as a control.
@@ -1391,10 +1255,9 @@ async function replicaAuthoringIndexChecks({html:providedHTML}={}){
 })();
 export {replicaAuthoringIndexChecks};
 
-// --- replica-failed-path.mjs ---
-const {replicaFailedPathChecks} = await (async () => {
+// Replica failed path
+const {replicaFailedPathChecks} = (() => {
   let FrameWasmCore;
-  const _logs = [], console = createCapturedConsole(_logs);
   const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 const owner=(id,type='instance',parent=null)=>({id,nativeHash:id,type,parent,enabled:true,visible:true,params:type==='cloner'?{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':5,'spacing y':0,'spacing z':0}:{object:'source'}});
 function legacyFailureSource(source){
@@ -1473,12 +1336,10 @@ async function replicaFailedPathChecks({html:providedHTML}={}){
 })();
 export {replicaFailedPathChecks};
 
-// --- replica-publication.mjs ---
+// Replica publication
 export async function replicaPublicationChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const app=new URL('../index.html',import.meta.url),html=await readFile(app,'utf8');
 const source=extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncReplicas(requested=null){'),checks=[];
 function fixture(count=3){
@@ -1511,14 +1372,12 @@ check('Symmetry hit ownership resolves nested reflections but retains Instance o
 check('Cold construction keeps its existing immediate scoped publication path',()=>{const f=fixture();f.env.splineLoadBatch=true;f.api.prepare(f.owner,f.occurrences);assert.equal(f.calls.length,1);assert.equal(f.api.pending(),null);});
 check('Real frame measurement includes publication before GPU deformation and all camera/pick consumers drain first',()=>{assert.ok(hasCode(html,'const cpuStart=performance.now();flushReplicaPublication();flushTransform()'));assert.ok(hasCode(html,'function splineProjectionKey(){flushReplicaPublication();'));assert.ok(hasCode(html,'function flushTransform(){flushReplicaPublication();'));assert.ok(hasCode(html,'else engine.flushReplicaPublication()'));assert.ok(hasCode(html,'prepareBooleanReplicas(n,occurrences)'));});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/replica-publication-cpu.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("replicaPublication", _logs, _exitCode);
+    return finalizeCapturedScript("replicaPublication", _logs);
   })();
 }
 
-// --- scoped-replica-sync.mjs ---
-const {scopedReplicaSyncChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function scopedReplicaSyncChecks({html:providedHTML}={}){
+// Scoped replica sync
+export async function scopedReplicaSyncChecks({html:providedHTML}={}){
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const FrameWasmCore=await loadActualBrowserFrameWasmCore();
  const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
@@ -1560,21 +1419,13 @@ const {scopedReplicaSyncChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {scopedReplicaSyncChecks};
-})();
-export {scopedReplicaSyncChecks};
 
-// --- material-replica-batches.mjs ---
+// Material replica batches
 export async function materialReplicaBatchesChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the owning batch collector with inert GPU records. Native pixel/shader
 // qualification is provided separately by material-replica-batches-browser.mjs.
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const source=extractBetween(html,'function issueReplicaSurface(','function retireOrderedReplicas('),identity=()=>Float64Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
@@ -1596,10 +1447,16 @@ function fixture(){
  const f=fixture(),table={},a=f.mesh('red-a',{material:true,table}),b=f.mesh('red-b',{material:true,table}),c=f.mesh('other projection',{material:true,table,projection:'other'}),d=f.mesh('other table',{material:true,table:{}});a.material.bindings.grouped=b.material.bindings.grouped=true;const drawn=f.run();assert.equal(drawn.size,2);f.issue(drawn);assert.deepEqual(f.record.draws,[{count:36,instances:2,indexed:false}],'masked materials retain corner draw addressing');assert.ok(f.record.bindings.some(([slot])=>slot===3),'instanced material binds group3 frames');assert.ok(!drawn.has(c)&&!drawn.has(d),'projection and compiled material buffers partition batches');
 }
 {
- const f=fixture(),table={},uv={},a=f.mesh('a',{material:true,table,uv}),b=f.mesh('b',{material:true,table,uv}),c=f.mesh('c',{material:true,table,uv:{}});const drawn=f.run();assert.equal(drawn.size,2);f.issue(drawn);assert.equal(f.record.draws[0].indexed,false,'imported UV addresses retain corner draw');assert.ok(!drawn.has(c));
+ const f=fixture(), table={}, uv={};
+ f.mesh('a',{material:true,table,uv});
+ f.mesh('b',{material:true,table,uv});
+ const c=f.mesh('c',{material:true,table,uv:{}});const drawn=f.run();assert.equal(drawn.size,2);f.issue(drawn);assert.equal(f.record.draws[0].indexed,false,'imported UV addresses retain corner draw');assert.ok(!drawn.has(c));
 }
 {
- const f=fixture(),a=f.mesh('a'),b=f.mesh('b'),c=f.mesh('transparent'),d=f.mesh('filtered'),e=f.mesh('paged');c.transparent=true;d.filter={};e.paged=true;assert.equal(f.run().size,2);f.options.safe=false;assert.equal(f.run().size,0,'failed order certificate keeps native single draws');assert.equal(f.canonical.replicaBatches.size,0,'rejected group retires old affine records');assert.equal(f.record.released.length,1);
+ const f=fixture();
+ f.mesh('a');
+ f.mesh('b');
+ const c=f.mesh('transparent'), d=f.mesh('filtered'), e=f.mesh('paged');c.transparent=true;d.filter={};e.paged=true;assert.equal(f.run().size,2);f.options.safe=false;assert.equal(f.run().size,0,'failed order certificate keeps native single draws');assert.equal(f.canonical.replicaBatches.size,0,'rejected group retires old affine records');assert.equal(f.record.released.length,1);
  f.options.safe=true;f.options.pending=true;assert.equal(f.run().size,0,'pending pipeline retains ordinary rendering');
 }
 {
@@ -1611,14 +1468,12 @@ function fixture(){
 assert.ok(hasCode(html,'[0,3,4,5,10,11,13].map(binding=>'),'material mesh reserves seven vertex storage bindings plus one instance array');
 const shader=extractBetween(html,'const shaderSource = `','function clearFeatureDraws(');assert.equal((shader.match(/logicalIndices/g)||[]).length,1,'removed material binding2 is only an unused shared shader declaration');
 console.log('PASS: material replica grouping, first-occurrence draw order, affine/face/highlight flags, UV/mask addressing, exclusions, publication resources and bounded slot retirement (CPU only)');
-    return finalizeCapturedScript("materialReplicaBatches", _logs, _exitCode);
+    return finalizeCapturedScript("materialReplicaBatches", _logs);
   })();
 }
 
-// --- replica-batch-order.mjs ---
-const {replicaBatchOrderChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function replicaBatchOrderChecks(){
+// Replica batch order
+export async function replicaBatchOrderChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const block=extractBetween(html,'function frameReplicaScreenBounds(','let visibilityFrustum=null;');
@@ -1644,14 +1499,9 @@ const {replicaBatchOrderChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {replicaBatchOrderChecks};
-})();
-export {replicaBatchOrderChecks};
 
-// --- native-line-batch-order.mjs ---
-const {nativeLineBatchOrderChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function nativeLineBatchOrderChecks(){
+// Native line batch order
+export async function nativeLineBatchOrderChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  try{
   const source=extractFunction(html,'drawNativeSurfaceLines');assert.ok(hasCode(source,'firsts?.get(mesh)'));
@@ -1697,20 +1547,14 @@ const {nativeLineBatchOrderChecks} = await (async () => {
   return {pass:true,checks};
  }catch(error){return {pass:false,checks,error:error.stack};}
 }
-  return {nativeLineBatchOrderChecks};
-})();
-export {nativeLineBatchOrderChecks};
 
-// --- render-bundle-cache.mjs ---
+// Render bundle cache
 export async function renderBundleCacheChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Command-level regression over the actual runtime. Native pixel coverage is separate.
-
-
-
 
 const sourceOverride=process.argv.find(arg=>arg.startsWith('--source='))?.slice(9);
 const html=await readFile(sourceOverride||new URL('../index.html',import.meta.url),'utf8');
@@ -1797,10 +1641,8 @@ const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(ht
   })();
 }
 
-// --- transform-background-work.mjs ---
-const {transformBackgroundWorkChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function transformBackgroundWorkChecks(){
+// Transform background work
+export async function transformBackgroundWorkChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],expand=Function(extractFunction(html,'expandTransformTouching')+';return expandTransformTouching;')(),check=(name,fn)=>{fn();checks.push({name,pass:true});},box=(id,x,y=0)=>({id,boundsMin:[x,y,0],boundsMax:[x+1,y+1,1],frameVisible:true});
  const original=(meshes,moving,epsilon)=>{let added=true;while(added){added=false;for(const m of meshes)if(m.frameVisible!==false&&!moving.has(m)&&[...moving].some(a=>a.boundsMin.every((n,i)=>n<=m.boundsMax[i]+epsilon&&a.boundsMax[i]+epsilon>=m.boundsMin[i]))){moving.add(m);added=true;}}return moving;};
  try{
@@ -1817,20 +1659,11 @@ const {transformBackgroundWorkChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {transformBackgroundWorkChecks};
-})();
-export {transformBackgroundWorkChecks};
 
-// --- material-wire-specialization.mjs ---
-const {materialWireSpecializationChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Material wire specialization
+const {materialWireSpecializationChecks} = (() => {
   // Execute the owning pipeline factories with inert GPU objects. The legacy
 // control changes only cache keys; all specialization constants stay native.
-
-
-
-
-
 
 function sourceOf(html,name,next){
  return extractBetween(html,'function '+name+'(','function '+next+'(');
@@ -1900,17 +1733,11 @@ async function materialWireSpecializationChecks(root=new URL('../',import.meta.u
 })();
 export {materialWireSpecializationChecks};
 
-// --- spline-wire-lifecycle.mjs ---
+// Spline wire lifecycle
 export async function splineWireLifecycleChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the owning retirement/reclassification helpers with inert GPU records.
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
 const take=(a,b)=>extractBetween(html,a,b);
@@ -1921,7 +1748,7 @@ const owned={size:256},shared={size:512},mesh={gpu,buffers:[owned],parts:[{splin
 e.clearSplineWire(mesh);for(const p of mesh.parts){assert.equal(p.splineWireEdges,null);assert.equal(p.splineHighlightOffset,0);}assert.deepEqual(released,[owned]);assert.equal(mesh.wireHighlightDisplay,null);assert.equal(mesh.wireHighlightTable,null);assert.equal(mesh.wireDisplayVersion,null);assert.equal(mesh.splineHighlightActive,false);assert.equal(writes.length,1);assert.equal(writes[0].buffer,flags);assert.equal(writes[0].offset,124);assert.equal(writes[0].value[0],0);e.clearSplineWire(mesh);assert.equal(released.length,1);assert.equal(writes.length,1);checks.push({name:'Retirement clears missing-buffer offsets, source-table identities and active flags without retiring borrowed resources',pass:true});
 const part={count:3,edgeCount:3,normals:{},renderIndices:{},lines:{},splineWireEdges:null,splineHighlightOffset:28},owner={hashId:'patch',gpu,triangleCount:1,edgeCounts:[3],parts:[part],buffers:[],wireDisplay:11,wireDisplayVersion:0,positions:{},objectFrame:{},frameWorld:null},display={wireToken:11,wireVersion:0,lineValues:new Float32Array(6)};e.scene.meshes=[owner];await e.markSplineSurface('patch',display);assert(part.splineWireEdges);assert(part.splineHighlightOffset>0);assert.equal(owner.wireHighlightDisplay,display);assert.equal(owner.wireHighlightTable,display.wireTable);assert.equal(e.dispatches,1);const count=buffers.length,writeCount=writes.length;await e.markSplineSurface('patch',display);assert.equal(e.dispatches,1);assert.equal(buffers.length,count);assert.equal(writes.length,writeCount);checks.push({name:'A restored token cannot bypass classification when its native GPU masks are missing, while complete masks reuse their exact resources',pass:true});
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/spline-wire-lifecycle.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("splineWireLifecycle", _logs, _exitCode);
+    return finalizeCapturedScript("splineWireLifecycle", _logs);
   })();
 }
 
@@ -1929,6 +1756,7 @@ export const performanceCpuStages = [
   {id: "hashAddressCache", run: hashAddressCacheChecks},
   {id: "hashIdentifierCodec", run: hashIdentifierCodecChecks},
   {id: "splineCodecTextCache", run: splineCodecTextCacheChecks},
+  {id: "zooReferences", run: zooReferenceChecks},
   {id: "zooMetadataWork", run: zooMetadataWorkChecks},
   {id: "nodeLookup", run: nodeLookupChecks},
   {id: "transformMetadataWork", run: transformMetadataWorkChecks},

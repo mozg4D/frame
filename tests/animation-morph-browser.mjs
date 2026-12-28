@@ -1,15 +1,12 @@
+import {ensureMaterialGallery} from './scenes/generate-material-gallery.mjs';
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {fileURLToPath} from "node:url";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import assert from "node:assert/strict";
-import {createHash} from "node:crypto";
 import {anatomyData, anatomyPoint, fingerPoses} from "./scenes/morph-anatomy.mjs";
 
-// --- morph-trajectories.mjs ---
-const {morphTrajectoryChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function morphTrajectoryChecks(page){
+// Morph trajectories
+export async function morphTrajectoryChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
   const golden=JSON.parse(await readFile(new URL('./scenes/morph-r248-reference.json',import.meta.url),'utf8')),parity=await page.evaluate(g=>{const outputs=g.samples.map(s=>FrameMorphMath.evaluate(g.model,s.values)),inverse=FrameMorphMath.inverse(g.model,g.targets,{tolerance:1e-6});return {outputs,inverse};},golden),maxError=Math.max(...golden.samples.flatMap((sample,i)=>Object.entries(sample.points).flatMap(([id,p])=>p.map((v,a)=>Math.abs(v-parity.outputs[i][id][a])))));
@@ -45,20 +42,11 @@ const {morphTrajectoryChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){await page.mouse.up();await page.screenshot({path:fileURLToPath(new URL('./results/morph-trajectories-failure.png',import.meta.url))}).catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
-  return {morphTrajectoryChecks};
-})();
-export {morphTrajectoryChecks};
 
-// --- animation-transaction-browser.mjs ---
-const {animationTransactionBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Animation transaction
   // Native events and production history in the suite's isolated browser scene.
 
-
-
-
-
-async function animationTransactionBrowserChecks(page){
+export async function animationTransactionBrowserChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,...detail?{detail}:{}});assert.ok(pass,name+': '+JSON.stringify(detail));};
  try{
@@ -111,14 +99,9 @@ async function animationTransactionBrowserChecks(page){
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await page.keyboard.up('Control');await page.mouse.up();}
 }
-  return {animationTransactionBrowserChecks};
-})();
-export {animationTransactionBrowserChecks};
 
-// --- animation-feedback.mjs ---
-const {animationFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function animationFeedbackChecks(page){
+// Animation feedback
+export async function animationFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},near=(a,b,eps=1e-6)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<eps),clear=async()=>{const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},measure=async(name,limit,fn)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return result;};
  try{
   await clear();const cube=await call('scene.create',{type:'cube'});for(const axis of [0,1,2])await call('transform.set',{channel:'position',axis,value:-50});await call('view.set',{index:2,single:true,shading:'solid',mode:'object',focus:cube.hash});
@@ -149,31 +132,22 @@ const {animationFeedbackChecks} = (() => {
   for(const [frame,value]of [[0,4],[20,9]])await call('animation.key',{id:camera.hash,path:'param:samples',frame,value,interpolation:'hard'});await call('animation.seek',{frame:10});check('integer parameters evaluate to integers',(await state()).objects.find(n=>n.hash===camera.hash).params.samples===7);
   const material=await call('material.create',{name:'Animated material',params:{rough:20}});for(const [frame,value]of [[0,20],[20,80]])await call('animation.key',{id:'mat:'+material.uid,path:'material:rough',frame,value,interpolation:'hard'});await call('animation.seek',{frame:10});check('material parameters share the native animation evaluator',(await state()).materials.find(m=>m.uid===material.uid).rough===50);
   await call('scene.select',{ids:[camera.hash]});await call('transform.set',{channel:'rotation',axis:0,value:35});await call('scene.delete',{ids:[camera.hash]});const placement=await page.evaluate(()=>frameEngine.cameraPlacement().matrix);check('deleting a rolled camera levels the main camera',Math.abs(placement[7])<1e-8,placement);
-  await call('scene.open',{url:'tests/scenes/material-gallery.hash'});const g=await state(),gc=g.objects.find(n=>n.type==='render'),root=g.objects.find(n=>n.name==='Textured models'),m=gc.worldMatrix,delta=root.bounds.center.map((v,i)=>v-m[12+i]),aim=delta.reduce((sum,v,i)=>sum+v*m[i],0)/Math.hypot(...delta);check('material gallery camera faces its models with a level horizon',aim>.98&&Math.abs(m[9])<1e-8,{aim,m});
+  const galleryFixture = await ensureMaterialGallery();
+  await call('scene.open',{url:galleryFixture.url});const g=await state(),gc=g.objects.find(n=>n.type==='render'),root=g.objects.find(n=>n.name==='Textured models'),m=gc.worldMatrix,delta=root.bounds.center.map((v,i)=>v-m[12+i]),aim=delta.reduce((sum,v,i)=>sum+v*m[i],0)/Math.hypot(...delta);check('material gallery camera faces its models with a level horizon',aim>.98&&Math.abs(m[9])<1e-8,{aim,m});
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {animationFeedbackChecks};
-})();
-export {animationFeedbackChecks};
 
-// --- october24-curves.mjs ---
-const {october24CurvesChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24CurvesChecks(page){const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},info=async()=>{await page.waitForFunction(()=>!frameCurves.raf);return page.evaluate(()=>{const c=frameCurves,r=c.canvas.getBoundingClientRect();return {rect:{x:r.x,y:r.y,width:r.width,height:r.height},hits:c.hits.filter(h=>['track','key'].includes(h.kind)).map(h=>({kind:h.kind,f:h.f,x:h.x+r.x,y:h.y+r.y,id:h.ch?.id,items:h.items})),selection:c.selection.map(q=>({...q})),view:{...c.view},bottom:c.plot.bottom+r.y};});};
+// October24 curves
+export async function october24CurvesChecks(page){const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},info=async()=>{await page.waitForFunction(()=>!frameCurves.raf);return page.evaluate(()=>{const c=frameCurves,r=c.canvas.getBoundingClientRect();return {rect:{x:r.x,y:r.y,width:r.width,height:r.height},hits:c.hits.filter(h=>['track','key'].includes(h.kind)).map(h=>({kind:h.kind,f:h.f,x:h.x+r.x,y:h.y+r.y,id:h.ch?.id,items:h.items})),selection:c.selection.map(q=>({...q})),view:{...c.view},bottom:c.plot.bottom+r.y};});};
 try{await page.keyboard.press('Escape');await call('render.stop');let s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});const cube=await call('scene.create',{type:'cube'});for(const [frame,value]of [[0,[0,0,0]],[10,[20,30,40]],[20,[40,-10,20]],[30,[60,10,50]]])await call('animation.key',{id:cube.hash,path:'position',frame,value});await page.locator('[data-curves-toggle="position"]').click();await page.waitForFunction(()=>frameCurves.open&&frameCurves.hits.some(h=>h.kind==='key'));
  let ui=await info(),key=ui.hits.find(h=>h.kind==='key'&&h.f===10);await page.mouse.click(key.x,key.y,{button:'right'});check('Curves vertex context menu is visible',await page.locator('#menu').isVisible());check('Curves vertex context has Soft Hard Equal tangents Fit',(await page.locator('#menu').innerText()).split('\n').filter(Boolean).join('|')==='Soft|Hard|Equal tangents|Fit',await page.locator('#menu').innerText());await measure('Curve key Hard context command',1000,()=>page.locator('#menu').getByText('Hard',{exact:true}).click());let tracks=(await call('animation.inspect',{id:cube.hash})).channels.find(c=>c.path==='position').track;check('Hard edits the selected key interpolation',tracks.keys.find(([f])=>f===10)[1].modes?.includes('hard')||tracks.keys.find(([f])=>f===10)[1].mode==='hard',tracks.keys.find(([f])=>f===10));await call('edit.history',{action:'undo'});
  for(const command of ['Soft','Equal tangents','Fit']){ui=await info();key=ui.hits.find(h=>h.kind==='key'&&h.f===10);await page.mouse.click(key.x,key.y,{button:'right'});await measure('Curve context '+command,1000,()=>page.locator('#menu').getByText(command,{exact:true}).click());check(command+' closes the menu',!(await page.locator('#menu').isVisible()));}
  ui=await info();const a=ui.hits.find(h=>h.kind==='track'&&h.f===10),b=ui.hits.find(h=>h.kind==='track'&&h.f===20),authored=JSON.stringify((await call('animation.inspect',{id:cube.hash})).channels),view=ui.view;await measure('Completed Alt timeline marquee',1000,async()=>{await page.keyboard.down('Alt');await page.mouse.move(a.x-5,ui.bottom+1);await page.mouse.down();await page.mouse.move(b.x+5,ui.rect.y+ui.rect.height-1,{steps:4});await page.mouse.up();await page.keyboard.up('Alt');});ui=await info();check('Alt drag selects keys in the timeline strip',ui.selection.length===6&&ui.selection.every(q=>q.f===10||q.f===20),ui.selection);check('Alt timeline selection preserves curve view and key values',JSON.stringify(ui.view)===JSON.stringify(view)&&JSON.stringify((await call('animation.inspect',{id:cube.hash})).channels)===authored,{view,after:ui.view});await page.locator('#frame-curves-canvas').focus();await page.keyboard.press('Delete');check('Delete acts on keys selected in the timeline',(await call('animation.inspect',{id:cube.hash})).channels.find(c=>c.path==='position').track.keys.map(([f])=>f).join(',')==='0,30');await call('edit.history',{action:'undo'});check('Timeline key deletion is one exact Undo',JSON.stringify((await call('animation.inspect',{id:cube.hash})).channels)===authored);
  await page.evaluate(()=>frameShowCurves(false));await call('scene.delete',{ids:[cube.hash]});return {pass:true,checks,timings};}catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.keyboard.up('Alt');await page.mouse.up();}}
-  return {october24CurvesChecks};
-})();
-export {october24CurvesChecks};
 
-// --- morph-gesture.mjs ---
-const {morphGestureChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function morphGestureChecks(page){
+// Morph gesture
+export async function morphGestureChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
   await call('scene.new');
@@ -215,7 +189,7 @@ for(const kind of ['spline','mesh']){await call('render.stop');const state=await
   check(kind+' editor records selected pose trajectories at time 50 as r248',captured.keys?.some(k=>k.q===.5)&&captured.nativeCurves&&(await call('animation.inspect',{id:n.hash})).channels.length>0&&!captured.deltas.length,{captured,ms});timings.push({name:kind+' Morph trajectory capture',ms,budget:1500});check(kind+' capture latency',ms<1500,{ms});
   const expected=await page.evaluate(({id,keys})=>{const n=node(id),p=FrameMorph.tagOf(n).poses[0];return keys.flatMap(key=>frameSampleRaw(frameGetTrack(id,FrameMorph.posePath(p,key)),25));},{id:n.id,keys:kind==='mesh'?['0','1','2']:Object.keys(data.vertices).map(id=>'v:'+id)});await call('morph.edit',{id:n.hash,action:'set',values:{Joint:25}});const actual=kind==='mesh'?await page.evaluate(async id=>Array.from((await frameEngine.readGeometry(id)).vertices),n.hash):Object.values((await call('spline.inspect',{id:n.hash})).data.vertices).flat();const error=Math.max(...actual.map((v,i)=>Math.abs(v-expected[i])));check(kind+' captured point trajectory matches r248 interpolation',error<2e-5,{error,actual,expected});
  }
- await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});const anatomy=await call('scene.inspect'),owners=anatomy.objects.filter(n=>['mesh','spline_patch'].includes(n.type));
+ await call('scene.open',{url:'tests/scenes/morph-hands.hash'});const anatomy=await call('scene.inspect'),owners=anatomy.objects.filter(n=>['mesh','spline_patch'].includes(n.type));
  const controls=async n=>n.type==='mesh'?page.evaluate(async id=>Array.from((await frameEngine.readGeometry(id)).vertices),n.hash):Object.values((await call('spline.inspect',{id:n.hash})).data.vertices).flat();
  for(const n of owners){
   const elbow=n.name.startsWith('Elbow'),shape=anatomyData(elbow),tag=n.tags.find(t=>t.kind==='morph'),names=elbow?['Flex']:fingerPoses,zero=Object.fromEntries(names.map(name=>[name,0])),neutral=await call('diagnostics.mesh',{id:n.hash,geometry:true});
@@ -228,7 +202,7 @@ for(const kind of ['spline','mesh']){await call('render.stop');const state=await
   await call('morph.edit',{id:n.hash,action:'set',values:zero});check(n.name+' returns to exact neutral GPU positions',(await call('diagnostics.mesh',{id:n.hash,geometry:true})).positionsSHA256===neutral.positionsSHA256);
   if(!elbow){const weights=[.3,.5,.7];await call('morph.edit',{id:n.hash,action:'set',values:Object.fromEntries(names.map((name,i)=>[name,weights[i]*100]))});const actual=await controls(n),expected=shape.ids.flatMap(id=>anatomyPoint(shape.data.vertices[id],weights)),error=Math.max(...actual.map((v,i)=>Math.abs(v-expected[i])));check(n.name+' composes independent joints in the moving chain',error<2e-5,{error});const centres=shape.xs.map((_,ring)=>[0,1,2].map(axis=>[0,1,2,3].reduce((sum,j)=>sum+actual[(ring*4+j)*3+axis],0)/4)),lengths=centres.slice(1).map((p,i)=>Math.hypot(...p.map((v,k)=>v-centres[i][k])));check(n.name+' retains all three phalanx lengths',lengths.every(v=>Math.abs(v-30)<2e-5),{lengths});await call('morph.edit',{id:n.hash,action:'set',values:zero});}
  }
- const finger=owners.find(n=>n.type==='mesh'),shape=anatomyData(),zero=Object.fromEntries(fingerPoses.map(name=>[name,0]));
+ const finger=owners.find(n=>n.type==='mesh'), shape=anatomyData();
  const before=JSON.stringify((await call('scene.inspect')).objects),valid={controls:['0'],center:[0,0,0],axis:[0,0,1],angle:75};for(const region of [{...valid,axis:[0,0,0]},{...valid,controls:['9999']},{...valid,controls:['0','0']},{...valid,center:[0,0]},{...valid,angle:181}]){let rejected=false;try{await call('morph.edit',{id:finger.hash,action:'set',regions:[region]});}catch{rejected=true;}check('Invalid region rejects before mutation',rejected&&JSON.stringify((await call('scene.inspect')).objects)===before,{region});}
  for(const n of owners.filter(n=>!n.name.startsWith('Elbow'))){
   const count=shape.ids.length,point=shape.data.vertices[shape.ids.at(-1)],targetWeights=[.28,.36,.44],desired=anatomyPoint(point,targetWeights);await call('view.set',{index:2,single:true,mode:'vertex',focus:n.hash,shading:'wireframe'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[n.type==='mesh'?count-1:shape.ids.at(-1)]});const camera=(await call('scene.inspect')).view.camera;camera[17]*=2;await call('view.set',{camera});const a=(await call('view.project',{id:n.hash,point})).screen,b=(await call('view.project',{id:n.hash,point:desired})).screen,handle=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move01')?.suggested);if(!handle)throw Error('Missing XY move handle');const start=performance.now();await page.mouse.move(...handle);await page.mouse.down();await page.mouse.move(handle[0]+b[0]-a[0],handle[1]+b[1]-a[1],{steps:5});const during=await call('scene.inspect'),values=during.objects.find(o=>o.hash===n.hash).tags.find(t=>t.kind==='morph').params,posed=await controls(n),tip=posed.slice(-3),error=Math.hypot(...tip.map((v,i)=>v-desired[i]));check(n.name+' solves independent joints before pointer release',error<.1&&fingerPoses.filter(name=>values[name]>1).length>=2,{error,values,tip,desired,selection:during.selection});await page.mouse.up();await call('scene.inspect');const ms=performance.now()-start;timings.push({name:n.name+' multi-joint IK gesture',ms,budget:2500});check(n.name+' multi-joint IK stays interactive',ms<2500,{ms});await call('edit.history',{action:'undo'});const restored=(await call('scene.inspect')).objects.find(o=>o.hash===n.hash).tags.find(t=>t.kind==='morph').params;check(n.name+' IK Undo restores every independent weight',fingerPoses.every(name=>restored[name]===0),{restored});
@@ -238,14 +212,11 @@ for(const kind of ['spline','mesh']){await call('render.stop');const state=await
  const frames=await call('diagnostics.frame',{frames:8});check('Minimal joint scene renders finite frame timings',frames.frames.length===8&&frames.frames.every(f=>Number.isFinite(f.cpuMs)&&f.cpuMs>=0&&f.cpuMs<100&&(!frames.timestampQueries||Number.isFinite(f.gpuMs)&&f.gpuMs>=0&&f.gpuMs<100)),frames);timings.push({name:'Minimal joint scene frames',frames});
  const trajectories=await morphTrajectoryChecks(page);checks.push(...trajectories.checks);timings.push(...trajectories.timings);if(!trajectories.pass)throw Error(trajectories.error);return {pass:true,checks,timings};}catch(e){await page.mouse.up();return {pass:false,checks,timings,error:e.stack};}
 }
-  return {morphGestureChecks};
-})();
-export {morphGestureChecks};
 
-// --- morph-skeleton-physics-browser.mjs ---
+// Morph skeleton physics
 export async function morphSkeletonPhysicsChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });

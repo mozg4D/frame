@@ -691,7 +691,7 @@ const GPU_SHADER = `
 // NEP invariants follow NEP_CPU (Fan et al.); GPL-3.0-or-later.
 struct Atom { p:vec4<f32>,v:vec4<f32>,f:vec4<f32>,e:vec4<f32> }
 struct Params {
-  n:u32,heads:u32,stride:u32,bonds:u32,dt:f32,damping:f32,grabStiffness:f32,paused:u32,dragDelta:vec4<f32>,
+  n:u32,heads:u32,stride:u32,bonds:u32,dt:f32,damping:f32,pad2:f32,paused:u32,pad3:vec4<f32>,
     listRadius:f32,modelOffset:u32,activeTypes:u32,lutSegments:u32,temperature:f32,seed:u32,pad0:u32,
     pad1:u32,confinement:vec4<f32> }
 @group(0) @binding(0) var<storage,read_write> atoms:array<Atom>;
@@ -705,8 +705,6 @@ struct Params {
 @group(0) @binding(8) var<storage,read> targets:array<vec4<f32>>;
 struct Slice {start:u32,pad0:u32,pad1:u32,pad2:u32}
 @group(0) @binding(9) var<uniform> slice:Slice;
-struct LiveInput {delta:vec4<f32>,clock:vec4<f32>}
-@group(0) @binding(10) var<uniform> live:LiveInput;
 override INTERPOLATE_RADIAL:bool=true;
 override CACHE_FORCES:bool=true;
 const DEAD:u32=0xffffffffu;
@@ -1390,15 +1388,7 @@ fn cachedInternal(i:u32)->vec4<f32>{ if(!CACHE_FORCES){ return internalForce(i);
   }let other=otherSlot(j,i); if(other==0u){ atomicOr(&ctrl[0],4u); return vec4(0.);
   }f+=unpackForce(i,v)-unpackForce(j,other); let z=zbl(ti,species(j),r); f+=z.y*d/r; energy+=.5*z.x;
   }return vec4(f,energy); }
-fn filteredGrabDelta()->vec3<f32>{
-  return vec3(bitcast<f32>(drawArgs[4]),bitcast<f32>(drawArgs[5]),bitcast<f32>(drawArgs[6])); }
-@compute @workgroup_size(1) fn filterGrab(){
- let previous=filteredGrabDelta();let elapsed=max(0.,live.clock.x-bitcast<f32>(drawArgs[7]));
- let amount=1.-exp(-elapsed/70.);let delta=mix(previous,live.delta.xyz,amount);
- drawArgs[4]=bitcast<u32>(delta.x); drawArgs[5]=bitcast<u32>(delta.y); drawArgs[6]=bitcast<u32>(delta.z);
-   drawArgs[7]=bitcast<u32>(live.clock.x);
-}
-fn withGrab(i:u32,internal:vec3<f32>)->vec3<f32>{ var appliedForce=targets[i].xyz; if(par.confinement.w>0.){
+fn withExternalForce(i:u32,internal:vec3<f32>)->vec3<f32>{ var appliedForce=targets[i].xyz; if(par.confinement.w>0.){
   let delta=par.confinement.xyz-atoms[i].p.xyz;
   appliedForce+=delta*(par.confinement.w/max(length(delta),1e-20)); }return internal+appliedForce; }
 @compute @workgroup_size(1) fn beginStep(){ atomicStore(&ctrl[12],0u); if(stalled()){ return;
@@ -1443,9 +1433,6 @@ fn withGrab(i:u32,internal:vec3<f32>)->vec3<f32>{ var appliedForce=targets[i].xy
   atomicStore(&ctrl[11],0u); atomicAdd(&ctrl[14],1u); }}
 @compute @workgroup_size(1) fn beginForces(){ if(stalled()){ return; }atomicStore(&ctrl[2],0u);
   atomicStore(&ctrl[3],0u); atomicStore(&ctrl[13],0u); atomicStore(&ctrl[7],0u); }
-@compute @workgroup_size(1) fn beginGrabForces(){ atomicStore(&ctrl[0],0u); atomicStore(&ctrl[1],0u);
-  atomicStore(&ctrl[2],0u); atomicStore(&ctrl[3],0u); atomicStore(&ctrl[13],0u); atomicStore(&ctrl[5],0u);
-  atomicStore(&ctrl[6],bitcast<u32>(1.)); atomicStore(&ctrl[7],0u); }
 @compute @workgroup_size(64) fn finishKick(@builtin(global_invocation_id) id:vec3<u32>,
   @builtin(local_invocation_index) lid:u32){
   let i=id.x+slice.start; var speed=0.; var moving=0u; if(i<par.n&&!stalled()&&par.paused==0u){
@@ -1462,10 +1449,6 @@ fn withGrab(i:u32,internal:vec3<f32>)->vec3<f32>{ var appliedForce=targets[i].xy
   }let h=bitcast<f32>(atomicLoad(&ctrl[5])); atomicAdd(&ctrl[8],1u);
   atomicStore(&ctrl[9],bitcast<u32>(bitcast<f32>(atomicLoad(&ctrl[9]))+h));
   if(atomicLoad(&ctrl[13])==0u&&!(par.temperature>0.&&par.damping>0.)){ atomicStore(&ctrl[1],1u); }}
-@compute @workgroup_size(64) fn poseSelected(@builtin(global_invocation_id) id:vec3<u32>){
-  let i=id.x+slice.start; if(i>=par.n||targets[i].w<1.5){ return;
-  }atoms[i].p=vec4(targets[i].xyz+live.delta.xyz,atoms[i].p.w); atoms[i].v=vec4(0.,0.,0.,atoms[i].v.w);
-  storeResidual(i,vec3(0.)); }
 @compute @workgroup_size(1) fn beginVisual(){atomicStore(&ctrl[4],0u);atomicStore(&ctrl[10],0u);}
 @compute @workgroup_size(1) fn buildDrawArgs(){ drawArgs[0]=6u;
   drawArgs[1]=min(atomicLoad(&ctrl[4]),par.bonds); drawArgs[2]=0u; drawArgs[3]=0u; }
@@ -1473,20 +1456,9 @@ fn withGrab(i:u32,internal:vec3<f32>)->vec3<f32>{ var appliedForce=targets[i].xy
   @builtin(local_invocation_index) lid:u32){
   let i=id.x+slice.start; var magnitude=0.; var moving=0u; var acc=0.; if(i<par.n&&!stalled()){
   let internal=cachedInternal(i); for(var k=0u;k<3u;k++){ writeGradient(i,125u+k,internal[k]);
-  }let f=withGrab(i,internal.xyz); if(!all(abs(f)<vec3(1e25))){ atomicOr(&ctrl[0],2u);
+  }let f=withExternalForce(i,internal.xyz); if(!all(abs(f)<vec3(1e25))){ atomicOr(&ctrl[0],2u);
   }atoms[i].f=vec4(f,.32*length(internal.xyz)/25.); atoms[i].e=vec4(atoms[i].e.xyz,atoms[i].e.w+internal.w);
   if(mobile(i)){ magnitude=length(f); acc=acceleration(i)*magnitude; moving=select(0u,1u,any(f!=vec3(0.)));
-  }}accelerationReduction[lid]=bitcast<u32>(acc); reduction[lid]=bitcast<u32>(magnitude);
-  activity[lid]=moving; workgroupBarrier(); if(lid==0u){ var maxAcceleration=0u; for(var k=0u;k<64u;k++){
-  maxAcceleration=max(maxAcceleration,accelerationReduction[k]); }atomicMax(&ctrl[7],maxAcceleration);
-  var m=0u; var flags=0u; for(var k=0u;k<64u;k++){ m=max(m,reduction[k]); flags|=activity[k];
-  }atomicMax(&ctrl[2],m); if(flags!=0u){ atomicOr(&ctrl[13],flags); }}}
-@compute @workgroup_size(64) fn grabForces(@builtin(global_invocation_id) id:vec3<u32>,
-  @builtin(local_invocation_index) lid:u32){
-  let i=id.x+slice.start; var magnitude=0.; var moving=0u; var acc=0.; if(i<par.n&&!stalled()){
-  let internal=vec3(gradient(i,125u),gradient(i,126u),gradient(i,127u)); let f=withGrab(i,internal);
-  atoms[i].f=vec4(f,atoms[i].f.w); if(mobile(i)){ magnitude=length(f);
-  moving=select(0u,1u,any(f!=vec3(0.))); acc=acceleration(i)*magnitude;
   }}accelerationReduction[lid]=bitcast<u32>(acc); reduction[lid]=bitcast<u32>(magnitude);
   activity[lid]=moving; workgroupBarrier(); if(lid==0u){ var maxAcceleration=0u; for(var k=0u;k<64u;k++){
   maxAcceleration=max(maxAcceleration,accelerationReduction[k]); }atomicMax(&ctrl[7],maxAcceleration);
@@ -2154,7 +2126,7 @@ force+=radialPart*u+transverse/r;}let z=zbl(ti,tj,r);force+=z.y*u;ez+=.5*z.x;ret
 @compute @workgroup_size(64) fn applyForcesCoop(@builtin(global_invocation_id) id:vec3<u32>,
   @builtin(local_invocation_index) lid:u32){
  let i=id.x+slice.start; var magnitude=0.; var moving=0u; var acc=0.; if(i<par.n&&!stalled()){
-   let internal=vec3(gradient(i,125u),gradient(i,126u),gradient(i,127u)); let f=withGrab(i,internal);
+   let internal=vec3(gradient(i,125u),gradient(i,126u),gradient(i,127u)); let f=withExternalForce(i,internal);
    if(!all(abs(f)<vec3(1e25))){ atomicOr(&ctrl[0],2u); }atoms[i].f=vec4(f,.32*length(internal)/25.);
    if(mobile(i)){ magnitude=length(f); acc=acceleration(i)*magnitude; moving=select(0u,1u,any(f!=vec3(0.)));
    }}
@@ -2544,25 +2516,6 @@ const ELEMENTS = [
   {"z":89,"type":74,"sym":"Ac","name":"Актиний","r":2.15,"mass":227,
    "color":[0.59,0.7,0.7],"category":"transition","row":7,"col":3,"visible":true}
 ];
-const MODEL_PROVENANCE = {
-  "model": "NEP89-1 / NEP4 + ZBL, 75 exact species",
-  "source": "https://github.com/Tingliangstu/GPUMD-Tutorials/tree/main/potentials/nep/nep89-1",
-  "sha256": "b3716c2b20f8f7f090d54b1d6316d2192a08cba98d5bffd966660d774cfcd520",
-  "trained": [
-    "C", "Si", "O", "H", "N", "Al", "Cu", "Ti", "Fe", "Ni", "Cr", "Mg", "Li", "Na", "K", "Ca", "P", "S",
-    "F", "Cl", "Zn", "B", "Ge", "Ga", "As", "In", "Sn", "Ag", "Au", "Pt", "Pd", "Hf", "Zr", "Ta", "W",
-    "Mo", "Nb", "V", "Mn", "Co", "Sc", "Y", "Sr", "Ba", "Be", "Cd", "Sb", "Se", "Te", "Br", "I", "Ru",
-    "Rh", "Ir", "Os", "Re", "Pb", "Bi", "La", "Ce", "Pr", "Nd", "Sm", "Gd", "He", "Ne", "Ar", "Kr",
-    "Rb", "Tc", "Xe", "Cs", "Hg", "Tl", "Ac"
-  ],
-  "visible": 70, "modelSpecies": 75,
-  "newElements": [
-    "He", "Ne", "Ar", "Kr", "Rb", "Tc", "Xe", "Cs", "Hg", "Tl", "Ac"
-  ],
-  "nnOffset": 600, "coefficientOffset": 222601,
-  "scalerOffset": 728851, "words": 728886
-};
-
 /* One WebGPU device. Large scenes keep all coordinates, forces and bonds resident.
    Each compute batch returns only 80 bytes of convergence/timing metadata. */
 
@@ -2649,11 +2602,11 @@ class GPUCarbon {
           throw Error(info.messages.map(m => m.message).join('\n'));
         }
         gpu.layout = device.createBindGroupLayout({
-          entries: Array.from({ length: 11 }, (_, i) => ({
+          entries: Array.from({ length: 10 }, (_, i) => ({
             binding: i,
             visibility: GPUShaderStage.COMPUTE,
             buffer: {
-              type: i === 6 || i === 9 || i === 10
+              type: i === 6 || i === 9
                 ? 'uniform'
                 : i === 8 ? 'read-only-storage' : 'storage',
             },
@@ -2666,9 +2619,8 @@ class GPUCarbon {
         gpu.variants = { cached: {}, stream: {}, coopCached: {}, coopStream: {} };
         const baseKernels = [
           'checkRebuild', 'clearGrid', 'insertGrid', 'findNeighbors', 'buildNeighborMap',
-          'finishNeighbors', 'beginForces', 'beginGrabForces', 'grabForces', 'finishKick',
-          'initialRest', 'beginStep', 'driftAtoms', 'endStep', 'buildDrawArgs', 'poseSelected',
-          'beginVisual', 'visualize', 'initRadialTable', 'filterGrab',
+          'finishNeighbors', 'beginForces', 'finishKick', 'initialRest', 'beginStep',
+          'driftAtoms', 'endStep', 'buildDrawArgs', 'beginVisual', 'visualize', 'initRadialTable',
         ];
         await Promise.all(['cached', 'stream'].flatMap(key =>
           baseKernels.map(async name => {
@@ -2719,13 +2671,7 @@ class GPUCarbon {
     this.asleep = false;
     this.lost = null;
     this.origin = [0, 0, 0];
-    this.snapshotSerial = 0;
     this.paused = false;
-    this.grabStiffness = 1;
-    this.grabIndices = [];
-    this.grabDelta = [0, 0, 0];
-    this.grabPose = false;
-    this.inputClockOrigin = performance.now();
     this.forceSequence = [
       'checkRebuild', 'clearGrid', 'insertGrid', 'findNeighbors', 'buildNeighborMap',
       'finishNeighbors', 'beginForces', 'descriptors', 'directedForces', 'gatherForces',
@@ -3011,13 +2957,10 @@ class GPUCarbon {
 
   release(keepTable = false) {
     this.releaseDisplayBounds();
-    this.grabIndices = [];
-    this.grabDelta = [0, 0, 0];
-    this.grabPose = false;
     this.releaseRetired();
     for (const name of [
       'displayAtoms', 'displayBonds', 'displayControl', 'displayArgs',
-      'liveInput', 'packetUniform', 'sliceUniform',
+      'packetUniform', 'sliceUniform',
     ]) {
       this[name]?.destroy();
       this[name] = null;
@@ -3056,8 +2999,6 @@ class GPUCarbon {
     this.atoms = list.map(a => ({ ...a, p: Array.from(a.p), v: Array.from(a.v || [0, 0, 0]) }));
     this.byId = new Map(this.atoms.map((a, i) => [a.id, i]));
     this.n = list.length;
-    this.strain = new Float64Array(0);
-    this.energy = 0;
     this.bondCount = 0;
     this.lastPairs = 0;
     if (!this.n) {
@@ -3147,7 +3088,7 @@ class GPUCarbon {
       copyTable.destroy();
     }
     this.drawArgs = this.device.createBuffer({
-      size: 32,
+      size: 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT |
         GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
@@ -3182,7 +3123,6 @@ class GPUCarbon {
     iv.set([this.n, this.heads, this.stride, this.bcap]);
     fv[4] = dt;
     fv[5] = this.dampingRate;
-    fv[6] = this.grabStiffness;
     iv[7] = this.paused ? 1 : 0;
     fv[12] = 6.3;
     iv[13] = this.modelOffset;
@@ -3222,27 +3162,6 @@ class GPUCarbon {
     await this.tuneKernels();
   }
 
-  parseState(bytes, offset = 0) {
-    const state = new Float32Array(bytes, offset, 16 * this.n);
-    if (this.strain.length !== this.n) this.strain = new Float64Array(this.n);
-    this.forces = Array(this.n);
-    let energy = 0;
-    for (let i = 0; i < this.n; i++) {
-      const a = this.atoms[i], o = 16 * i;
-      for (let k = 0; k < 3; k++) {
-        const p = state[o + k] + this.origin[k], v = state[o + 4 + k];
-        if (!Number.isFinite(p + v + state[o + 8 + k])) throw Error('GPU non-finite result');
-        a.p[k] = p;
-        a.v[k] = v;
-      }
-      this.forces[i] = [state[o + 8], state[o + 9], state[o + 10]];
-      this.strain[i] = state[o + 11];
-      energy += state[o + 15];
-    }
-    this.energy = energy;
-    this.snapshotSerial++;
-  }
-
   configureKernels() {
     const serial = this.variants[this.cacheForces ? 'cached' : 'stream'];
     const cooperative = this.variants[this.cacheForces ? 'coopCached' : 'coopStream'];
@@ -3267,12 +3186,6 @@ class GPUCarbon {
 
   bindPhysicsGroups() {
     const d = this.device;
-    if (!this.liveInput) {
-      this.liveInput = d.createBuffer({
-        size: 32,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-    }
     if (!this.packetUniform) {
       this.packetUniform = d.createBuffer({
         size: 96,
@@ -3299,7 +3212,6 @@ class GPUCarbon {
         { binding: 7, resource: { buffer: this.drawArgs } },
         { binding: 8, resource: { buffer: this.targets } },
         { binding: 9, resource: { buffer: this.sliceUniform, offset, size: 16 } },
-        { binding: 10, resource: { buffer: this.liveInput } },
       ],
     });
     this.group = build(0);
@@ -3322,7 +3234,7 @@ class GPUCarbon {
     } else {
       const single = [
         'initialRest', 'beginStep', 'endStep', 'buildDrawArgs', 'checkRebuild',
-        'finishNeighbors', 'beginForces', 'beginGrabForces', 'beginVisual', 'filterGrab',
+        'finishNeighbors', 'beginForces', 'beginVisual',
       ].includes(name);
       pass.dispatchWorkgroups(single ? 1 : Math.ceil(count / 64));
     }
@@ -3417,7 +3329,6 @@ class GPUCarbon {
 
   async execute(names, visual = true, preserveParameters = false) {
     if (this.lost) throw Error(this.lost);
-    if (names.includes('beginGrabForces')) visual = false;
     const d = this.device, metadataRead = this.readback, start = performance.now();
     let failure = null, first = true, lastYield = start, encoder = null, pass = null;
     let queuedMs = 0, displayState = null, displayBounds = null;
@@ -3427,7 +3338,6 @@ class GPUCarbon {
     this.chunkAtoms = this.chunkAtoms || {};
     this.chunkTimes = this.chunkTimes || {};
     const begin = () => {
-      if (this.grabIndices.length && !this.grabPose) this.writeGrabInput();
       encoder = d.createCommandEncoder();
       if (first && !preserveParameters) {
         encoder.copyBufferToBuffer(this.buffers[6], 0, this.packetUniform, 0, 96);
@@ -3437,7 +3347,6 @@ class GPUCarbon {
         : {};
       pass = encoder.beginComputePass(ts);
       first = false;
-      if (this.grabIndices.length && !this.grabPose) this.dispatchWork(pass, 'filterGrab', 1);
     };
     let packets = 0, rawEstimate = 0;
     const costScale = Math.max(0.0625, Math.min(64, this.costScale || 1));
@@ -3662,25 +3571,6 @@ class GPUCarbon {
     this.asleep = false;
   }
 
-  async snapshotFull() {
-    if (!this.n) return;
-    const size = this.stateBytes;
-    const b = this.device.createBuffer({
-      size,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    try {
-      const encoder = this.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(this.buffers[0], 0, b, 0, size);
-      this.device.queue.submit([encoder.finish()]);
-      await b.mapAsync(GPUMapMode.READ);
-      this.parseState(b.getMappedRange());
-    } finally {
-      if (b.mapState === 'mapped') b.unmap();
-      b.destroy();
-    }
-  }
-
   publishDisplay(encoder, bondCount = this.bcap) {
     const d = this.device;
     const ensure = (name, size, usage) => {
@@ -3705,20 +3595,6 @@ class GPUCarbon {
     this.displaySerial = (this.displaySerial || 0) + 1;
   }
 
-  writeGrabInput() {
-    if (!this.liveInput) return;
-    const clock = performance.now() - this.inputClockOrigin;
-    this.device.queue.writeBuffer(
-      this.liveInput, 0,
-      new Float32Array([...this.grabDelta, 0, clock, 0, 0, 0])
-    );
-  }
-
-  updateGrabDelta(delta) {
-    this.grabDelta = Array.from(delta);
-    this.writeGrabInput();
-  }
-
   setPaused(value) {
     this.paused = !!value;
     if (this.buffers[6]) {
@@ -3736,66 +3612,10 @@ class GPUCarbon {
     this.asleep = false;
   }
 
-  async evaluate(grabOnly = false, forceRebuild = false) {
+  async evaluate(forceRebuild = false) {
     if (!this.n) return;
-    if (grabOnly) {
-      this.asleep = false;
-      await this.execute(['beginGrabForces', 'grabForces', 'finishKick', 'initialRest']);
-      return;
-    }
     this.writeControlClock(forceRebuild);
     await this.execute([...this.forceSequence, 'initialRest']);
-  }
-
-  async beginGrab(starts, pose = false) {
-    if (!this.n) return;
-    this.grabIndices = [];
-    this.grabPose = pose;
-    const reset = this.device.createCommandEncoder();
-    reset.clearBuffer(this.drawArgs, 16, 16);
-    this.device.queue.submit([reset.finish()]);
-    const targets = new Float32Array(4 * this.n);
-    for (const start of starts) {
-      const i = this.byId.get(start.id);
-      if (i === undefined) continue;
-      this.grabIndices.push(i);
-      this.atoms[i].held = true;
-      this.atoms[i].grabTarget = start.p.slice();
-      for (let k = 0; k < 3; k++) targets[4 * i + k] = start.p[k] - this.origin[k];
-      targets[4 * i + 3] = pose ? 2 : 1;
-    }
-    this.device.queue.writeBuffer(this.targets, 0, targets);
-    this.updateGrabDelta([0, 0, 0]);
-    if (pose) await this.execute([], false);
-    else await this.evaluate(true);
-  }
-
-  async moveGrab(delta, pose = false) {
-    if (!this.n) return;
-    this.updateGrabDelta(delta);
-    if (pose) {
-      this.writeControlClock(true);
-      await this.execute(['poseSelected']);
-    } else {
-      await this.evaluate(true);
-    }
-  }
-
-  async endGrab() {
-    if (!this.n) return;
-    const wasPose = this.grabPose;
-    this.grabPose = false;
-    const e = this.device.createCommandEncoder();
-    e.clearBuffer(this.targets);
-    this.device.queue.submit([e.finish()]);
-    for (const i of this.grabIndices || []) {
-      this.atoms[i].held = false;
-      delete this.atoms[i].grabTarget;
-    }
-    this.grabIndices = [];
-    this.updateGrabDelta([0, 0, 0]);
-    if (wasPose) await this.execute([]);
-    else await this.evaluate(true);
   }
 
   async step(count, visual = true) {
@@ -5173,7 +4993,6 @@ export async function activate(context) {
     const g = new GPUCarbon(device);
     g.preview = true;
     g.trackDisplayBounds = true;
-    g.strain = new Float64Array(0);
     g.n = atoms.length;
     g.origin = origin;
     g.atoms = atoms;
@@ -5300,7 +5119,7 @@ export async function activate(context) {
     const paused = g.paused;
     g.setPaused(true);
     try {
-      await g.evaluate(false, true);
+      await g.evaluate(true);
       await g.tuneKernels();
       g.dirtyPhysics = false;
     } finally {

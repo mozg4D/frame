@@ -1,17 +1,15 @@
-import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
+import {isMainModule, runBrowserSuite, createCapturedConsole, pluginEnabled} from "./test-policy.mjs";
 import {ensureHeavyScene} from "./scenes/generate-heavy.mjs";
-import {launch, ready} from "../tools/browser.mjs";
-import {readFile, writeFile, mkdir, stat} from "node:fs/promises";
+import {zooFixture} from "./scenes/zoo-fixture.mjs";
+import {root} from "../tools/browser.mjs";
+import {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {fileURLToPath} from "node:url";
+import {isAbsolute, relative, resolve, sep} from "node:path";
 import assert from "node:assert/strict";
 import {countCode, hasCode, replaceCode} from "./source-extract.mjs";
-import {resolve, dirname, basename} from "node:path";
 
-// --- heavy-editor.mjs ---
-const {heavyEditorChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function heavyEditorChecks(page,state){
+// Heavy editor
+export async function heavyEditorChecks(page,state){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),r=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' completed latency',ms<limit,{ms,limit});return r;},first=state.objects.find(o=>o.mesh),project=async(id,point)=>(await call('view.project',{id,point})).screen;
  try{
   await call('view.set',{index:1,single:true,mode:'vertex',focus:first.hash,shading:'isoparms',snap:false,quantize:false});await call('scene.select',{ids:[first.hash],mode:'vertex'});
@@ -23,14 +21,9 @@ const {heavyEditorChecks} = (() => {
   check('100M surface vertex miss clears the vertex and gizmo and retains the editable owner',!after.counts.some(Boolean)&&after.bounds===null&&after.objects.includes(quad.hash)&&!await page.evaluate(()=>!!frameEngine.gizmoState),after);await call('view.set',{mode:'edge'});await page.mouse.click(...await project(quad.hash,[60500,0,0]));await call('scene.inspect');await page.mouse.click(...await project(quad.hash,[60700,0,300]));check('100M surface click clears edges',!(await call('scene.inspect')).selection.counts.some(Boolean));await call('scene.delete',{ids:[quad.hash]});return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {heavyEditorChecks};
-})();
-export {heavyEditorChecks};
 
-// --- fixture-transform.mjs ---
-const {fixtureTransformChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function fixtureTransformChecks(page,state){
+// Fixture transform
+export async function fixtureTransformChecks(page,state){
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),meshes=state.objects.filter(n=>n.mesh),center=[0,1,2].map(i=>(Math.min(...meshes.map(n=>n.bounds.min[i]))+Math.max(...meshes.map(n=>n.bounds.max[i])))/2),n=meshes.reduce((best,n)=>Math.hypot(...n.bounds.center.map((v,i)=>v-center[i]))<Math.hypot(...best.bounds.center.map((v,i)=>v-center[i]))?n:best);
  await call('view.set',{index:0,single:true,mode:'object',shading:'solid'});
  // The aggregate runner previously focused a corner owner. Frame the entire fixture,
@@ -48,11 +41,8 @@ const {fixtureTransformChecks} = (() => {
  }
  return {pass:true,object:n.hash,triangles:state.stats.triangles,framedOwners:centers.length,drags:results};
 }
-  return {fixtureTransformChecks};
-})();
-export {fixtureTransformChecks};
 
-// --- performance-heavy.mjs ---
+// Performance heavy
 const {heavyPerformanceChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function heavyPerformanceChecks(page,state){
@@ -102,15 +92,11 @@ const {heavyPerformanceChecks} = (() => {
 })();
 export {heavyPerformanceChecks};
 
-// --- cold-worker-parity-capture.mjs ---
-const {instrumentColdWorkerParity, collectColdWorkerParity} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Cold worker parity capture
   // Test-only route instrumentation for four named constructions. Capture exact
 // native double values before worker transfers, including -0 and sample order.
 
-
-
-function instrumentColdWorkerParity(source,{hashes}={}){
+export function instrumentColdWorkerParity(source,{hashes}={}){
  assert.ok(Array.isArray(hashes)&&hashes.length>0&&hashes.length<=8);
  const prefix='window.__coldWorkerParity={hashes:new Set('+JSON.stringify(hashes)+'),records:[]};\n',run="const run=(i,op,args={},transfers=[])=>call(group?'cold:'+group.id+':'+i:i,op,args,transfers);",prepare='function prepareSurfaceRequest(m){',prepared="if(m.completeSingle&&budget.threads===1){",init='active={data:m.data,cells:m.cells,quads:m.quads,params,samples};result=true;',batch='function buildBatch(state,indices){',cell='const order=[...new Set(cell.boundary.map(b=>b[1]))]';
  const buildCells='result=buildBatch(batchInput(m),m.indices)',combined=hasCode(source,buildCells);
@@ -135,23 +121,18 @@ function __coldPrepareSurfaceRequest(m){`;
  const install='window.FrameSpline=(()=>{';assert.equal(countCode(source,install),1);return replaceCode(source,install,prefix+install);
 }
 
-async function collectColdWorkerParity(page){
+export async function collectColdWorkerParity(page){
  return page.evaluate(()=>{
   const capture=window.__coldWorkerParity;if(!capture)throw Error('Worker parity capture was not installed');const owners=[];
   for(const hash of capture.hashes){const n=frameNodeByHash(hash);if(!n)continue;const state=FrameSpline.states.get(n.id),sources=FrameSpline.generatorSources(n),inputs=sources.map(row=>frameEngine.splineOccurrenceInFrame(FrameSpline.states.get(row.node.id)?.data||row.node.splineData,row.node.nativeHash,n.nativeHash,row.instances)),inputPivots=sources.map(row=>frameEngine.splineOccurrencePivot(row.node.nativeHash,n.nativeHash,row.instances)),display=frameEngine.splineDisplays.get(hash);owners.push({hash,type:n.type,name:n.name,shape:FrameSpline.shape(n),data:state?.data,report:state?.report,inputs,inputPivots,display:display?{sameData:display.data===state?.data,samples:[...display.samples],edgeKeys:[...display.edgeKeys]}:null});}
   const bytes=FrameHash.values.encode({version:1,records:capture.records,owners});if(bytes.byteLength>64*1024*1024)throw Error('Focused worker parity capture exceeds 64 MiB');let binary='';for(let at=0;at<bytes.length;at+=32768)binary+=String.fromCharCode(...bytes.subarray(at,at+32768));return {base64:btoa(binary),bytes:bytes.byteLength,records:capture.records.length,owners:owners.map(n=>({hash:n.hash,name:n.name}))};
  });
 }
-  return {instrumentColdWorkerParity, collectColdWorkerParity};
-})();
-export {instrumentColdWorkerParity, collectColdWorkerParity};
 
-// --- spline-codec-copy-browser.mjs ---
-const {splineCodecCopyChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline codec copy
   // Test-only same-page control. The route flag lives inside splineTextBytes;
 // replacing an encoder object would change the codec's decode identity cache.
-async function splineCodecCopyChecks(page,metadata,{call,check,stage,measure,history,state}){
+export async function splineCodecCopyChecks(page,metadata,{call,check,stage,measure,history,state}){
  const report={pass:false,series:[],packets:null},hash=metadata.handles.deepGroup;
  const capture=()=>page.evaluate(()=>{window.__zooCodecPackets=new Map();let bytes=0;for(const n of nodes){const shape=FrameSpline.shape(n);if(shape){const packet=FrameSpline.encodeShape(shape);__zooCodecPackets.set(n.nativeHash,packet);bytes+=packet.byteLength;}}return {records:__zooCodecPackets.size,bytes};});
  const verify=()=>page.evaluate(()=>{const mismatches=[];let records=0;for(const n of nodes){const shape=FrameSpline.shape(n);if(!shape)continue;records++;const packet=FrameSpline.encodeShape(shape),saved=__zooCodecPackets.get(n.nativeHash);if(!saved||packet.length!==saved.length||packet.some((b,i)=>b!==saved[i]))mismatches.push(n.nativeHash);}return {records,expected:__zooCodecPackets.size,mismatches:mismatches.slice(0,20),same:records===__zooCodecPackets.size&&!mismatches.length};});
@@ -169,13 +150,9 @@ async function splineCodecCopyChecks(page,metadata,{call,check,stage,measure,his
  }catch(error){report.error=error.stack;return report;}
  finally{await page.evaluate(()=>{window.__zooSplineTextOrdinary=false;delete window.__zooCodecPackets;}).catch(()=>{});}
 }
-  return {splineCodecCopyChecks};
-})();
-export {splineCodecCopyChecks};
 
-// --- performance-engineering-workflows.mjs ---
+// Performance engineering workflows
 const {zooLiveCoverageChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Targeted native workflows on the already-open engineering scene. The outer
 // benchmark owns the isolated browser, source/fixture receipts and GPU profile.
 const near=(a,b,tolerance=1e-7)=>a?.length===b?.length&&a.every((x,i)=>Math.abs(x-b[i])<=tolerance*Math.max(1,Math.abs(x),Math.abs(b[i])));
@@ -263,7 +240,7 @@ async function zooLiveCoverageChecks(page,metadata,{call,check,stage,measure,his
 })();
 export {zooLiveCoverageChecks};
 
-// --- performance-zoo-10k-operations.mjs ---
+// Performance zoo 10k operations
 const {zooAdditionalOperationChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Additional native editor operations in the same full 10k workload. Every edit
@@ -346,55 +323,14 @@ async function zooAdditionalOperationChecks(page,metadata,{call,check,stage,meas
 })();
 export {zooAdditionalOperationChecks};
 
-// --- performance-zoo-10k.mjs ---
-const {distribution, zooPerformanceChecks} = await (async () => {
+// Performance zoo 10k
+const {distribution, zooPerformanceChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
-  // Standalone hardware benchmark: --count=1000|10000, or --scene=...hash with
-// sibling JSON metadata (--metadata=... overrides it). --phase=frames,
-// operations, additional or all. --profile records native main-thread CPU
-// profiles; --compare=...json compares identical fixture bytes only. Every run
-// snapshots its HTML source. --save-scene=...hash exports a framed native scene.
-// --verify-saved-scene reopens exported bytes after normal timing and replaces
-// the output only after exact owner/material/geometry/camera checks pass.
-// To stop one owned run safely, write a reason to its report's ".stop" file.
-//
-// Run from the checkout root. Default DPR is 1; --source=...html selects an
-// immutable application snapshot, otherwise this checkout's index.html is used.
-// A final engineering workload can be run with:
-// node tests/performance-zoo-10k.mjs --headless
-//   --scene=tests/scenes/engineering-zoo-10k.hash --phase=all --frames=16 --rounds=1
-//   --profile --initial-renderer-control --renderer-compare=<original-renderer.json>
-//   --live-coverage --gizmo-target=sceneRoot,primitive --allocation-profile
-//   --gc-diagnostic --label=engineering-final --save-scene=<framed-authoring.hash>
-// Renderer control reports use the initial HASH camera and never call mutating
-// editor APIs; the main ALL report uses its separately recorded framed camera.
-// --phase=renderer measures those camera-matched frames/navigation on its own.
-// --phase=capture performs only readiness/final frames for diagnostic runs.
-// --phase=targeted measures framed Solid/Iso frames, one unchanged flush,
-// one dense-child numeric Move/Undo and one physical Move/Undo. A recorded
-// --renderer-camera=<factorial-report.json> makes the initial framing exact.
-// --allocation-profile reports actual tracked GPU labels and history ownership.
-// Forced GC runs only after normal workflow timing/export and is marked diagnostic.
-// --geometry-digests reads all canonical GPU meshes after normal timing;
-// --geometry-ids=a,b narrows this to explicit hashes; --geometry-raw also saves
-// temporary-readback binaries and authoring cages. --worker-parity adds lossless
-// test-only worker snapshots for those hashes. These captures are not gain tests.
-const resultDirectory=new URL('./results/',import.meta.url);
-const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 function distribution(values){
  const sorted=values.filter(Number.isFinite).toSorted((a,b)=>a-b);
  return {samples:sorted.length,median:sorted.length?sorted[sorted.length>>1]:null,p95:sorted.length?sorted[Math.min(sorted.length-1,Math.floor(sorted.length*.95))]:null,max:sorted.at(-1)??null};
 }
 const near=(a,b,tolerance=1e-7)=>!!a&&!!b&&a.length===b.length&&a.every((x,i)=>Math.abs(x-b[i])<=tolerance*Math.max(1,Math.abs(x),Math.abs(b[i])));
-function compareReports(before,after){
- if(before.fixtureSHA256!==after.fixtureSHA256)return {comparable:false,reason:'Fixture SHA-256 differs',beforeFixtureSHA256:before.fixtureSHA256,afterFixtureSHA256:after.fixtureSHA256};
- if((before.phase==='renderer'||after.phase==='renderer')&&(before.phase!==after.phase||!near(before.camera,after.camera)||!near(before.rendererOnly?.initialNativeCamera,after.rendererOnly?.initialNativeCamera)))return {comparable:false,reason:'Renderer-only comparison requires matching phases and normalized/native initial cameras',beforeCamera:before.camera,afterCamera:after.camera,beforeNativeCamera:before.rendererOnly?.initialNativeCamera,afterNativeCamera:after.rendererOnly?.initialNativeCamera};
- const ratio=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&b>0?{beforeMs:b,afterMs:a,speedup:b/a}:null;
- const groups={};
- for(const row of after.operations.filter(x=>x.completed!==false)){const old=before.operations.filter(x=>x.name===row.name&&x.completed!==false);if(!old.length||groups[row.name])continue;groups[row.name]=ratio(distribution(after.operations.filter(x=>x.name===row.name&&x.completed!==false).map(x=>x.ms)).median,distribution(old.map(x=>x.ms)).median);}
- return {comparable:true,sourceSHA256:before.sourceSHA256,operations:groups,frames:Object.fromEntries(Object.entries(after.frames).flatMap(([name,row])=>before.frames?.[name]?[[name,{cpu:ratio(row.cpu.median,before.frames[name].cpu.median),gpu:ratio(row.gpu.median,before.frames[name].gpu.median)}]]:[]))};
-}
-
 /** Measures completed native operations. GPU frame timers alone omit input/editor/evaluator work. */
 async function zooPerformanceChecks(page,metadata,{phase='all',frames=16,rounds=3,compareBundles=false,transformTargets=null,gizmoTarget='primitive',liveCoverage=false,codecCopyControl=false,rendererCamera=null,rendererNativeCamera=null,onProgress=async()=>{},profileSection=async(name,fn)=>fn()}={}){
  const renderOnly=phase==='renderer'||phase==='capture';
@@ -629,21 +565,46 @@ async function zooPerformanceChecks(page,metadata,{phase='all',frames=16,rounds=
 })();
 export {distribution, zooPerformanceChecks};
 
-export const performanceBrowserStages = [
-  {id: 'zooPerformance', run: (page) => zooPerformanceChecks(page), isolated: true},
-];
-export async function runHeavyBenchmarkCLI() {
-  const started = performance.now();
-  const sceneArg = process.argv.find(a => a.startsWith('--scene='))?.slice(8);
-  if (sceneArg) {
-    return runBrowserSuite('performance-browser', [{id: 'zoo10k', run: page => zooPerformanceChecks(page, {sceneURL: sceneArg}), isolated: true}], {cli: true, reportFile: 'performance-zoo-10k.json'});
+async function runZoo(page, scene = 'tests/scenes/engineering-zoo-10k.hash', options = {}) {
+  const name = scene.replaceAll('\\', '/').replace(/^\.?\//, '');
+  const pinned = /^tests\/scenes\/(engineering|stress)-zoo-(1000|10k)\.hash$/.exec(name);
+  let path, metadata;
+  if (pinned) {
+    ({path, metadata} = await zooFixture(pinned[1], pinned[2] === '1000' ? 1000 : 10000));
+  } else {
+    path = resolve(root, name);
+    const local = relative(root, path);
+    if (local.startsWith('..') || isAbsolute(local) || !/\.hash$/i.test(local)) throw Error('Expected a local HASH benchmark');
+    metadata = JSON.parse(await readFile(path.replace(/\.hash$/i, '.json'), 'utf8'));
+    if (metadata.sha256 && createHash('sha256').update(await readFile(path)).digest('hex') !== metadata.sha256) {
+      throw Error('Benchmark scene does not match its metadata');
+    }
   }
-  await ensureHeavyScene();
+  const url = relative(root, path).split(sep).map(encodeURIComponent).join('/');
+  await page.evaluate(url => frameAI.call('scene.open', {url}), url);
+  return zooPerformanceChecks(page, metadata, options);
+}
+
+export const performanceBrowserStages = [
+  {id: 'zooPerformance', run: page => runZoo(page), isolated: true},
+];
+
+export async function runHeavyBenchmarkCLI() {
+  const scene = process.argv.find(a => a.startsWith('--scene='))?.slice(8);
+  if (scene) {
+    const phase = process.argv.find(a => a.startsWith('--phase='))?.slice(8) || 'all';
+    if (!['all', 'capture', 'renderer', 'frames', 'operations', 'transforms', 'additional',
+          'targeted', 'codec', 'tail', 'copy'].includes(phase)) throw Error('Unknown benchmark phase');
+    return runBrowserSuite('performance-browser', [{
+      id: 'zoo10k', run: page => runZoo(page, scene, {phase}), isolated: true,
+    }], {cli: true, reportFile: 'performance-zoo-10k.json'});
+  }
+  const heavyFixture = await ensureHeavyScene();
   return runBrowserSuite('performance-browser', [{
     id: 'heavy100M',
     isolated: true,
     run: async (page) => {
-      await page.evaluate(() => frameAI.call('scene.open', {url: 'tests/scenes/stress-mesh-100m.hash'}));
+      await page.evaluate(url => frameAI.call('scene.open', {url}), heavyFixture.url);
       const state = await page.evaluate(() => frameAI.call('scene.inspect'));
       return heavyPerformanceChecks(page, state);
     },

@@ -173,20 +173,23 @@ For the live comparison, use hardware WebGPU at DPR 1 and desktop DX12.
 the U1.2 ungroup checks on both hosts in fresh documents. The same checks run
 in the release pair. The [U1.1 receipt](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence/U1.1.json) records the original desktop failure.
 
-Compare releases with `python tools/inventory/architecture.py U3w U3bg U3bh`.
-The checkout includes the first architecture review, previous and current
-releases, and the U2.2e performance control. Older receipts are read from
+Compare releases with `python tools/inventory/architecture.py U3w U3bh U3bh-cleanup`.
+The checkout includes the first architecture review, the U3bg and U3bh
+controls, the cleanup receipt and the U2.2e performance control. Older receipts are read from
 [the archived tree](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) using local Git objects. In a shallow checkout,
 fetch the pinned commit before comparing archived stages. Live checks always
 require the current receipt in the working tree.
 
+Use the release maps from the same `npm run build:pair` run as the delivery.
+Omit `--check` to measure a fresh candidate before reviewing its receipt.
+A new MSVC link can change the PE digest even with unchanged sources.
+
 ```powershell
-native\build-inventory.cmd
 node tests/runtime-pair.mjs --inventory-only
-& $py tools/inventory/report.py --check
+& $py tools/inventory/report.py --desktop native/build/ReleaseStandalone --wasm native/out/wasm-speed --check
 ```
 
-The build uses private Ninja trees, MSVC `/MAP` and Emscripten
+For a diagnostic rebuild, `native\build-inventory.cmd` uses private Ninja trees, MSVC `/MAP` and Emscripten
 `--emit-symbol-map` on the speed profile. It does not deploy artifacts.
 Use `--desktop <directory>` and `--wasm <directory>` for release builds that
 already emitted the maps. Each directory must contain the CMake-generated
@@ -994,8 +997,8 @@ cover individual API calls.
 
 ## Reports, known failures, and CI
 
-Each comprehensive run writes isolated logs and `report.json` below
-`tests/results/comprehensive/<timestamp>/`, plus a latest summary for its scope.
+Each comprehensive run replaces its stage logs in `tests/results/comprehensive/<scope>/`
+and writes one summary to `tests/results/comprehensive-<scope>.json`.
 Shared API reports retain individual failures, timings, source/binary identity,
 command evidence, and process restarts. WASM reports identify the shipped artifact
 and explicitly state that native source changes do not rebuild it.

@@ -14,7 +14,6 @@ const closeNumber=(a,b,tolerance=1e-5)=>Number.isFinite(a)&&Math.abs(a-b)<=toler
 const closeVector=(a,b,tolerance=1e-5)=>Array.isArray(a)&&a.length===b.length&&a.every((n,i)=>closeNumber(n,b[i],tolerance));
 const permutations=values=>values.length?values.flatMap((v,i)=>permutations(values.filter((_,j)=>j!==i)).map(rest=>[v,...rest])):[[]];
 const triangles=mesh=>mesh.triangleCount??mesh.triangles;
-const vertices=mesh=>mesh.vertexCount??(Array.isArray(mesh.vertices)?mesh.vertices.length:mesh.vertices);
 const boundary=mesh=>mesh.topology?.boundary?.length??mesh.boundaryEdges;
 const nonmanifold=mesh=>mesh.topology?.nonmanifold?.length??mesh.nonManifoldEdges;
 const uvArea=info=>info.uvArea??info.coverage;

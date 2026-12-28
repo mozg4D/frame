@@ -30,8 +30,8 @@ INSERT frames and loses shear in some nonuniform cases. Nonplanar source faces
 have no unique internal triangulation; dedicated coverage checks preservation of
 their source vertices, without projecting them to an invented plane.
 
-Refresh downloaded originals with `node tests/fetch-dxf.mjs`. To regenerate the
+Refresh downloaded originals with `node tests/scenes/fetch-corpora.mjs dxf`. To regenerate the
 authored fixtures and reference data, install test-only `ezdxf==1.4.5` and run
 `python tests/dxf-reference.py`. Normal browser tests need neither Python nor
-ezdxf. `npm run test:dxf` runs the focused real-WebGPU checks; the same checks
-also run in `npm test` and `npm run test:stress`.
+ezdxf. Run `node tests/file-io-browser.mjs --headless --only=dxfImport` on
+hardware WebGPU for the focused checks.

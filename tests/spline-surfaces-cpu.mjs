@@ -1,16 +1,14 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import {H as FrameHash, keySource} from "./hash-codec-fixture.mjs";
 import assert from "node:assert/strict";
-import {readFile, writeFile} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {fileURLToPath} from "node:url";
 import vm from "node:vm";
 import {extractBetween, extractScript, hasCode, extractFunction} from "./source-extract.mjs";
 import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 
-// --- spline-planar-contracts.mjs ---
-const {splinePlanarContractChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline planar contracts
+const {splinePlanarContractChecks} = (() => {
   const normalize=value=>JSON.parse(JSON.stringify(value));
 const near=(actual,expected,tolerance=1e-9)=>assert.ok(Math.abs(actual-expected)<=tolerance,`${actual} != ${expected}`);
 const vectorNear=(a,b)=>a.forEach((v,k)=>near(v,b[k]));
@@ -188,12 +186,10 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
 })();
 export {splinePlanarContractChecks};
 
-// --- spline-display-samples.mjs ---
+// Spline display samples
 export async function splineDisplaySamplesCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const kernel=extractScript(html,'frame-spline-kernel');
@@ -256,13 +252,12 @@ assert.deepEqual(reused.samples,original.samples);
 assert.deepEqual(reused.params,original.params);
 assert.deepEqual(borrowed,before,'preparation does not mutate borrowed sample data');
 console.log('PASS: exact native sampling reuse, distinct/stale cage rejection, fallback and non-mutation');
-    return finalizeCapturedScript("splineDisplaySamplesCPU", _logs, _exitCode);
+    return finalizeCapturedScript("splineDisplaySamplesCPU", _logs);
   })();
 }
 
-// --- spline-open-cell-detection.mjs ---
-const {openCellDetectionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline open cell detection
+const {openCellDetectionChecks} = (() => {
   function loadKernel(html) {
   const match = html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/);
   assert.ok(match, 'Missing frame-spline-kernel in index.html');
@@ -352,11 +347,6 @@ function makeOpenTwoBayBox(K) {
 // Open surface with a (3,3,3) degree-3 corner whose spurious tent cycle is a 3-gon (cost 9),
 // surrounded by 3 real neighbor quads (cost 16 each).
 function makeTriCornerWithQuads(K) {
-  const pts = [
-    [0, 0, 8], // 0: apex
-    [10, 0, 0], [-5, 9, 1], [-5, -9, -1], // 1,2,3: inner ring
-    [22, 5, -3], [10, 20, -2], [-16, 18, -3], [-22, 0, -2], [-15, -19, -3], [12, -20, -2] // 4..9: outer 6-ring (Wait: connect 2 outer verts per inner edge -> 3 quads!)
-  ];
   // Inner 3 triangles around 0: (0,1,2), (0,2,3), (0,3,1)
   // 3 neighbor quads on (1,2), (2,3), (3,1) using distinct outer edges so outer perimeter is 9 edges (open)
   const pts2 = [
@@ -706,12 +696,10 @@ async function openCellDetectionChecks() {
 })();
 export {openCellDetectionChecks};
 
-// --- spline-patch-surface-formula.mjs ---
+// Spline patch surface formula
 export async function splinePatchSurfaceFormulaChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const frameWasm = await loadActualBrowserFrameWasmCore();
     globalThis.frameWasm = frameWasm;
     const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
@@ -1225,13 +1213,12 @@ function checkSeam(name, sA, kA, revA, sB, kB, revB, expectSmooth) {
 const totalMs = performance.now() - tStart;
 assert.ok(totalMs < 2000, `Suite exceeded speed budget: ${totalMs.toFixed(1)} ms`);
 console.log(JSON.stringify({pass: true, checks: checks.length, totalMs: Number(totalMs.toFixed(1))}, null, 2));
-    return finalizeCapturedScript("splinePatchSurfaceFormula", _logs, _exitCode);
+    return finalizeCapturedScript("splinePatchSurfaceFormula", _logs);
   })();
 }
 
-// --- text-presets.mjs ---
+// Text presets
 const {textPresetChecks} = await (async (H) => {
-  const _logs = [], console = createCapturedConsole(_logs);
   async function textPresetChecks(){
  const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{

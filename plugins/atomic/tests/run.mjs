@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { launch, ready } from '../../../tools/browser.mjs';
+import { launch, ready, hardwareAdapter } from '../../../tools/browser.mjs';
 import { printSuiteResult } from '../../../tests/test-policy.mjs';
 import { pluginChecks } from './index.mjs';
 
 const started = performance.now();
-const s = await launch({ headless: !process.argv.includes('--visible') });
+const s = await launch({ headless: !process.argv.includes('--visible'), isolated: true });
 const errors = [];
 
 try {
   await ready(s.page);
+  const adapter = await hardwareAdapter(s.page);
   s.page.on('pageerror', e => errors.push(e.stack));
   s.page.on('console', m => {
     if (m.type() === 'error') errors.push(m.text());
@@ -27,7 +28,7 @@ try {
     .digest('hex');
   result.errors = errors;
   const uncaptured = await s.page.evaluate(() => __atomicGPU);
-  result.gpu = { uncaptured };
+  result.gpu = { adapter, uncaptured };
   result.pass &&= !errors.length && !uncaptured.length;
   result.elapsedMs = performance.now() - started;
   const resultsDir = new URL('../../../tests/results/', import.meta.url);

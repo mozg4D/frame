@@ -2,17 +2,12 @@ import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProces
 import assert from "node:assert/strict";
 import {gunzipSync} from "node:zlib";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
-import {resolve} from "node:path";
+import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {createHash} from "node:crypto";
-import {execFileSync} from "node:child_process";
-import {extractFunction, extractStatement} from "./source-extract.mjs";
+import {extractStatement} from "./source-extract.mjs";
 
-// --- spline-topology-edits.mjs ---
-const {splineTopologyEditChecks, splineTopologyBrowserChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function cageWithOverlappingSpans(base,source,target){
+// Spline topology edits
+function cageWithOverlappingSpans(base,source,target){
   const old=structuredClone(base);
   for(const e of Object.values(old.segments)){
     if(e.a===source)e.a=target;
@@ -269,14 +264,10 @@ async function splineTopologyBrowserChecks(page){
   });
   return {pass:true,checks,timings};
 }
-  return {splineTopologyEditChecks, splineTopologyBrowserChecks};
-})();
 export {splineTopologyEditChecks, splineTopologyBrowserChecks};
 
-// --- spline-display-samples-browser.mjs ---
-const {splineDisplaySampleChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function splineDisplaySampleChecks(page,{expectReuse=false}={}){
+// Spline display samples
+export async function splineDisplaySampleChecks(page,{expectReuse=false}={}){
   const checks=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Object.assign(Error(name),{checks});};
   const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   await page.evaluate(()=>{window.__sampleDevice=frameEngine.renderer.device;window.__sampleGPU=[];__sampleDevice.addEventListener('uncapturederror',e=>__sampleGPU.push(e.error.message));__sampleDevice.pushErrorScope('validation');});
@@ -313,16 +304,11 @@ const {splineDisplaySampleChecks} = (() => {
   check('sample reuse and fresh oracle have no WebGPU validation error',!gpu.validation&&!gpu.uncaptured.length&&!gpu.changed,gpu);
   return {pass:checks.every(c=>c.pass),checks,angleMs,geometry:{positions:after.positionsSHA256,indices:after.indicesSHA256},report:updated.report};
 }
-  return {splineDisplaySampleChecks};
-})();
-export {splineDisplaySampleChecks};
 
-// --- spline-modeling-workflows.mjs ---
-const {splineModelingChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline modeling workflows
   // A replayable modeling macro: native Draw, Connect, Patch, pointer extrusion,
 // component picking and tangent/vertex drags, with explicit precision sketch edits.
-async function splineModelingChecks(page,{artifacts}={}){
+export async function splineModelingChecks(page,{artifacts}={}){
  const checks=[],timings=[],models=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' completed latency',ms<budget,{ms,budget});return r;};
@@ -383,14 +369,9 @@ async function splineModelingChecks(page,{artifacts}={}){
   await clear();return {pass:true,checks,timings,models};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,models,error:e.stack};}
 }
-  return {splineModelingChecks};
-})();
-export {splineModelingChecks};
 
-// --- planar-extrude.mjs ---
-const {planarExtrudeChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function planarExtrudeChecks(page,{benchmark=false,baseline=false}={}){
+// Planar extrude
+export async function planarExtrudeChecks(page,{benchmark=false,baseline=false}={}){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,limit,fn)=>{const at=performance.now(),result=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed-operation budget',ms<limit,{ms,limit});return result;},state=async id=>(await call('scene.inspect')).objects.find(n=>n.hash===id),mesh=id=>call('diagnostics.mesh',{id,geometry:true});
  try{
   await call('scene.new');await call('view.set',{single:true,index:2,shading:'solid-isoparms',mode:'object'});
@@ -451,14 +432,9 @@ const {planarExtrudeChecks} = (() => {
   await call('scene.new');return{pass:true,checks,timings,frames};
  }catch(e){return{pass:false,checks,timings,error:e.stack};}
 }
-  return {planarExtrudeChecks};
-})();
-export {planarExtrudeChecks};
 
-// --- extrude-mixed-children.mjs ---
-const {extrudeMixedChildrenChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function extrudeMixedChildrenChecks(page){
+// Extrude mixed children
+export async function extrudeMixedChildrenChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,fn,limit=3500)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed-operation budget',ms<limit,{ms,limit});return r;},state=async id=>(await call('scene.inspect')).objects.find(n=>n.hash===id),mesh=id=>call('diagnostics.mesh',{id,geometry:true}),same=(a,b)=>a.positionsSHA256===b.positionsSHA256&&a.indicesSHA256===b.indicesSHA256;
  const rectangle=(w,h)=>({version:2,approximation:{angle:10},next:10,vertices:{a:[0,0,0],b:[w,0,0],c:[w,h,0],d:[0,h,0]},segments:{ab:{id:'ab',a:'a',b:'b',ha:[0,0,0],hb:[0,0,0],sequence:'q'},bc:{id:'bc',a:'b',b:'c',ha:[0,0,0],hb:[0,0,0],sequence:'q'},cd:{id:'cd',a:'c',b:'d',ha:[0,0,0],hb:[0,0,0],sequence:'q'},da:{id:'da',a:'d',b:'a',ha:[0,0,0],hb:[0,0,0],sequence:'q'}},sequences:[{id:'q',closed:true,first:'a',segments:['ab','bc','cd','da']}],freeHandles:{}});
  const profile=async(parent,w=100,h=80)=>{const n=await call('scene.create',{type:'spline',...(parent===undefined?{}:{parent})});await call('spline.replace',{id:n.hash,data:rectangle(w,h)});return n;};
@@ -471,7 +447,8 @@ const {extrudeMixedChildrenChecks} = (() => {
   const polygon=await call('scene.create',{type:'cube'});await call('scene.convert',{id:polygon.hash});await call('scene.convert',{id:polygon.hash});const polygonBefore=await mesh(polygon.hash);await timed('Reparent polygon under populated Extrude',()=>call('scene.update',{id:polygon.hash,parent:parent.hash}));check('Ignored polygon geometry and Extrude remain unchanged',same(polygonBefore,await mesh(polygon.hash))&&same(baseline,await mesh(parent.hash))&&(await state(polygon.hash)).mesh.visible);
   const polygonCopy=await call('scene.create',{type:'instance',params:{object:polygon.hash}});await timed('Reparent polygon Instance under Extrude',()=>call('scene.update',{id:polygonCopy.hash,parent:parent.hash}));check('Polygon Instance is accepted as an ignored visible child',(await state(polygonCopy.hash)).mesh?.visible&&same(baseline,await mesh(parent.hash)));
   const light=await call('scene.create',{type:'infinite',parent:parent.hash});check('Light child does not enter profile evaluation',!(await state(parent.hash)).buildError&&same(baseline,await mesh(parent.hash))&&(await state(light.hash)).parent===parent.hash);
-  const child=await call('scene.create',{type:'extrude',parent:parent.hash,params:{offset:7}}),childProfile=await profile(child.hash,12,15);const childGeometry=await mesh(child.hash);check('Nested Extrude evaluates independently without becoming a parent profile',Math.abs(Math.abs(childGeometry.signedVolume)-1260)<.01&&(await state(child.hash)).mesh.visible&&same(baseline,await mesh(parent.hash)));
+  const child=await call('scene.create',{type:'extrude',parent:parent.hash,params:{offset:7}});
+  await profile(child.hash,12,15);const childGeometry=await mesh(child.hash);check('Nested Extrude evaluates independently without becoming a parent profile',Math.abs(Math.abs(childGeometry.signedVolume)-1260)<.01&&(await state(child.hash)).mesh.visible&&same(baseline,await mesh(parent.hash)));
   const childFlags=await page.evaluate(h=>({own:frameEngine.splineDisplays.get(h)?.consumed,source:frameEngine.splineDisplays.get(nodes.find(n=>n.parent===nodes.find(n=>n.nativeHash===h).id&&n.type==='spline').nativeHash)?.consumed}),child.hash);check('Ignored generated child stays visible while its own profile is consumed',childFlags.own===false&&childFlags.source===true,childFlags);
   await timed('Edit ignored solid without rebuilding parent geometry',()=>call('scene.update',{id:cube.hash,params:{'size x':24}}));check('Ignored solid updates its own volume only',Math.abs(Math.abs((await mesh(cube.hash)).signedVolume)-24*12*14)<.01&&same(baseline,await mesh(parent.hash)));await call('edit.history',{action:'undo'});check('Undo ignored child edit retains parent geometry',Math.abs(Math.abs((await mesh(cube.hash)).signedVolume)-10*12*14)<.01&&same(baseline,await mesh(parent.hash)));await call('edit.history',{action:'redo'});check('Redo ignored child edit retains parent geometry',same(baseline,await mesh(parent.hash)));
   await timed('Remove last valid profile with other children retained',()=>call('scene.update',{id:p.hash,parent:''}));check('No valid profile removes stale Extrude output',!(await state(parent.hash)).mesh&&!(await state(parent.hash)).buildError&&(await state(cube.hash)).mesh.visible&&(await state(child.hash)).mesh.visible);await call('edit.history',{action:'undo'});check('Undo restores exact valid-profile geometry',same(baseline,await mesh(parent.hash)));
@@ -487,14 +464,9 @@ const {extrudeMixedChildrenChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {extrudeMixedChildrenChecks};
-})();
-export {extrudeMixedChildrenChecks};
 
-// --- extrude-pivot-browser.mjs ---
-const {extrudePivotBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function extrudePivotBrowserChecks(page){
+// Extrude pivot
+export async function extrudePivotBrowserChecks(page){
  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const near=(a,b)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-5);
@@ -535,14 +507,9 @@ const {extrudePivotBrowserChecks} = (() => {
   await call('scene.new');return {pass:true,checks};
  }catch(error){return {pass:false,checks,error:error.stack};}
 }
-  return {extrudePivotBrowserChecks};
-})();
-export {extrudePivotBrowserChecks};
 
-// --- extrude-caps-browser.mjs ---
-const {extrudeCapsBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function extrudeCapsBrowserChecks(page){
+// Extrude caps
+export async function extrudeCapsBrowserChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const state=async id=>(await call('scene.inspect')).objects.find(n=>n.hash===id);
@@ -599,12 +566,9 @@ const {extrudeCapsBrowserChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {extrudeCapsBrowserChecks};
-})();
-export {extrudeCapsBrowserChecks};
 
-// --- spline-patch-normals.mjs ---
-const {normalOracle, shading, splinePatchNormalChecks} = await (async () => {
+// Spline patch normals
+const {normalOracle, shading, splinePatchNormalChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Independent corner-star oracle: union manifold edge endpoints by the authored
 // fixture seam rule (or the 44-degree polygon rule), then area-weight each fan.
@@ -799,10 +763,10 @@ try{
 })();
 export {normalOracle, shading, splinePatchNormalChecks};
 
-// --- fast-spline-patch-browser.mjs ---
+// Fast spline patch
 export async function fastSplinePatchChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -1120,7 +1084,7 @@ try{
 
   // 4b. Orbit target ray-pick works 100% across alternating full <-> coarse LOD transitions (no stale pickPool buffers)
   const orbitPickRes=await (async()=>{
-    const patchHash=await page.evaluate(async()=>{
+    await page.evaluate(async()=>{
       await frameAI.call('scene.new');
       const sph=await frameAI.call('scene.create',{type:'sphere',params:{diameter:200}});
       const patch=await frameAI.call('scene.convert',{id:sph.hash});
@@ -1337,7 +1301,7 @@ try{
   })();
 }
 
-// --- generator-construction.mjs ---
+// Generator construction
 const {constructionShapes, generatorConstructionChecks, constructionBenchmark} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   function constructionShapes(){
@@ -1364,7 +1328,7 @@ async function constructionBenchmark(page,{baseline=false}={}){
 })();
 export {constructionShapes, generatorConstructionChecks, constructionBenchmark};
 
-// --- generator-revision.mjs ---
+// Generator revision
 const {directPlanarExtrude, generatorRevisionChecks, extrudeBenchmark} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Test-only polygonal reference. It deliberately has no runtime/UI switch.
@@ -1435,7 +1399,7 @@ async function extrudeBenchmark(page,{counts=[1000,4000,12000],trials=3}={}){
 })();
 export {directPlanarExtrude, generatorRevisionChecks, extrudeBenchmark};
 
-// --- surface-efficiency.mjs ---
+// Surface efficiency
 const {surfaceEfficiencyChecks, surfaceEfficiencyBenchmark} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function surfaceEfficiencyChecks(page){
@@ -1459,10 +1423,8 @@ async function surfaceEfficiencyBenchmark(page){
 })();
 export {surfaceEfficiencyChecks, surfaceEfficiencyBenchmark};
 
-// --- surface-correctness.mjs ---
-const {surfaceCorrectnessChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function surfaceCorrectnessChecks(page){
+// Surface correctness
+export async function surfaceCorrectnessChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),v=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return v;},state=()=>call('scene.inspect'),clear=async()=>{const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{index:2,single:true,pivot:false,mode:'object'});},digest=async id=>{const d=await call('diagnostics.mesh',{id,geometry:true});if(d.generated)Object.defineProperty(d,'surface',{value:await page.evaluate(async id=>{const {vertices:p,indices:ix}=await frameEngine.readGeometry(id);return Array.from({length:ix.length/3},(_,i)=>Array.from(ix.subarray(i*3,i*3+3),j=>Array.from(p.subarray(j*3,j*3+3))));},id)});return d;},same=(a,b)=>a.positionsSHA256===b.positionsSHA256&&(a.indicesSHA256===b.indicesSHA256||a.generated&&b.generated&&coincident(a.surface,b.surface));
  // Triangulators may choose another diagonal on a planar cell. Compare oriented surface coverage.
  function coincident(A,B){const sub=(a,b)=>a.map((v,k)=>v-b[k]),dot=(a,b)=>a.reduce((v,x,k)=>v+x*b[k],0),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],prepare=tris=>tris.map(([a,b,c])=>{const u=sub(b,a),v=sub(c,a),normal=cross(u,v);return {a,u,v,normal,center:a.map((x,k)=>(x+b[k]+c[k])/3),uu:dot(u,u),vv:dot(v,v),uv:dot(u,v)};}),P=prepare(A),Q=prepare(B),covered=(P,Q)=>P.every(p=>Q.some(q=>{const w=sub(p.center,q.a),n=Math.hypot(...q.normal);if(dot(p.normal,q.normal)<=0||Math.abs(dot(w,q.normal))>1e-5*n)return false;const wu=dot(w,q.u),wv=dot(w,q.v),den=q.uu*q.vv-q.uv*q.uv,s=(wu*q.vv-wv*q.uv)/den,t=(wv*q.uu-wu*q.uv)/den;return s>=-1e-6&&t>=-1e-6&&s+t<=1+1e-6;}));return covered(P,Q)&&covered(Q,P);}
@@ -1493,13 +1455,9 @@ const {surfaceCorrectnessChecks} = (() => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {surfaceCorrectnessChecks};
-})();
-export {surfaceCorrectnessChecks};
 
-// --- surface-recognition.mjs ---
+// Surface recognition
 const {camMesh, surfaceRecognitionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Independent tessellation of a lobed cam with an eccentric elliptical through bore.
 // Intermediate rows and alternating diagonals are part of the input, not cage hints.
 function camMesh(steps,rows,{circular=false,bulge=0,shuffle=false}={}){
@@ -1780,13 +1738,11 @@ async function surfaceRecognitionChecks(page){
 })();
 export {camMesh, surfaceRecognitionChecks};
 
-// --- procedural-trees.mjs ---
+// Procedural trees
 export async function proceduralTreesChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const source=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const wasmCore=await loadActualBrowserFrameWasmCore();
@@ -2084,14 +2040,12 @@ try{
   assert.deepEqual(errors,[]);
   console.log('Native Tree toolbar, presets, undo, shared foliage images, seasons, compact HASH and editable geometry passed.');
 }finally{await session.close();}
-    return finalizeCapturedScript("proceduralTrees", _logs, _exitCode);
+    return finalizeCapturedScript("proceduralTrees", _logs);
   })();
 }
 
-// --- hardware-catalogue.mjs ---
-const {hardwareCatalogueChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function hardwareCatalogueChecks(page){
+// Hardware catalogue
+export async function hardwareCatalogueChecks(page){
   const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
   const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   const measure=async(name,budget,fn)=>{const start=performance.now(),value=await fn(),ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return value;};
@@ -2163,14 +2117,9 @@ const {hardwareCatalogueChecks} = await (async () => {
     await call('scene.new');return {pass:true,checks,timings};
   }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {hardwareCatalogueChecks};
-})();
-export {hardwareCatalogueChecks};
 
-// --- october24-library.mjs ---
-const {october24LibraryChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function october24LibraryChecks(page){
+// October24 library
+export async function october24LibraryChecks(page){
 const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),near=(a,b,eps=1e-6)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<eps),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{pivot:false,snap:false,quantize:false,mode:'object',index:2,single:true});};
 try{
  const reference=JSON.parse(await readFile(new URL('./hardware-reference.json',import.meta.url),'utf8'));
@@ -2190,20 +2139,15 @@ for(const [family,f]of Object.entries(reference.families)){const sizes=[];for(co
  const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'hardware.hash',base64:saved.base64});check('M5 flange bolt catalogue parameters survive HASH',(await state()).objects[0].params.size==='M5');
  await clear();const before=(await state()).objects.length;for(const [type,params]of [['nut',{type:'rivet nut CSK',size:'M24'}],['nut',{type:'T-slot slide',size:'M6'}],['washer',{type:'DIN 125',size:'M1'}],['bolt',{type:'DIN 912',size:'M2',length:40}],['bolt',{type:'DIN 7982 C-H',size:'M6'}]]){let rejected=false;try{await call('scene.create',{type,params});}catch(e){rejected=/INVALID_ARGUMENT|unavailable|not listed/.test(e.message);}check('Unavailable hardware rejects before mutation '+JSON.stringify(params),rejected&&(await state()).objects.length===before);}
  const helix=await call('scene.create',{type:'helix',params:{'start diameter':24,'end diameter':40,pitch:12,turns:2.5}}),data=await call('spline.inspect',{id:helix.hash}),first=data.data.vertices[Object.values(data.data.segments)[0].a];check('Helix pivot uses zero authored origin',near(helix.pivot.slice(9),[0,0,0]),{pivot:helix.pivot,first});await call('scene.select',{ids:[helix.hash]});await call('transform.set',{channel:'rotation',axis:2,value:25});check('Helix authored origin survives transform',near((await state()).objects[0].pivot.slice(9),[0,0,0]));
- await clear();const text=await call('scene.create',{type:'text',params:{text:'H'}});check('Text pivot uses zero authored origin',near(text.pivot.slice(9),[0,0,0]),text.pivot);const textBounds=text.bounds;await call('scene.update',{id:text.hash,params:{text:'Hg\nH'}});const multiline=(await state()).objects[0];check('Text pivot stays zero across multiline parameter changes',near(multiline.pivot.slice(9),[0,0,0]),multiline.pivot);
+ await clear();const text=await call('scene.create',{type:'text',params:{text:'H'}});check('Text pivot uses zero authored origin',near(text.pivot.slice(9),[0,0,0]),text.pivot);await call('scene.update',{id:text.hash,params:{text:'Hg\nH'}});const multiline=(await state()).objects[0];check('Text pivot stays zero across multiline parameter changes',near(multiline.pivot.slice(9),[0,0,0]),multiline.pivot);
  for(const type of ['car','tree','human']){await clear();const n=await measure(type+' library creation',2000,()=>call('scene.create',{type}));check(type+' pivot retains its authored ground origin',near(n.pivot.slice(9),[0,0,0]),n.pivot);}
  await clear();const car=await call('scene.create',{type:'car'});await page.locator('#tabAttributes').click();const field=page.locator('#attrContent [data-field="color preset"]'),label=page.locator('#attrContent .attr-row').filter({has:page.locator('[data-field="color preset"]')}).locator('.attr-lab');
  for(const [control,dx,dy]of [[field,18,0],[label,0,-18],[label,-12,12]]){const box=await control.boundingBox(),before=(await state()).objects.find(n=>n.hash===car.hash).params['color preset'];await measure('Completed diagonal choice scrub',1800,async()=>{await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();await page.mouse.move(box.x+box.width/2+dx,box.y+box.height/2+dy,{steps:4});await page.mouse.up();await state();});const value=(await state()).objects.find(n=>n.hash===car.hash).params['color preset'];check('Field and label scrub enum using both mouse axes',value!==before,{before,value,dx,dy});await call('edit.history',{action:'undo'});check('Choice scrub is one Undo',(await state()).objects.find(n=>n.hash===car.hash).params['color preset']===before);await call('edit.history',{action:'redo'});}
  await clear();return {pass:true,checks,timings};
 }catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.keyboard.up('Alt');await page.mouse.up();}}
-  return {october24LibraryChecks};
-})();
-export {october24LibraryChecks};
 
-// --- october24-stock.mjs ---
-const {october24StockChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function checkStockHeading(page,call,check,node,file){
+// October24 stock
+async function checkStockHeading(page,call,check,node,file){
   // Symmetric vertex pairs on the front/rear lamps or the eyes/back of the head.
   const landmarks={
     car:[318,616,239,539],
@@ -2334,14 +2278,10 @@ async function october24StockChecks(page){const checks=[],timings=[],call=(n,a={
  }
  check('Only the current Car file is requested',requests.filter(u=>u.includes('/models/car')).every(u=>u.endsWith('/car.hash')),requests);
  await call('scene.open',{name:'empty.hash',base64:empty.base64});return {pass:true,checks,timings};}catch(e){return {pass:false,checks,timings,error:e.stack};}}
-  return {october24StockChecks};
-})();
 export {october24StockChecks};
 
-// --- hand-workflow.mjs ---
-const {handWorkflowChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function handWorkflowChecks(page){
+// Hand workflow
+export async function handWorkflowChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect');
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,budget,fn)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return result;};
@@ -2391,14 +2331,11 @@ const {handWorkflowChecks} = await (async () => {
  }catch(error){return {pass:false,checks,timings,error:error.message,debug:await state().catch(()=>null)};}
  return {pass:checks.every(c=>c.pass),checks,timings};
 }
-  return {handWorkflowChecks};
-})();
-export {handWorkflowChecks};
 
-// --- meltus8-rod.mjs ---
+// Meltus8 rod
 export async function meltus8RodChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });

@@ -9,24 +9,14 @@ import {pathToFileURL} from "node:url";
 import {H} from "./hash-codec-fixture.mjs";
 import {extractFunction, extractBetween, extractStatement} from "./source-extract.mjs";
 
-// --- html-player-package.mjs ---
+// HTML player package
 export async function htmlPlayerPackageChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Exercise the shipped packager and its bootstrap in an actual offline file: document.
 // These checks do not qualify native WebGPU rendering or simulation.
-
-
-
-
-
-
-
-
-
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const packagerSource = extractFunction(html, 'createFrameHTMLPackage');
@@ -187,23 +177,14 @@ try {
   })();
 }
 
-// --- html-player-dom.mjs ---
+// HTML player DOM
 export async function htmlPlayerDomChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Real DOM/input lifecycle checks for the shipped Player Scene Control host.
 // The renderer is deliberately absent: this is not a hardware WebGPU gate.
-
-
-
-
-
-
-
-
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const controlSource = extractStatement(html, 'const FrameSceneControl=(()=>{');
@@ -301,13 +282,11 @@ try {
   })();
 }
 
-// --- html-player-navigation-browser.mjs ---
+// HTML player navigation
 export async function htmlPlayerNavigationChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const session=await launch({headless:true}),dir=await mkdtemp(join(tmpdir(),'frame-navigation-'));
 try{
  const editor=session.page;await ready(editor);
@@ -347,7 +326,7 @@ try{
  await touch('touchStart',[[0,x-40,y],[1,x+40,y]]);await touch('touchMove',[[0,x-75,y+8],[1,x+75,y+8]]);await touch('touchEnd',[]);await waitChange(before);
  assert.deepEqual(errors,[]);assert.ok(performance.now()-start<10000);console.log('PASS saved offline HTML: orbit, pan, drag/wheel zoom, touch orbit/pinch, custom controls and no editor selection');
 }finally{await session.close();await rm(dir,{recursive:true,force:true});}
-    return finalizeCapturedScript("htmlPlayerNavigation", _logs, _exitCode);
+    return finalizeCapturedScript("htmlPlayerNavigation", _logs);
   })();
 }
 

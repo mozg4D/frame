@@ -478,7 +478,6 @@ public:
     bool isContextMenuOpen() const { return menuOpen_; }
     const std::vector<PopupMenuItem>& contextMenuItems() const { return menuItems_; }
     const std::string& contextMenuOwner() const { return menuOwner_; }
-    i32 contextMenuFocusIndex() const { return menuFocusIdx_; }
 
     void showToast(std::string msg, f64 durationSec = 1.6);
     f64 nextRedrawAfter(f64 paintedAt) const {
@@ -541,12 +540,10 @@ public:
         Textures,
     };
     SelectionArea selectionArea() const { return selectionArea_; }
-    void          setSelectionArea(SelectionArea a) { selectionArea_ = a; }
     const std::unordered_set<u32>& selectedMaterials() const { return selectedMaterials_; }
     void          setSelectedMaterials(std::unordered_set<u32> s) { selectedMaterials_ = std::move(s); }
     void          syncActiveMaterialToSelection(const SceneStore& scene);
     EntityId      uvViewerTarget() const { return uvViewerTarget_; }
-    void          setUvViewerTarget(EntityId id) { uvViewerTarget_ = id; uvNeedsInitialFit_ = true; }
     const std::array<Vec4f, 8>& lastMatTexSlotRectsPx() const { return lastMatTexSlotRects_; }
     EntityId      browserRowEntityAtPx(const SceneStore& scene, f32 xPx, f32 yPx) const;
     u32           pendingTextureAssetIdx() const { return pendingTextureAssetIdx_; }
@@ -559,7 +556,6 @@ public:
         if (!open) editingDoc_ = false;
         else       editingDoc_ = true;
     }
-    bool isStandaloneDocOpen() const { return standaloneDocOpen_; }
     void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
     void toggleHelp()         { showHelp_ = !showHelp_; if (showHelp_) closeContextMenu(); }
     void setActiveTab(PanelTab t) { activeTab_ = t; }
@@ -580,7 +576,6 @@ public:
                               u32& outSamples,
                               u32& outTriangles) const;
 
-    bool isTimelineVisible() const { return showCurves_; }
     bool isDocVisible() const      { return showDoc_; }
     bool isHelpVisible() const     { return showHelp_; }
     bool isSceneControlVisible() const { return showSceneControl_; }
@@ -667,9 +662,6 @@ public:
         return true;
     }
     f32         panelScrollDip() const { return panelScrollDip_; }
-    bool        isEditFieldBlankMultiple() const { return editFieldMixedBlank_; }
-    u32         selectedTagChipIndex() const { return selectedTagChipIdx_; }
-    bool        hasSelectedTag() const { return selectedTagKind_ != SelectedTagKind::None; }
     u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
     bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
     DisplayUnit displayUnit() const { return displayUnit_; }
@@ -679,7 +671,6 @@ public:
     const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
     const std::filesystem::path& pendingRecentFilePath() const { return pendingRecentFile_; }
     void        setRecentFiles(std::vector<std::filesystem::path> paths) { recentFiles_ = std::move(paths); }
-    Vec2f       pendingViewportDropPx() const { return pendingDropPx_; }
     u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
     void scrollToSelected(const SceneStore& scene);
@@ -988,7 +979,6 @@ private:
     u32                   assetDragTexAssetIdx_ = kInvalidU32;
     u32                   assetDragTexSrv_      = kInvalidU32;
     u32                   pendingTextureAssetIdx_ = kInvalidU32;
-    Vec2f                 pendingDropPx_{};
     std::array<Vec4f, 8>  lastMatTexSlotRects_{};
     Vec4f                 lastTabMatEditorRect_{};
     struct RowMatTagHitRect {

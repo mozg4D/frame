@@ -1,3 +1,4 @@
+import {zooFixture} from './scenes/zoo-fixture.mjs';
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import {readFile, writeFile, mkdir, mkdtemp, rm, copyFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
@@ -5,7 +6,7 @@ import {fileURLToPath} from "node:url";
 import {H, codecSource} from "./hash-codec-fixture.mjs";
 import assert from "node:assert/strict";
 import {chromium} from "playwright";
-import {serve, launch, readyWithDiagnostics as ready, root} from "../tools/browser.mjs";
+import {serve, readyWithDiagnostics as ready, root} from "../tools/browser.mjs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {attachFileBridge} from "../tools/file-bridge.mjs";
@@ -18,10 +19,8 @@ import {gunzipSync} from "node:zlib";
 import {isDeepStrictEqual} from "node:util";
 import {engineeringFixtures} from "./boolean-unite-browser.mjs";
 
-// --- native-file-completion.mjs ---
-const {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function installNativeFileCompletion(page,name){
+// Native file completion
+export async function installNativeFileCompletion(page,name){
  await page.evaluate(name=>{
   if(window.__testNativeFileCompletion)throw Error('Native file completion observer already installed');
   const state={name,seen:false,listener:event=>{if(event.detail.name===name)state.seen=true;}};
@@ -29,27 +28,20 @@ const {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileC
   window.addEventListener('frame-engine-scene',state.listener);
  },name);
 }
-async function waitNativeFileCompletion(page,name,timeout=5000){
+export async function waitNativeFileCompletion(page,name,timeout=5000){
  await page.waitForFunction(name=>window.__testNativeFileCompletion?.name===name&&window.__testNativeFileCompletion.seen&&frameEngine.idle&&!document.getElementById('app').inert&&!document.getElementById('frame-file-progress'),name,{timeout});
 }
-async function restoreNativeFileCompletion(page){
+export async function restoreNativeFileCompletion(page){
  await page.evaluate(()=>{
   const state=window.__testNativeFileCompletion;
   if(state)window.removeEventListener('frame-engine-scene',state.listener);
   delete window.__testNativeFileCompletion;
  });
 }
-  return {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion};
-})();
-export {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion};
 
-// --- current-release-fixture.mjs ---
-const {currentReleaseFixture} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Current release fixture
+const {currentReleaseFixture} = (() => {
   // Upgrade only the test corpus copy; the user's original fixture is read-only.
-
-
-
 
 const folder=new URL('./results/',import.meta.url),target=new URL('release-1000-current.hash',folder),receipt=new URL('release-1000-current-source.json',folder),sha=x=>createHash('sha256').update(x).digest('hex');
 function currentLibraryReference(library){
@@ -83,10 +75,8 @@ async function currentReleaseFixture({path=false}={}){
 })();
 export {currentReleaseFixture};
 
-// --- browser-scroll.mjs ---
-const {browserScrollChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function browserScrollChecks(page){
+// Browser scroll
+export async function browserScrollChecks(page){
  const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},box=page.locator('#obScroll');await box.evaluate(e=>e.scrollTop=0);for(let i=0;i<20&&await page.locator('.ob-row').count()<80;i++){const folded=page.locator('.ob-row[aria-expanded="false"] [data-action="fold"]').first();if(!await folded.count())break;await folded.click();}
  const bounds=await box.boundingBox(),row=page.locator('.ob-row .ob-name').first(),r=await row.boundingBox(),started=performance.now(),x=bounds.x+bounds.width*.5,cy=bounds.y+bounds.height*.5,sample=()=>box.evaluate(e=>e.scrollTop),scrolls=async(name,direction)=>{const before=await sample();let after=before;if(direction){for(let i=0;i<10;i++){await page.waitForTimeout(35);after=await sample();if(direction*(after-before)>10)break;}}else{await page.waitForTimeout(120);after=await sample();}check(name,direction?direction*(after-before)>10:after===before,{before,after});};
  try{await page.mouse.move(r.x+Math.min(20,r.width*.5),r.y+8);await page.mouse.down();await page.mouse.move(x,cy,{steps:3});await page.mouse.move(x,bounds.y+bounds.height-5);await scrolls('Browser drag scroll runs in the inner edge band',1);
@@ -98,14 +88,9 @@ const {browserScrollChecks} = (() => {
   await page.mouse.move(x,cy);await page.mouse.up();const end=await sample();await page.waitForTimeout(80);check('Auto scroll stops on pointer release',(await sample())===end);await box.evaluate(e=>e.scrollTop=0);await page.locator('.ob-row .ob-name').first().dblclick();check('Object name double-click still opens Rename after drag capture',await page.locator('.ob-rename').isVisible());await page.keyboard.press('Escape');const ms=performance.now()-started;timings.push({name:'Object browser exit-path auto scroll gestures',ms,limit:3000});check('Browser auto scroll gesture latency budget',ms<3000,{ms});return {checks,timings};
  }finally{await page.mouse.up();}
 }
-  return {browserScrollChecks};
-})();
-export {browserScrollChecks};
 
-// --- file-permission-activation.mjs ---
-const {filePermissionActivationChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function filePermissionActivationChecks({executablePath}={}){
+// File permission activation
+export async function filePermissionActivationChecks({executablePath}={}){
  const start=performance.now(),server=await serve(),browser=await chromium.launch({headless:true,executablePath}),report={pass:false,browser:browser.version(),scope:'Fresh isolated browser profiles, untouched native file-picker API; no native chooser input or file writes',results:[],checks:[]};
  const check=(name,pass)=>{assert.ok(pass,name);report.checks.push(name);};
  try{
@@ -128,14 +113,9 @@ const {filePermissionActivationChecks} = (() => {
   report.elapsedMs=performance.now()-start;report.budgetMs=20000;check('Completed four native activation cases stay under 20 seconds',report.elapsedMs<report.budgetMs);report.pass=true;return report;
  }finally{await browser.close();await server.close();}
 }
-  return {filePermissionActivationChecks};
-})();
-export {filePermissionActivationChecks};
 
-// --- file-bridge-browser.mjs ---
-const {fileBridgeBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function fileBridgeBrowserChecks(page){
+// File bridge
+export async function fileBridgeBrowserChecks(page){
  const dir=await mkdtemp(join(tmpdir(),'frame-native-files-')),path=join(dir,'original.hash'),copy=join(dir,'copy.hash'),bridge=await attachFileBridge(page,[path,copy]),checks=[],timings=[];
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass)=>{checks.push({name,pass:!!pass});if(!pass)throw Error(name);};
  try{
@@ -155,17 +135,12 @@ const {fileBridgeBrowserChecks} = (() => {
   check('Native operations finish within 10 seconds',timings.every(t=>t.ms<10000));return {pass:true,checks,timings};
  }finally{await bridge.close();await rm(dir,{recursive:true,force:true});}
 }
-  return {fileBridgeBrowserChecks};
-})();
-export {fileBridgeBrowserChecks};
 
-// --- file-host-browser.mjs ---
-const {consumeExpectedHostConsoleErrors, fileHostBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function consumeExpectedHostConsoleErrors(messages,expected=[]){
+// File host
+export function consumeExpectedHostConsoleErrors(messages,expected=[]){
  const remaining=expected.map(e=>({...e})),unexpected=[],matched=[];for(const m of messages){const e=remaining.find(e=>e.count>0&&e.text===m.text&&e.url===m.url);if(e){e.count--;matched.push(m);}else unexpected.push(m);}return {unexpected,matched,missing:remaining.filter(e=>e.count>0)};
 }
-async function fileHostBrowserChecks(page,{localNetworkGranted=false}={}){
+export async function fileHostBrowserChecks(page,{localNetworkGranted=false}={}){
  const dir=await mkdtemp(join(tmpdir(),'frame-pwa-host-')),target=join(dir,'project.hash'),denied=join(dir,'denied.hash'),host=await startFileHost({paths:[target],origin:new URL(page.url()).origin,idleMs:500}),checks=[],timings=[],expectedConsoleErrors=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,fn,limit=5000)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed-operation budget',ms<limit,{ms,limit});return r;},digest=b=>createHash('sha256').update(b).digest('hex');let pickers=0,handshakes=0;const onPicker=()=>pickers++,onResponse=r=>{if(r.url()===host.url+'connect'&&r.status()===200)handshakes++;};page.on('filechooser',onPicker);page.on('response',onResponse);
  try{
   await call('scene.new');check('File diagnostics distinguish unbound document from disconnected host',!(await call('scene.file')).host);
@@ -182,27 +157,17 @@ async function fileHostBrowserChecks(page,{localNetworkGranted=false}={}){
   await call('scene.host.disconnect');await call('scene.new');return {pass:true,checks,timings,expectedConsoleErrors,scope:'Isolated '+new URL(page.url()).origin+' candidate fixture; not the user working PWA',browserPermissions:localNetworkGranted?'Local-network access granted for this test origin in its isolated browser profile':'Default browser permissions'};
  }catch(error){return {pass:false,checks,timings,expectedConsoleErrors,error:error.stack};}finally{page.off('filechooser',onPicker);page.off('response',onResponse);await host.close();}
 }
-  return {consumeExpectedHostConsoleErrors, fileHostBrowserChecks};
-})();
-export {consumeExpectedHostConsoleErrors, fileHostBrowserChecks};
 
-// --- file-host-large-browser.mjs ---
-const {fileHostLargeBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function fileHostLargeBrowserChecks(page,fixture){
+// File host large
+export async function fileHostLargeBrowserChecks(page,fixture){
  if(typeof fixture!=='string'&&!(fixture instanceof URL)&&!Buffer.isBuffer(fixture))fixture=await currentReleaseFixture({path:true});
  const dir=await mkdtemp(join(tmpdir(),'frame-host-large-')),input=join(dir,'input.hash'),output=join(dir,'copy.hash'),source=await readFile(fixture),digest=b=>createHash('sha256').update(b).digest('hex');if(source.length<=16*1024*1024)throw Error('Large native HASH fixture must exceed16MiB');await copyFile(fixture,input);
  const host=await startFileHost({paths:[input,output],origin:new URL(page.url()).origin}),checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,fn,budget=45000)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' completed-operation budget',ms<budget,{ms,budget});return r;};let pickers=0;const picker=()=>pickers++;page.on('filechooser',picker);
  try{await call('scene.new');await call('scene.host.connect',{url:host.url,token:host.token});const opened=await timed('Native Open >16MiB through HTTP host',()=>call('scene.open',{path:input}));check('Large project opens through granted local path',opened.file?.path===input&&opened.objects.length>0,{objects:opened.objects.length,file:opened.file});const originalState=await call('scene.inspect'),saved=await timed('Native Save As >16MiB through HTTP host',()=>call('scene.saveAs',{path:output})),bytes=await readFile(output);check('Large native Save As writes actual matching bytes',bytes.length>16*1024*1024&&saved.bytes===bytes.length&&saved.sha256===digest(bytes),{bytes:bytes.length,receipt:saved});const again=await timed('Repeated native Save >16MiB without dialog',()=>call('scene.save'));check('Repeated large save keeps exact file and native scene',again.path===output&&again.sha256===digest(await readFile(output))&&JSON.stringify((await call('scene.inspect')).objects)===JSON.stringify(originalState.objects));check('Original large fixture and copy input remain unchanged',digest(await readFile(fixture))===digest(source)&&digest(await readFile(input))===digest(source));check('Large native workflow opens no file picker',pickers===0,pickers);await call('scene.host.disconnect');await call('scene.new');return {pass:true,checks,timings,fixture:{bytes:source.length,sha256:digest(source)},scope:'Actual native HASH read/serialization via isolated '+new URL(page.url()).origin+' and real loopback host; no working PWA'};}catch(error){return {pass:false,checks,timings,error:error.stack,fixture:{bytes:source.length,sha256:digest(source)}};}finally{page.off('filechooser',picker);await host.close();}
 }
-  return {fileHostLargeBrowserChecks};
-})();
-export {fileHostLargeBrowserChecks};
 
-// --- file-permission-browser.mjs ---
-const {filePermissionBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function filePermissionBrowserChecks(page){
+// File permission
+export async function filePermissionBrowserChecks(page){
  const checks=[],timings=[],cdp=await page.context().newCDPSession(page),call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),raw=async expression=>{const r=await cdp.send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true,userGesture:false});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;},inactive=async()=>{const until=Date.now()+6000;while(await raw('navigator.userActivation.isActive')){if(Date.now()>until)throw Error('Transient activation did not expire');await new Promise(r=>setTimeout(r,50));}},requestInactive=async args=>{await inactive();return raw('frameAI.call("scene.file.request",'+JSON.stringify(args)+')');},check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,fn,budget=4000)=>{const began=performance.now(),result=await fn(),ms=performance.now()-began;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return result;},complete=()=>page.waitForFunction(()=>['completed','cancelled','failed'].includes(frameFileInfo().request?.state));
  let installed=false;
  try{
@@ -256,20 +221,15 @@ const {filePermissionBrowserChecks} = (() => {
   return {pass:true,checks,timings,scope:'Isolated Chromium; existing toolbar trusted clicks and real OPFS/native serializer/importer. Picker adapters instrumented; untouched native activation proof is separate.'};
  }catch(error){return {pass:false,checks,timings,error:error.stack,diagnostic:await page.evaluate(()=>({file:frameFileInfo(),pickers:window.__permissionFixture?.pickers})).catch(()=>null)};}finally{await cdp.detach();if(installed)await page.evaluate(()=>{const f=__permissionFixture;window.showSaveFilePicker=f.savePicker;window.showOpenFilePicker=f.openPicker;document.removeEventListener('click',f.click,true);});}
 }
-  return {filePermissionBrowserChecks};
-})();
-export {filePermissionBrowserChecks};
 
-// --- file-controls.mjs ---
-const {upperToolbarChecks, fileControlsChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function upperToolbarChecks(page,check){
+// File controls
+export async function upperToolbarChecks(page,check){
  const shifted=await page.locator('#modelbar>button').evaluateAll(es=>{const r=es[0].parentElement.getBoundingClientRect();return es.map(e=>({id:e.id,x:e.getBoundingClientRect().left-r.left,y:e.getBoundingClientRect().top-r.top}));});
  check('Upper toolbar keeps shifted controls and ends with Solo',shifted.map(e=>e.id).join()==='btnInstance,btnBoolean,btnUnite,btnSymmetry,btnCloner,btnRender,btnInfinite,btnSolo'&&shifted.every((e,i)=>e.x===i*32&&e.y===0),shifted);
  const lower=await page.locator('#toolbar>button').evaluateAll(es=>{const r=es[0].parentElement.getBoundingClientRect();return es.map(e=>({id:e.id,x:e.getBoundingClientRect().left-r.left,y:e.getBoundingClientRect().top-r.top}));});
  check('Lower toolbar starts with adjacent Solid and Lines in the slots freed by Solo',lower.map(e=>e.id).join()==='btnSolid,btnShading,btnQuant,btnSnap,coordBtn,btnPivot,btnLocal,btnUV'&&lower.every((e,i)=>e.x===i*32&&e.y===0),lower);
 }
-async function fileControlsChecks(page,{reloadPage}={}){
+export async function fileControlsChecks(page,{reloadPage}={}){
  const checks=[],timings=[],gpuReloads=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,budget,fn)=>{const start=performance.now(),r=await fn(),ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},persist=()=>page.evaluate(async()=>{await recentFilesReady;await recentFileWrites;}),reload=async()=>{if(reloadPage){gpuReloads.push(await reloadPage());await persist();return;}const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__fixtureGPU}));gpuReloads.push(gpu);if(gpu.validation||gpu.uncaptured.length)throw Error('GPU error before file reload: '+JSON.stringify(gpu));await page.reload();await ready(page);await page.evaluate(()=>{window.__fixtureGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__fixtureGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});await persist();},open=async name=>{await installNativeFileCompletion(page,name);try{await page.mouse.move(20,450);await page.locator('#btnOpen').hover();await page.getByRole('menuitem',{name,exact:true}).click();await page.locator('#obInner .ob-row').first().waitFor();await waitNativeFileCompletion(page,name,3000);await call('scene.inspect');await persist();}finally{await restoreNativeFileCompletion(page);}};
  try{
   await page.evaluate(()=>{if(!window.__fixtureGPU){window.__fixtureGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__fixtureGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');}});
@@ -281,7 +241,8 @@ async function fileControlsChecks(page,{reloadPage}={}){
   await timed('Native F1 Help dialog activation',800,()=>page.keyboard.press('F1'));check('F1 opens the existing help dialog',await page.locator('#helpDialog').isVisible());await page.keyboard.press('Escape');check('Native Help dismisses normally',await page.locator('#helpDialog').isHidden());
   await persist();await page.locator('#btnOpen').hover();await page.waitForTimeout(220);check('Empty recent list shows no popup or placeholder',await page.locator('#menu').isHidden()&&!(await page.locator('body').textContent()).includes('(no recent files)'));
   await page.locator('#btnOpen').focus();await page.keyboard.press('ArrowDown');check('Empty recent keyboard action shows no menu',await page.locator('#menu').isHidden());
-  const cube=await call('scene.create',{type:'cube',name:'Persistent recent cube'}),exported=await call('scene.export',{includeData:true}),payload=Buffer.from(exported.base64,'base64');
+  await call('scene.create',{type:'cube',name:'Persistent recent cube'});
+  const exported=await call('scene.export',{includeData:true}), payload=Buffer.from(exported.base64,'base64');
   // Exercise the File fallback and its recents in a browser without native pickers.
   // The project-files suite covers the normal picker, directory grants and live handle.
   await page.evaluate(()=>{window.showOpenFilePicker=undefined;});
@@ -300,14 +261,9 @@ async function fileControlsChecks(page,{reloadPage}={}){
   return {pass:true,checks,timings,gpuReloads};
  }catch(e){return {pass:false,checks,timings,gpuReloads,error:e.stack};}
 }
-  return {upperToolbarChecks, fileControlsChecks};
-})();
-export {upperToolbarChecks, fileControlsChecks};
 
-// --- file-playback-feedback.mjs ---
-const {filePlaybackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function filePlaybackChecks(page){
+// File playback feedback
+export async function filePlaybackChecks(page){
  const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),timed=async(name,budget,fn)=>{const start=performance.now();await fn();const ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});},menu=async()=>{await page.mouse.move(400,500);await page.locator('#btnSave').hover();};
  try{
   await call('scene.new');
@@ -342,14 +298,11 @@ const {filePlaybackChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {filePlaybackChecks};
-})();
-export {filePlaybackChecks};
 
-// --- project-files-browser.mjs ---
+// Project files
 export async function projectFilesBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -540,8 +493,9 @@ try{
   assert.equal((await find(second,holder.hash)).name,'Native draft');
   assert.equal((await find(first,holder.hash)).name,'Native saved');
   pass('Ordinary Open and Save bind real browser handles, resolve a granted folder and keep a conflict copy');
+  await zooFixture('engineering');
   const scale=await first.evaluate(async()=>{
-    const file=await (await fetch('/tests/scenes/engineering-zoo-10k.hash')).blob();
+    const file=await (await fetch('/tests/results/engineering-zoo-10k.hash')).blob();
     const start=performance.now(),before=await createFrameFileIndex().read(file);
     const [id]=before.names.keys(),key=FrameHash.address(id,'name'),reader=FrameHash.reader(file),row=(await reader.index()).get(key);
     const rename=await FrameHash.pack({id:key,type:FrameHash.T.text,value:'Revised part'});
@@ -558,9 +512,8 @@ try{
   })();
 }
 
-// --- import-performance-feedback.mjs ---
-const {releaseFixtureExpectation, importPerformanceChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Import performance feedback
+const {releaseFixtureExpectation, importPerformanceChecks} = (() => {
   const releaseFixtures={
  'task5-b01ddb1d-10026344':{sha256:'b01ddb1dd9a2bf78241ec689179e2e1a5e99221a9376489be727aeb5b9c4365d',triangles:10026344},
  'migrated-74c23020':{sha256:'74c23020d18f86c84ce1d885d5c4c2221d239109ac66578aeb745307c5250fd8',triangles:10010890,
@@ -632,9 +585,8 @@ async function importPerformanceChecks(page){
 })();
 export {releaseFixtureExpectation, importPerformanceChecks};
 
-// --- geometry-formats.mjs ---
-const {geometryFormatChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Geometry formats
+const {geometryFormatChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex');
 // Independent fixture reader. Runtime parser/triangulator is never used for the oracle.
 function plyReference(bytes){
@@ -651,7 +603,7 @@ async function geometryFormatChecks(page){
   const startup=await call('scene.inspect');check('Startup material library contains only Default',startup.materials.length===1&&startup.materials[0].name==='Default',startup.materials);
   check('Open dialog lists supported scenes and their BIN/image companions',await page.locator('#frameSceneFile').getAttribute('accept')==='.hash,.stl,.obj,.gltf,.glb,.ply,.vtk,.3mf,.svg,.step,.stp,.dxf,.bin,image/*');
   check('Plugins tab follows Textures and shows three squares plus add',await page.evaluate(()=>document.querySelector('#tabTextures').nextElementSibling.id==='tabPlugins'&&document.querySelectorAll('#tabPlugins svg rect').length===3&&document.querySelector('#tabPlugins svg path')?.getAttribute('d')==='M22 18h1v4h4v1h-4v4h-1v-4h-4v-1h4z'));
-  const button=await page.locator('#btnSave').boundingBox();await measure('Save dropdown opening',500,()=>page.locator('#btnSave').hover());check('Save hover exposes every Save As format',await page.locator('#menu').isVisible()&&(await page.locator('#menu').innerText()).includes('PLY mesh'));await page.mouse.move(400,500);await page.keyboard.press('Escape');
+  await measure('Save dropdown opening',500,()=>page.locator('#btnSave').hover());check('Save hover exposes every Save As format',await page.locator('#menu').isVisible()&&(await page.locator('#menu').innerText()).includes('PLY mesh'));await page.mouse.move(400,500);await page.keyboard.press('Escape');
   await page.evaluate(()=>{window.__pickedFormats=[];window.showSaveFilePicker=async options=>{__pickedFormats.push(options);throw new DOMException('Test cancelled','AbortError');};});
   await page.locator('#btnSave').hover();await page.getByRole('menuitem',{name:'PLY mesh (.ply)',exact:true}).click();await call('scene.inspect');check('Save dropdown chooses PLY once',await page.evaluate(()=>__pickedFormats.length===1&&__pickedFormats[0].suggestedName.endsWith('.ply')));
   const fixtures=JSON.parse(await readFile(new URL('scenes/ply/sources.json',import.meta.url)));
@@ -682,9 +634,8 @@ async function geometryFormatChecks(page){
 })();
 export {geometryFormatChecks};
 
-// --- obj-import.mjs ---
-const {objImportChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// OBJ import
+const {objImportChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex');
 // Independent source reader; runtime parser/triangulator is never used as the oracle.
 function reference(bytes){
@@ -741,9 +692,8 @@ async function objImportChecks(page){
 })();
 export {objImportChecks};
 
-// --- print-formats.mjs ---
-const {printFormatChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Print formats
+const {printFormatChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex'),output=new URL('results/print-formats/',import.meta.url);
 function python(args,input){const r=spawnSync('python',[fileURLToPath(new URL('print-reference.py',import.meta.url)),...args],{cwd:root,input:input&&JSON.stringify(input),encoding:'utf8',maxBuffer:32*1024*1024});if(r.status!==0)throw Error(r.stderr||r.stdout);return r.stdout;}
 function reference3MF(path){return JSON.parse(python([fileURLToPath(path)]));}
@@ -764,7 +714,7 @@ function referenceVTK(bytes){
   else throw Error('Reference unsupported VTK '+kind);
  }const p=Float32Array.from(positions);return {binary,p,faces,triangles:faces.reduce((n,f)=>n+f.length-2,0),positionsSHA256:sha(Buffer.from(p.buffer)),indicesSHA256:faces.every(f=>f.length===3)?sha(Buffer.from(Uint32Array.from(faces.flat()).buffer)):null};
 }
-const core='http://schemas.microsoft.com/3dmanufacturing/core/2015/02',production='http://schemas.microsoft.com/3dmanufacturing/production/2015/06',material='http://schemas.microsoft.com/3dmanufacturing/material/2015/02',triangle='<mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh>',model=(resources,build='<item objectid="1"/>',attributes='')=>'<?xml version="1.0"?><model xmlns="'+core+'" '+attributes+'><resources>'+resources+'</resources><build>'+build+'</build></model>';
+const core='http://schemas.microsoft.com/3dmanufacturing/core/2015/02', production='http://schemas.microsoft.com/3dmanufacturing/production/2015/06', triangle='<mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh>', model=(resources,build='<item objectid="1"/>',attributes='')=>'<?xml version="1.0"?><model xmlns="'+core+'" '+attributes+'><resources>'+resources+'</resources><build>'+build+'</build></model>';
 async function package3MF(name,text,extras={},stored=false){const path=new URL(name+'.3mf',output),entries={'[Content_Types].xml':'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/></Types>','_rels/.rels':'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rel0" Target="/3D/root.model" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>','3D/root.model':text,...extras};python(['--pack',fileURLToPath(path),...stored?['--stored']:[]],entries);return path;}
 async function printFormatChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),value=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return value;};
@@ -812,9 +762,8 @@ async function printFormatChecks(page){
 })();
 export {printFormatChecks};
 
-// --- svg-import.mjs ---
-const {svgImportChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// SVG import
+const {svgImportChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex');
 async function svgImportChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),value=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return value;};
@@ -852,9 +801,8 @@ async function svgImportChecks(page){
 })();
 export {svgImportChecks};
 
-// --- dxf-import.mjs ---
-const {dxfImportChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// DXF import
+const {dxfImportChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex'),folder=new URL('scenes/dxf/',import.meta.url);
 const sub=(a,b)=>a.map((v,i)=>v-b[i]),dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],norm=a=>Math.hypot(...a);
 const distance=(p,a,b)=>{const ab=sub(b,a),t=Math.max(0,Math.min(1,dot(sub(p,a),ab)/(dot(ab,ab)||1)));return norm(p.map((v,i)=>v-a[i]-ab[i]*t));};
@@ -919,9 +867,8 @@ async function dxfImportChecks(page){
 })();
 export {dxfImportChecks};
 
-// --- step-import.mjs ---
-const {stepImportChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// STEP import
+const {stepImportChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex');
 async function stepImportChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),r=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;};

@@ -641,84 +641,57 @@ PackedLogicalMesh packCanonicalForWebPoly(const CanonicalMesh& mesh,
     return out;
 }
 
-void applyWebPolyEditOutput(CanonicalMesh& mesh,
-                            const web_poly::PolyEditOutput& out,
-                            bool isAppendOnly,
-                            std::vector<i32>* outSourceFaces) {
+enum class EdgeFlagTransfer { Append, UniqueSource, Copy };
+
+bool installPolyEditGeometry(CanonicalMesh& mesh, const web_poly::PolyEditOutput& out,
+                             EdgeFlagTransfer edgeFlags, std::vector<i32>* outSourceFaces) {
     const size_t oldTriCount = mesh.indices.size() / 3u;
-    const bool hadAuthoredUv = mesh.hasAuthoredUv;
-    const auto oldMats  = std::move(mesh.triMaterialIds);
-    const auto oldCells = std::move(mesh.triCellIds);
-    const auto oldCurv  = std::move(mesh.triCurvatureMask);
-    const auto oldEdge  = std::move(mesh.triEdgeFlags);
-
-    const bool hasMats  = (oldMats.size() == oldTriCount);
-    const bool hasCells = (oldCells.size() == oldTriCount);
-    const bool hasCurv  = (oldCurv.size() == oldTriCount);
-    const bool hasEdge  = (oldEdge.size() == oldTriCount);
-
-    const size_t newTriCount = static_cast<size_t>(out.triCount);
-    const bool hasSrcMap = (out.sourceFaces.size() == newTriCount);
-
-    mesh.triMaterialIds.clear();
-    mesh.triCellIds.clear();
-    mesh.triCurvatureMask.clear();
-    mesh.triEdgeFlags.clear();
+    const size_t newTriCount = out.triCount;
     mesh.vertexSoftWeights.clear();
     mesh.normals.clear();
     mesh.uvs.clear();
     mesh.vertexEdgeFlags.clear();
+    const bool empty = newTriCount == 0u || out.indices.empty();
+    const bool hasSource = !empty && out.sourceFaces.size() == newTriCount;
 
-    if (newTriCount == 0u || out.indices.empty()) {
+    // Release each old channel as soon as its source faces have been mapped.
+    auto remapFaces = [&](auto& channel, EdgeFlagTransfer mode = EdgeFlagTransfer::Copy) {
+        const auto old = std::move(channel);
+        channel.clear();
+        if (!hasSource || old.size() != oldTriCount) return;
+        channel.resize(newTriCount, 0u);
+        if (mode == EdgeFlagTransfer::Append) {
+            for (size_t f = 0; f < std::min(newTriCount, oldTriCount); ++f) {
+                const i32 source = out.sourceFaces[f];
+                if (source >= 0 && static_cast<size_t>(source) == f) channel[f] = old[f];
+            }
+            return;
+        }
+
+        std::vector<u32> counts;
+        if (mode == EdgeFlagTransfer::UniqueSource) {
+            counts.resize(oldTriCount, 0u);
+            for (i32 source : out.sourceFaces) {
+                if (source >= 0 && static_cast<size_t>(source) < oldTriCount) ++counts[static_cast<size_t>(source)];
+            }
+        }
+        for (size_t f = 0; f < newTriCount; ++f) {
+            const i32 source = out.sourceFaces[f];
+            if (source < 0 || static_cast<size_t>(source) >= oldTriCount) continue;
+            const size_t index = static_cast<size_t>(source);
+            if (mode != EdgeFlagTransfer::UniqueSource || counts[index] == 1u) channel[f] = old[index];
+        }
+    };
+    remapFaces(mesh.triMaterialIds);
+    remapFaces(mesh.triCellIds);
+    remapFaces(mesh.triCurvatureMask);
+    remapFaces(mesh.triEdgeFlags, edgeFlags);
+    if (empty) {
         mesh.positions.clear();
         mesh.indices.clear();
-        mesh.hasAuthoredUv = hadAuthoredUv;
         mesh.recomputeBounds();
         if (outSourceFaces) *outSourceFaces = out.sourceFaces;
-        return;
-    }
-
-    if (hasMats && hasSrcMap) {
-        mesh.triMaterialIds.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triMaterialIds[f] = oldMats[static_cast<size_t>(s)];
-        }
-    }
-    if (hasCells && hasSrcMap) {
-        mesh.triCellIds.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCellIds[f] = oldCells[static_cast<size_t>(s)];
-        }
-    }
-    if (hasCurv && hasSrcMap) {
-        mesh.triCurvatureMask.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCurvatureMask[f] = oldCurv[static_cast<size_t>(s)];
-        }
-    }
-    if (hasEdge && hasSrcMap) {
-        mesh.triEdgeFlags.resize(newTriCount, 0u);
-        if (isAppendOnly) {
-            for (size_t f = 0; f < newTriCount && f < oldTriCount; ++f) {
-                const i32 s = out.sourceFaces[f];
-                if (s >= 0 && static_cast<size_t>(s) == f) mesh.triEdgeFlags[f] = oldEdge[f];
-            }
-        } else {
-            std::vector<u32> srcCounts(oldTriCount, 0u);
-            for (size_t f = 0; f < newTriCount; ++f) {
-                const i32 s = out.sourceFaces[f];
-                if (s >= 0 && static_cast<size_t>(s) < oldTriCount) ++srcCounts[static_cast<size_t>(s)];
-            }
-            for (size_t f = 0; f < newTriCount; ++f) {
-                const i32 s = out.sourceFaces[f];
-                if (s >= 0 && static_cast<size_t>(s) < oldTriCount && srcCounts[static_cast<size_t>(s)] == 1u) {
-                    mesh.triEdgeFlags[f] = oldEdge[static_cast<size_t>(s)];
-                }
-            }
-        }
+        return false;
     }
 
     mesh.positions.resize(out.vertexCount);
@@ -727,12 +700,71 @@ void applyWebPolyEditOutput(CanonicalMesh& mesh,
         mesh.positions[v] = {out.vertices[o], out.vertices[o + 1u], out.vertices[o + 2u]};
     }
     mesh.indices = out.indices;
+    return true;
+}
 
+void applyWebPolyEditOutput(CanonicalMesh& mesh,
+                            const web_poly::PolyEditOutput& out,
+                            bool isAppendOnly,
+                            std::vector<i32>* outSourceFaces) {
+    const bool hadAuthoredUv = mesh.hasAuthoredUv;
+    const auto flags = isAppendOnly ? EdgeFlagTransfer::Append : EdgeFlagTransfer::UniqueSource;
+    if (!installPolyEditGeometry(mesh, out, flags, outSourceFaces)) return;
     mesh.captureSourceRows();
     mesh.computeCreaseNormalsPreservingRows(hadAuthoredUv ? std::span<const f32>(out.uv) : std::span<const f32>{});
     mesh.hasAuthoredUv = hadAuthoredUv;
     mesh.recomputeBounds();
     if (outSourceFaces) *outSourceFaces = out.sourceFaces;
+}
+
+void applyWebPolyEditOutputDeferred(CanonicalMesh& mesh, const web_poly::PolyEditOutput& out,
+                                    u32 oldLogicalVertCount, bool preserveCopiedEdgeFlags,
+                                    std::vector<u32>* outDirectVerts, std::vector<u32>* outVertFirstAlias) {
+    if (outDirectVerts) outDirectVerts->clear();
+    if (outVertFirstAlias) outVertFirstAlias->clear();
+    const bool hadAuthoredUv = mesh.hasAuthoredUv;
+    const auto flags = preserveCopiedEdgeFlags ? EdgeFlagTransfer::Copy : EdgeFlagTransfer::Append;
+    if (!installPolyEditGeometry(mesh, out, flags, nullptr)) return;
+    const size_t newTriCount = out.triCount;
+
+    if (outVertFirstAlias) {
+        outVertFirstAlias->resize(out.vertexCount);
+        for (u32 v = 0; v < out.vertexCount; ++v) (*outVertFirstAlias)[v] = v;
+    }
+    if (outDirectVerts) {
+        for (u32 v = oldLogicalVertCount; v < out.vertexCount; ++v) outDirectVerts->push_back(v);
+    }
+
+    if (hadAuthoredUv && out.uv.size() == newTriCount * 6u) {
+        mesh.uvs.assign(out.vertexCount, Vec2f{0.0f, 0.0f});
+        std::vector<u8> uvAssigned(out.vertexCount, 0u);
+        std::vector<std::vector<u32>> extraAliases(out.vertexCount);
+        for (size_t c = 0; c < mesh.indices.size(); ++c) {
+            const u32 lv = mesh.indices[c];
+            const Vec2f cuv{out.uv[c * 2u], out.uv[c * 2u + 1u]};
+            if (!uvAssigned[lv]) {
+                mesh.uvs[lv] = cuv;
+                uvAssigned[lv] = 1u;
+            } else if (mesh.uvs[lv].x != cuv.x || mesh.uvs[lv].y != cuv.y) {
+                u32 matchAlias = kInvalidU32;
+                for (u32 al : extraAliases[lv]) {
+                    if (mesh.uvs[al].x == cuv.x && mesh.uvs[al].y == cuv.y) { matchAlias = al; break; }
+                }
+                if (matchAlias == kInvalidU32) {
+                    matchAlias = static_cast<u32>(mesh.positions.size());
+                    mesh.positions.push_back(mesh.positions[lv]);
+                    mesh.uvs.push_back(cuv);
+                    extraAliases[lv].push_back(matchAlias);
+                    if (outDirectVerts && lv >= oldLogicalVertCount) outDirectVerts->push_back(matchAlias);
+                }
+                mesh.indices[c] = matchAlias;
+            }
+        }
+    }
+
+    mesh.hasAuthoredUv = hadAuthoredUv;
+    mesh.computeSmoothNormals();
+    mesh.recomputeBounds();
 }
 
 struct LocalTriBvh {
@@ -914,133 +946,6 @@ u32 deleteSelectedComponents(CanonicalMesh& mesh,
     return oldTriCount - out.triCount;
 }
 
-void applyWebPolyEditOutputDeferred(CanonicalMesh& mesh,
-                                    const web_poly::PolyEditOutput& out,
-                                    u32 oldLogicalVertCount,
-                                    bool isAppendOnly,
-                                    bool preserveCopiedEdgeFlags,
-                                    std::vector<u32>* outDirectVerts,
-                                    std::vector<u32>* outVertFirstAlias,
-                                    std::vector<i32>* outSourceFaces) {
-    const size_t oldTriCount = mesh.indices.size() / 3u;
-    const bool hadAuthoredUv = mesh.hasAuthoredUv;
-    const auto oldMats  = std::move(mesh.triMaterialIds);
-    const auto oldCells = std::move(mesh.triCellIds);
-    const auto oldCurv  = std::move(mesh.triCurvatureMask);
-    const auto oldEdge  = std::move(mesh.triEdgeFlags);
-
-    const bool hasMats  = (oldMats.size() == oldTriCount);
-    const bool hasCells = (oldCells.size() == oldTriCount);
-    const bool hasCurv  = (oldCurv.size() == oldTriCount);
-    const bool hasEdge  = (oldEdge.size() == oldTriCount);
-
-    const size_t newTriCount = static_cast<size_t>(out.triCount);
-    const bool hasSrcMap = (out.sourceFaces.size() == newTriCount);
-
-    mesh.triMaterialIds.clear();
-    mesh.triCellIds.clear();
-    mesh.triCurvatureMask.clear();
-    mesh.triEdgeFlags.clear();
-    mesh.vertexSoftWeights.clear();
-    mesh.normals.clear();
-    mesh.uvs.clear();
-    mesh.vertexEdgeFlags.clear();
-    if (outDirectVerts) outDirectVerts->clear();
-    if (outVertFirstAlias) outVertFirstAlias->clear();
-
-    if (newTriCount == 0u || out.indices.empty()) {
-        mesh.positions.clear();
-        mesh.indices.clear();
-        mesh.hasAuthoredUv = hadAuthoredUv;
-        mesh.recomputeBounds();
-        if (outSourceFaces) *outSourceFaces = out.sourceFaces;
-        return;
-    }
-
-    if (hasMats && hasSrcMap) {
-        mesh.triMaterialIds.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triMaterialIds[f] = oldMats[static_cast<size_t>(s)];
-        }
-    }
-    if (hasCells && hasSrcMap) {
-        mesh.triCellIds.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCellIds[f] = oldCells[static_cast<size_t>(s)];
-        }
-    }
-    if (hasCurv && hasSrcMap) {
-        mesh.triCurvatureMask.resize(newTriCount, 0u);
-        for (size_t f = 0; f < newTriCount; ++f) {
-            const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCurvatureMask[f] = oldCurv[static_cast<size_t>(s)];
-        }
-    }
-    if (hasEdge && hasSrcMap) {
-        mesh.triEdgeFlags.resize(newTriCount, 0u);
-        if (preserveCopiedEdgeFlags) {
-            for (size_t f = 0; f < newTriCount; ++f) {
-                const i32 s = out.sourceFaces[f];
-                if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triEdgeFlags[f] = oldEdge[static_cast<size_t>(s)];
-            }
-        } else if (isAppendOnly) {
-            for (size_t f = 0; f < newTriCount && f < oldTriCount; ++f) {
-                const i32 s = out.sourceFaces[f];
-                if (s >= 0 && static_cast<size_t>(s) == f) mesh.triEdgeFlags[f] = oldEdge[f];
-            }
-        }
-    }
-
-    mesh.positions.resize(out.vertexCount);
-    for (u32 v = 0; v < out.vertexCount; ++v) {
-        const size_t o = static_cast<size_t>(v) * 3u;
-        mesh.positions[v] = {out.vertices[o], out.vertices[o + 1u], out.vertices[o + 2u]};
-    }
-    mesh.indices = out.indices;
-
-    if (outVertFirstAlias) {
-        outVertFirstAlias->resize(out.vertexCount);
-        for (u32 v = 0; v < out.vertexCount; ++v) (*outVertFirstAlias)[v] = v;
-    }
-    if (outDirectVerts) {
-        for (u32 v = oldLogicalVertCount; v < out.vertexCount; ++v) outDirectVerts->push_back(v);
-    }
-
-    if (hadAuthoredUv && out.uv.size() == newTriCount * 6u) {
-        mesh.uvs.assign(out.vertexCount, Vec2f{0.0f, 0.0f});
-        std::vector<u8> uvAssigned(out.vertexCount, 0u);
-        std::vector<std::vector<u32>> extraAliases(out.vertexCount);
-        for (size_t c = 0; c < mesh.indices.size(); ++c) {
-            const u32 lv = mesh.indices[c];
-            const Vec2f cuv{out.uv[c * 2u], out.uv[c * 2u + 1u]};
-            if (!uvAssigned[lv]) {
-                mesh.uvs[lv] = cuv;
-                uvAssigned[lv] = 1u;
-            } else if (mesh.uvs[lv].x != cuv.x || mesh.uvs[lv].y != cuv.y) {
-                u32 matchAlias = kInvalidU32;
-                for (u32 al : extraAliases[lv]) {
-                    if (mesh.uvs[al].x == cuv.x && mesh.uvs[al].y == cuv.y) { matchAlias = al; break; }
-                }
-                if (matchAlias == kInvalidU32) {
-                    matchAlias = static_cast<u32>(mesh.positions.size());
-                    mesh.positions.push_back(mesh.positions[lv]);
-                    mesh.uvs.push_back(cuv);
-                    extraAliases[lv].push_back(matchAlias);
-                    if (outDirectVerts && lv >= oldLogicalVertCount) outDirectVerts->push_back(matchAlias);
-                }
-                mesh.indices[c] = matchAlias;
-            }
-        }
-    }
-
-    mesh.hasAuthoredUv = hadAuthoredUv;
-    mesh.computeSmoothNormals();
-    mesh.recomputeBounds();
-    if (outSourceFaces) *outSourceFaces = out.sourceFaces;
-}
-
 u32 extrudeSelectedFaces(CanonicalMesh& mesh,
                          ComponentSelection& sel,
                          f32 distance,
@@ -1075,7 +980,7 @@ u32 extrudeSelectedFaces(CanonicalMesh& mesh,
     if (!deferWeldNormals) {
         applyWebPolyEditOutput(mesh, out, true, nullptr);
     } else {
-        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, false, outDirectVerts, nullptr, nullptr);
+        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, false, outDirectVerts, nullptr);
     }
     return addedTris;
 }
@@ -1148,7 +1053,7 @@ u32 extrudeSelectedEdges(CanonicalMesh& mesh,
         }
     } else {
         std::vector<u32> vertFirstAlias;
-        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, false, outDirectVerts, &vertFirstAlias, nullptr);
+        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, false, outDirectVerts, &vertFirstAlias);
         if (outFrontierAliasPairs) {
             outFrontierAliasPairs->reserve(frontierEdges.size() / 2u);
             for (size_t i = 0; i + 1u < frontierEdges.size(); i += 2u) {
@@ -2074,7 +1979,7 @@ u32 duplicateSelectedFaces(CanonicalMesh& mesh, ComponentSelection& sel) {
     }
     if (out.unchanged || newFaces.empty()) return 0u;
 
-    applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, true, nullptr, nullptr, nullptr);
+    applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, nullptr, nullptr);
     sel.faces = std::move(newFaces);
     return static_cast<u32>(sel.faces.size());
 }

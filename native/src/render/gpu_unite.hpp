@@ -29,7 +29,6 @@ public:
 
     void compileDeferredPso(u32 index);
     void ensurePipelines();
-    bool isInitialized() const { return ctx_ != nullptr; }
 
     // cad::UniteGpuBackend overrides (thread-safe, pooled monotonically grown VRAM buffers).
     bool rasterizeVolume(unite_kernel::Volume* volume,

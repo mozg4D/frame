@@ -1,15 +1,13 @@
-import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
+import {isMainModule, runBrowserSuite, createCapturedConsole, pluginEnabled} from "./test-policy.mjs";
 import assert from "node:assert/strict";
-import {readFile, readdir, access, writeFile, mkdir} from "node:fs/promises";
+import {readFile, readdir, access} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
-import {createHash} from "node:crypto";
-import {launch, ready, serve} from "../tools/browser.mjs";
-import {chromium} from "playwright";
+import {ready, serve} from "../tools/browser.mjs";
 import {box} from "./box-fixture.mjs";
 import {extractBetween} from "./source-extract.mjs";
 
-// --- plugin-infrastructure.mjs ---
-const {pluginLayoutChecks, pluginInfrastructureChecks} = await (async () => {
+// Plugin infrastructure
+const {pluginLayoutChecks, pluginInfrastructureChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function pluginLayoutChecks(root=new URL('../plugins/',import.meta.url)){
  const catalogue=JSON.parse(await readFile(new URL('index.json',root),'utf8')),checks=[];
@@ -46,10 +44,8 @@ async function pluginInfrastructureChecks(page){
 })();
 export {pluginLayoutChecks, pluginInfrastructureChecks};
 
-// --- plugin-loading.mjs ---
-const {pluginLoadingChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function pluginLoadingChecks(browser){
+// Plugin loading
+export async function pluginLoadingChecks(browser){
  const checks=[],timings=[],sessions=[],errors=[],server=await serve();
  const allIconRows=JSON.parse(await readFile(new URL('../plugins/icons.json',import.meta.url),'utf8'));
  const allIconPaths=new Set(['/plugins/icons.json',...allIconRows.map(row=>'/plugins/'+row.icon)]);
@@ -90,14 +86,9 @@ const {pluginLoadingChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack,errors};}finally{for(const context of sessions)await context.close();await server.close();}
 }
-  return {pluginLoadingChecks};
-})();
-export {pluginLoadingChecks};
 
-// --- modeling-plugins.mjs ---
-const {modelingPluginChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function modelingPluginChecks(page){
+// Modeling plugins
+export async function modelingPluginChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),v=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return v;},clear=async()=>{const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{pivot:false,snap:false,quantize:false});};
  try{
   if(pluginEnabled('3d-printer')){
@@ -125,29 +116,20 @@ const {modelingPluginChecks} = (() => {
   const frames=await call('diagnostics.frame',{frames:3});check('Rendering has finite CPU/GPU timing',frames.frames.every(f=>Number.isFinite(f.cpuMs)),frames);await clear();return {pass:true,checks,timings,frames};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {modelingPluginChecks};
-})();
-export {modelingPluginChecks};
 
-// --- authoring-stamp-browser.mjs ---
-const {authoringStampBrowserChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Authoring stamp
   // Actual plugin context and native scene. Instrument only activation to retain its
 // supplied context; the exact core, Atomic body and native operations execute.
 
-
-
-
-
-
-async function authoringStampBrowserChecks(page){
+export async function authoringStampBrowserChecks(page){
  const checks=[],timings=[];const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,...detail?{detail}:{}});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
  const stamp=()=>page.evaluate(()=>__authoringStampContext.fields.authoringStamp()),same=(a,b)=>a.epoch===b.epoch&&a.revision===b.revision;
  const source=await readFile(new URL('../plugins/atomic/plugin.js',import.meta.url),'utf8'),anchor='export async function activate(context) {';assert.equal(source.split(anchor).length,2);
  await page.route('**/plugins/atomic/plugin.js',route=>route.fulfill({status:200,contentType:'text/javascript',body:source.replace(anchor,anchor+'globalThis.__authoringStampContext=context;')}));
  try{
-  const atomic=await call('plugins.create',{plugin:'atomic'}),cube=await call('scene.create',{type:'cube',name:'Stamp source'}),C=cube.hash;
+  await call('plugins.create',{plugin:'atomic'});
+  const cube=await call('scene.create',{type:'cube',name:'Stamp source'}), C=cube.hash;
   const shape=await page.evaluate(()=>{const s=__authoringStampContext.fields.authoringStamp();return {keys:Object.keys(s),frozen:Object.isFrozen(s),sync:!(s instanceof Promise),fieldAPI:Object.keys(__authoringStampContext.fields)};});
   check('Actual plugin activation receives frozen synchronous scalar-only stamp',shape.sync&&shape.frozen&&shape.keys.join(',')==='epoch,revision'&&shape.fieldAPI.join(',')==='authoringStamp',shape);
   const tools=await page.evaluate(()=>frameAI.listTools());check('No new asynchronous RPC command or default field behavior',!tools.some(t=>/authoringStamp/.test(t.name))&&tools.some(t=>t.name==='fields.read'));
@@ -183,14 +165,9 @@ async function authoringStampBrowserChecks(page){
   return {pass:true,checks,timings,instrumentation:'One diagnostic assignment captures the authentic context passed to unmodified Atomic activation body. No core route replacement, fake scene, alternate GPU device, or geometry claim.'};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}finally{await page.unroute('**/plugins/atomic/plugin.js');}
 }
-  return {authoringStampBrowserChecks};
-})();
-export {authoringStampBrowserChecks};
 
-// --- viewport-printer-revision.mjs ---
-const {viewportPrinterRevisionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewportPrinterRevisionChecks(page){
+// Viewport printer revision
+export async function viewportPrinterRevisionChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;},clear=async()=>{await page.keyboard.press('Escape');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},project=async(point,id)=>(await call('view.project',{point,...id?{id}:{}})).screen;
  try{
   const settleViews=()=>page.evaluate(async()=>{await frameEngine.draw(true);await frameEngine.renderer.device.queue.onSubmittedWorkDone();await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));});
@@ -208,15 +185,10 @@ const {viewportPrinterRevisionChecks} = await (async () => {
   check('sk30 cage resolves one closed manifold with four through holes',cage.report?.diagnostics.vertexManifold&&cage.report.diagnostics.components===1&&cage.report.diagnostics.genus===4&&!cage.report.diagnostics.unresolvedBoundary.length&&!cage.report.diagnostics.ambiguousSelection,cage.report?.diagnostics);const g=await call('diagnostics.mesh',{id:n.hash,geometry:true}),ref=JSON.parse(await readFile(new URL('./scenes/sk30-reference.json',import.meta.url),'utf8'));check('sk30 reconstructed surface remains finite and preserves independent volume',g.finite&&g.indicesValid&&Math.abs(Math.abs(g.signedVolume)/ref.volume-1)<.003,{volume:g.signedVolume,reference:ref.volume});const saved=await call('scene.export',{includeData:true});await call('edit.history',{action:'undo'});check('sk30 conversion Undo restores exact imported GPU source',(await call('diagnostics.mesh',{id:mesh.hash,geometry:true})).positionsSHA256===before.positionsSHA256);await call('edit.history',{action:'redo'});check('sk30 conversion Redo restores exact cage',JSON.stringify((await call('spline.inspect',{id:n.hash})).data)===JSON.stringify(d));await call('scene.open',{base64:saved.base64,name:'sk30-patch.hash'});check('sk30 converted cage survives HASH',await page.evaluate(([h,d])=>{const n=nodes.find(n=>n.nativeHash===h),out=(FrameSpline.sourceNode(n)||n).splineData;return Object.keys(out.vertices).length===Object.keys(d.vertices).length&&Object.keys(out.segments).length===Object.keys(d.segments).length&&Object.entries(d.vertices).every(([id,p])=>p.every((v,k)=>Math.abs(v-out.vertices[id][k])<1e-8));},[n.hash,d]));await clear();return {pass:true,checks,timings};
  }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
-  return {viewportPrinterRevisionChecks};
-})();
-export {viewportPrinterRevisionChecks};
 
-// --- plugin-warning-modes.mjs ---
-const {pluginWarningModeChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Plugin warning modes
   // Exercise shared bridge pixels and native GPU submissions, without a mock renderer.
-async function pluginWarningModeChecks(page){
+export async function pluginWarningModeChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),red=c=>c[0]>70&&c[0]-c[1]>40&&c[0]-c[2]>40;
  const check=(name,pass,detail)=>{checks.push({name:'Plugin warning modes: '+name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
@@ -264,9 +236,6 @@ async function pluginWarningModeChecks(page){
   const left=await call('scene.inspect');await call('scene.delete',{ids:left.objects.filter(n=>!n.parent).map(n=>n.hash)});return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {pluginWarningModeChecks};
-})();
-export {pluginWarningModeChecks};
 
 export const pluginsCoreBrowserStages = [
   {id: "pluginInfrastructure", run: pluginInfrastructureChecks, isolated: true},

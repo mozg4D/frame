@@ -19,7 +19,7 @@ Run `node tools/index-map.mjs` (`--json` optional) for live line numbers; never 
 - Modeling workers: `frame-spline-{kernel,worker}` (`FrameSplineKernel`), `frame-geometry-kernel` (`FrameGeometryKernel`), `frame-boolean-worker`
 - Render/map kernels: `frame-camera-aa`, `frame-bvh-worker`, `frame-pathtracer` (`createFramePathTracer`), `frame-normal-map-kernel`
 - Main UI & authoring `<script>` (exec):
-  - Packaging/HASH: `createFrameHTMLPackage`, `FrameHash`/`FrameValue`, `FrameNormalMaps`, `frameObjectPalette`, `NUMERIC_CONSTANTS`
+  - Packaging/HASH: `createFrameHTMLPackage`, `FrameHash`/`FrameValue`, `FrameNormalMaps`, `frameObjectPalette`, `numericExpressionValue`
   - Anim/Curves: `frameChannels`, `frameEvaluateAnimation`, `frameAnimationTransaction`, `CURVE_GIZMO`, `frameCurves*`
   - Windows/Plants/Tree: `framePopupDocumentURL`, `createFrameDocumentationGeometry`, `installDocumentationWindow`, `FrameViewWindows`, `FramePlants`, `frameReadHierarchy`
   - Plugins/Programs: `FramePlugin{Records,Tags}`, `Frame{AuthorData,Parameters,Fields,Documentation,UVWindow,Plugins,SceneControl,ScenePrograms}`

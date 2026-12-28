@@ -3,13 +3,11 @@ import {holdCameraReadback} from "./camera-lines-browser.mjs";
 import assert from "node:assert/strict";
 import {readFile, writeFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
-import {fileURLToPath} from "node:url";
 
-// --- polygon-tool-gestures.mjs ---
+// Polygon tool gestures
 export async function polygonToolGesturesChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -431,10 +429,10 @@ try{
   })();
 }
 
-// --- spline-line-cut-browser.mjs ---
+// Spline line cut
 export async function splineLineCutBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -471,12 +469,10 @@ finally{report.indexSHA256=createHash('sha256').update(await readFile(new URL('.
   })();
 }
 
-// --- october25-polygons.mjs ---
-const {readMenuOutline, polygonFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// October25 polygons
   // Resolve and inspect the current menu button in one browser task. A menu may
 // rebuild between separate selector-resolution and ElementHandle.evaluate calls.
-async function readMenuOutline(page){
+export async function readMenuOutline(page){
  return page.evaluate(()=>{
   const button=document.querySelector('#menu button');
   if(!button)return {present:false,isConnected:false,stillFirstMenuButton:false,className:null,text:null,focus:false,focusVisible:false,outlineStyle:null,outline:null,outlineWidth:null,outlineColor:null,ownerDocumentURL:null};
@@ -484,13 +480,14 @@ async function readMenuOutline(page){
   return {present:true,isConnected:button.isConnected,stillFirstMenuButton:button===document.querySelector('#menu button'),className:button.className,text:button.textContent,focus:button.matches(':focus'),focusVisible:button.matches(':focus-visible'),outlineStyle:style.outlineStyle,outline:style.outline,outlineWidth:style.outlineWidth,outlineColor:style.outlineColor,ownerDocumentURL:button.ownerDocument.URL};
  });
 }
-async function polygonFeedbackChecks(page){
+export async function polygonFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;};
  const clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{index:2,single:true,mode:'object',shading:'solid-wire',snap:false,quantize:false,pivot:false,uv:false});};
  const project=async(id,point)=>(await call('view.project',{id,point})).screen,plane=async(x=0)=>call('mesh.create',{vertices:[x-40,-40,0,x+40,-40,0,x+40,40,0,x-40,40,0],indices:[0,1,2,0,2,3]}),drag=async(a,b,key,button='left')=>{if(key)await page.keyboard.down(key);try{await page.mouse.move(...a);await page.mouse.down({button});await page.mouse.move(...b,{steps:8});await page.mouse.up({button});await state();}finally{if(key)await page.keyboard.up(key);}},handle=async(part)=>{await call('diagnostics.frame',{frames:1});return page.evaluate(p=>frameEngine.gizmoState.handles.find(h=>h.part===p)?.suggested,part);},menu=async(at)=>{await page.mouse.click(...at,{button:'right'});await page.locator('#menu').waitFor({state:'visible'});};
  const raw=hash=>page.evaluate(async hash=>{const m=frameEngine.scene.meshes.find(m=>m.hashId===hash),r=await frameEngine.readGeometry(m);return {vertices:Array.from(r.vertices),indices:Array.from(r.indices)};},hash),orientation=g=>{const edges=new Map();for(let f=0;f<g.indices.length;f+=3)for(let i=0;i<3;i++){const a=g.indices[f+i],b=g.indices[f+(i+1)%3],k=Math.min(a,b)+':'+Math.max(a,b);if(!edges.has(k))edges.set(k,[]);edges.get(k).push([a,b]);}return [...edges].filter(([,a])=>a.length===2&&a[0][0]===a[1][0]).map(([k])=>k);};
  try{
-  await clear();let a=await plane(-70),b=await plane(70);await call('view.set',{focus:a.hash,shading:'wireframe'});let rect=await page.locator('#frame-engine-canvas').boundingBox(),box=[rect.x+2,rect.y+2,rect.x+rect.width-2,rect.y+rect.height-2];
+  await clear();let a=await plane(-70);
+  await plane(70);await call('view.set',{focus:a.hash,shading:'wireframe'});let rect=await page.locator('#frame-engine-canvas').boundingBox(),box=[rect.x+2,rect.y+2,rect.x+rect.width-2,rect.y+rect.height-2];
   for(const [mode,count]of [['vertex',4],['edge',5],['polygon',2]]){await call('scene.select',{ids:[a.hash],mode});let r=await measure(mode+' active-owner marquee',1200,()=>call('selection.rectangle',{rect:box}));check(mode+' marquee stays inside the active mesh',r.counts.reduce((s,n)=>s+n,0)===count&&r.rectangle.candidateObjects===1,r);await measure(mode+' inversion',800,()=>call('selection.invert'));check(mode+' invert can empty the component selection while retaining its owner',(await state()).selection.objects.includes(a.hash)&&(await state()).selection.counts.every(v=>!v),(await state()).selection);await call('selection.invert');check(mode+' invert can restore all components',(await state()).selection.counts.reduce((s,n)=>s+n,0)===count,(await state()).selection);}
   await call('scene.select',{ids:[a.hash],mode:'vertex',components:[]});let at=await project(a.hash,[-60,10,0]);for(let i=0;i<2;i++){await page.mouse.click(...at);await state();check('Repeated surface click retains vertex-mode owner '+i,(await state()).objects.find(o=>o.hash===a.hash)?.selected,(await state()).selection);}
   await call('scene.select',{ids:[a.hash],mode:'vertex',components:[0]});await page.mouse.move(150,150);await page.keyboard.press('KeyI');await state();check('Physical I inverts the active mesh vertex selection',(await state()).selection.counts.reduce((s,n)=>s+n,0)===3,(await state()).selection);await menu(await project(a.hash,[-60,10,0]));check('Vertex context menu offers Invert Selection (I)',await page.getByRole('menuitem',{name:'Invert Selection (I)',exact:true}).isVisible());const menuOutline=await readMenuOutline(page);check('Context menu focus has no blue outline',menuOutline.present&&menuOutline.isConnected&&menuOutline.stillFirstMenuButton&&menuOutline.outlineStyle==='none',menuOutline);await page.keyboard.press('Escape');
@@ -510,14 +507,9 @@ async function polygonFeedbackChecks(page){
   const native=await call('diagnostics.frame',{frames:4});check('Viewport frames use native timestamps within budgets',native.timestampQueries&&native.frames.every(f=>f.cpuMs<100&&f.gpuMs<100),native);timings.push({name:'Polygon feedback frames',...native});await clear();return {pass:true,checks,timings};
  }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
-  return {readMenuOutline, polygonFeedbackChecks};
-})();
-export {readMenuOutline, polygonFeedbackChecks};
 
-// --- delete-context.mjs ---
-const {deleteContextChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function deleteContextChecks(page){
+// Delete context
+export async function deleteContextChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});},create=async()=>{await clear();let n=await call('mesh.create',{vertices:[-60,-20,0,-20,-20,0,-60,20,0,20,-20,0,60,-20,0,20,20,0],indices:[0,1,2,3,4,5]});const file=await call('scene.export',{includeData:true});await call('scene.open',{name:'delete.hash',base64:file.base64});n=(await state()).objects.find(n=>n.type==='mesh');await call('view.set',{index:2,single:true,mode:'object',focus:n.hash,pivot:false});return n;};
  try{
   for(const mode of ['vertex','edge','polygon']){const n=await create(),before=await call('diagnostics.mesh',{id:n.hash,geometry:true});await call('scene.select',{ids:[n.hash]});await call('view.set',{pivot:true});await call('transform.set',{channel:'position',axis:0,value:15});await call('view.set',{pivot:false});const pivot=await page.evaluate(()=>frameEngine.transformState.position);await call('scene.select',{ids:[n.hash],mode,...mode==='vertex'?{components:[0]}:{}});if(mode!=='vertex'){const xy=(await call('view.project',{point:mode==='edge'?[-40,-20,0]:[-47,-7,0]})).screen;await call('selection.pick',{x:xy[0],y:xy[1]});}await page.mouse.move(400,350);await page.locator('#frame-engine-canvas').focus();const start=performance.now();await page.keyboard.press('Delete');let now=await state(),owner=now.objects.find(o=>o.id===n.id);timings.push({name:'Polygon '+mode+' Delete',ms:performance.now()-start,limit:1500});check(mode+' Delete removes only incident/selected faces',owner?.type==='mesh'&&owner.mesh?.triangles===1&&owner.mesh.vertices===3,{objects:now.objects,selection:now.selection});await call('scene.select',{ids:[owner.hash],mode:'object'});check(mode+' Delete retains authored pivot',await page.evaluate(p=>frameEngine.transformState.position.every((v,i)=>Math.abs(v-p[i])<1e-5),pivot));check(mode+' Delete latency',timings.at(-1).ms<1500,timings.at(-1));await call('edit.history',{action:'undo'});const restored=await call('diagnostics.mesh',{id:n.hash,geometry:true});check(mode+' Delete Undo restores exact imported geometry',restored.positionsSHA256===before.positionsSHA256&&restored.indicesSHA256===before.indicesSHA256);await call('edit.history',{action:'redo'});check(mode+' Delete Redo restores result',(await state()).objects.find(o=>o.id===n.id)?.mesh?.triangles===1);}
@@ -528,14 +520,9 @@ const {deleteContextChecks} = (() => {
   await clear();return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {deleteContextChecks};
-})();
-export {deleteContextChecks};
 
-// --- large-delete.mjs ---
-const {largeDeleteChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function largeDeleteChecks(page){
+// Large delete
+export async function largeDeleteChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
   const N=1024,V=(N+1)**2,F=N*N*2,header=Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex ${V}\nproperty float x\nproperty float y\nproperty float z\nelement face ${F}\nproperty list uchar uint vertex_indices\nend_header\n`),p=Buffer.alloc(V*12),ix=Buffer.alloc(F*13);for(let y=0;y<=N;y++)for(let x=0;x<=N;x++){const i=y*(N+1)+x;p.writeFloatLE(x,i*12);p.writeFloatLE(y,i*12+4);}let f=0;for(let y=0;y<N;y++)for(let x=0;x<N;x++){const a=y*(N+1)+x,b=a+1,c=a+N+2,d=a+N+1;for(const tri of [[a,b,c],[a,c,d]]){ix[f*13]=3;for(let k=0;k<3;k++)ix.writeUInt32LE(tri[k],f*13+1+k*4);f++;}}
@@ -548,9 +535,6 @@ const {largeDeleteChecks} = await (async () => {
   const frames=await call('diagnostics.frame',{frames:3});check('Large edited scene renders with measured frames',frames.frames.length===3&&frames.frames.every(f=>Number.isFinite(f.cpuMs)),frames);await call('scene.delete',{ids:[n.hash]});return {pass:true,checks,timings,frames};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {largeDeleteChecks};
-})();
-export {largeDeleteChecks};
 
 async function cageInteractionChecks(page) {
   const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);

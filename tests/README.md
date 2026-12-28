@@ -24,14 +24,14 @@ npm run test:atomic        # Atomic plugin physics & WebGPU suite
 ## Reports & Artifacts
 
 - `tests/results/progress.json`: active stage heartbeat while buffered suites run.
-- `tests/results/latest.json` (plus timestamped snapshots): `index.html` SHA-256, stage assertions, load/operation latencies, CPU/GPU frame distributions, and WebGPU validation/error scopes.
-- Embedded browser runner: serve the repo root and open `/tests/index.html` to run the shared `window.frameAI` suite (`tests/suite.js`) inside an iframe.
+- `tests/results/latest.json` (replaces the previous report): `index.html` SHA-256, stage assertions, load/operation latencies, CPU/GPU frame distributions, and WebGPU validation/error scopes.
+- `tests/comprehensive.mjs` reuses the report directory for its scope. Preserve any run needed for comparison before starting the next run.\n- Embedded browser runner: serve the repo root and open `/tests/index.html` to run the shared `window.frameAI` suite (`tests/suite.js`) inside an iframe.
 
 ## Fixtures, Corpora & Adapters
 
 - Doc, UV, and popup helper CPU tests extract embedded code from `index.html` via `tests/documentation-source.mjs`.
 - Downloaded geometry corpora (`tests/scenes/ply/`, `obj-import/`, `print-formats/`, `svg/`, `step/`, `dxf/`) use `-text` in `.gitattributes` to preserve exact bytes and upstream license notices; refresh scripts are `tests/scenes/fetch-corpora.mjs` and `tests/step-reference.py`.
-- Deterministic scene generators live in `tests/scenes/` (`generate-unique.mjs`, `generate-release.mjs --hands|--stress`, `generate-material-gallery.mjs`, `generate-engineering-zoo.mjs`). Heavy local fixtures stay git-ignored and are never modified in place (`current-release-fixture.mjs` writes temporary copies under `tests/results/`).
+- See the [scene recipes and input requirements](scenes/README.md). The 10k zoo, 100M-triangle and material gallery tests reuse generated files under `tests/results/`. Keep the original release benchmark and STL inputs in `tests/scenes/`. The release import adapter in `file-io-browser.mjs` writes only a working copy.
 - Shared C++23 WASM core (including Unite and Boolean kernels) rebuilds via `native\build-wasm.cmd` (or paired `npm run build:pair`).
 
 ## Extending Tests

@@ -1089,10 +1089,6 @@ public:
         if (kinds_[s] != EntityKind::Camera) return;
         ++cameraNavRevisions_[guids_[s]];
     }
-    u64 cameraNavRevision(Guid128 guid) const {
-        auto it = cameraNavRevisions_.find(guid);
-        return it != cameraNavRevisions_.end() ? it->second : 0ull;
-    }
 
     // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
     bool hasCadGenerators() const {
@@ -1127,7 +1123,6 @@ public:
             ++cadGeneratorRevision_;
         }
     }
-    bool interactiveTransformActive() const { return interactiveTransformActive_; }
     struct ProfileSurface {
         SplineCageData cage;
         CanonicalMesh planar;
@@ -1392,7 +1387,6 @@ public:
     const std::vector<std::string>&      names() const { return names_; }
 
     EntityId                     selectedEntity() const { return primarySelected_; }
-    EntityId                     hoveredEntity() const { return hovered_; }
     // Selection chronology survives dense slot compaction. Borrow until the next selection edit.
     std::span<const EntityId>    selectionOrder() const { return selectedList_; }
     std::vector<EntityId>        selectedEntities() const;
@@ -1403,7 +1397,6 @@ public:
     u32                          selectedCount() const { return selectedCount_; }
     u64                          selectionRevision() const { return selectionRevision_; }
 
-    bool                  hasCameras() const { return !cameraParams_.empty(); }
     EntityId              firstEnabledCamera() const;
     editor::CameraTransfer cameraTransfer() const;
     bool                  hasSceneHelpers() const {
@@ -1415,7 +1408,6 @@ public:
     // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
     const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }
     void                                    setActiveSymmetryOccurrence(ActiveSymmetryOccurrence occ) { activeSymOcc_ = occ; }
-    void                                    clearActiveSymmetryOccurrence() { activeSymOcc_ = {}; }
     const std::vector<EvaluatedOccurrence>& lastEvaluatedOccurrences() const { return lastEvaluatedOccurrences_; }
     EntityId                                resolvePickedOccurrence(u32 instanceIdx,
                                                                     EntityId fallbackEntity,
@@ -1561,6 +1553,9 @@ private:
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
     void refreshHistoryTextureBytes();
     void resolveMaterialTextureGuids(MaterialRecord& material) const;
+    struct MaterialBindingsSnapshot;
+    bool commitMaterialTagEdit(EntityId id, u32 nextBase, const std::vector<MaterialFaceTag>& beforeTags,
+                               const std::vector<MaterialFaceTag>& afterTags, const char* label);
     void captureMaterialTextureGuids(MaterialRecord& material) const;
     std::unordered_map<u32, u32> replaceMaterialsPreservingExternal(const std::vector<MaterialRecord>& targetMats);
     void remapExternalMaterialReferences(const std::unordered_map<u32, u32>& extRemap,

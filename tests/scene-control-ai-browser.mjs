@@ -2,19 +2,13 @@ import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProces
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {fileURLToPath} from "node:url";
-import {resolve} from "node:path";
 
-// --- scene-control-native-boundaries.mjs ---
-const {sceneControlNativeBoundaries} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Scene control native boundaries
+const {sceneControlNativeBoundaries} = (() => {
   // Additional native-only gates. Import into scene-control-data-browser.mjs.
 // No launcher, mock scene, plugin module, or standalone execution is provided.
 // Call only in the harness's isolated owned context, after its existing cases.
-
-
-
 
 const files = ['index.html', 'frame-sw.js', 'tests/scene-control-ai-browser.mjs',
   'tests/scene-control-ai-browser.mjs'];
@@ -303,13 +297,11 @@ async function sceneControlNativeBoundaries(page, {run, check, equal, timed, nat
 })();
 export {sceneControlNativeBoundaries};
 
-// --- ai-collaboration-browser.mjs ---
+// AI collaboration
 export async function aiCollaborationBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const browser=await launch({headless:true}),page=browser.page,errors=[],checks=[],started=performance.now();let pass=false;
 page.on('pageerror',e=>errors.push(e.message));
 const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -338,17 +330,15 @@ try{
 }finally{
  await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/ai-collaboration-browser.json',import.meta.url),JSON.stringify({pass,checks,errors,elapsedMs:performance.now()-started,sourceSHA256:createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex')},null,2)+'\n');await browser.close();
 }
-    return finalizeCapturedScript("aiCollaborationBrowser", _logs, _exitCode);
+    return finalizeCapturedScript("aiCollaborationBrowser", _logs);
   })();
 }
 
-// --- ai-workflows-browser.mjs ---
+// AI workflows
 export async function aiWorkflowsBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const session=await launch({headless:true}),page=session.page,errors=[],checks=[],started=performance.now();let completed=false;
 page.on('pageerror',e=>errors.push(e.message));
 const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -414,14 +404,12 @@ try{
 }finally{
  const dir=new URL('./results/',import.meta.url);await mkdir(dir,{recursive:true});await writeFile(new URL('ai-workflows-acceptance.json',dir),JSON.stringify({pass:completed&&errors.length===0,checks,errors,elapsedMs:performance.now()-started,sourceSHA256:createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex')},null,2));await session.close();
 }
-    return finalizeCapturedScript("aiWorkflowsBrowser", _logs, _exitCode);
+    return finalizeCapturedScript("aiWorkflowsBrowser", _logs);
   })();
 }
 
-// --- creation-sanity-browser.mjs ---
-const {creationSanityBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function creationSanityBrowserChecks(page){
+// Creation sanity
+export async function creationSanityBrowserChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const near=(a,b)=>a?.length===b.length&&a.every((v,k)=>Number.isFinite(v)&&Math.abs(v-b[k])<1e-7);
@@ -487,14 +475,9 @@ const {creationSanityBrowserChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {creationSanityBrowserChecks};
-})();
-export {creationSanityBrowserChecks};
 
-// --- scene-create-name-browser.mjs ---
-const {sceneCreateNameBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function sceneCreateNameBrowserChecks(page){
+// Scene create name
+export async function sceneCreateNameBrowserChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,fn,budget=2500)=>{const at=performance.now(),value=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return value;};
@@ -563,14 +546,9 @@ const {sceneCreateNameBrowserChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {sceneCreateNameBrowserChecks};
-})();
-export {sceneCreateNameBrowserChecks};
 
-// --- scene-insertion-browser.mjs ---
-const {sceneInsertionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function sceneInsertionChecks(page){
+// Scene insertion
+export async function sceneInsertionChecks(page){
   const checks=[],timings=[];
   const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   const check=(name,value,detail)=>{assert.ok(value,name+(detail?' '+JSON.stringify(detail):''));checks.push({name,pass:true});};
@@ -616,7 +594,7 @@ const {sceneInsertionChecks} = (() => {
     const ms=performance.now()-start;timings.push({name:'Cold car insertion, shelf and first pointer move',ms,budgetMs:5000});check('Cold insertion and first move latency',ms<5000);
   }finally{await page.evaluate(()=>restoreInsertProbes.forEach(restore=>restore()));}
 
-  await call('scene.new');const camera=await call('scene.create',{type:'render',params:{realtime:'off'}});
+  await call('scene.new');await call('scene.create',{type:'render',params:{realtime:'off'}});
   await page.evaluate(()=>{
     const fetchModel=window.fetch,gate=new Promise(r=>window.releaseStock=r);window.restoreFetch=()=>{window.fetch=fetchModel;};
     window.fetch=async function(input,...args){if(String(input).includes('models/human-')){window.stockRequested=true;await gate;}return fetchModel.call(this,input,...args);};
@@ -690,25 +668,15 @@ const {sceneInsertionChecks} = (() => {
   check('Picking an instanced loose span selects that occurrence',picked.length===1&&picked[0]===copy.hash,picked);
   return {pass:true,checks,timings};
 }
-  return {sceneInsertionChecks};
-})();
-export {sceneInsertionChecks};
 
-// --- scene-control-data-browser.mjs ---
-const {sceneControlDataBrowserChecks, sceneDataStartupDiagnostics, sceneDataStartupStatus} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Scene control data
+const {sceneControlDataBrowserChecks, sceneDataStartupDiagnostics, sceneDataStartupStatus} = (() => {
   // Focused DATA-ONLY integration gate. Uses only the actual Frame scene/API,
 // native UI transactions and HASH codec. Stored source is never executed.
 // No dependency install, alternate browser, software GPU, CDP/user scene,
 // large fixture, publication or upload is part of this test.
 
 
-
-
-
-
-const root = fileURLToPath(new URL('../', import.meta.url));
-const evidence = resolve(root, 'tests/results/scene-control-data-browser');
 const digest = data => createHash('sha256').update(data).digest('hex');
 const indexHash = async () => digest(await readFile(new URL('../index.html', import.meta.url)));
 const canonical = value => JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v);
@@ -1244,10 +1212,10 @@ function sceneDataStartupStatus({session,diagnostics,startupErrors}) {
 })();
 export {sceneControlDataBrowserChecks, sceneDataStartupDiagnostics, sceneDataStartupStatus};
 
-// --- scene-control-panel-browser.mjs ---
+// Scene control panel
 export async function sceneControlPanelBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -1308,20 +1276,16 @@ try{
   })();
 }
 
-// --- scene-control-surfaces-browser.mjs ---
+// Scene control surfaces
 export async function sceneControlSurfacesBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Focused regression: unified Scene Control multi-overlay & multi-window surfaces,
 // chromeless opaque placement, resize/anchor stability, live overlay<->window switching,
 // shared-realm closures across popups, and programs.surfaces / programs.panel AI API.
-
-
-
-
 
 const report = {pass: false, checks: [], errors: [], timings: []};
 const check = (name, value, detail) => {
@@ -1572,18 +1536,14 @@ export function activate(ctx) {
   })();
 }
 
-// --- scene-field-writes-browser.mjs ---
+// Scene field writes
 export async function sceneFieldWritesBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Actual native Cube + Atomic integration. No Unite or physics solver benchmark.
-
-
-
-
 
 const offline=process.argv.includes('--offline'),paths=['index.html','frame-sw.js','plugins/atomic/plugin.js','plugins/atomic/plugin.json','tests/scene-control-ai-browser.mjs'],sha=b=>createHash('sha256').update(b).digest('hex'),hashes=async()=>Object.fromEntries(await Promise.all(paths.map(async p=>[p,sha(await readFile(new URL('../'+p,import.meta.url)))])));
 const report={pass:false,offline,started:new Date().toISOString(),sources:await hashes(),checks:[],timings:[],errors:[],consoleErrors:[]};let session;
@@ -1627,17 +1587,14 @@ try{
   })();
 }
 
-// --- scene-program-browser.mjs ---
+// Scene program
 export async function sceneProgramBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Actual native Frame managed-program qualification. No Unite or user scene.
-
-
-
 
 const offline=process.argv.includes('--offline'), sha=b=>createHash('sha256').update(b).digest('hex');
 const paths=['index.html','frame-sw.js','tests/scene-control-ai-browser.mjs'], hashes=async()=>Object.fromEntries(await Promise.all(paths.map(async p=>[p,sha(await readFile(new URL('../'+p,import.meta.url)))])));

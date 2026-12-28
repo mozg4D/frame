@@ -1,10 +1,10 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {H} from "./hash-codec-fixture.mjs";
-import fs, {readFile, writeFile, mkdir} from "node:fs/promises";
+import fs, {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
-import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
+import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import path from "node:path";
 
 // Cross a 4 MiB readback boundary with a partial last row. Keep the reference
@@ -64,13 +64,11 @@ export async function hashPagedReadbackChecks(page) {
   return {pass:true,checks:[{name:'Paged positions and indices across staging boundaries and HASH reopen',pass:true,...r}]};
 }
 
-// --- hash-native-state-browser.mjs ---
+// HASH native state
 export async function hashNativeStateBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const session=await launch({headless:true}),page=session.page,errors=[];
 page.on('pageerror',e=>errors.push(e.message));
 const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -132,13 +130,12 @@ try{
  await call('scene.new');const text=await call('scene.create',{type:'text',params:{text:'Frame Текст O8B'}});check('Compact native font builds Text through the actual worker',!text.buildError&&text.spline?.segments>0);
  assert.deepEqual(errors,[]);console.log({pass:true,checks:checks.length});
 }finally{await session.close();}
-    return finalizeCapturedScript("hashNativeStateBrowser", _logs, _exitCode);
+    return finalizeCapturedScript("hashNativeStateBrowser", _logs);
   })();
 }
 
-// --- hash-best-effort-browser.mjs ---
-const {hashBestEffortBrowserChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// HASH best effort
+const {hashBestEffortBrowserChecks} = (() => {
   const sourcePaths = ['index.html', 'tests/hash-browser.mjs', 'tools/browser.mjs', 'plugins/index.json'];
 const sourceHashes = async () => Object.fromEntries(await Promise.all(sourcePaths.map(async path =>
   [path, createHash('sha256').update(await readFile(new URL('../' + path, import.meta.url))).digest('hex')])));
@@ -523,19 +520,14 @@ async function hashBestEffortBrowserChecks(parent) {
 })();
 export {hashBestEffortBrowserChecks};
 
-// --- wasm-pwa-browser.mjs ---
+// WASM PWA
 export async function wasmPwaBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Browser WebGPU E2E regression & telemetry gate for Phase 2 unified C++23 WASM core in PWA.
-
-
-
-
-
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const headless = process.env.FRAME_HEADLESS !== '0';

@@ -31,7 +31,6 @@ struct Json {
     static Json makeArray() { Json j; j.kind = Kind::Array; return j; }
     static Json makeObject() { Json j; j.kind = Kind::Object; return j; }
 
-    bool isNull() const { return kind == Kind::Null; }
     bool isBool() const { return kind == Kind::Bool; }
     bool isNumber() const { return kind == Kind::Number; }
     bool isString() const { return kind == Kind::String; }

@@ -1,10 +1,8 @@
-import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
+import {isMainModule, runBrowserSuite, createCapturedConsole, pluginEnabled} from "./test-policy.mjs";
 import {mkdir, writeFile, readFile, access} from "node:fs/promises";
-import {join, basename, resolve} from "node:path";
-import {root, launch, ready} from "../tools/browser.mjs";
+import {join} from "node:path";
+import {root, ready} from "../tools/browser.mjs";
 import assert from "node:assert/strict";
-import {fileURLToPath} from "node:url";
-import vm from "node:vm";
 import {createHash} from "node:crypto";
 import {physicalPixelNeighborhoods} from "./view-suite.js";
 import {surfaceDeviation} from "./boolean-unite-cpu.mjs";
@@ -12,9 +10,8 @@ import {upperToolbarChecks} from "./file-io-browser.mjs";
 import {box} from "./box-fixture.mjs";
 import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
-// --- engineering-fixtures.mjs ---
+// Engineering fixtures
 const {revolve, engineeringFixtures, binarySTL} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Deterministic engineering STL fixtures: independent analytic meshes, no Frame generators.
 function revolve(profile,steps=64){
  const vertices=[],indices=[];for(const [r,y]of profile)for(let i=0;i<steps;i++){const t=i/steps*Math.PI*2;vertices.push(r*Math.cos(t),y,r*Math.sin(t));}
@@ -45,22 +42,15 @@ function binarySTL({vertices,indices}){const bytes=Buffer.alloc(84+indices.lengt
 })();
 export {revolve, engineeringFixtures, binarySTL};
 
-// --- boolean-progress.mjs ---
-const {booleanProgressOperation} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function booleanProgressOperation(page,name,fn,check){
+// Boolean progress
+export async function booleanProgressOperation(page,name,fn,check){
  await page.evaluate(()=>{const start=performance.now();window.__booleanRows=[];window.__booleanObserver=new MutationObserver(()=>{const el=document.getElementById('frame-boolean-progress');if(!el)return;const r=el.getBoundingClientRect(),f=document.getElementById('frame-engine-host').getBoundingClientRect();__booleanRows.push({text:el.textContent,ms:performance.now()-start,top:r.top,statusTop:f.top+8,height:r.height});});__booleanObserver.observe(document.getElementById('frame-engine-host'),{subtree:true,childList:true,characterData:true});});
  const started=performance.now();let value;try{value=await fn();const ms=performance.now()-started,result=await page.evaluate(()=>({rows:__booleanRows,remaining:!!document.getElementById('frame-boolean-progress')}));check(name+' completed-operation latency',ms<45000,{ms,limit:45000});check(name+' delayed progress placement and cleanup',!result.remaining&&result.rows.every(r=>r.ms>=2900&&r.top===r.statusTop&&r.height<=20&&/^Boolean · .+ · [0-9]+s$/.test(r.text))&&(ms<3400||result.rows.length>0),{ms,...result});return {value,timing:{name,ms,limit:45000,progressUpdates:result.rows.length}};}finally{await page.evaluate(()=>{__booleanObserver.disconnect();delete window.__booleanObserver;delete window.__booleanRows;});}
 }
-  return {booleanProgressOperation};
-})();
-export {booleanProgressOperation};
 
-// --- engineering.mjs ---
-const {closedRevolve, engineeringChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function closedRevolve(profile,segments){const input=revolve(profile,segments),vertices=[],map=new Map(),ids=[];for(let i=0;i<input.vertices.length;i+=3){const p=input.vertices.slice(i,i+3),key=p.map(v=>Math.round(v*1e6)).join(':');let id=map.get(key);if(id===undefined){id=vertices.length/3;map.set(key,id);vertices.push(...p);}ids.push(id);}const indices=[];for(let i=0;i<input.indices.length;i+=3){const tri=input.indices.slice(i,i+3).map(v=>ids[v]);if(new Set(tri).size===3)indices.push(...tri);}return {vertices,indices};}
-async function engineeringChecks(page){
+// Engineering
+export function closedRevolve(profile,segments){const input=revolve(profile,segments),vertices=[],map=new Map(),ids=[];for(let i=0;i<input.vertices.length;i+=3){const p=input.vertices.slice(i,i+3),key=p.map(v=>Math.round(v*1e6)).join(':');let id=map.get(key);if(id===undefined){id=vertices.length/3;map.set(key,id);vertices.push(...p);}ids.push(id);}const indices=[];for(let i=0;i<input.indices.length;i+=3){const tri=input.indices.slice(i,i+3).map(v=>ids[v]);if(new Set(tri).size===3)indices.push(...tri);}return {vertices,indices};}
+export async function engineeringChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);};
  try{
   await mkdir(join(root,'tests/results/engineering'),{recursive:true});
@@ -81,14 +71,9 @@ async function engineeringChecks(page){
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
-  return {closedRevolve, engineeringChecks};
-})();
-export {closedRevolve, engineeringChecks};
 
-// --- boolean-gpu-grid.mjs ---
-const {booleanGpuGridChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function booleanGpuGridChecks(page,{dense=false,rounds=1}={}){
+// Boolean GPU grid
+export async function booleanGpuGridChecks(page,{dense=false,rounds=1}={}){
   const checks=[],timings=[];
   const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
   const call=(name,args)=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -181,12 +166,9 @@ const {booleanGpuGridChecks} = (() => {
     return {pass:true,checks,timings,adapter};
   }finally{await page.evaluate(()=>{FrameGeometry.worker=__gridTest.worker;delete window.__gridTest;});}
 }
-  return {booleanGpuGridChecks};
-})();
-export {booleanGpuGridChecks};
 
-// --- boolean-isoparms.mjs ---
-const {booleanIsoparmsChecks} = await (async () => {
+// Boolean isoparms
+const {booleanIsoparmsChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function booleanIsoparmsChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
@@ -234,10 +216,8 @@ const {booleanIsoparmsChecks} = await (async () => {
 })();
 export {booleanIsoparmsChecks};
 
-// --- boolean-threading.mjs ---
-const {booleanThreadingChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function booleanThreadingChecks(page){
+// Boolean threading
+export async function booleanThreadingChecks(page){
   const mesh=closedRevolve(Array.from({length:81},(_,i)=>[40*Math.sin(i*Math.PI/80),40*Math.cos(i*Math.PI/80)]),512);
   const results=await page.evaluate(async mesh=>{
     const native=window.Worker,descriptor=Object.getOwnPropertyDescriptor(navigator,'hardwareConcurrency');
@@ -380,14 +360,9 @@ const {booleanThreadingChecks} = (() => {
   checks.push({name:'Multi-Boolean scene evaluates independent Boolean owners concurrently across available CPU cores',pass:true});
   return {pass:true,checks};
 }
-  return {booleanThreadingChecks};
-})();
-export {booleanThreadingChecks};
 
-// --- boolean-patch-feedback.mjs ---
-const {booleanPatchFeedbackChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function booleanPatchFeedbackChecks(page){
+// Boolean patch feedback
+export async function booleanPatchFeedbackChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const measure=async(name,fn)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,limit:5000});check(name+' completes within 5 s',ms<5000,{ms});return result;};
@@ -426,12 +401,9 @@ const {booleanPatchFeedbackChecks} = await (async () => {
   return {pass:true,checks,timings,adapter,fixtureSHA256:createHash('sha256').update(fixture).digest('hex')};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {booleanPatchFeedbackChecks};
-})();
-export {booleanPatchFeedbackChecks};
 
-// --- unite-regions.mjs ---
-const {regionKernelChecks, regionBrowserChecks} = await (async () => {
+// Unite regions
+const {regionKernelChecks, regionBrowserChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // A gridded plate with two through-holes and an open notch. All coordinates of
 // the oblique affine transform are exact dyadic floats at the fixture vertices.
@@ -608,7 +580,7 @@ async function regionBrowserChecks(page,call){
 })();
 export {regionKernelChecks, regionBrowserChecks};
 
-// --- unite-generator.mjs ---
+// Unite generator
 const {uniteGeneratorChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   function box(lo,hi,storage='auto'){
@@ -1055,9 +1027,8 @@ async function surfaceControls(page,call){
 })();
 export {uniteGeneratorChecks};
 
-// --- unite-quality-gpu.mjs ---
+// Unite quality GPU
 const {uniteQualityGpuChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   const F=Math.fround;
 const qadd=(a,b)=>F(F(a)+F(b)),qsub=(a,b)=>F(F(a)-F(b)),qmul=(a,b)=>F(F(a)*F(b)),qdiv=(a,b)=>F(F(a)/F(b)),qsqrt=a=>F(Math.sqrt(F(a)));
 const ROW_START=[0,4,7,9],EIGHT_EPS=F(8*2**-23),ORTHO_TOL=F(2e-7);
@@ -1547,10 +1518,8 @@ async function uniteQualityGpuChecks(page){
 })();
 export {uniteQualityGpuChecks};
 
-// --- removed-volume.mjs ---
-const {removedVolumeSourceChecks, removedVolumeChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function removedVolumeSourceChecks(){
+// Removed volume
+export async function removedVolumeSourceChecks(){
  const checks=[],check=(name,pass)=>{checks.push({name,pass:!!pass});if(!pass)throw Error(name);};
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),worker=await readFile(new URL('../frame-sw.js',import.meta.url),'utf8'),printer=pluginEnabled('3d-printer')?await readFile(new URL('../plugins/3d-printer/plugin.js',import.meta.url),'utf8'):null;
  check('Legacy direct polygon union engine and normalized-volume loader are absent',!(/\buniteMeshes\b|prepareVolume|frame-volume|volumeBakeShader|volumeQueryShader|volumeJob|volumeBinary/i.test(html)));
@@ -1559,7 +1528,7 @@ const {removedVolumeSourceChecks, removedVolumeChecks} = await (async () => {
  for(const path of ['tests/unite-fixtures.mjs','tests/unite-run.mjs','tools/build-volume.ps1','kernels/volume-0e3a6b442b66860e3000.wasm']){let exists=true;try{await access(new URL('../'+path,import.meta.url));}catch{exists=false;}check('Removed dependency is absent: '+path,!exists);}
  return {pass:true,checks};
 }
-async function removedVolumeChecks(page){
+export async function removedVolumeChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,limit,fn)=>{const at=performance.now(),result=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' complete-operation latency',ms<limit,{ms,limit});return result;};
  const rejects=async(name,fn)=>{let error;try{await fn();}catch(e){error={code:e.code,message:e.message};}check(name,!!error,error);};
@@ -1585,9 +1554,6 @@ async function removedVolumeChecks(page){
   await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack||error.message};}
 }
-  return {removedVolumeSourceChecks, removedVolumeChecks};
-})();
-export {removedVolumeSourceChecks, removedVolumeChecks};
 
 async function distantUniteChecks(page){
   const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);

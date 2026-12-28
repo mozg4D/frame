@@ -1,19 +1,17 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {fileURLToPath} from "node:url";
 import {extractBetween, extractStatement, replaceCode, extractFunction, hasCode, findCode, countCode, extractValue} from "./source-extract.mjs";
 import vm from "node:vm";
 import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 
-// --- numeric-display.mjs ---
+// Numeric display
 const {numericDisplayChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
   globalThis.frameWasm = await loadActualBrowserFrameWasmCore();
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const section=(start,end)=>extractBetween(html,start,end);
-const numbers=section('const NUMERIC_CONSTANTS=','const PAL =');
+const numbers=section('function numericExpressionValue(source){','const PAL =');
 const numberAPI=Function(numbers+';return {compactNumberText,numericRoundoffTolerance,numericExpressionValue};')();
 const bindSource=section('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown'");
 const hudSource=extractStatement(html,"for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).ariaLabel=");
@@ -150,10 +148,8 @@ async function numericDisplayChecks(){
 })();
 export {numericDisplayChecks};
 
-// --- pointer-return.mjs ---
-const {pointerReturnChecks, pointerReturnNegatives} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function pointerReturnChecks(source){
+// Pointer return
+export function pointerReturnChecks(source){
  const block=extractBetween(source,'let framePointerLock=null,framePointerLockBlocked=false','function bindNumber(input,o){'),checks=[],timings=[],check=(name,pass)=>{assert.ok(pass,name);checks.push({name,pass:true});};
  function setup({id='frame-engine-canvas',left=0,top=0,width=1600,height=900,dpr=1,nativeX=1498,nativeY=300,screenX=left+1598,screenY=top+400}={}){
   const handlers=new Map(),windowHandlers=new Map(),events=[],screen={availLeft:left,availTop:top,availWidth:width,availHeight:height};let requests=0,exits=0,held=true;
@@ -243,7 +239,7 @@ const {pointerReturnChecks, pointerReturnNegatives} = (() => {
  const s=setup(),begin=performance.now();for(let i=0;i<10000;i++){s.fire('pointerdown');s.locked();s.move(40,0);s.move(-60,0);s.fire('pointerup',{buttons:0});}const ms=performance.now()-begin;check('10000 completed held-edge cycles stay below 2 seconds',ms<2000);timings.push({name:'10000 complete held-edge cycles',ms,limit:2000});
  return {pass:true,checks,timings};
 }
-function pointerReturnNegatives(source){
+export function pointerReturnNegatives(source){
  const mutations=[
   ['early acquisition',s=>replaceCode(s,'||framePointerInsideScreen(e.screenX,e.screenY,screen)','')],
   ['unlock on virtual screen return',s=>replaceCode(s,"if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent('pointermove',lock,e);}","if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent('pointermove',lock,e);document.exitPointerLock();}")],
@@ -257,21 +253,14 @@ function pointerReturnNegatives(source){
  ];
  for(const [name,mutate]of mutations){const changed=mutate(source);assert.notEqual(changed,source,name);assert.throws(()=>pointerReturnChecks(changed),undefined,name);}return mutations.map(x=>x[0]);
 }
-  return {pointerReturnChecks, pointerReturnNegatives};
-})();
-export {pointerReturnChecks, pointerReturnNegatives};
 
-// --- selection-gizmo-state.mjs ---
+// Selection gizmo state
 export async function selectionGizmoStateChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Actual native update/cleanup functions with document-independent SVG stubs; no GPU.
-
-
-
-
 
 const sourcePath=process.argv.includes('--source')?process.argv[process.argv.indexOf('--source')+1]:new URL('../index.html',import.meta.url);
 const html=await readFile(sourcePath,'utf8'),checks=[];
@@ -280,10 +269,10 @@ const hide=extractFunction(html,'hideGizmo');
 const check=(name,fn)=>{fn();checks.push(name);};
 function fixture(options={}){
  const overlays=Array.from({length:6},(_,view)=>({view,parentNode:{nodeName:'BODY',document:view<4?'main':'popup-'+view},style:{display:'block'},children:['handle','flash'],replaceChildren(){this.children=[];}}));
- const state={preserveSelectionTags:false,selectionSignature:'',transformHudSignature:'',selectionGeneration:1,poseEpoch:1,coordinateMode:'world',pivotEditing:false,selectionScope:'objects',objectSelection:[],selectedMesh:null,selectionBox:null,button:{disabled:false},scene:{meshes:[]},handles:{hidden:false},gizmoSignature:'stale',lastGizmoState:{view:4},gizmoViews:new Map(overlays.map((s,i)=>[i,s])),gizmoViewStates:new Map(overlays.map((s,i)=>[i,{view:i,shapes:['stale']}]))};
+ const state={preserveSelectionTags:false,selectionSignature:'',transformHudSignature:'',selectionGeneration:1,poseEpoch:1,coordinateMode:'world',pivotEditing:false,selectionScope:'objects',objectSelection:[],selectedMesh:null,selectionBox:null,button:{disabled:false},scene:{meshes:[]},handles:{hidden:false},lastGizmoState:{view:4},gizmoViews:new Map(overlays.map((s,i)=>[i,s])),gizmoViewStates:new Map(overlays.map((s,i)=>[i,{view:i,shapes:['stale']}]))};
  const counters={draw:0,notify:0,plugin:0};let aux=null,plugin=null;const sandbox={...state,window:{FrameSpline:{drawing:false},dispatchEvent(){}},CustomEvent:class {},currentSelectionMeshes:()=>[],auxiliaryState:()=>aux,splineComponentHash:()=>null,FramePlugins:{dispatch:()=>plugin},drawGizmo(){counters.draw++;},notifyTransformUI(){counters.notify++;}};Object.assign(sandbox,options);vm.createContext(sandbox);vm.runInContext(hide+'\n'+update+'\nthis.update=updateHandles;',sandbox);return {sandbox,overlays,counters,aux:value=>aux=value,plugin:value=>plugin=value};
 }
-check('Empty selection clears all body-owned main and popup SVGs and hit caches',()=>{const f=fixture();f.sandbox.update();assert.equal(f.sandbox.handles.hidden,true);assert.ok(f.overlays.every(s=>s.style.display==='none'&&!s.children.length));assert.equal(f.sandbox.gizmoSignature,'');assert.equal(f.sandbox.lastGizmoState,null);assert.equal(f.sandbox.gizmoViewStates.size,0);assert.equal(f.counters.draw,0);});
+check('Empty selection clears all body-owned main and popup SVGs and hit caches',()=>{const f=fixture();f.sandbox.update();assert.equal(f.sandbox.handles.hidden,true);assert.ok(f.overlays.every(s=>s.style.display==='none'&&!s.children.length));assert.equal(f.sandbox.lastGizmoState,null);assert.equal(f.sandbox.gizmoViewStates.size,0);assert.equal(f.counters.draw,0);});
 check('Repeated deselection remains clear',()=>{const f=fixture();for(let i=0;i<20;i++)f.sandbox.update();assert.ok(f.overlays.every(s=>!s.children.length));assert.equal(f.sandbox.gizmoViewStates.size,0);});
 const box={min:[0,0,0],max:[1,1,1],center:[.5,.5,.5]};
 check('Ordinary selected object still draws and updates its transform HUD',()=>{const f=fixture({objectSelection:['cube'],selectionBox:box});f.sandbox.update();assert.equal(f.sandbox.handles.hidden,false);assert.equal(f.counters.draw,1);assert.equal(f.counters.notify,1);});
@@ -298,10 +287,8 @@ console.log(JSON.stringify({pass:true,checks:checks.length,names:checks,indexSHA
   })();
 }
 
-// --- selection-bounds-flash.mjs ---
-const {selectionBoundsFlashChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function selectionBoundsFlashChecks(){
+// Selection bounds flash
+export async function selectionBoundsFlashChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'projectedBoundsFlash'),checks=[],timings=[],test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
  const e={scene:{center:[0,0,0],scale:1},viewIndex:0,frameViewKind:i=>i===4?0:i,zoom:1,cameraFocal:()=>1,orbitOffset:[0,0,0],panX:0,panY:0,rotatePoint:p=>[p[0],p[1],3.2-p[2]]};vm.createContext(e);vm.runInContext(source,e);
  const rect={left:31,top:29,width:400,height:200},box=(min,max)=>({min,max}),run=(b,clip=[.1,10])=>e.projectedBoundsFlash(b,rect,clip),segments=d=>(d.match(/M[^M]+/g)||[]).map(s=>s.slice(1).split('L').map(p=>p.split(',').map(Number))),bounded=d=>{for(const line of segments(d))for(const p of line){assert.ok(p.every(Number.isFinite));assert.ok(p[0]>=-1e-8&&p[0]<=400+1e-8&&p[1]>=-1e-8&&p[1]<=200+1e-8,JSON.stringify(p));}};
@@ -339,14 +326,9 @@ const {selectionBoundsFlashChecks} = await (async () => {
  const b=box([-2,-2,-1],[2,2,3]);for(let i=0;i<100;i++)run(b);const t=performance.now();for(let i=0;i<10000;i++)run(b);const ms=performance.now()-t;timings.push({name:'10000 completed box feedback projections',ms,budgetMs:1500});test('Completed feedback CPU budget',()=>assert.ok(ms<1500,`${ms} ms`));
  return {pass:checks.every(c=>c.pass),checks,timings};
 }
-  return {selectionBoundsFlashChecks};
-})();
-export {selectionBoundsFlashChecks};
 
-// --- object-marquee.mjs ---
-const {objectMarqueeChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function objectMarqueeChecks(){
+// Object marquee
+export async function objectMarqueeChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const source=extractFunction(html,'marqueeSegmentHit'),segment=Function(source+';return marqueeSegmentHit;')(),planes=[[1,0,-.1,0],[-1,0,.2,0],[0,1,-.1,0],[0,-1,.2,0],[0,0,1,-.01],[0,0,-1,10]];
@@ -372,14 +354,9 @@ const {objectMarqueeChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {objectMarqueeChecks};
-})();
-export {objectMarqueeChecks};
 
-// --- viewport-pointer-priority.mjs ---
-const {pointerPriorityChecks, pointerPriorityNegatives} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function pointerPriorityChecks(source){
+// Viewport pointer priority
+export function pointerPriorityChecks(source){
  const checks=[];const check=(name,value)=>{assert.ok(value,name);checks.push(name);};
  const css=selector=>{const text=source.match(new RegExp(selector.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\{([^}]+)\\}'))?.[1];assert.ok(text,selector);return Object.fromEntries(text.split(';').filter(Boolean).map(s=>s.split(':')));};
  const motion=css('.frame-motion'),keys=css('.frame-motion [data-motion-key]'),gizmo=css('.frame-gizmo');
@@ -396,8 +373,8 @@ const {pointerPriorityChecks, pointerPriorityNegatives} = (() => {
  }
  const end=extractFunction(source,'endPolygonTool');
  for(const mode of [null,'loop','soft','bridge','closeHole','lineCut']){
-  const scope={polygonTools:{mode,line:[1],pendingPoints:2},bridgeGesture:null,polygonToolGeneration:1,polygonClickGesture:{},loopPreview:{},loopRevision:1,loopCursor:[1,2],cutSnapRequest:0,insertMarker:{hidden:false},drawPolygonGuide(){scope.guides++;},drawGizmo(){scope.gizmos++;},guides:0,gizmos:0};vm.runInNewContext(end+';endPolygonTool()',scope);
-  check('Tool exit clears native state '+mode,scope.polygonTools.mode===null&&scope.polygonTools.line.length===0&&scope.polygonTools.pendingPoints===0&&scope.polygonClickGesture===null&&scope.loopPreview===null&&scope.loopCursor===null&&scope.loopRevision===2&&scope.guides===1);
+  const scope={polygonTools:{mode,line:[1],pendingPoints:2},bridgeGesture:null,polygonToolGeneration:1,polygonClickGesture:{},loopPreview:{},loopRevision:1,cutSnapRequest:0,insertMarker:{hidden:false},drawPolygonGuide(){scope.guides++;},drawGizmo(){scope.gizmos++;},guides:0,gizmos:0};vm.runInNewContext(end+';endPolygonTool()',scope);
+  check('Tool exit clears native state '+mode,scope.polygonTools.mode===null&&scope.polygonTools.line.length===0&&scope.polygonTools.pendingPoints===0&&scope.polygonClickGesture===null&&scope.loopPreview===null&&scope.loopRevision===2&&scope.guides===1);
   check('Leaving a pointer-owned tool immediately restores gizmo '+mode,scope.gizmos===(['loop','lineCut','bridge','closeHole'].includes(mode)?1:0));
  }
  const tool=extractFunction(source,'polygonTool');
@@ -408,7 +385,7 @@ const {pointerPriorityChecks, pointerPriorityNegatives} = (() => {
  }
  return checks;
 }
-function pointerPriorityNegatives(source){const mutations=[
+export function pointerPriorityNegatives(source){const mutations=[
  ['lower motion priority',s=>s.replace('.frame-motion{position:fixed;z-index:36;','.frame-motion{position:fixed;z-index:8;')],
  ['whole motion overlay captures pointers',s=>s.replace('.frame-motion{position:fixed;z-index:36;pointer-events:none','.frame-motion{position:fixed;z-index:36;pointer-events:all')],
  ['motion keys disabled',s=>s.replace('.frame-motion [data-motion-key]{pointer-events:all','.frame-motion [data-motion-key]{pointer-events:none')],
@@ -420,14 +397,9 @@ function pointerPriorityNegatives(source){const mutations=[
  ['other tool exit also redraws',s=>replaceCode(s,'if(hadToolGizmo)drawGizmo();','drawGizmo();')],
  ['soft behavior changed',s=>replaceCode(s,"polygonTools.soft=!polygonTools.soft;polygonTools.mode=null;","polygonTools.soft=!polygonTools.soft;polygonTools.mode='soft';")]
  ];for(const [name,mutate]of mutations){const changed=mutate(source);assert.notEqual(changed,source,name);assert.throws(()=>pointerPriorityChecks(changed),undefined,name);}return mutations.map(x=>x[0]);}
-  return {pointerPriorityChecks, pointerPriorityNegatives};
-})();
-export {pointerPriorityChecks, pointerPriorityNegatives};
 
-// --- viewport-connected-routing.mjs ---
-const {viewportConnectedRoutingChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewportConnectedRoutingChecks(){
+// Viewport connected routing
+export async function viewportConnectedRoutingChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const source=extractBetween(html,'function viewportConnectedDoubleClick(','new ResizeObserver('),place=extractFunction(html,'framePlaceOverlay'),old="$('frame-engine-host').addEventListener('dblclick',event=>{event.preventDefault();event.stopImmediatePropagation();const view=frameViewportAt(event.clientX,event.clientY);if(view!==null&&activateFrameView(view)&&!event.altKey&&!FrameSpline.drawing){if(drag?.vertexPending){drag.cancelled=true;drag=null;orbitGeneration++;}selectConnected(event.clientX,event.clientY,frameSelectionOperation(event));}},true);";
  function setup(code=source){
@@ -466,17 +438,11 @@ const {viewportConnectedRoutingChecks} = await (async () => {
  test('10000 completed route dispatches stay under 150ms',()=>{const s=setup();const t=performance.now();for(let i=0;i<10000;i++)s.dispatch(s.path);const ms=performance.now()-t;timings.push({name:'10000 CPU routing operations',ms,budgetMs:150});assert.equal(s.calls.length,10000);assert.ok(ms<150);});
  return {pass:checks.every(c=>c.pass),scope:'CPU source-extracted DOM ancestor/event model, not native browser or GPU',checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex')};
 }
-  return {viewportConnectedRoutingChecks};
-})();
-export {viewportConnectedRoutingChecks};
 
-// --- gizmo-query-work.mjs ---
+// Gizmo query work
 const {gizmoRegressionChecks} = ((extractFn) => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Portable CPU regression: execute extracted legacy/current query algorithms with shared current appearance.
 // Source strings come from the shared suite; this module performs no I/O.
-
-
 
 function extractFunction(source,name){
   return extractFn(source,name);
@@ -538,7 +504,7 @@ function makeFixture(source,{views=[0,1,2],active=1,kinds={},states={},pivotEdit
   for(const name of ['gizmoPart','framePointInTriangle','gizmoHit','hideGizmo'])env[name]=compile(extractFunction(source,name),env);
   const resolver=compile(extractFunction(source,'singleSelectedControl'),env);
   env.singleSelectedControl=()=>{stats.queryCalls++;const value=resolver();stats.queryEvents.push({view:env.viewIndex,camera:cameraId,value});return value;};
-  function snapshot(){return plain({states:[...env.gizmoViewStates].sort(([a],[b])=>a-b).map(([i,state])=>[i,state]),svgs:[...env.gizmoViews].sort(([a],[b])=>a-b).map(([i,svg])=>[i,normalizedElement(svg)]),handles:normalizedElement(handles),restored:{viewIndex:env.viewIndex,camera:env.captureCamera(),canvas:env.canvas.fixtureName,lastView:env.lastGizmoState?.view??null,gizmoSvg:env.gizmoSvg?.id??null,gizmoSignature:env.gizmoSignature}});}
+  function snapshot(){return plain({states:[...env.gizmoViewStates].sort(([a],[b])=>a-b).map(([i,state])=>[i,state]),svgs:[...env.gizmoViews].sort(([a],[b])=>a-b).map(([i,svg])=>[i,normalizedElement(svg)]),handles:normalizedElement(handles),restored:{viewIndex:env.viewIndex,camera:env.captureCamera(),canvas:env.canvas.fixtureName,lastView:env.lastGizmoState?.view??null,gizmoSvg:env.gizmoSvg?.id??null}});}
   return {env,stats,configuration,draw:compile(extractFunction(source,'drawGizmo'),env),snapshot,resetQueries(){stats.queryCalls=0;stats.segmentEnumerations=0;stats.segmentKeys=0;stats.queryEvents=[];},setStates(next){configuration.states={...next};}};
 }
 
@@ -587,9 +553,8 @@ function gizmoRegressionChecks(originalSource,currentSource){
 })(extractFunction);
 export {gizmoRegressionChecks};
 
-// --- morph-preview-work.mjs ---
+// Morph preview work
 const {morphPreviewWorkChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Portable shared-suite CPU checks; no top-level IO or test execution.
 
 
@@ -695,10 +660,8 @@ await test('Actual polygon transform reader remains synchronous and preserves na
 })();
 export {morphPreviewWorkChecks};
 
-// --- live-preview-work.mjs ---
-const {reconstructLegacySource, livePreviewWorkChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function replaceBlock(html,start,next,replacement){
+// Live preview work
+function replaceBlock(html,start,next,replacement){
   const a=findCode(html,start),b=a?findCode(html,next,a.end):null;
   if(!a||!b||findCode(html,start,a.end))throw Error('Native source region missing or ambiguous: '+start);
   return html.slice(0,a.start)+replacement+html.slice(b.start);
@@ -729,8 +692,6 @@ async function livePreviewWorkChecks(){
   const morph=await morphPreviewWorkChecks(html,legacy),gizmo=await gizmoRegressionChecks(legacy,html);
   return {pass:morph.pass&&gizmo.pass,checks:[...morph.checks,...gizmo.checks],indexSHA256:createHash('sha256').update(html).digest('hex'),workcounts:{morph:morph.workcounts,gizmo:gizmo.workcounts??gizmo.largeWork}};
 }
-  return {reconstructLegacySource, livePreviewWorkChecks};
-})();
 export {reconstructLegacySource, livePreviewWorkChecks};
 
 export const viewportGizmoCpuStages = [

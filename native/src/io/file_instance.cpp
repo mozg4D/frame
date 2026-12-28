@@ -266,6 +266,23 @@ void remapMeshMaterials(CanonicalMesh& mesh, const std::vector<u32>& materials) 
     }
 }
 
+bool loadExternalScene(const std::filesystem::path& path, SceneStore& tmpScene,
+                       std::vector<CanonicalMesh>& tmpMeshes, JobSystem& jobs, std::string* outError) {
+    const std::string ext = lowerExt(path);
+    if (ext == ".hash") {
+        hash::HashDocument doc;
+        hash::HashImportResult hr{};
+        return hash::loadHashFile(path, doc, outError) &&
+               hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
+    }
+    MeshImportResult res{};
+    if (ext == ".glb") return loadGlbFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
+    if (ext == ".stl") return loadStlFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
+    if (ext == ".obj") return loadObjFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
+    if (ext == ".step" || ext == ".stp") return importStepFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
+    return loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
+}
+
 bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
                                     const std::filesystem::path& containmentRoot,
                                     SceneStore& dstScene,
@@ -284,27 +301,7 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
 
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
-    MeshImportResult res{};
-    bool ok = false;
-    const std::string ext = lowerExt(path);
-
-    if (ext == ".hash") {
-        hash::HashDocument doc;
-        hash::HashImportResult hr{};
-        ok = hash::loadHashFile(path, doc, outError) &&
-             hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
-    } else if (ext == ".glb") {
-        ok = loadGlbFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
-    } else if (ext == ".stl") {
-        ok = loadStlFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    } else if (ext == ".obj") {
-        ok = loadObjFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    } else if (ext == ".step" || ext == ".stp") {
-        ok = importStepFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
-    } else {
-        ok = loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    }
-    if (!ok) {
+    if (!loadExternalScene(path, tmpScene, tmpMeshes, jobs, outError)) {
         visitedChain.erase(key);
         return false;
     }
@@ -396,27 +393,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
-    MeshImportResult res{};
-    bool ok = false;
-    const std::string ext = lowerExt(path);
-
-    if (ext == ".hash") {
-        hash::HashDocument doc;
-        hash::HashImportResult hr{};
-        ok = hash::loadHashFile(path, doc, outError) &&
-             hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
-    } else if (ext == ".glb") {
-        ok = loadGlbFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
-    } else if (ext == ".stl") {
-        ok = loadStlFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    } else if (ext == ".obj") {
-        ok = loadObjFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    } else if (ext == ".step" || ext == ".stp") {
-        ok = importStepFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
-    } else {
-        ok = loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    }
-    if (!ok) {
+    if (!loadExternalScene(path, tmpScene, tmpMeshes, jobs, outError)) {
         visitedChain.erase(key);
         return false;
     }

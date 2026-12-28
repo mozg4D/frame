@@ -298,8 +298,6 @@ export async function loadFrameWasm(wasmSource) {
     }
 
     const u8  = () => new Uint8Array(mem.buffer);
-    const u16 = () => new Uint16Array(mem.buffer);
-    const u32 = () => new Uint32Array(mem.buffer);
     const f32 = () => new Float32Array(mem.buffer);
     const f64 = () => new Float64Array(mem.buffer);
     const dv  = () => new DataView(mem.buffer);
@@ -382,6 +380,16 @@ export async function loadFrameWasm(wasmSource) {
         }
     }
 
+    // The result must be copied before either the handle or the input storage is released.
+    function runBytePacket(operation, bytes) {
+        const ptr = allocBytes(bytes);
+        try {
+            return takeBytesHandle(operation(ptr, bytes.byteLength >>> 0));
+        } finally {
+            ex.frame_wasm_free(ptr);
+        }
+    }
+
     function runClearance(setA, setB, opts, swept) {
         const encSet = (list) => (list || []).map((m) => {
             const idB = textEncoder.encode(String(m?.id ?? ''));
@@ -431,14 +439,7 @@ export async function loadFrameWasm(wasmSource) {
         wSet(aL); wSet(bL);
         d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
         d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
-        const pIn = allocBytes(buf);
-        try {
-            const h = swept ? ex.frame_wasm_clearance_swept(pIn, buf.byteLength >>> 0)
-                            : ex.frame_wasm_clearance_closest(pIn, buf.byteLength >>> 0);
-            return takeBytesHandle(h);
-        } finally {
-            ex.frame_wasm_free(pIn);
-        }
+        return runBytePacket(swept ? ex.frame_wasm_clearance_swept : ex.frame_wasm_clearance_closest, buf);
     }
 
     const api = {
@@ -2068,7 +2069,6 @@ export async function loadFrameWasm(wasmSource) {
             let bytes;
             try {
                 const h = ex.frame_wasm_spline_primitive(kind, pArr, pProf, profBytes.length, approx, applyOffset ? 1 : 0);
-                if (!h) throw new Error(lastError());
                 bytes = takeBytesHandle(h);
             } finally {
                 if (pProf) ex.frame_wasm_free(pProf);
@@ -2079,7 +2079,6 @@ export async function loadFrameWasm(wasmSource) {
 
         splineFontControlBytes() {
             const h = ex.frame_wasm_spline_font_control_bytes();
-            if (!h) throw new Error(lastError());
             return takeBytesHandle(h);
         },
 
@@ -2182,7 +2181,6 @@ export async function loadFrameWasm(wasmSource) {
             try {
                 const h = ex.frame_wasm_param_solid_cage(
                     kind, pArr, pType, typeBytes.length, pSize, sizeBytes.length, applyOffset ? 1 : 0);
-                if (!h) throw new Error(lastError());
                 bytes = takeBytesHandle(h);
             } finally {
                 if (pSize) ex.frame_wasm_free(pSize);
@@ -2194,29 +2192,13 @@ export async function loadFrameWasm(wasmSource) {
 
         resolveCage(data, previous = null) {
             const cgr = packCgr1(data, previous);
-            const pIn = allocBytes(cgr);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_cage_resolve(pIn, cgr.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_cage_resolve, cgr);
             return unpackCgo1(bytes, data, previous);
         },
 
         translatedRingCells(data) {
             const cgr = packCgr1(data, null);
-            const pIn = allocBytes(cgr);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_cage_translated_rings(pIn, cgr.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_cage_translated_rings, cgr);
             if (bytes.byteLength === 4 && bytes[0] === 0x43 && bytes[1] === 0x47 && bytes[2] === 0x4e && bytes[3] === 0x30) {
                 return null;
             }
@@ -2225,30 +2207,14 @@ export async function loadFrameWasm(wasmSource) {
 
         cubicFit(p0, p3, tanA, tanB, samples, options = {}) {
             const buf = packCft1(p0, p3, tanA, tanB, samples, options);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_cubic_fit(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_cubic_fit, buf);
             return unpackCfo1(bytes);
         },
 
         outlinePrepare(paths, options = {}) {
             const fitTol = options?.fitTolerance ?? -1;
             const buf = packOlp1(paths, fitTol);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_outline_prepare(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_outline_prepare, buf);
             return unpackOlo1(bytes, paths, fitTol);
         },
 
@@ -2286,29 +2252,13 @@ export async function loadFrameWasm(wasmSource) {
 
         outlineArrangement(paths, rule = 'positive', stats = null) {
             const buf = packOla1(paths, rule);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_outline_arrangement(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_outline_arrangement, buf);
             return unpackOlp2(bytes, stats);
         },
 
         generateSplineCage(type, inputs, params = {}, axis = null, direct = false, mode = 0) {
             const buf = packSgi1(type, inputs, params, axis, direct, mode);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_generate(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_generate, buf);
             if (bytes.byteLength === 4 && bytes[0] === 0x53 && bytes[1] === 0x47 && bytes[2] === 0x4e && bytes[3] === 0x30) {
                 return null;
             }
@@ -2332,7 +2282,6 @@ export async function loadFrameWasm(wasmSource) {
             const offset = +params.offset || 0;
             if (Math.abs(offset) <= 1e-9) return null;
             const h = ex.frame_wasm_extrusion_reuse(token >>> 0, offset, params['start cap'] !== false ? 1 : 0, params['end cap'] !== false ? 1 : 0);
-            if (!h) throw new Error(lastError());
             const bytes = takeBytesHandle(h);
             if (bytes.byteLength === 4 && bytes[0] === 0x53 && bytes[1] === 0x47 && bytes[2] === 0x4e && bytes[3] === 0x30) return null;
             const res = unpackSgo1(bytes);
@@ -2792,57 +2741,25 @@ export async function loadFrameWasm(wasmSource) {
 
         splineLineCut(data, options = {}) {
             const buf = packSlc1(data, options);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_line_cut(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_line_cut, buf);
             return unpackSlco(bytes, data);
         },
 
         splineBevel(args = {}) {
             const buf = packSbv1(args);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_bevel(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_bevel, buf);
             return unpackSbvo(bytes);
         },
 
         splineOutlineAnalyze(data, segmentIds, options = {}) {
             const buf = packSoa1(data, segmentIds, options);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_outline_analyze(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_outline_analyze, buf);
             return unpackSoao(bytes);
         },
 
         splineOutlinePrepare(data, segmentIds, options = {}, flexible = true) {
             const buf = packSop1(data, segmentIds, options, flexible);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_outline_prepare(pIn, buf.byteLength);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_outline_prepare, buf);
             return unpackSopo(bytes, data, segmentIds, options, flexible);
         },
 
@@ -2948,15 +2865,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         surfacePatchCreateRaw(spi1Bytes) {
-            const pIn = allocBytes(spi1Bytes);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_surface_patch_create(pIn, spi1Bytes.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_surface_patch_create, spi1Bytes);
             return unpackSpo1(bytes, spi1Bytes);
         },
 
@@ -3028,15 +2937,7 @@ export async function loadFrameWasm(wasmSource) {
 
         surfaceBuilderCell(cell, opts = {}) {
             const buf = packSbc1(cell, opts);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_surface_builder_cell(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_surface_builder_cell, buf);
             return unpackSbco(bytes, cell.edges, !!(cell.preview || opts.preview));
         },
 
@@ -3054,15 +2955,7 @@ export async function loadFrameWasm(wasmSource) {
                     d.setFloat64(o, +p[2], true); o += 8;
                 }
             }
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_classify_cell(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_classify_cell, buf);
             if (bytes.byteLength === 4 && bytes[0] === 0x53 && bytes[1] === 0x43 && bytes[2] === 0x43 && bytes[3] === 0x30) {
                 return null;
             }
@@ -3097,15 +2990,7 @@ export async function loadFrameWasm(wasmSource) {
                     d.setUint32(o, lp.keys[j] >>> 0, true); o += 4;
                 }
             }
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_triangulate_planar(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_triangulate_planar, buf);
             const rd = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < 20 || rd.getUint32(0, true) !== 0x4f505453) throw new Error('Invalid STPO response');
             let ro = 4;
@@ -3194,30 +3079,14 @@ export async function loadFrameWasm(wasmSource) {
 
         buildSplineCell(data, fill, angle = 10, sampleSegment = null, preview = false, creaseEdges = null) {
             const packed = packSbl1(data, fill, angle, sampleSegment, preview, creaseEdges);
-            const pIn = allocBytes(packed.buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_build_cell(pIn, packed.buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_build_cell, packed.buf);
             return unpackSblo(bytes, packed.sIdNames);
         },
 
         buildSplineSurface(data, opts = {}) {
             const t0 = performance.now();
             const packed = packSbf1(data, opts);
-            const pIn = allocBytes(packed.buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_build_surface(pIn, packed.buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_build_surface, packed.buf);
             return unpackSbfo(bytes, data, opts.cells || null, performance.now() - t0);
         },
 
@@ -3227,15 +3096,7 @@ export async function loadFrameWasm(wasmSource) {
                 return { version: 1, reference: 'cubic-surface-complex', surfaceCertified: false, surfaceError: null, tessellationError: null, numericError: null, solidEnvelopeCertified: false, reason: 'SOURCE_ACCURACY_WORK_LIMIT' };
             }
             const buf = packSac1Worker(state);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_source_accuracy(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_source_accuracy, buf);
             return unpackSaco(bytes, (i, proof) => {
                 const cell = state.parts?.[i]?.cell;
                 if (cell && !cell.planarAccuracy) cell.planarAccuracy = proof;
@@ -3248,15 +3109,7 @@ export async function loadFrameWasm(wasmSource) {
                 return { version: 1, reference: 'cubic-surface-complex', surfaceCertified: false, surfaceError: null, tessellationError: null, numericError: null, solidEnvelopeCertified: false, reason: fills.length ? 'SOURCE_ACCURACY_WORK_LIMIT' : 'SOURCE_EMPTY' };
             }
             const buf = packSac1FastPatch(data, fills, edgeMap, edgeSubdivs, mode, localBounds, planarProofCache, cellSigs);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_source_accuracy(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_source_accuracy, buf);
             return unpackSaco(bytes, (i, proof) => {
                 const sig = cellSigs?.[i];
                 if (sig && planarProofCache) planarProofCache.set(sig, proof);
@@ -3265,29 +3118,13 @@ export async function loadFrameWasm(wasmSource) {
 
         splineDeleteElements(data, opts = {}) {
             const buf = packSdl1(data, opts);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_delete_elements(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_delete_elements, buf);
             return unpackSdlo(bytes);
         },
 
         splineWeldVertices(data, target, source) {
             const buf = packSwl1(data, target, source);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_weld_vertices(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_weld_vertices, buf);
             return unpackSwlo(bytes);
         },
 
@@ -3297,57 +3134,25 @@ export async function loadFrameWasm(wasmSource) {
         splineTangents(data, vertices, action, anchor = null) {
             if (!['soft', 'hard', 'equal'].includes(action)) throw new Error('Unknown spline tangent action');
             const buf = packSsf1(data, vertices, action, anchor);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_set_soft(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_set_soft, buf);
             return unpackSsfo(bytes);
         },
 
         splineSetSegmentsAsSequence(data, segments) {
             const buf = packSsq1(data, segments);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_set_sequence(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_set_sequence, buf);
             return unpackSsqo(bytes);
         },
 
         splineResolveTopology(data) {
             const buf = packSto1(data);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_resolve_topology(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_resolve_topology, buf);
             return unpackStoo(bytes);
         },
 
         splineValidate(data) {
             const buf = packSvl1(data);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_validate(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_spline_validate, buf);
             return unpackSvlo(bytes);
         },
 
@@ -3434,15 +3239,7 @@ export async function loadFrameWasm(wasmSource) {
                 d.setInt32(o, rl.wrapSign | 0, true); o += 4;
                 d.setFloat64(o, rl.twistAfterDeg, true); o += 8;
             }
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_belt_route(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_belt_route, buf);
             const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f544c42) throw new Error('Invalid BLTO response');
             const ref = { o: 4 };
@@ -3547,15 +3344,7 @@ export async function loadFrameWasm(wasmSource) {
                 for (let k = 0; k < 16; k++) { d.setFloat64(o, +c.wm[k] || 0, true); o += 8; }
                 o = writeCageRecord(buf, d, o, c.rec);
             }
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_stock_audit(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runBytePacket(ex.frame_wasm_stock_audit, buf);
             const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f4b5453) throw new Error('Invalid STKO response');
             const ref = { o: 4 };

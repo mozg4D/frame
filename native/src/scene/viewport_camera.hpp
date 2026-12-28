@@ -116,7 +116,6 @@ public:
 
     // Remembered surface point & depth for cursor-anchored orbit, pan & zoom on background misses
     // (Frame contract: prefer mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide!)
-    f64   rememberedSurfaceDepth() const { return rememberedDepth_; }
     void  setRememberedSurfaceDepth(f64 d);
     void  rememberSurfacePoint(Vec3d worldPos);
     bool  hasRememberedSurface() const { return hasRememberedSurface_; }
@@ -166,7 +165,6 @@ public:
     f32   farPlane() const { return farPlane_; }
     f32   fovYRad() const { return static_cast<f32>(fovYRad_); }
     f64   fovYRad64() const { return fovYRad_; }
-    f32   lastAspect() const { return lastAspect_; }
 
     Vec3f right() const { return right_.toFloat(); }
     Vec3f up() const { return up_.toFloat(); }

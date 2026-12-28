@@ -2,6 +2,7 @@ import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProces
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir, stat} from "node:fs/promises";
 import {createHash} from "node:crypto";
+import {ensureHeavyScene} from "./scenes/generate-heavy.mjs";
 import {documentationHostSource, documentationPopupMarkup} from "./documentation-source.mjs";
 import {extractStatement} from "./source-extract.mjs";
 import fs from "node:fs";
@@ -11,21 +12,17 @@ import {spawn} from "node:child_process";
 import {fileURLToPath} from "node:url";
 import {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion} from "./file-io-browser.mjs";
 import {createServer} from "node:http";
-import {chromium} from "playwright";
-import {root, launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
+import {root, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {isOrthoWirePixel} from "./view-suite.js";
 
-// --- popup-packaging.mjs ---
+// Popup packaging
 export async function popupPackagingSmokeChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Small native smoke: embedded windows, text persistence, resource URLs and offline shell.
-
-
-
 
 const paths=['index.html','frame-sw.js','manifest.webmanifest','tests/popup-packaging.mjs'],hashes=async()=>Object.fromEntries(await Promise.all(paths.map(async path=>[path,createHash('sha256').update(await readFile(new URL('../'+path,import.meta.url))).digest('hex')])));
 const report={pass:false,sources:await hashes(),checks:[],errors:[],requests:[],timings:[]};
@@ -54,22 +51,15 @@ try{
   })();
 }
 
-// --- documentation-button.mjs ---
+// Documentation button
 export async function documentationButtonBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Default: native Frame. --host-only: actual Docs modules/native CAS in an
 // isolated browser fixture; not a WebGPU or native HASH qualification.
-
-
-
-
-
-
-
 
 const hostOnly = process.argv.includes('--host-only');
 const files = ['index.html',    'frame-sw.js', 'tests/popup-packaging.mjs'];
@@ -152,18 +142,14 @@ finally {
   })();
 }
 
-// --- documentation-geometry-browser.mjs ---
+// Documentation geometry browser
 export async function documentationGeometryBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Own browser/profile only. No user tab, pointer or scene is accessed.
-
-
-
-
 
 const paths=['index.html','frame-sw.js','tests/popup-packaging.mjs'];
 const hashes=async()=>Object.fromEntries(await Promise.all(paths.map(async p=>[p,createHash('sha256').update(await readFile(new URL('../'+p,import.meta.url))).digest('hex')])));
@@ -191,20 +177,14 @@ try{
   })();
 }
 
-// --- documentation-history-browser.mjs ---
+// Documentation history browser
 export async function documentationHistoryBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Own Chromium context; actual Doc editor/ports/native CAS, no GPU or scene model.
-
-
-
-
-
-
 
 const paths=['index.html','tests/popup-packaging.mjs'];
 const sources=async()=>Object.fromEntries(await Promise.all(paths.map(async p=>[p,createHash('sha256').update(await readFile(new URL('../'+p,import.meta.url))).digest('hex')])));
@@ -234,18 +214,14 @@ try{
   })();
 }
 
-// --- documentation-history-native.mjs ---
+// Documentation history native
 export async function documentationHistoryNativeChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Isolated native Frame/WebGPU browser. Synthetic text only; never user windows.
-
-
-
-
 
 const offline=process.argv.includes('--offline'),paths=['index.html','frame-sw.js','tests/popup-packaging.mjs'];
 const hashes=async()=>Object.fromEntries(await Promise.all(paths.map(async p=>[p,createHash('sha256').update(await readFile(new URL('../'+p,import.meta.url))).digest('hex')])));
@@ -268,10 +244,10 @@ try{
   })();
 }
 
-// --- viewport-copies.mjs ---
+// Viewport copies
 export async function viewportCopiesBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -326,7 +302,8 @@ try{
  report.frame=await call('diagnostics.frame',{frames:12});check('CPU/GPU frame times bounded',report.frame.frames.every(x=>x.cpuMs<50&&x.gpuMs<100),report.frame.frames);
 
  // Exercise retained-document page lifecycle even when a browser declines actual bfcache storage.
- const retained=await open(0),retainedState=(await call('scene.export')).sha256;await page.evaluate(()=>{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));});await page.waitForFunction(()=>FrameViewWindows.size===0);children.clear();await call('view.set',{index:0});check('Retained parent lifecycle preserves native input host',await page.locator('#frame-engine-canvas').count()===1&&await page.locator('.view[data-view="0"] #frame-engine-host').count()===1);check('Retained parent preserves shared scene and main cameras',(await call('scene.export')).sha256===retainedState);const afterRestore=await open(0);check('Retained parent can open another independent view',afterRestore.index>=4&&await afterRestore.page.locator('#frame-engine-canvas').count()===1);await close(afterRestore.index);
+ await open(0);
+ const retainedState=(await call('scene.export')).sha256;await page.evaluate(()=>{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));});await page.waitForFunction(()=>FrameViewWindows.size===0);children.clear();await call('view.set',{index:0});check('Retained parent lifecycle preserves native input host',await page.locator('#frame-engine-canvas').count()===1&&await page.locator('.view[data-view="0"] #frame-engine-host').count()===1);check('Retained parent preserves shared scene and main cameras',(await call('scene.export')).sha256===retainedState);const afterRestore=await open(0);check('Retained parent can open another independent view',afterRestore.index>=4&&await afterRestore.page.locator('#frame-engine-canvas').count()===1);await close(afterRestore.index);
  report.gpu=await page.evaluate(async()=>{await __device.queue.onSubmittedWorkDone();return {validation:(await __device.popErrorScope())?.message||null,uncaptured:__errors,lost:__lost,replaced:__device!==frameEngine.renderer.device};});check('No GPU errors, loss or replacement',!report.gpu.validation&&!report.gpu.uncaptured.length&&!report.gpu.lost&&!report.gpu.replaced,report.gpu);
  const orphan=await open(0);await page.reload();await ready(page);if(!orphan.page.isClosed())await orphan.page.waitForEvent('close');check('Parent reload closes dependent views without reopening',context.pages().length===1&&(await windows()).views.length===4);check('No JavaScript errors',!report.errors.length,report.errors);check('No console errors',!report.consoleErrors.length,report.consoleErrors);report.pass=true;
 }catch(error){report.error=error.stack;process.exitCode=1;try{await mkdir('tests/results',{recursive:true});await page?.screenshot({path:'tests/results/viewport-copies-failure.png'});}catch{}}
@@ -335,27 +312,26 @@ finally{await browser?.close();await server.close();report.sourcesAfter=await ha
   })();
 }
 
-// --- detachable-performance.mjs ---
+// Detachable performance
 export async function detachablePerformanceBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Bounded 100M-triangle presentation benchmark; read-only source fixture, no Unite or plugin discovery.
 
-
-
-
-
 const report={pass:false,checks:[],timings:[],errors:[]},check=(name,pass,detail)=>{report.checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
 const hashes=async()=>Object.fromEntries(await Promise.all(['index.html','tests/popup-packaging.mjs'].map(async p=>[p,createHash('sha256').update(await readFile(new URL('../'+p,import.meta.url))).digest('hex')])));report.sources=await hashes();
-const fixture=new URL('./scenes/stress-mesh-100m.hash',import.meta.url);report.fixture={bytes:(await stat(fixture)).size,sha256:createHash('sha256').update(await readFile(fixture)).digest('hex')};
+const {path: fixture, url: fixtureURL} = await ensureHeavyScene();
+const digest = createHash('sha256');
+for await (const chunk of fs.createReadStream(fixture)) digest.update(chunk);
+report.fixture = {bytes: (await stat(fixture)).size, sha256: digest.digest('hex')};
 const s=await serve();let browser,page;
 try{browser=await chromium.launch({headless:false,executablePath:process.env.FRAME_BROWSER,ignoreDefaultArgs:['--enable-unsafe-swiftshader'],args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding']});const context=await browser.newContext({viewport:{width:1280,height:900},serviceWorkers:'block'});context.on('page',p=>{p.on('pageerror',e=>report.errors.push(e.message));p.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});});page=await context.newPage();const permissionSession=await browser.newBrowserCDPSession(),permissionPage=await context.newCDPSession(page),{targetInfo}=await permissionPage.send('Target.getTargetInfo');await permissionSession.send('Browser.setPermission',{permission:{name:'window-management'},setting:'denied',origin:s.url,browserContextId:targetInfo.browserContextId});await permissionPage.detach();await page.goto(s.url+'/index.html');await ready(page);const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
 report.adapter=await page.evaluate(()=>{const a=frameEngine.renderer.device.adapterInfo;return {vendor:a.vendor,architecture:a.architecture,isFallbackAdapter:a.isFallbackAdapter};});check('Native hardware only',report.adapter.isFallbackAdapter===false&&report.adapter.vendor==='nvidia',report.adapter);
 await page.evaluate(()=>{window.__device=frameEngine.renderer.device;window.__errors=[];window.__lost=null;__device.lost.then(x=>window.__lost={reason:x.reason,message:x.message});__device.addEventListener('uncapturederror',e=>__errors.push(e.error.message));__device.pushErrorScope('validation');});
-const t=performance.now();await call('scene.open',{url:'tests/scenes/stress-mesh-100m.hash'});report.loadMs=performance.now()-t;const state=await call('scene.inspect');check('Unchanged 100548288-triangle fixture',state.stats.triangles===100548288,state.stats);await call('view.set',{index:0,single:true,shading:'solid',mode:'object'});await call('scene.select',{ids:state.objects.filter(n=>!n.parent).map(n=>n.hash)});await page.evaluate(()=>frameEngine.focusSelection());await call('scene.select',{ids:[]});
+const t=performance.now();await call('scene.open',{url:fixtureURL});report.loadMs=performance.now()-t;const state=await call('scene.inspect');check('Unchanged 100548288-triangle fixture',state.stats.triangles===100548288,state.stats);await call('view.set',{index:0,single:true,shading:'solid',mode:'object'});await call('scene.select',{ids:state.objects.filter(n=>!n.parent).map(n=>n.hash)});await page.evaluate(()=>frameEngine.focusSelection());await call('scene.select',{ids:[]});
 await page.evaluate(()=>window.__buffers=frameEngine.scene.meshes.map(m=>m.positions));const rect=await page.locator('#frame-engine-canvas').boundingBox(),camera=(await call('scene.inspect')).view.camera;
 const stats=a=>{const b=[...a].sort((x,y)=>x-y);return {median:b[b.length>>1],p95:b[Math.floor(b.length*.95)],max:b.at(-1)};};
 const frames=async()=>{const warm=await call('diagnostics.frame',{frames:60}),sample=await call('diagnostics.frame',{frames:24});return {warm,sample,gpu:stats(sample.frames.map(x=>x.gpuMs)),cpu:stats(sample.frames.map(x=>x.cpuMs))};};report.docked=await frames();
@@ -371,10 +347,10 @@ report.gpu=await page.evaluate(async()=>({validation:(await __device.popErrorSco
   })();
 }
 
-// --- viewport-placement-browser.mjs ---
+// Viewport placement browser
 export async function viewportPlacementBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -403,10 +379,10 @@ try{
   })();
 }
 
-// --- viewport-prompt-browser.mjs ---
+// Viewport prompt browser
 export async function viewportPromptBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {serve, ready, chromium} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -424,10 +400,10 @@ report.timings.push({name:mode+' completed response operation',ms:performance.no
   })();
 }
 
-// --- help-f1.mjs ---
+// Help f1
 export async function helpF1BrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -458,9 +434,8 @@ try{
   })();
 }
 
-// --- pwa.mjs ---
+// PWA
 const {pwaChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Time the native startup promise. Animation-frame polling can lag an already interactive window.
 async function ready(page){
  await page.waitForLoadState('domcontentloaded');
@@ -532,10 +507,8 @@ async function pwaChecks(browser){
 })();
 export {pwaChecks};
 
-// --- mobile-release.mjs ---
-const {mobileReleaseChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function mobileReleaseChecks(page){
+// Mobile release
+export async function mobileReleaseChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect');
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,budget,fn)=>{const start=performance.now(),value=await fn(),ms=performance.now()-start;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return value;};
@@ -588,9 +561,6 @@ const {mobileReleaseChecks} = (() => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await target?.close();await cdp?.detach();}
 }
-  return {mobileReleaseChecks};
-})();
-export {mobileReleaseChecks};
 
 export const popupPackagingStages = [
   {id: "popupPackagingSmoke", run: popupPackagingSmokeChecks, script: true, isolated: true},

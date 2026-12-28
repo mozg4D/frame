@@ -10,7 +10,6 @@ import { createHash } from 'node:crypto';
 import { loadFrameWasm, WasmBooleanOp } from '../native/wasm/frame_wasm_loader.mjs';
 import { printSuiteResult } from './test-policy.mjs';
 const _verbose = process.argv.includes('--verbose') || process.argv.includes('--json');
-const log = (...args) => { if (_verbose) console.log(...args); };
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 

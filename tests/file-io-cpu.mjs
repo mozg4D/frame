@@ -1,4 +1,4 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import vm, {runInNewContext} from "node:vm";
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {extractCommandCatalog, extractBetween, hasCode, extractFunction} from "./source-extract.mjs";
@@ -8,7 +8,6 @@ import {mkdtemp, writeFile, readFile, readdir, rm, symlink} from "node:fs/promis
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHash, randomBytes, timingSafeEqual} from "node:crypto";
-import {fileURLToPath} from "node:url";
 import {startFileHost} from "../tools/file-host.mjs";
 import {connectFrameFileHost} from "../tools/file-host-client.mjs";
 import {consumeExpectedHostConsoleErrors} from "./file-io-browser.mjs";
@@ -16,11 +15,9 @@ import {createFileBridge, attachFileBridge} from "../tools/file-bridge.mjs";
 import {setImmediate as _imp1_setImmediate} from "node:timers/promises";
 import {EventEmitter} from "node:events";
 
-// --- project-file-fixture.mjs ---
-const {installProjectFileFixture, installTestSavePicker} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Project file fixture
   // Transport and permission tests stream arbitrary bytes. The browser tests cover actual HASH records.
-function installProjectFileFixture(context, source) {
+export function installProjectFileFixture(context, source) {
   const index={version:'test document',records:new Map(),owners:[]};
   context.createFrameFileIndex=()=>({read:async()=>index,written:async()=>index,record:async()=>{}});
   context.frameCompareFileIndexes=()=>[];
@@ -36,7 +33,7 @@ function installProjectFileFixture(context, source) {
 }
 
 // Run inside the test page. Repeated saves must be able to read the bytes previously written.
-async function installTestSavePicker(){
+export async function installTestSavePicker(){
   const directory=await navigator.storage.getDirectory();
   window.__saves=[];window.__filePickers=[];window.__cancelSave=false;
   window.showSaveFilePicker=async options=>{
@@ -51,14 +48,9 @@ async function installTestSavePicker(){
     return handle;
   };
 }
-  return {installProjectFileFixture, installTestSavePicker};
-})();
-export {installProjectFileFixture, installTestSavePicker};
 
-// --- file-host.mjs ---
-const {fileHostChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function fileHostChecks(){
+// File host
+export async function fileHostChecks(){
  const dir=await mkdtemp(join(tmpdir(),'frame-file-host-')),source=join(dir,'source.hash'),target=join(dir,'target.hash'),denied=join(dir,'denied.hash'),origin='https://mozg4d.github.io',checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  const bytes=Buffer.alloc(20*1024*1024+7);for(let i=0;i<bytes.length;i+=4096)bytes[i]=i%251;await writeFile(source,bytes);const host=await startFileHost({paths:[source,target],origin});
  const request=(route,key,body={},headers={})=>new Promise((resolve,reject)=>{const req=httpRequest(host.url+route,{method:'POST',headers:{Origin:origin,Authorization:'Bearer '+key,'Content-Type':'application/json',...headers}},response=>{const chunks=[];response.on('data',c=>chunks.push(c));response.on('end',()=>{try{resolve({status:response.statusCode,body:JSON.parse(Buffer.concat(chunks).toString('utf8')),origin:response.headers['access-control-allow-origin']||null});}catch(e){reject(e);}});});req.on('error',reject);req.end(JSON.stringify(body));}),connect=async()=>{const r=await request('connect',host.token);assert.equal(r.status,200);return r.body.session;};
@@ -76,13 +68,9 @@ const {fileHostChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await host.close();}
 }
-  return {fileHostChecks};
-})();
-export {fileHostChecks};
 
-// --- file-host-concurrency.mjs ---
+// File host concurrency
 const {fileHostConcurrencyChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 const bounded=async promise=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Concurrency test timed out')),5000);})]);}finally{clearTimeout(timer);}};
@@ -144,9 +132,8 @@ async function fileHostConcurrencyChecks(){
 })();
 export {fileHostConcurrencyChecks};
 
-// --- file-host-idle.mjs ---
+// File host idle
 const {fileHostIdleChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function fileHostIdleChecks(){
  const dir=await mkdtemp(join(tmpdir(),'frame-host-idle-')),target=join(dir,'project.hash'),origin='https://mozg4d.github.io',checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};await writeFile(target,'original');
@@ -171,7 +158,7 @@ async function fileHostIdleChecks(){
 })();
 export {fileHostIdleChecks};
 
-// --- file-permission.mjs ---
+// File permission
 const {filePermissionChecks} = await (async (setImmediate) => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function filePermissionChecks(){
@@ -208,10 +195,8 @@ const {filePermissionChecks} = await (async (setImmediate) => {
 })(_imp1_setImmediate);
 export {filePermissionChecks};
 
-// --- file-bridge.mjs ---
-const {fileBridgeCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function fileBridgeCPUChecks(){
+// File bridge
+export async function fileBridgeCPUChecks(){
 const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),dir=await mkdtemp(join(tmpdir(),'frame-files-')),path=join(dir,'project.hash'),other=join(dir,'copy.hash'),outside=join(dir,'denied.hash'),bridge=await createFileBridge([path,other]);
 const started=performance.now();let checks=0;const unavailable=[];
 function check(value,message){assert.ok(value,message);checks++;}
@@ -247,16 +232,11 @@ try{
 }finally{await bridge.close();await rm(dir,{recursive:true,force:true});}
 
 }
-  return {fileBridgeCPUChecks};
-})();
-export {fileBridgeCPUChecks};
 
-// --- file-bridge-boundary.mjs ---
+// File bridge boundary
 export async function fileBridgeBoundaryChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the real attachment lifecycle against a controllable Playwright-shaped page.
 const page=new EventEmitter(),bindings=new Map(),context=vm.createContext({window:{}});let url='https://example.test/frame/';const main={url:()=>url};
 page.url=()=>url;page.mainFrame=()=>main;page.evaluate=(fn,arg)=>{context.arg=arg;return Promise.resolve(vm.runInContext(`(${fn})(arg)`,context));};page.exposeBinding=async(name,fn)=>{assert.ok(!bindings.has(name));bindings.set(name,fn);context.window[name]=a=>fn({page,frame:main},a);};
@@ -269,14 +249,12 @@ url='https://example.test/unrelated/';const second=[...bindings.values()][1];awa
 page.emit('framenavigated',main);await bridge.close();await assert.rejects(second({page,frame:main},{}),/selected Frame document/);
 url='https://example.test/frame/';await assert.rejects(second({page,frame:main},{}),/selected Frame document/);
 console.log(JSON.stringify({pass:true,checks:8,scope:'host attachment lifecycle, wrong page/frame, same-origin navigation, reconnect and revocation'}));
-    return finalizeCapturedScript("fileBridgeBoundary", _logs, _exitCode);
+    return finalizeCapturedScript("fileBridgeBoundary", _logs);
   })();
 }
 
-// --- recent-files.mjs ---
-const {recentFileChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function recentFileChecks(){
+// Recent files
+export async function recentFileChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const code=extractBetween(html,'async function forgetSceneFile(',"FrameViewWindows.onWindow('dragover'");
  const errFn=extractFunction(code,'fileOperationError');
@@ -290,9 +268,6 @@ const {recentFileChecks} = await (async () => {
  await test('Missing in-memory source removes its stale name',async()=>{const c=fixture();c.recentFileNames.push('missing.hash');await c.openScenePlaceholder('missing.hash');assert.equal(c.recentFileNames.length,0);});
  return {pass:true,checks};
 }
-  return {recentFileChecks};
-})();
-export {recentFileChecks};
 
 export const fileIoCpuStages = [
   {id: "fileHostCPU", run: fileHostChecks},

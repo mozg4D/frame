@@ -36,6 +36,8 @@ tests/run.mjs text eol=lf
 tests/scene-data-runtime.mjs text eol=lf
 tests/scenes/engineering-zoo-1000.json text eol=lf
 tests/scenes/engineering-zoo-10k.json text eol=lf
+tests/reference/stl.mjs text eol=lf
+tests/scenes/zoo-fixture.mjs text eol=lf
 tests/scenes/generate-engineering-zoo.mjs text eol=lf
 tests/scenes/generate-zoo-10k.mjs text eol=lf
 tests/scenes/stress-zoo-1000.json text eol=lf
@@ -47,6 +49,7 @@ tests/wasm-core-phase1.mjs text eol=lf
 
 # Binary documents, delivery and reference assets
 *.hash -text -diff
+tests/scenes/*.records.gz -text -diff
 Frame.html -text -diff
 tests/scenes/dxf.dxf -text -diff
 tests/scenes/dxf/*.dxf -text -diff

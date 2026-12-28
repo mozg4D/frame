@@ -1694,7 +1694,7 @@ inline Vec3f orgLoadB3(const Vec3f cCur[4], const Vec3f cNext[4]) {
     return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
 }
 
-inline OrgEdgeCD orgEdgeCDQuad(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4], const Vec3f cOpp[4]) {
+inline OrgEdgeCD orgEdgeCD(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4], const Vec3f cOpp[4] = nullptr) {
     const Vec3f p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
     const f32 ch   = std::max(1e-12f, length(p3 - p0));
     const Vec3f a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
@@ -1720,6 +1720,13 @@ inline OrgEdgeCD orgEdgeCDQuad(const Vec3f cPrev[4], const Vec3f cCur[4], const 
     const f32  k3    = hasA3 ? (dot(b3, T3) / std::max(a3Len, 1e-20f)) : 0.0f;
     const Vec3f res0 = hasA0 ? Vec3f{0, 0, 0} : (T0 * dot(b0, T0));
     const Vec3f res3 = hasA3 ? Vec3f{0, 0, 0} : (T3 * dot(b3, T3));
+
+    if (!cOpp) {
+        OrgEdgeCD cd{};
+        cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+        cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+        return cd;
+    }
 
     const f32 hLin = 0.5f * (h0 + h3);
     f32 hm = hLin;
@@ -1751,39 +1758,6 @@ inline OrgEdgeCD orgEdgeCDQuad(const Vec3f cPrev[4], const Vec3f cCur[4], const 
     return cd;
 }
 
-inline OrgEdgeCD orgEdgeCD(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4]) {
-    const Vec3f p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
-    const f32 ch   = std::max(1e-12f, length(p3 - p0));
-    const Vec3f a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
-    const Vec3f t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
-    const Vec3f t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
-    const Vec3f T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
-    const Vec3f T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
-
-    const Vec3f b0 = orgLoadB0(cPrev, cCur);
-    const Vec3f b3 = orgLoadB3(cCur, cNext);
-
-    const Vec3f g0Raw = b0 - T0 * dot(b0, T0);
-    const f32   h0    = length(g0Raw);
-    const Vec3f g0    = h0 > 1e-7f * std::max(1.0f, ch) ? (g0Raw * (1.0f / std::max(h0, 1e-20f))) : Vec3f{0, 0, 0};
-    const Vec3f g3Raw = b3 - T3 * dot(b3, T3);
-    const f32   h3    = length(g3Raw);
-    const Vec3f g3    = h3 > 1e-7f * std::max(1.0f, ch) ? (g3Raw * (1.0f / std::max(h3, 1e-20f))) : Vec3f{0, 0, 0};
-
-    const f32  a0Len = length(a0), a3Len = length(a3);
-    const bool hasA0 = a0Len > 1e-6f * std::max(1.0f, ch);
-    const bool hasA3 = a3Len > 1e-6f * std::max(1.0f, ch);
-    const f32  k0    = hasA0 ? (dot(b0, T0) / std::max(a0Len, 1e-20f)) : 0.0f;
-    const f32  k3    = hasA3 ? (dot(b3, T3) / std::max(a3Len, 1e-20f)) : 0.0f;
-    const Vec3f res0 = hasA0 ? Vec3f{0, 0, 0} : (T0 * dot(b0, T0));
-    const Vec3f res3 = hasA3 ? Vec3f{0, 0, 0} : (T3 * dot(b3, T3));
-
-    OrgEdgeCD cd{};
-    cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0f + res3) * (1.0f / 3.0f);
-    cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0f) * (1.0f / 3.0f);
-    return cd;
-}
-
 SurfSample evalOrgQuadCpu(const Vec3f raw0[4], const Vec3f raw1[4], const Vec3f raw2[4], const Vec3f raw3[4], f32 uIn, f32 vIn, f32 flipSign) {
     const Vec3f refP = raw0[0];
     Vec3f c0[4], c1[4], c2[4], c3[4];
@@ -1792,10 +1766,10 @@ SurfSample evalOrgQuadCpu(const Vec3f raw0[4], const Vec3f raw1[4], const Vec3f 
     orgShiftEdge(raw2, refP, c2);
     orgShiftEdge(raw3, refP, c3);
 
-    const OrgEdgeCD cd0 = orgEdgeCDQuad(c3, c0, c1, c2);
-    const OrgEdgeCD cd1 = orgEdgeCDQuad(c0, c1, c2, c3);
-    const OrgEdgeCD cd2 = orgEdgeCDQuad(c1, c2, c3, c0);
-    const OrgEdgeCD cd3 = orgEdgeCDQuad(c2, c3, c0, c1);
+    const OrgEdgeCD cd0 = orgEdgeCD(c3, c0, c1, c2);
+    const OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2, c3);
+    const OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c3, c0);
+    const OrgEdgeCD cd3 = orgEdgeCD(c2, c3, c0, c1);
 
     const Vec3f p00 = c0[0], p10 = c0[1], p20 = c0[2];
     const Vec3f p30 = c1[0], p31 = c1[1], p32 = c1[2];

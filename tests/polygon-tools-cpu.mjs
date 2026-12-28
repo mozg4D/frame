@@ -1,14 +1,12 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {extractFunction, extractScript} from "./source-extract.mjs";
 
-// --- polygon-cut-topology.mjs ---
+// Polygon cut topology
 export async function polygonCutTopologyChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const {polygonKernel:cut}=await loadActualBrowserFrameWasmCore();
 const vertices=[0,0,0,100,0,0,0,100,0,0,-100,0],indices=[0,1,2,1,0,3];
@@ -72,16 +70,14 @@ for(const scale of [1e-11,1,1e10]){
   assert.equal(r.triangleCount,6);assert.equal(new Set(r.indices.slice(12)).size,4);
   console.log('PASS quadrilateral cap at scale '+scale);
 }
-    return finalizeCapturedScript("polygonCutTopology", _logs, _exitCode);
+    return finalizeCapturedScript("polygonCutTopology", _logs);
   })();
 }
 
-// --- spline-line-cut.mjs ---
+// Spline line cut
 export async function splineLineCutCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
     globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),K=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
@@ -114,7 +110,7 @@ test('Interior endpoints on a spatial quad lie on its resolved surface',()=>{
 test('Visibility filters prevent hidden edits and bridges',()=>{const d=square(),plan=cut(K,d,{projection,line:[[0,-100],[0,100]],planOnly:true}),r=cut(K,d,{plan,visible:plan.points.map(()=>0)});assert.equal(r.changed,false);assert.deepEqual(r.data,d);});
 test('Perspective homogeneous projection cuts a depth-varying cubic',()=>{const d=K.createSplineData(),q=K.addSplineSequence(d),a=K.addSplineVertex(d,[-2,0,-2]),b=K.addSplineVertex(d,[2,0,1]);K.addSplineSegment(d,q,a,b,[1,1,1],[-1,-1,-1]);const r=cut(K,d,{projection:{...projection,ortho:false},line:[[0,-100],[0,100]]});assert.equal(r.vertices.length,1);assert.ok(Math.abs(r.data.vertices[r.vertices[0]][0])<1e-8);});
 console.log(JSON.stringify({pass:true,checks:checks.length}));
-    return finalizeCapturedScript("splineLineCutCPU", _logs, _exitCode);
+    return finalizeCapturedScript("splineLineCutCPU", _logs);
   })();
 }
 

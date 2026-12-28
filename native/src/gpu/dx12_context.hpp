@@ -155,7 +155,6 @@ public:
     void waitForFenceValue(u64 value);
     u64  signalDirectQueue();
     ID3D12Fence* directFence() const { return directFence_.Get(); }
-    u64  lastDirectFenceValue() const { return lastSignaledDirectFence_; }
 
     void waitForComputeFenceValue(u64 value);
     u64  signalComputeQueue();
@@ -165,7 +164,6 @@ public:
     void waitForCopyFenceValue(u64 value);
     u64  signalCopyQueue();
     ID3D12Fence* copyFence() const { return copyFence_.Get(); }
-    u64  lastCopyFenceValue() const { return lastSignaledCopyFence_; }
 
     // Direct DX12 accessors (no RHI indirection)
     IDXGIFactory7*       factory() const { return factory_.Get(); }

@@ -2988,6 +2988,107 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         return baked;
     }
 
+    auto removeBakedDescendants = [&](EntityId genParent, HistoryEntry& hist) {
+        // Reverse breadth-first order lets Undo recreate parents before their children.
+        std::vector<EntityId> oldDescs = childrenOf(genId);
+        for (size_t i = 0; i < oldDescs.size(); ++i) {
+            for (EntityId child : childrenOf(oldDescs[i])) oldDescs.push_back(child);
+        }
+        std::reverse(oldDescs.begin(), oldDescs.end());
+
+        // Identify any descendants externally referenced by outside Instances/Targets/Cloners/Physics
+        // so Make Editable preserves externally needed sources instead of breaking them (C-15.3 / C4-06).
+        std::unordered_set<u32> oldDescSet;
+        for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
+        std::unordered_set<u32> keepExternal;
+        for (u32 i = 0; i < count(); ++i) {
+            const EntityId eid = entityIds_[i];
+            if (eid == genId || oldDescSet.contains(eid.raw)) continue;
+            auto markIfDesc = [&](Guid128 refG) {
+                if (!refG.isValid()) return;
+                const EntityId refE = findByGuid(refG);
+                if (refE.isValid() && oldDescSet.contains(refE.raw)) {
+                    for (EntityId sub : subtreeOf(refE)) {
+                        if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
+                    }
+                }
+            };
+            if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
+            if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
+            if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
+            if (const auto* pt = physicsTag(eid)) {
+                for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
+            }
+        }
+
+        std::vector<EntityId> toDestroy;
+        toDestroy.reserve(oldDescs.size());
+        for (EntityId desc : oldDescs) {
+            if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
+        }
+
+        // Reparent top-level externally needed sources out to genParent preserving world pose before deleting oldDescs
+        for (EntityId desc : oldDescs) {
+            if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
+            const EntityId par = parentOf(desc);
+            if (par.isValid() && !keepExternal.contains(par.raw)) {
+                const u32 ds = handles_.toDense(desc);
+                const Guid128 dGuid = guids_[ds];
+                const Guid128 oldPG = guids_[handles_.toDense(par)];
+                const Guid128 newPG = genParent.isValid() ? guids_[handles_.toDense(genParent)] : Guid128{};
+                const auto beforeLoc = localTransforms_[ds];
+                if (reparentEntity(desc, genParent, true, false) && recordUndo) {
+                    hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
+                }
+            }
+        }
+
+        // Freeze any surviving Targets constrained by deleted descendants BEFORE destroying them (C-24 / C11-01)
+        TransformDeltaEntry freezeDelta{};
+        if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
+            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+            if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+        }
+
+        for (EntityId desc : toDestroy) {
+            if (!isAlive(desc)) continue;
+            if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
+            destroyEntity(desc, /*freezeTargetOwner=*/false);
+        }
+    };
+
+    auto setBakedMesh = [&](EntityCreateDesc& md, const EvaluatedOccurrence& occ) {
+        const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
+                             occ.meshIndex < canonicalMeshesMut_->size())
+                                ? (*canonicalMeshesMut_)[occ.meshIndex].localOrigin
+                                : Vec3d{0.0, 0.0, 0.0};
+        const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
+        if (hasOrig) {
+            const Vec3d origMm = origM * 1000.0;
+            md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
+        }
+        md.meshIndex   = cloneMeshIndex(occ.meshIndex);
+        if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
+            if (md.meshIndex == occ.meshIndex) {
+                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
+                CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
+                copy.localOrigin = {0.0, 0.0, 0.0};
+                copy.provenanceId = nextCanonicalMeshProvenanceId();
+                md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
+                canonicalMeshesMut_->push_back(std::move(copy));
+            } else {
+                (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+            }
+        }
+        md.materialId  = occ.materialId;
+        md.localSphere = occ.localSphere;
+        md.colorRgba8  = occ.colorRgba8;
+        md.roughness8  = occ.roughness8;
+        md.metallic8   = occ.metallic8;
+        md.matType     = occ.matType;
+        md.flags       = kEntityVisible | kEntityEnabled;
+    };
+
     // 2. Boolean -> IN-PLACE editable Mesh (3D) or editable Spline (2D planar) in 1 Undo!
     // Matches PWA FrameSpline.toEditable: keeps owner GUID, removes consumed operand children,
     // and materializes per-material face masks for multi-material 3D Boolean results.
@@ -2998,71 +3099,9 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (isPlanarSplineBool || isSolidMeshBool) {
             const EntitySnapshot before = snapshotEntity(genId);
             const Guid128 targetGuid = guids_[gSlot];
-            const EntityId boolParent = parentOf(genId);
-            std::vector<EntityId> oldDescs;
-            std::vector<EntityId> queue = childrenOf(genId);
-            for (size_t qi = 0; qi < queue.size(); ++qi) {
-                const EntityId cid = queue[qi];
-                oldDescs.push_back(cid);
-                for (EntityId gc : childrenOf(cid)) queue.push_back(gc);
-            }
-            std::reverse(oldDescs.begin(), oldDescs.end());
-
-            // Preserve externally referenced operands/descendants (C18-01a / C-15.3)
-            std::unordered_set<u32> oldDescSet;
-            for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
-            std::unordered_set<u32> keepExternal;
-            for (u32 i = 0; i < count(); ++i) {
-                const EntityId eid = entityIds_[i];
-                if (eid == genId || oldDescSet.contains(eid.raw)) continue;
-                auto markIfDesc = [&](Guid128 refG) {
-                    if (!refG.isValid()) return;
-                    const EntityId refE = findByGuid(refG);
-                    if (refE.isValid() && oldDescSet.contains(refE.raw)) {
-                        for (EntityId sub : subtreeOf(refE)) {
-                            if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
-                        }
-                    }
-                };
-                if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
-                if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
-                if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
-                if (const auto* pt = physicsTag(eid)) {
-                    for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
-                }
-            }
-            std::vector<EntityId> toDestroy;
-            toDestroy.reserve(oldDescs.size());
-            for (EntityId desc : oldDescs) {
-                if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
-            }
-
             HistoryEntry hist{};
             hist.label = "Make Editable";
-            for (EntityId desc : oldDescs) {
-                if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
-                const EntityId par = parentOf(desc);
-                if (par.isValid() && !keepExternal.contains(par.raw)) {
-                    const u32 ds = handles_.toDense(desc);
-                    const Guid128 dGuid = guids_[ds];
-                    const Guid128 oldPG = guids_[handles_.toDense(par)];
-                    const Guid128 newPG = boolParent.isValid() ? guids_[handles_.toDense(boolParent)] : Guid128{};
-                    const auto beforeLoc = localTransforms_[ds];
-                    if (reparentEntity(desc, boolParent, true, false) && recordUndo) {
-                        hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
-                    }
-                }
-            }
-            TransformDeltaEntry freezeDelta{};
-            if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
-                for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-                if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
-            }
-            for (EntityId desc : toDestroy) {
-                if (!isAlive(desc)) continue;
-                if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
-                destroyEntity(desc, /*freezeTargetOwner=*/false);
-            }
+            removeBakedDescendants(parentOf(genId), hist);
 
             EntitySnapshot after = before;
             after.hasBoolean = false;
@@ -3213,35 +3252,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 md.kind        = EntityKind::Mesh;
                 md.parent      = containerParent;
                 md.local       = Mat4d::mulAffine(invContainerW, occ.world);
-                const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
-                                     occ.meshIndex < canonicalMeshesMut_->size())
-                                        ? (*canonicalMeshesMut_)[occ.meshIndex].localOrigin
-                                        : Vec3d{0.0, 0.0, 0.0};
-                const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
-                if (hasOrig) {
-                    const Vec3d origMm = origM * 1000.0;
-                    md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
-                }
-                md.meshIndex   = cloneMeshIndex(occ.meshIndex);
-                if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
-                    if (md.meshIndex == occ.meshIndex) {
-                        // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
-                        CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
-                        copy.localOrigin = {0.0, 0.0, 0.0};
-                        copy.provenanceId = nextCanonicalMeshProvenanceId();
-                        md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
-                        canonicalMeshesMut_->push_back(std::move(copy));
-                    } else {
-                        (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
-                    }
-                }
-                md.materialId  = occ.materialId;
-                md.localSphere = occ.localSphere;
-                md.colorRgba8  = occ.colorRgba8;
-                md.roughness8  = occ.roughness8;
-                md.metallic8   = occ.metallic8;
-                md.matType     = occ.matType;
-                md.flags       = kEntityVisible | kEntityEnabled;
+                setBakedMesh(md, occ);
                 const EntityId eid = createEntity(md);
                 if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end() && !it->second.empty()) {
                     auto copiedTags = it->second;
@@ -3471,48 +3482,6 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         srcMeta.push_back(std::move(sm));
     }
 
-    // Collect existing descendants top-down then reverse to bottom-up for deletion.
-    // Undo replays ops in reverse order, recreating parent descendants before children.
-    std::vector<EntityId> oldDescs;
-    std::vector<EntityId> queue = childrenOf(genId);
-    for (size_t qi = 0; qi < queue.size(); ++qi) {
-        const EntityId cid = queue[qi];
-        oldDescs.push_back(cid);
-        for (EntityId gc : childrenOf(cid)) queue.push_back(gc);
-    }
-    std::reverse(oldDescs.begin(), oldDescs.end());
-
-    // Identify any descendants externally referenced by outside Instances/Targets/Cloners/Physics
-    // so Make Editable preserves externally needed sources instead of breaking them (C-15.3 / C4-06).
-    std::unordered_set<u32> oldDescSet;
-    for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
-    std::unordered_set<u32> keepExternal;
-    for (u32 i = 0; i < count(); ++i) {
-        const EntityId eid = entityIds_[i];
-        if (eid == genId || oldDescSet.contains(eid.raw)) continue;
-        auto markIfDesc = [&](Guid128 refG) {
-            if (!refG.isValid()) return;
-            const EntityId refE = findByGuid(refG);
-            if (refE.isValid() && oldDescSet.contains(refE.raw)) {
-                for (EntityId sub : subtreeOf(refE)) {
-                    if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
-                }
-            }
-        };
-        if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
-        if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
-        if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
-        if (const auto* pt = physicsTag(eid)) {
-            for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
-        }
-    }
-
-    std::vector<EntityId> toDestroy;
-    toDestroy.reserve(oldDescs.size());
-    for (EntityId desc : oldDescs) {
-        if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
-    }
-
     const EntitySnapshot before = snapshotEntity(genId);
     const Guid128 targetGuid = guids_[gSlot];
     const Mat4d genWorld = worldTransforms_[gSlot].metres();
@@ -3520,35 +3489,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
     HistoryEntry hist{};
     hist.label = "Make Editable";
-
-    // Reparent top-level externally needed sources out to genParent preserving world pose before deleting oldDescs
-    for (EntityId desc : oldDescs) {
-        if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
-        const EntityId par = parentOf(desc);
-        if (par.isValid() && !keepExternal.contains(par.raw)) {
-            const u32 ds = handles_.toDense(desc);
-            const Guid128 dGuid = guids_[ds];
-            const Guid128 oldPG = guids_[handles_.toDense(par)];
-            const Guid128 newPG = genParent.isValid() ? guids_[handles_.toDense(genParent)] : Guid128{};
-            const auto beforeLoc = localTransforms_[ds];
-            if (reparentEntity(desc, genParent, true, false) && recordUndo) {
-                hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
-            }
-        }
-    }
-
-    // Freeze any surviving Targets constrained by deleted descendants BEFORE destroying them (C-24 / C11-01)
-    TransformDeltaEntry freezeDelta{};
-    if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
-        for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-        if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
-    }
-
-    for (EntityId desc : toDestroy) {
-        if (!isAlive(desc)) continue;
-        if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
-        destroyEntity(desc, /*freezeTargetOwner=*/false);
-    }
+    removeBakedDescendants(genParent, hist);
 
     EntitySnapshot after = before;
     after.kind = EntityKind::Group;
@@ -3583,35 +3524,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.parent      = genId;
         md.local       = Mat4d::mulAffine(invGenW, occ.world);
         md.pivot       = sm.pivot;
-        const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
-                             occ.meshIndex < canonicalMeshesMut_->size())
-                                ? (*canonicalMeshesMut_)[occ.meshIndex].localOrigin
-                                : Vec3d{0.0, 0.0, 0.0};
-        const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
-        if (hasOrig) {
-            const Vec3d origMm = origM * 1000.0;
-            md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
-        }
-        md.meshIndex   = cloneMeshIndex(occ.meshIndex);
-        if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
-            if (md.meshIndex == occ.meshIndex) {
-                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
-                CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
-                copy.localOrigin = {0.0, 0.0, 0.0};
-                copy.provenanceId = nextCanonicalMeshProvenanceId();
-                md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
-                canonicalMeshesMut_->push_back(std::move(copy));
-            } else {
-                (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
-            }
-        }
-        md.materialId  = occ.materialId;
-        md.localSphere = occ.localSphere;
-        md.colorRgba8  = occ.colorRgba8;
-        md.roughness8  = occ.roughness8;
-        md.metallic8   = occ.metallic8;
-        md.matType     = occ.matType;
-        md.flags       = kEntityVisible | kEntityEnabled;
+        setBakedMesh(md, occ);
         const EntityId eid = createEntity(md);
         if (occ.overrideMeshMaterialMasks) {
             if (canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {

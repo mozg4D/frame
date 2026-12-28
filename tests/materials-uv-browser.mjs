@@ -1,15 +1,13 @@
+import {ensureMaterialGallery} from './scenes/generate-material-gallery.mjs';
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
-import {launch, ready} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {box} from "./box-fixture.mjs";
 
-// --- material-startup-browser.mjs ---
-const {materialStartupChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function materialStartupChecks(page){
+// Material startup
+export async function materialStartupChecks(page){
   const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
   const settle=()=>page.evaluate(async()=>{
@@ -86,14 +84,9 @@ const {materialStartupChecks} = (() => {
   }));
   return {pass:true,checks,timings};
 }
-  return {materialStartupChecks};
-})();
-export {materialStartupChecks};
 
-// --- texture-slot-drag-browser.mjs ---
-const {textureSlotDragBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function textureSlotDragBrowserChecks(page){
+// Texture slot drag
+export async function textureSlotDragBrowserChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),inspect=()=>call('scene.inspect');
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,fn,budgetMs=2000)=>{const at=performance.now(),v=await fn(),ms=performance.now()-at;timings.push({name,ms,budgetMs});check(name+' completed latency',ms<budgetMs,{ms,budgetMs});return v;};
  const material=async uid=>(await inspect()).materials.find(m=>m.uid===uid),select=async uid=>{const s=await inspect(),i=s.materials.findIndex(m=>m.uid===uid);await page.locator('#tabMaterials').click();await page.locator(`[data-material="${i}"] canvas`).click();await page.locator('#tabMaterialMgr').click();},point=async selector=>{const b=await page.locator(selector).boundingBox();if(!b)throw Error('Missing visible drag target '+selector);return {x:b.x+b.width/2,y:b.y+b.height/2};};
@@ -186,13 +179,9 @@ const {textureSlotDragBrowserChecks} = (() => {
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}finally{await page.evaluate(()=>{delete window.__textureInstanceAtlas;}).catch(()=>{});}
 }
-  return {textureSlotDragBrowserChecks};
-})();
-export {textureSlotDragBrowserChecks};
 
-// --- material-editor.mjs ---
-const {materialModels, materialEditorChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Material editor
+const {materialModels, materialEditorChecks} = (() => {
   const materialModels=['Avocado','BoomBox','DamagedHelmet','Duck','Lantern','WaterBottle','BarramundiFish','AntiqueCamera','BoxTextured','MetalRoughSpheres','AlphaBlendModeTest','NormalTangentMirrorTest'];
 async function materialEditorChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),v=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return v;},inspect=()=>call('scene.inspect');
@@ -239,10 +228,8 @@ async function materialEditorChecks(page){
 })();
 export {materialModels, materialEditorChecks};
 
-// --- material-interaction.mjs ---
-const {materialInteractionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function materialInteractionChecks(page){
+// Material interaction
+export async function materialInteractionChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;};
  const clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},project=async(point,id)=>(await call('view.project',{point,...id?{id}:{}})).screen;
  const image=rgb=>page.evaluate(rgb=>{const c=document.createElement('canvas');c.width=c.height=4;const x=c.getContext('2d');x.fillStyle='rgb('+rgb.join(',')+')';x.fillRect(0,0,4,4);return c.toDataURL().split(',')[1];},rgb);
@@ -287,14 +274,9 @@ const {materialInteractionChecks} = (() => {
   check('Texture subfolders are never requested',!requests.some(u=>u.includes('/textures/src/')),requests.filter(u=>u.includes('/textures/')));await page.evaluate(()=>textureFiles.pop());await clear();return {pass:true,checks,timings};
  }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
-  return {materialInteractionChecks};
-})();
-export {materialInteractionChecks};
 
-// --- material-sharing.mjs ---
-const {materialSharingChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function materialSharingChecks(page){
+// Material sharing
+export async function materialSharingChecks(page){
   const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   const state=()=>call('scene.inspect'),update=(id,color)=>call('scene.update',{id,params:{'color preset':color}});
   const slots=(s,id)=>s.objects.find(o=>o.hash===id).tags.filter(t=>t.kind==='material').map(t=>t.materialUID);
@@ -400,14 +382,9 @@ const {materialSharingChecks} = (() => {
     await call('scene.new');return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }
-  return {materialSharingChecks};
-})();
-export {materialSharingChecks};
 
-// --- materials-selection-feedback.mjs ---
-const {materialsSelectionChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function materialsSelectionChecks(page){
+// Materials selection feedback
+export async function materialsSelectionChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),v=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return v;};
  const clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});};
  try{
@@ -431,7 +408,7 @@ const {materialsSelectionChecks} = (() => {
    const probe=await page.evaluate(id=>{const owner=nodes.find(n=>n.nativeHash===id),n=FrameSpline.sourceNode(owner)||owner,d=n.splineData;for(const [i,cell]of FrameSpline.cells(d).entries()){const ids=[...new Set(cell.loops.flat().flatMap(r=>[d.segments[r.edge].a,d.segments[r.edge].b]))],center=[0,1,2].map(k=>ids.reduce((s,v)=>s+d.vertices[v][k],0)/ids.length),at=frameEngine.projectSplinePoint(n.nativeHash,center),hit=frameEngine.hitSpline(...at);if(hit?.cell!=='cell:'+i)continue;const edges=cell.loops.flat().map(r=>{const cp=FrameSpline.K().segmentPoints(d,r.edge);return frameEngine.projectSplinePoint(n.nativeHash,FrameSpline.K().cubicPoint(cp,.5));});return {at,edges};}return null;},cube.hash);check('Visible patch cell exists in view '+index,!!probe);
    const start=performance.now();await page.mouse.move(...probe.at);await call('diagnostics.frame',{frames:2});const pixels=await call('diagnostics.pixels',{points:probe.edges.flatMap(([x,y])=>Array.from({length:9},(_,i)=>[x+i%3-1,y+Math.floor(i/3)-1]))});check('Polygon hover highlights patch boundary edges in view '+index,pixels.colors.some(c=>c[1]>c[0]*1.4&&c[1]>c[2]*1.2),pixels);const ms=performance.now()-start;timings.push({name:'Patch cell hover view '+index,ms,limit:1500});check('Patch hover latency view '+index,ms<1500,{ms});frames.push({index,...await call('diagnostics.frame',{frames:4})});
   }
-  await call('scene.open',{url:'tests/scenes/morph-fingers.hash'});const owners=(await call('scene.inspect')).objects.filter(o=>['mesh','spline_patch'].includes(o.type));
+  await call('scene.open',{url:'tests/scenes/morph-hands.hash'});const owners=(await call('scene.inspect')).objects.filter(o=>['mesh','spline_patch'].includes(o.type));
   for(const owner of owners){for(const sibling of owners)await call('scene.update',{id:sibling.hash,visible:sibling.hash===owner.hash});const morph=owner.tags.find(t=>t.kind==='morph');for(const weight of [0,55,100,0]){await measure(owner.name+' pose '+weight,2500,()=>call('morph.edit',{id:owner.hash,action:'set',values:Object.fromEntries(morph.poses.map(p=>[p.name,weight]))}));
    const box=await page.evaluate(async id=>{const m=frameEngine.scene.meshes.find(m=>m.hashId===id),raw=await frameEngine.readGeometry(id),min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity],a=m.frameWorld;for(let i=0;i<raw.vertices.length;i+=3){const p=Array.from(raw.vertices.subarray(i,i+3));for(let k=0;k<3;k++){const v=a[k]*p[0]+a[4+k]*p[1]+a[8+k]*p[2]+a[12+k];min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);}}return {min,max,actualMin:m.boundsMin,actualMax:m.boundsMax};},owner.hash);
    check(owner.name+' world bounds follow evaluated geometry at '+weight,box.min.every((v,k)=>Math.abs(v-box.actualMin[k])<1e-4&&Math.abs(box.max[k]-box.actualMax[k])<1e-4),box);
@@ -445,23 +422,21 @@ const {materialsSelectionChecks} = (() => {
   return {pass:true,checks,timings,frames};
  }catch(e){return {pass:false,checks,timings,frames,error:e.stack};}
 }
-  return {materialsSelectionChecks};
-})();
-export {materialsSelectionChecks};
 
-// --- material-gallery.mjs ---
+// Material gallery
 export async function materialGalleryChecks(pool) {
+  const galleryFixture = await ensureMaterialGallery();
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const s=await launch({headless:process.argv.includes('--headless')}),r={errors:[]};try{const p=s.page;await ready(p);p.on('pageerror',e=>r.errors.push(e.message));p.on('console',m=>{if(m.type()==='error')r.errors.push(m.text());});const call=(n,a={})=>p.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);await p.evaluate(()=>{window.__gpu=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__gpu.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});let t=performance.now();await call('scene.open',{url:'tests/scenes/material-gallery.hash'});r.loadMs=performance.now()-t;t=performance.now();for(let i=0;i<2;i++){await p.evaluate(async()=>{const m=frameEngine.renderer.materialState;await m?.assetsReady;await Promise.all(m?.pending.values()||[]);});await call('diagnostics.frame',{frames:4});}r.viewportReadyMs=performance.now()-t;const state=await call('scene.inspect');r.scene={objects:state.objects.length,materials:state.materials.length,triangles:state.stats.triangles};r.frames=await call('diagnostics.frame',{frames:8});r.cameraUI={addMs:[]};for(let i=0;i<2;i++){t=performance.now();await p.locator('#btnRender').click();const changed=await call('scene.inspect');r.cameraUI.addMs.push(performance.now()-t);if(changed.objects.filter(x=>x.type==='render').length!==i+2||changed.objects.filter(x=>x.type==='render'&&x.enabled).length!==1||!(await call('render.inspect')).visible)throw Error('Bottom camera icon did not add a unique active camera');}await call('render.stop');await call('edit.history',{action:'undo'});await call('edit.history',{action:'undo'});if((await call('scene.inspect')).objects.length!==46)throw Error('Gallery camera creation Undo failed');await p.screenshot({path:fileURLToPath(new URL('./results/gallery-viewport.png',import.meta.url))});const camera=state.objects.find(x=>x.type==='render');await call('scene.update',{id:camera.hash,params:{realtime:'off','resolution x':640,'resolution y':360}});await call('scene.select',{ids:[camera.hash]});await p.locator('#tabAttributes').click();await call('render.stop');t=performance.now();await call('render.export',{kind:'image',download:false});r.renderMs=performance.now()-t;r.render=await call('render.inspect');await p.screenshot({path:fileURLToPath(new URL('./results/gallery-render.png',import.meta.url))});r.gpu=await p.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message,uncaptured:__gpu}));r.indexSHA256=createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex');r.pass=r.scene.materials>=18&&r.scene.objects>=46&&r.scene.triangles===567305&&r.loadMs<10000&&r.viewportReadyMs<10000&&r.renderMs<60000&&r.render.phase==='complete'&&r.render.hasImage&&r.cameraUI.addMs.every(ms=>ms<1800)&&!r.errors.length&&!r.gpu.validation&&!r.gpu.uncaptured.length;await writeFile(new URL('./results/gallery-qa.json',import.meta.url),JSON.stringify(r,null,2));console.log(JSON.stringify({pass:r.pass,scene:r.scene,loadMs:r.loadMs,viewportReadyMs:r.viewportReadyMs,renderMs:r.renderMs,gpu:r.gpu,errors:r.errors,indexSHA256:r.indexSHA256}));process.exitCode=r.pass?0:1;}finally{await s.close();}
+    const s=await launch({headless:process.argv.includes('--headless')}),r={errors:[]};try{const p=s.page;await ready(p);p.on('pageerror',e=>r.errors.push(e.message));p.on('console',m=>{if(m.type()==='error')r.errors.push(m.text());});const call=(n,a={})=>p.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);await p.evaluate(()=>{window.__gpu=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__gpu.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});let t=performance.now();await call('scene.open',{url:galleryFixture.url});r.loadMs=performance.now()-t;t=performance.now();for(let i=0;i<2;i++){await p.evaluate(async()=>{const m=frameEngine.renderer.materialState;await m?.assetsReady;await Promise.all(m?.pending.values()||[]);});await call('diagnostics.frame',{frames:4});}r.viewportReadyMs=performance.now()-t;const state=await call('scene.inspect');r.scene={objects:state.objects.length,materials:state.materials.length,triangles:state.stats.triangles};r.frames=await call('diagnostics.frame',{frames:8});r.cameraUI={addMs:[]};for(let i=0;i<2;i++){t=performance.now();await p.locator('#btnRender').click();const changed=await call('scene.inspect');r.cameraUI.addMs.push(performance.now()-t);if(changed.objects.filter(x=>x.type==='render').length!==i+2||changed.objects.filter(x=>x.type==='render'&&x.enabled).length!==1||!(await call('render.inspect')).visible)throw Error('Bottom camera icon did not add a unique active camera');}await call('render.stop');await call('edit.history',{action:'undo'});await call('edit.history',{action:'undo'});if((await call('scene.inspect')).objects.length!==46)throw Error('Gallery camera creation Undo failed');await p.screenshot({path:fileURLToPath(new URL('./results/gallery-viewport.png',import.meta.url))});const camera=state.objects.find(x=>x.type==='render');await call('scene.update',{id:camera.hash,params:{realtime:'off','resolution x':640,'resolution y':360}});await call('scene.select',{ids:[camera.hash]});await p.locator('#tabAttributes').click();await call('render.stop');t=performance.now();await call('render.export',{kind:'image',download:false});r.renderMs=performance.now()-t;r.render=await call('render.inspect');await p.screenshot({path:fileURLToPath(new URL('./results/gallery-render.png',import.meta.url))});r.gpu=await p.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message,uncaptured:__gpu}));r.indexSHA256=createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex');r.pass=r.scene.materials>=18&&r.scene.objects>=46&&r.scene.triangles===567305&&r.loadMs<10000&&r.viewportReadyMs<10000&&r.renderMs<60000&&r.render.phase==='complete'&&r.render.hasImage&&r.cameraUI.addMs.every(ms=>ms<1800)&&!r.errors.length&&!r.gpu.validation&&!r.gpu.uncaptured.length;await writeFile(new URL('./results/gallery-qa.json',import.meta.url),JSON.stringify(r,null,2));console.log(JSON.stringify({pass:r.pass,scene:r.scene,loadMs:r.loadMs,viewportReadyMs:r.viewportReadyMs,renderMs:r.renderMs,gpu:r.gpu,errors:r.errors,indexSHA256:r.indexSHA256}));process.exitCode=r.pass?0:1;}finally{await s.close();}
     return finalizeCapturedScript("materialGallery", _logs, _exitCode);
   })();
 }
 
-// --- automatic-normal-browser.mjs ---
+// Automatic normal
 const {automaticNormalBrowserChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
   const reference=JSON.parse(await readFile(new URL('./fixtures/automatic-normal-reference.json',import.meta.url),'utf8'));
@@ -529,10 +504,8 @@ try{
 })();
 export {automaticNormalBrowserChecks};
 
-// --- october26-maps-tools.mjs ---
-const {mapsToolsChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function mapsToolsChecks(page){
+// October26 maps tools
+export async function mapsToolsChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return result;},near=(a,b,t=1e-5)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<t),project=async(point,id)=>(await call('view.project',{point,...id?{id}:{}})).screen;
  const clear=async()=>{await page.keyboard.press('Escape');await call('render.stop');const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});await call('view.set',{index:2,single:true,coordinates:'world',mode:'object',snap:false,quantize:false,pivot:false,shading:'solid'});};
  const raw=async id=>page.evaluate(async id=>{const r=await frameEngine.readGeometry(id);return {vertices:Array.from(r.vertices),indices:Array.from(r.indices)};},id),quad={vertices:[-40,-40,0,40,-40,0,40,40,0,-40,40,0],indices:[0,1,2,0,2,3]};
@@ -555,14 +528,11 @@ const {mapsToolsChecks} = await (async () => {
   await clear();return {pass:true,checks,timings};
  }catch(error){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
-  return {mapsToolsChecks};
-})();
-export {mapsToolsChecks};
 
-// --- highres-textures-uv-browser.mjs ---
+// Highres textures UV
 export async function highresTexturesUvChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -771,10 +741,10 @@ try{
   })();
 }
 
-// --- quad-patch-materials-browser.mjs ---
+// Quad patch materials
 export async function quadPatchMaterialsChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -871,13 +841,11 @@ finally{await mkdir(new URL('./results/',import.meta.url),{recursive:true});awai
   })();
 }
 
-// --- glb-orientation-browser.mjs ---
+// GLB orientation
 export async function glbOrientationChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Independently authored glTF coordinates in metres. The sloping sheet has different extents on every axis.
 const positions=[-.03,-.02,.011, .05,-.02,.021, .05,.04,.026, -.03,.04,.016];
 const uv=[0,1,1,1,1,0,0,0],indices=[0,1,2,0,2,3];
@@ -929,7 +897,7 @@ try{
   assert.ok(Math.min(...on)>Math.max(...off)+30,'Texture corner '+i+' '+JSON.stringify(colors));});
  assert.ok(performance.now()-start<10000);console.log('PASS GLB XYZ, winding, metre scale, parent transform, reflection, UV corners and eight rendered color samples',JSON.stringify(colors));
 }finally{await session.close();}
-    return finalizeCapturedScript("glbOrientation", _logs, _exitCode);
+    return finalizeCapturedScript("glbOrientation", _logs);
   })();
 }
 

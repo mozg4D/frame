@@ -55,16 +55,9 @@ function load(code, globals = {}) {
 function run(context, code, timeout = 2000) {
   return vm.runInContext(code, context, {filename: 'w3c-contract', timeout});
 }
-function point(needle) {
-  const offset = html.indexOf(needle);
-  assert.ok(offset >= 0, `Source symbol missing: ${needle}`);
-  const before = html.slice(0, offset);
-  return {line: before.split('\n').length, column: offset - before.lastIndexOf('\n')};
-}
-
 function numericChecks() {
   // BEGIN NUMERIC CHECKS
-  const numbers = take('const NUMERIC_CONSTANTS=', '\nconst PAL =');
+  const numbers = take('function numericExpressionValue(source){', '\nconst PAL =');
   const numberContext = load(numbers);
   const parse = text => numberContext.numericExpressionValue(text);
   const format = (...args) => numberContext.compactNumberText(...args);
@@ -1609,11 +1602,11 @@ function gestureRenderChecks() {
       selectionSignature: '', preserveSelectionTags: false, selectedMesh: null, selectionBox: null,
       splineComponentHash: () => null, FramePlugins: {dispatch: () => null}, button: {disabled: false},
       handles: {}, scene: {meshes: []}, window: {FrameSpline: {}, dispatchEvent() {}}, CustomEvent: class {},
-      gizmoSignature: 'stale', lastGizmoState: {view: 7}, gizmoViewStates: new Map(overlays.map((x, i) => [i, {}])),
+      lastGizmoState: {view: 7}, gizmoViewStates: new Map(overlays.map((x, i) => [i, {}])),
       gizmoViews: new Map(overlays.map((x, i) => [i, x])), drawGizmo() {throw Error('Empty selection tried to draw');},
     });
     for (let i = 0; i < 3; i++) run(c, 'updateHandles()');
-    assert.equal(c.lastGizmoState, null); assert.equal(c.gizmoSignature, ''); assert.equal(c.gizmoViewStates.size, 0);
+    assert.equal(c.lastGizmoState, null); assert.equal(c.gizmoViewStates.size, 0);
     assert.ok(overlays.every(x => x.style.display === 'none' && x.children.length === 0));
   });
 
@@ -1845,7 +1838,7 @@ function gestureRenderChecks() {
       renderer: r, releaseGPU, passiveViews: views, detachedRenderViews: new Set([4, 5]), pathTracer: {releaseView() {}},
       gizmoViews: new Map(), motionViews: new Map(), lightHelperViews: new Map(), gizmoViewStates: new Map(), navigationSurfaces: new Map(),
       scene: {meshes: []}, viewStates: Array.from({length: 6}, () => []), viewShadings: Array(6).fill('solid'),
-      gizmoSignature: '', updateRenderProgressUI() {},
+      updateRenderProgressUI() {},
     });
     run(c, 'dropView(4);dropView(4)');
     assert.equal(released.length, 14); assert.equal(new Set(released).size, 14);

@@ -299,7 +299,6 @@ void TransformGizmo::recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, 
     dpiScale_ = std::max(dpiScale, 0.5f);
     const f64 step = computeOrthoGridMinorStep(cam, viewH, dpiScale_);
     if (std::isfinite(step) && step > 0.0) {
-        lastOrthoQuantStep_    = step;
         hasLastOrthoQuantStep_ = true;
     }
 }

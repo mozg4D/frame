@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-hSSanHY3bcq66AriuBOBcUpDYp6wFfuJP9Ow+TAecd0=">
-<meta name="frame-version" content="2026 28 dec 23:45">
+<meta name="frame-wasm" content="sha256-xTQqh0bO1wBre9tuOs4csxIdaTGD+RNjkVCWWYwsPtM=">
+<meta name="frame-version" content="2026 29 dec 01:23">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -329,7 +329,7 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
 // Detached UV inspection viewer (navigation only; editing is performed via Frame AI API).
 const canvas=document.getElementById('uv-canvas'),ctx=canvas.getContext('2d'),hud=document.getElementById('uv-hud');
 const token=location.hash.slice(1);
-let port=null,state=null,texImg=null,texUrl=null,texKey='',view={cx:0.5,cy:0.5,scale:1},fitted=false,pointerUV=null,pan=null;
+let port=null,state=null,texImg=null,texUrl=null,texKey='',view={cx:0.5,cy:0.5,scale:1},fitted=false,pan=null;
 if(typeof installDocumentationGeometry==='function')installDocumentationGeometry(window);
 
 function resize(){
@@ -485,7 +485,6 @@ canvas.addEventListener('pointerdown',e=>{
   pan={id:e.pointerId,x:e.clientX,y:e.clientY,cx:view.cx,cy:view.cy};
 });
 canvas.addEventListener('pointermove',e=>{
-  pointerUV=screenToUV(e.clientX,e.clientY);
   if(pan&&pan.id===e.pointerId){
     const r=canvas.getBoundingClientRect(),dpr=canvas.width/Math.max(1,r.width),s=Math.min(canvas.width,canvas.height)*view.scale;
     view.cx=pan.cx-(e.clientX-pan.x)*dpr/s;view.cy=pan.cy-(e.clientY-pan.y)*dpr/s;
@@ -1796,8 +1795,7 @@ function buildBatch(state, indices) {
         false,
         state.patchSeams
       );
-      const order = [...new Set(cell.boundary.map(b => b[1]))], boundary = order.length, seen =
-        new Set(order);
+      const order = [...new Set(cell.boundary.map(b => b[1]))], seen = new Set(order);
       for (let v = 0; v < cell.positions.length / 3; v++)
         if (!seen.has(v)) order.push(v);
       const remap = new Uint32Array(order.length), positions = new Float32Array(cell.positions.length);
@@ -5346,6 +5344,26 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
 }
 `;
 
+  function writeInstanceFrames(instArr, o, w, inv, prevW, ox, oy, oz) {
+    const tx = w[12] - ox, ty = w[13] - oy, tz = w[14] - oz;
+    const ptx = prevW[12] - ox, pty = prevW[13] - oy, ptz = prevW[14] - oz;
+    const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
+    const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
+    const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
+    // Rows 0..2 of origin-relative invMat (column-major Float64 -> row-major vec4f!)
+    instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = itx;
+    instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = ity;
+    instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = itz;
+    // Rows 0..2 of origin-relative worldMat
+    instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = tx;
+    instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = ty;
+    instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = tz;
+    // Rows 0..2 of origin-relative prevWorldMat (exact per-object motion vectors across rebases!)
+    instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = ptx;
+    instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = pty;
+    instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = ptz;
+  }
+
   class FramePathTracer {
     constructor() {
       this.dead = false;
@@ -6051,24 +6069,11 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         for (const k of dirtySlots) {
           const i = order[k], occ = occurrences[i], meta = this.instanceMeta[i];
           const w = occ.world, inv = occ.inverse || FM.inv(w), prevW = meta.lastWorld;
-          const tx = w[12] - ox, ty = w[13] - oy, tz = w[14] - oz;
-          const ptx = prevW[12] - ox, pty = prevW[13] - oy, ptz = prevW[14] - oz;
-          const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
-          const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
-          const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
           const o = k * 44;
-          instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = itx;
-          instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = ity;
-          instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = itz;
-          instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = tx;
-          instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = ty;
-          instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = tz;
-          instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = ptx;
-          instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = pty;
-          instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = ptz;
+          writeInstanceFrames(instArr, o, w, inv, prevW, ox, oy, oz);
           meta.lastWorld.set(w);
           const bMin = occ.blas.boundsMin, bMax = occ.blas.boundsMax;
-          let x0 = tx, y0 = ty, z0 = tz, x1 = x0, y1 = y0, z1 = z0;
+          let x0 = w[12] - ox, y0 = w[13] - oy, z0 = w[14] - oz, x1 = x0, y1 = y0, z1 = z0;
           for (let col = 0; col < 3; col++) {
             const c = col * 4, lo = bMin[col], hi = bMax[col];
             const ax = w[c] * lo, bx = w[c] * hi; x0 += ax < bx ? ax : bx; x1 += ax > bx ? ax : bx;
@@ -6168,24 +6173,8 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         const i = tlas.order[k], occ = occurrences[i];
         const w = worlds[i], inv = invs[i];
         const prevW = this.prevWorldByKey.get(occ.stableKey) || w;
-        const tx = w[12] - ox, ty = w[13] - oy, tz = w[14] - oz;
-        const ptx = prevW[12] - ox, pty = prevW[13] - oy, ptz = prevW[14] - oz;
-        const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
-        const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
-        const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
         const o = k * 44;
-        // Rows 0..2 of origin-relative invMat (column-major Float64 -> row-major vec4f!)
-        instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = itx;
-        instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = ity;
-        instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = itz;
-        // Rows 0..2 of origin-relative worldMat
-        instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = tx;
-        instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = ty;
-        instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = tz;
-        // Rows 0..2 of origin-relative prevWorldMat (exact per-object motion vectors across rebases!)
-        instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = ptx;
-        instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = pty;
-        instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = ptz;
+        writeInstanceFrames(instArr, o, w, inv, prevW, ox, oy, oz);
         // Meta0: blasRoot, triOffset, uvOffset, faceMatOffset
         instWords[o + 36] = occ.blasRoot;
         instWords[o + 37] = occ.triOffset;
@@ -8560,7 +8549,6 @@ function renderBaseMatToCanvas(ctx, w, h, m) {
   }
   ctx.globalCompositeOperation = "source-over", ctx.globalAlpha = 1, ctx.filter = "none", ctx.restore();
 }
-const NUMERIC_CONSTANTS=Object.freeze({pi:Math.PI,e:Math.E,tau:Math.PI*2,phi:(1+Math.sqrt(5))/2});
 // Single-source finite numeric expression parser in wasm/frame-core.wasm (native/src/core/pure_math.cpp).
 function numericExpressionValue(source){
   return globalThis.frameWasm.evalExpression(source);
@@ -19328,7 +19316,6 @@ function moveTags(tokens,owner,index,copy){
     const tags = records.map(r => {
         const t = copy ? structuredClone(r.tag) : r.tag;
         if (copy) {
-          const old = t.uid;
           t.uid = crypto.randomUUID().replaceAll('-', '');
           if (t.kind === 'material' && t.mask)
             t.mask = window.frameEngine?.copyPolygonSet(t.mask,
@@ -34003,12 +33990,9 @@ fn prepEdges(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
   }
 }
 
-// === PREP ===
-struct PrepParams { cellCount: u32, edgeCount: u32, vertCount: u32, jobCount: u32, jobs: array<vec4u,256> };
+// === RIBBON ===
 @group(0) @binding(0) var<storage, read> edgeTables: array<vec4f>;
 @group(0) @binding(1) var<storage, read> cellDefs: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> cellPackets: array<vec4f>;
-@group(0) @binding(3) var<uniform> prepParams: PrepParams;
 
 fn loadEdgePts(packed: u32) -> array<vec3f, 4> {
   let eb = (packed >> 1u) * EDGE_STRIDE;
@@ -34020,9 +34004,6 @@ fn loadEdgePts(packed: u32) -> array<vec3f, 4> {
   return array<vec3f, 4>(
     select(a0, a3, rev), select(a1, a2, rev), select(a2, a1, rev), select(a3, a0, rev)
   );
-}
-fn edgeLen(packed: u32) -> f32 {
-  return edgeTables[(packed >> 1u) * EDGE_STRIDE].w;
 }
 fn queryRMF(packed: u32, tIn: f32) -> RMFQuery {
   let eb = (packed >> 1u) * EDGE_STRIDE;
@@ -34044,7 +34025,7 @@ fn queryRMF(packed: u32, tIn: f32) -> RMFQuery {
   let cf = mix(s0.w, s1.w, frac);
   return RMFQuery(tv, rv, sv, select(cf, 1.0 - cf, flipQuery));
 }
-fn evalCrossFromParams(packed: u32, p0: vec4f, p1: vec4f, p2: vec4f, t: f32) -> CrossSample {
+fn evalCross(packed: u32, p0: vec4f, p1: vec4f, p2: vec4f, t: f32) -> CrossSample {
   let q = queryRMF(packed, t);
   let g0 = p0.x; let g1 = p0.y; let phi0 = p0.z; let dPhi = p0.w;
   let d0Dir = p1.xyz; let wWorld = p1.w;
@@ -34074,6 +34055,15 @@ fn evalCrossFromParams(packed: u32, p0: vec4f, p1: vec4f, p2: vec4f, t: f32) -> 
   let proj = q.t * dT + R * dR;
   let dFinal = select(R, safeUnit(proj), length(proj) > 1e-6);
   return CrossSample(dFinal, R, q.t, q.f);
+}
+
+// === PREP ===
+struct PrepParams { cellCount: u32, edgeCount: u32, vertCount: u32, jobCount: u32, jobs: array<vec4u,256> };
+@group(0) @binding(2) var<storage, read_write> cellPackets: array<vec4f>;
+@group(0) @binding(3) var<uniform> prepParams: PrepParams;
+
+fn edgeLen(packed: u32) -> f32 {
+  return edgeTables[(packed >> 1u) * EDGE_STRIDE].w;
 }
 struct CrossBuild { p0: vec4f, p1: vec4f, p2: vec4f };
 fn buildCrossParams(packed: u32, d0Dir: vec3f, d1Dir: vec3f, fallbackInward: vec3f, allowWorld: bool) -> CrossBuild {
@@ -34380,7 +34370,7 @@ fn prepCells(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
     cellPackets[base + 0u] = vec4f(flipSign, 0.0, 0.0, 0.0);
     var midCross: array<CrossSample, 5>;
     for (var k = 0u; k < sides; k++) {
-      midCross[k] = evalCrossFromParams(ePack[k], cbs[k].p0, cbs[k].p1, cbs[k].p2, 0.5);
+      midCross[k] = evalCross(ePack[k], cbs[k].p0, cbs[k].p1, cbs[k].p2, 0.5);
     }
     for (var k = 0u; k < sides; k++) {
       let cur = loadEdgePts(ePack[k]);
@@ -34479,24 +34469,11 @@ fn gridTriangle(edges: vec3u, u: f32, v: f32) -> vec2f {
 
 // === EVAL ===
 struct EvalParams { aliasCount: u32, positionsOnly: u32, pad1: u32, jobCount: u32, jobs: array<vec4u,256> };
-@group(0) @binding(0) var<storage, read> edgeTables: array<vec4f>;
-@group(0) @binding(1) var<storage, read> cellDefs: array<vec4u>;
 @group(0) @binding(2) var<storage, read> cellPackets: array<vec4f>;
 @group(0) @binding(3) var<storage, read> aliasTasks: array<vec4u>;
 @group(0) @binding(4) var<storage, read_write> positions: array<f32>;
 @group(0) @binding(5) var<uniform> evalParams: EvalParams;
 
-fn loadEdgePts(packed: u32) -> array<vec3f, 4> {
-  let eb = (packed >> 1u) * EDGE_STRIDE;
-  let rev = (packed & 1u) != 0u;
-  let a0 = edgeTables[eb + 0u].xyz;
-  let a1 = edgeTables[eb + 1u].xyz;
-  let a2 = edgeTables[eb + 2u].xyz;
-  let a3 = edgeTables[eb + 3u].xyz;
-  return array<vec3f, 4>(
-    select(a0, a3, rev), select(a1, a2, rev), select(a2, a1, rev), select(a3, a0, rev)
-  );
-}
 fn gridStart(pack: u32) -> vec3f {
   let e = loadEdgePts(pack);
   return safeNorm(e[1]-e[0]);
@@ -34549,57 +34526,6 @@ fn arcToBez(packed: u32, sIn: f32) -> f32 {
   let frac = select(0.0, (tgt - c0) / (c1 - c0), c1 > c0 + 1e-12);
   let tc = (f32(lo) + frac) / f32(RMF_N);
   return select(tc, 1.0 - tc, flipQuery);
-}
-fn queryRMF(packed: u32, tIn: f32) -> RMFQuery {
-  let eb = (packed >> 1u) * EDGE_STRIDE;
-  let rev = (packed & 1u) != 0u;
-  let canonFlip = edgeTables[eb + 1u].w > 0.5;
-  let t = clamp(tIn, 0.0, 1.0);
-  let flipQuery = (rev != canonFlip);
-  let tc = select(t, 1.0 - t, flipQuery);
-  let x = tc * f32(RMF_N);
-  let idx = min(RMF_N - 1u, u32(floor(x)));
-  let frac = x - f32(idx);
-  let s0 = edgeTables[eb + 4u + idx];
-  let s1 = edgeTables[eb + 4u + idx + 1u];
-  let cp = loadEdgePts(packed);
-  let tv = bezTangent(cp[0], cp[1], cp[2], cp[3], t);
-  let rRaw = mix(s0.xyz, s1.xyz, frac);
-  let rv = safeUnit(rRaw - tv * dot(rRaw, tv));
-  let sv = cross(tv, rv);
-  let cf = mix(s0.w, s1.w, frac);
-  return RMFQuery(tv, rv, sv, select(cf, 1.0 - cf, flipQuery));
-}
-fn evalCross(packed: u32, p0: vec4f, p1: vec4f, p2: vec4f, t: f32) -> CrossSample {
-  let q = queryRMF(packed, t);
-  let g0 = p0.x; let g1 = p0.y; let phi0 = p0.z; let dPhi = p0.w;
-  let d0Dir = p1.xyz; let wWorld = p1.w;
-  let d1Dir = p2.xyz;
-  let phi = phi0 + q.f * dPhi;
-  let rB = q.r * cos(phi) + q.s * sin(phi);
-  let sn0 = sin(g0); let sn1 = sin(g1);
-  var cg: f32; var sg: f32;
-  if (sn0 >= 1e-6 && sn1 >= 1e-6) {
-    let num = (1.0 - q.f) * cos(g0) * sn1 + q.f * cos(g1) * sn0;
-    let s01 = sn0 * sn1;
-    let hyp = max(1e-12, sqrt(num * num + s01 * s01));
-    cg = num / hyp; sg = s01 / hyp;
-  } else {
-    let g = g0 + q.f * (g1 - g0);
-    cg = cos(g); sg = sin(g);
-  }
-  let dB = q.t * cg + rB * sg;
-  if (wWorld <= 1e-6) { return CrossSample(dB, rB, q.t, q.f); }
-  let dW = slerpDir(d0Dir, d1Dir, q.f, d0Dir + d1Dir);
-  let rW = safeUnit(dW - q.t * dot(dW, q.t));
-  if (wWorld >= 1.0 - 1e-6) { return CrossSample(dW, rW, q.t, q.f); }
-  let R = angularBlend(rB, rW, wWorld);
-  let dMix = angularBlend(dB, dW, wWorld);
-  let dT = dot(dMix, q.t);
-  let dR = max(0.0, dot(dMix, R));
-  let proj = q.t * dT + R * dR;
-  let dFinal = select(R, safeUnit(proj), length(proj) > 1e-6);
-  return CrossSample(dFinal, R, q.t, q.f);
 }
 fn cellEdge(ci: u32, k: u32) -> u32 {
   let d0 = cellDefs[ci * 2u];
@@ -36098,7 +36024,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     authorLedgerChecks: 0,
     pureAnimOps: 0
   };
-  let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
+  let compiled=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
   let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paProjPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
@@ -38199,7 +38125,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(typeof inst.exports._initialize==='function')inst.exports._initialize();
       if(inst.exports.frame_wasm_abi_version()!==1||!inst.exports.frame_wasm_core_source_id)
         throw Error('Incompatible Frame core');
-      compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;
+      compiled=mod;ex=inst.exports;mem=inst.exports.memory;
       compileMs=+(performance.now()-t0).toFixed(2);loadError=null;
       FrameHash.attachWasm(hashBridge);
       globalThis.FrameSpline?.attachWasm?.(api);
@@ -41826,112 +41752,6 @@ window.frameEngine=(()=>{
       });
       return pendingFrame;
     }
-
-    // STL parsing and exact welding run once on CPU. Bounds, adjacency, normals,
-    // crease classification and normal packing run on GPU; no CPU mesh is retained.
-    function convertBinarySTL(buffer,scalar=false) {
-      const byteLength = buffer.byteLength;
-      if (byteLength < 15) throw new Error('STL file is too short.');
-      const source = new DataView(buffer);
-      let isBinary = false, triangleCount = 0;
-      if (byteLength >= 84) {
-        const count = source.getUint32(80, true);
-        const expected = 84 + count * 50;
-        if (expected === byteLength) { isBinary = true; triangleCount = count; }
-        else if (count > 0 && expected < byteLength) {
-          const head = new TextDecoder().decode(new Uint8Array(buffer, 0, Math.min(256, byteLength)));
-          if (!/^\s*solid\b[\s\S]*\bfacet\b/i.test(head)) { isBinary = true; triangleCount = count; }
-        }
-      }
-      if (!isBinary) {
-        // Best-effort ASCII STL parser with identical Z-up -> Y-up mapping [x, z, -y] and exact vertex welding.
-        const text = new TextDecoder().decode(buffer);
-        const re = /\bvertex\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/gi;
-        const weld = new Map(), verts = [], idxs = [], tri = [];
-        let m;
-        while ((m = re.exec(text))) {
-          const fx = Math.fround(Number(m[1])), fy = Math.fround(Number(m[3])), fz = Math.fround(-Number(m[2]));
-          tri.push(fx, fy, fz);
-          if (tri.length === 9) {
-            if (tri.every(Number.isFinite)) {
-              for (let k = 0; k < 9; k += 3) {
-                const vx = tri[k] === 0 ? 0 : tri[k], vy = tri[k + 1] === 0 ? 0 : tri[k + 1], vz = tri[k + 2] === 0 ? 0 : tri[k + 2];
-                const key = vx + ',' + vy + ',' + vz;
-                let id = weld.get(key);
-                if (id === undefined) { id = verts.length / 3; verts.push(vx, vy, vz); weld.set(key, id); }
-                idxs.push(id);
-              }
-            }
-            tri.length = 0;
-          }
-        }
-        if (!idxs.length) throw new Error('Invalid STL: no valid triangles found.');
-        return { vertices: Float32Array.from(verts), indices: Uint32Array.from(idxs), vertexCount: verts.length / 3, triangleCount: idxs.length / 3, backend: 'ascii-stl' };
-      }
-      if (!triangleCount) throw new Error('STL contains no triangles.');
-      // Production STL import uses frame_wasm_parse_stl in frame-core.wasm; scalar JS remains as test oracle & fallback.
-      const cornerCount = triangleCount * 3;
-      if (cornerCount > 0xfffffffe) throw new Error('Too many vertices for Uint32 indices.');
-      const positions = new Float32Array(cornerCount * 3);
-      const words = new Uint32Array(positions.buffer);
-      const indices = new Uint32Array(cornerCount);
-      let tableSize = 1;
-      while (tableSize < cornerCount * 1.5) tableSize *= 2;
-      const table = new Uint32Array(tableSize);
-      const mask = tableSize - 1;
-      let vertexCount = 0;
-      let corner = 0;
-
-      const tx = new Uint32Array(3), ty = new Uint32Array(3), tz = new Uint32Array(3);
-      for (let triangle = 0, offset = 96; triangle < triangleCount; triangle++, offset += 50) {
-        let valid = true;
-        for (let local = 0; local < 3; local++) {
-          const p = offset + local * 12;
-          let x = source.getUint32(p, true);
-          let y = source.getUint32(p + 8, true);
-          let z = (source.getUint32(p + 4, true) ^ 0x80000000) >>> 0;
-          if (x === 0x80000000) x = 0;
-          if (y === 0x80000000) y = 0;
-          if (z === 0x80000000) z = 0;
-          if ((x & 0x7f800000) === 0x7f800000 || (y & 0x7f800000) === 0x7f800000 || (z & 0x7f800000) === 0x7f800000) {
-            valid = false; break;
-          }
-          tx[local] = x; ty[local] = y; tz[local] = z;
-        }
-        if (!valid) continue;
-        for (let local = 0; local < 3; local++, corner++) {
-          const x = tx[local], y = ty[local], z = tz[local];
-          let hash = Math.imul(x, 0x8da6b343) ^ Math.imul(y, 0xd8163841) ^ Math.imul(z, 0xcb1ab31f);
-          hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
-          let slot = (hash ^ (hash >>> 13)) & mask;
-          while (true) {
-            const entry = table[slot];
-            if (entry === 0) {
-              const base = vertexCount * 3;
-              words[base] = x;
-              words[base + 1] = y;
-              words[base + 2] = z;
-              indices[corner] = vertexCount;
-              table[slot] = ++vertexCount;
-              break;
-            }
-            const index = entry - 1;
-            const base = index * 3;
-            if (words[base] === x && words[base + 1] === y && words[base + 2] === z) {
-              indices[corner] = index;
-              break;
-            }
-            slot = (slot + 1) & mask;
-          }
-        }
-      }
-      if (!corner) throw new Error('STL contains no valid triangles.');
-      // Compact the final vertex buffer; include this copy in conversion time.
-      const vertices = vertexCount === cornerCount ? positions : positions.slice(0, vertexCount * 3);
-      const finalIndices = corner === cornerCount ? indices : indices.slice(0, corner);
-      return { vertices, indices: finalIndices, vertexCount, triangleCount: corner / 3 };
-    }
-
 
     const computeCommon = `
       struct Counts { vertices: u32, triangles: u32, corners: u32, hashMask: u32 }
@@ -45889,7 +45709,6 @@ window.frameEngine=(()=>{
         viewStates.pop();
       while (viewShadings.length > 4 && !viewShadings.at(-1))
         viewShadings.pop();
-      gizmoSignature = '';
       updateRenderProgressUI();
     }
     async function releaseView(i,fallback){while(i===viewIndex&&!activateFrameView(fallback))await new Promise(resolve=>setTimeout(resolve,25));dropView(i);}
@@ -48292,7 +48111,6 @@ window.frameEngine=(()=>{
       b.classList.toggle('on', uvEditing);
       b.ariaPressed = String(uvEditing);
       coordinateCache = null;
-      gizmoSignature = '';
       notifyTransformUI();
       draw(false);
       return true;
@@ -58682,7 +58500,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (undoGPU === record) undoGPU = null;
     }
     async function captureUndo(value){
-      const meshes = Array.isArray(value) ? value : [value], mesh = meshes[0], gpu = renderer;
+      const meshes = Array.isArray(value) ? value : [value], gpu = renderer;
       if (archiveTask) await archiveTask;
       checkSession(gpu);
       if (undoGPU) {
@@ -60289,7 +60107,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       })().catch(editError);
     }
 
-    let lastGizmoOperation='move',gizmoSession=null,gizmoSignature='',lastGizmoState=null,pivotKey=null,boundsFlash=0,boundsFlashUntil=0;
+    let lastGizmoOperation='move',gizmoSession=null,lastGizmoState=null,pivotKey=null,boundsFlash=0,boundsFlashUntil=0;
     function flashObjectBounds(){boundsFlash++;boundsFlashUntil=Infinity;}
     function projectedBoundsFlash(box,rect,clip,frame=null){
       const ortho=!!frameViewKind(viewIndex),f=ortho?zoom:cameraFocal(),aspect=rect.width/rect.height;
@@ -60647,7 +60465,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       }
     }
-    function hideGizmo(){gizmoSignature='';lastGizmoState=null;gizmoViewStates.clear();for(const svg of gizmoViews.values()){svg.style.display='none';svg.replaceChildren();}}
+    function hideGizmo(){lastGizmoState=null;gizmoViewStates.clear();for(const svg of gizmoViews.values()){svg.style.display='none';svg.replaceChildren();}}
     function drawGizmo(){
       if(globalThis.frameHTMLPlayer){hideGizmo();return;}
       FramePlugins.drawOverlays();
@@ -60860,7 +60678,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
           b.style.left = (lastGizmoState.at[0] - 9) + 'px';
           b.style.top = (lastGizmoState.at[1] - 9) + 'px';
         }
-        gizmoSignature = lastGizmoState.signature;
       }
     }
     function pointerWorld(event, planePoint, normal) {
@@ -63276,9 +63093,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       runImport(file.name, () => file.arrayBuffer());
     });
 
-    async function parseInWorker(parser,buffer,extra=null){
-      const wasmKind=typeof parser==='string'?parser:parser===convertBinarySTL?'stl':null;
-      if(!wasmKind)throw Error('Unsupported parser kind');
+    async function parseInWorker(wasmKind,buffer,extra=null){
+      if (typeof wasmKind !== 'string' || !wasmKind) throw Error('Unsupported parser kind');
       if(!FrameWasmCore.isReady())await FrameWasmCore.ready;
       const wasmMod=FrameWasmCore.compiledModule();
       if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
@@ -63319,8 +63135,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       try{
         stop();renderStop();await timelineWork;await FrameGeometry.endOutline();try{await window.FrameSpline?.flush();}catch{}
         let phase=performance.now();let raw=await readBuffer();parts.read=performance.now()-phase;
-        phase=performance.now();let input=await parseInWorker(convertBinarySTL,raw);raw=null;parts.convert=performance.now()-phase;canvas.dataset.importBackend=input.backend||'javascript';
-        phase=performance.now();const gpu=await getRenderer();await importCleanupPipelines(gpu);parts.setup=performance.now()-phase;await selectionQueue.catch(()=>{});
+        phase=performance.now();let input=await parseInWorker('stl',raw);raw=null;parts.convert=performance.now()-phase;canvas.dataset.importBackend=input.backend||'javascript';
+        phase=performance.now();const gpu=await getRenderer();parts.setup=performance.now()-phase;await selectionQueue.catch(()=>{});
         // Until the input and device are ready, the current scene still
         // owns both history branches and its component selection.
         await editSerial;
@@ -69333,8 +69149,10 @@ state.pending = false; }
       const pending=gpu.fastPatchPipelinesInit??={};
       return pending[key]??=(async()=>{
         const d=gpu.device,raw=$('frame-fast-patch-wgsl').textContent;
-        const iEdges=raw.indexOf('// === EDGES ==='),iPrep=raw.indexOf('// === PREP ==='),iEval=raw.indexOf('// === EVAL ==='),iOrg=raw.indexOf('// === ORGANIC ===');
-        const common=raw.slice(0,iEdges),iGrid=raw.indexOf('// === GRID ==='),grid=raw.slice(iGrid,iEval);
+        const iEdges=raw.indexOf('// === EDGES ==='),iRibbon=raw.indexOf('// === RIBBON ===');
+        const iPrep=raw.indexOf('// === PREP ==='),iGrid=raw.indexOf('// === GRID ===');
+        const iEval=raw.indexOf('// === EVAL ==='),iOrg=raw.indexOf('// === ORGANIC ===');
+        const common=raw.slice(0,iEdges),ribbon=raw.slice(iRibbon,iPrep),grid=raw.slice(iGrid,iEval);
         const iNormals=raw.indexOf('// === INCIDENT NORMALS ===');
         const compile=(entryPoint,code)=>{
           const module=d.createShaderModule({label:'fast spline patch '+entryPoint,code});
@@ -69345,9 +69163,9 @@ state.pending = false; }
           pipes.organic=await compile('organicEval',common+grid+raw.slice(iOrg,iNormals));
         }else{
           const [edges,prep,evalP,incidentNormals]=await Promise.all([
-            compile('prepEdges',common+raw.slice(iEdges,iPrep)),
-            compile('prepCells',common+raw.slice(iPrep,iGrid)),
-            compile('evalAliases',common+grid+raw.slice(iEval,iOrg)),
+            compile('prepEdges',common+raw.slice(iEdges,iRibbon)),
+            compile('prepCells',common+ribbon+raw.slice(iPrep,iGrid)),
+            compile('evalAliases',common+ribbon+grid+raw.slice(iEval,iOrg)),
             compile('incidentNormals',raw.slice(iNormals))
           ]);
           Object.assign(pipes,{edges,prep,eval:evalP,incidentNormals});
@@ -72131,7 +71949,7 @@ return splinePipelinePromise;
             consider(d, p, vertex, { vertex });
           if (snapHash && winner?.vertex) return winner;
           if (!drawing && !snapHash)
-            for (const [token, offset] of d.freeOffsets) {
+            for (const token of d.freeOffsets.keys()) {
             if (!splineHandleVisible(d, 'free:' + token)) continue;
             const [, v, side] = token.match(/^(.+):(in|out)$/), h = d.data.freeHandles?.[v]?.[side], p =
               d.data.vertices[v];
@@ -72931,7 +72749,7 @@ return splinePipelinePromise;
       notifyTransformUI();
       await draw(true);
     }).catch(editError);return selectionQueue;}
-    let bridgeGesture=null;let polygonToolGeneration=0;let loopPreview=null,loopSerial=Promise.resolve(),loopCursor=null,loopRevision=0;
+    let bridgeGesture=null;let polygonToolGeneration=0;let loopPreview=null,loopSerial=Promise.resolve(),loopRevision=0;
     let cutSnapRequest = 0;
     function endPolygonTool() {
       cutSnapRequest++;
@@ -72960,7 +72778,6 @@ return splinePipelinePromise;
       polygonTools.line = [];
       loopPreview = null;
       loopRevision++;
-      loopCursor = null;
       drawPolygonGuide();
       if (hadToolGizmo) drawGizmo();
     }
@@ -73578,7 +73395,7 @@ return splinePipelinePromise;
       }
       if(!seen.size)return null;
       const candidates=[];
-      for(const [id,d2]of [...seen.entries()].sort((a,b)=>a[1]-b[1])){
+      for(const [id]of [...seen.entries()].sort((a,b)=>a[1]-b[1])){
         const mesh=findEditable(id);if(!mesh)continue;
         const entry={mesh,face:id-mesh.faceBase-1};
         if(id===centerId)centerTarget=entry;
@@ -73671,7 +73488,6 @@ return splinePipelinePromise;
       return null;
     }
     function previewPolygonLoop(x, y) {
-      loopCursor = [x, y];
       const revision = ++loopRevision;
       loopSerial = loopSerial.catch(() => {}).then(async() => {
           if (revision !== loopRevision || !['loop', 'closeHole'].includes(polygonTools.mode))

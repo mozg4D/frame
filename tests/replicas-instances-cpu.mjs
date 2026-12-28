@@ -1,17 +1,14 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {fileURLToPath} from "node:url";
 import {extractBetween, extractValue, hasCode, extractFunction, countCode} from "./source-extract.mjs";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
 
-// --- instance-spline-sources.mjs ---
-const {instanceSplineCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function instanceSplineCPUChecks(){
+// Instance spline sources
+export async function instanceSplineCPUChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const supported=new Set(['cube','spline','extrude','sweep','lathe','spline_patch']),nodes=[],children=id=>nodes.filter(n=>n.parent===id),objectReference=ref=>nodes.find(n=>n.id===ref||n.nativeHash===ref||n.name===ref);
@@ -20,7 +17,8 @@ const {instanceSplineCPUChecks} = await (async () => {
   const lookup=Function(extractBetween(html,'function createFrameNodeLookup(', 'const frameLookupNode=')+';return createFrameNodeLookup;')()(()=>nodes);
   const api=Function('globalThis','frameLookupNode','nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')({frameWasm},lookup,nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
   const add=(id,type,parent=null,object)=>{const n={id,nativeHash:'h'+id,name:id,type,parent,params:{object}};nodes.push(n);return n;};
-  const stock=add('stock','group'),source=add('source','spline','stock'),copy=add('copy','instance',null,'hsource'),extrude=add('ex','extrude'),second=add('second','instance',null,'hcopy');
+  add('stock','group');
+  const source=add('source','spline','stock'), copy=add('copy','instance',null,'hsource'), extrude=add('ex','extrude'), second=add('second','instance',null,'hcopy');
   check('Direct spline, Instance and nested Instance retain one authored cage',()=>{assert.equal(api.splineSources(source)[0].node,source);assert.deepEqual(api.splineSources(copy).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['copy']]]);assert.deepEqual(api.splineSources(second).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['second','copy']]]);assert.equal(nodes.filter(n=>n.type==='spline').length,1);});
   check('Valid generator reparent is accepted without changing the source hierarchy',()=>{assert.ok(api.dependencyValid(new Map([['copy','ex']])));assert.equal(source.parent,'stock');});
   check('Direct self, chained Instance and generator-source cycles reject before mutation',()=>{assert.equal(api.dependencyValid(new Map(),new Map([['copy','hcopy']])),false);assert.equal(api.dependencyValid(new Map(),new Map([['copy','hsecond']])),false);assert.equal(api.dependencyValid(new Map([['copy','ex']]),new Map([['copy','hex']])),false);assert.equal(api.dependencyValid(new Map([['copy','stock']]),new Map([['copy','hstock']])),false);assert.equal(copy.parent,null);});
@@ -31,7 +29,9 @@ const {instanceSplineCPUChecks} = await (async () => {
     assert.equal(source.parent,'stock');
   });
   check('Creation validates the proposed hierarchy including a new generator',()=>{const n={id:Symbol('new'),type:'extrude',parent:'stock',params:{}};assert.equal(api.dependencyValid(new Map([['copy',n.id]]),new Map([['copy','hstock']]),[n]),false);});
-  const group=add('group','group'),leaf=add('leaf','spline','group'),groupCopy=add('groupCopy','instance',null,'hgroup');
+  add('group','group');
+  add('leaf','spline','group');
+  const groupCopy=add('groupCopy','instance',null,'hgroup');
   check('Only Spline Patch follows a direct Instance into a group of profile cages',()=>{
     for(const owner of [extrude,add('lathe','lathe'),add('sweep','sweep'),add('cages','spline_patch')]){
       groupCopy.parent=owner.id;
@@ -40,7 +40,12 @@ const {instanceSplineCPUChecks} = await (async () => {
     }
     groupCopy.parent=null;
   });
-  const mixed=add('mixed','group','ex'),solid=add('solid','cube','mixed'),profile=add('profile','spline','mixed'),nestedSolid=add('nestedSolid','extrude','mixed'),hiddenProfile=add('hiddenProfile','spline','nestedSolid'),mesh=add('mesh','mesh','mixed'),meshCopy=add('meshCopy','instance','mixed','hmesh');
+  add('mixed','group','ex');
+  const solid=add('solid','cube','mixed'), profile=add('profile','spline','mixed');
+  add('nestedSolid','extrude','mixed');
+  const hiddenProfile=add('hiddenProfile','spline','nestedSolid');
+  add('mesh','mesh','mixed');
+  add('meshCopy','instance','mixed','hmesh');
   check('Extrude reads only direct children: grouped profiles, solids, surface generators and mesh Instances are ignored',()=>{assert.deepEqual(api.generatorSources(extrude).map(r=>r.node.id),[]);assert.equal(api.consumesInput(extrude,solid),false);assert.equal(api.consumesInput(extrude,profile),false);assert.equal(api.consumesInput(extrude,hiddenProfile),false);
     const direct=add('direct','spline','ex'),directSolid=add('directSolid','cube','ex');
     assert.deepEqual(api.generatorSources(extrude).map(r=>r.node.id),['direct']);assert.equal(api.consumesInput(extrude,direct),true);assert.equal(api.consumesInput(extrude,directSolid),false);
@@ -64,14 +69,9 @@ const {instanceSplineCPUChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
-  return {instanceSplineCPUChecks};
-})();
-export {instanceSplineCPUChecks};
 
-// --- instance-polygon-cage.mjs ---
-const {instancePolygonCageChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function instancePolygonCageChecks(){
+// Instance polygon cage
+export async function instancePolygonCageChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),code=extractBetween(html,'function replicaDisplay(mesh)','function splineBounds('),checks=[],timings=[];
  const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],mul=(a,b)=>Array.from({length:16},(_,i)=>{const row=i%4,col=i>>2;let v=0;for(let k=0;k<4;k++)v+=a[k*4+row]*b[col*4+k];return v;});
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
@@ -103,11 +103,8 @@ const {instancePolygonCageChecks} = await (async () => {
  const f=fixture(code,{curve:true});f.draw();const start=performance.now();for(let i=0;i<10000;i++){f.calls.length=0;f.writes.length=0;f.draw();}const ms=performance.now()-start;timings.push({name:'10000 one-instance cached CPU draw-path evaluations',ms,budgetMs:1000,scope:'inert GPU; not native frame time or100M lines'});test('Bounded completed CPU work',()=>{assert.ok(ms<1000);assert.equal(f.buffers.length,1);assert.equal(f.groups.length,1);});
  return {pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),native:'UNRUN',gpu:'UNRUN',highLineCountPerformance:'UNRUN'};
 }
-  return {instancePolygonCageChecks};
-})();
-export {instancePolygonCageChecks};
 
-// --- cloner-copy-capacity-cpu.mjs ---
+// Cloner copy capacity
 export async function clonerCopyCapacityCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
@@ -190,7 +187,7 @@ console.log('Exact Cloner count, real array/face capacity, spline margins, seede
   })();
 }
 
-// --- cloner-copy-rollback-cpu.mjs ---
+// Cloner copy rollback
 export async function clonerCopyRollbackCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
@@ -267,7 +264,7 @@ console.log('Late recoverable allocation loss and exact face overflow retain bot
   })();
 }
 
-// --- cloner-warning-dom.mjs ---
+// Cloner warning DOM
 export async function clonerWarningDomCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);

@@ -31,3 +31,14 @@ export async function readyWithDiagnostics(page){
   await ready(page);
   await page.evaluate(()=>{window.frameDatasetDiagnostics=true;});
 }
+
+export async function hardwareAdapter(page) {
+  const adapter = await page.evaluate(() => {
+    const a = frameEngine.renderer.device.adapterInfo;
+    return a ? {vendor: a.vendor, architecture: a.architecture, device: a.device, description: a.description, isFallbackAdapter: a.isFallbackAdapter ?? null} : null;
+  });
+  if (!adapter || adapter.isFallbackAdapter === true || /swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter))) {
+    throw Error('Hardware WebGPU adapter is required: ' + JSON.stringify(adapter));
+  }
+  return adapter;
+}

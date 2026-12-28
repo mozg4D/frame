@@ -1,24 +1,17 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole, pluginEnabled} from "./test-policy.mjs";
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
 import {extractBetween, extractFunction, replaceCode, hasCode, extractValue, findCode, countCode, extractEntry, extractStatement} from "./source-extract.mjs";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {physicalPixelNeighborhoods, DIAGNOSTIC_PIXEL_LIMIT, readDiagnosticPixels} from "./view-suite.js";
-import {resolve} from "node:path";
 
-// --- perspective-clipping.mjs ---
-const {perspectiveClippingChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Perspective clipping
+const {perspectiveClippingChecks} = (() => {
   // Execute the shipped clipping and camera consumers, not a separate scene model.
-
-
-
-
-
 
 const extract=(html,name,next)=>extractBetween(html,'function '+name+'(','function '+next+'(');
 function fixture(html,{view=0,mesh=true,min=[-1,-1,-1],max=[1,1,1],scale=1,center=[0,0,0],offset=[0,0,0],moving=false}={}){
@@ -91,16 +84,11 @@ async function perspectiveClippingChecks(html){
 })();
 export {perspectiveClippingChecks};
 
-// --- camera-animation-navigation.mjs ---
+// Camera animation navigation
 const {cameraAnimationNavigationChecks} = await (async (performance) => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Execute shipped navigation ownership, gestures and asynchronous continuation without a GPU.
   const FrameWasmCore=await loadActualBrowserFrameWasmCore();
-
-
-
-
-
 
 function take(html,a,b){return extractBetween(html,a,b);}
 function fn(html,name){return extractFunction(html,name);}
@@ -152,7 +140,9 @@ async function cameraAnimationNavigationChecks(html){
  for(const ending of ['blur','hidden'])await test('Full '+ending+' terminates cancelled contact latch',async()=>{const e=fixture(html);await e.emit('document','pointerdown',touch(e));e.key();e.cancelCameraNavigation();e.channels.clear();assert.equal(e.state().cancelledTouchPointers.size,1);if(ending==='blur')await e.emit('window','blur');else{e.document.hidden=true;await e.emit('document','visibilitychange');e.document.hidden=false;}assert.equal(e.state().cancelledTouchPointers.size,0);const before=e.pose();await e.emit('document','pointerdown',touch(e,2));await e.emit('document','pointermove',{...touch(e,2),clientX:250});await e.emit('document','pointerup',{...touch(e,2),clientX:250});assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);});
  for(const count of [2,3])await test('Ordinary '+count+'-finger gesture rebases and commits once',async()=>{const e=fixture(html),before=e.pose();for(let id=1;id<=count;id++)await e.emit('document','pointerdown',{...touch(e,id),clientX:id*100});if(count===3)await e.emit('document','pointerup',touch(e,3));await e.emit('document','pointermove',{...touch(e),clientX:50});await e.emit('document','pointerup',{...touch(e),clientX:50});await e.emit('document','pointerup',{...touch(e,2),clientX:200});assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);assert.equal(e.capture.size,0);assert.equal(e.state().cancelledTouchPointers.size,0);});
  for(const ending of ['blur','hidden','Escape'])await test('Ownership before '+ending+' invalidates a manually moved touch camera before clearing state',async()=>{const e=fixture(html);await e.emit('document','pointerdown',touch(e));await e.emit('document','pointermove',{...touch(e),clientX:200});e.key();if(ending==='blur')await e.emit('window','blur');else if(ending==='Escape')await e.emit('window','keydown',{key:'Escape'});else{e.document.hidden=true;await e.emit('document','visibilitychange');}assert.equal(e.cameraViewKey,'');assert.equal(e.state().touchNavigation,null);assert.equal(e.state().touchPointers.size,0);assert.equal(e.capture.size,0);assert.equal(e.writes(),0);assert.equal(e.state().cancelledTouchPointers.size,ending==='Escape'?1:0);});
- await test('Per-check dependency index observes removal, reparent and cycles without stale ownership',()=>{const e=fixture(html),a=e.add('a'),b=e.add('b');e.parents.set('cam','a');e.parents.set('a','b');e.key(b);assert.equal(e.cameraNavigationOwned(),true);e.nodes=e.nodes.filter(n=>n!==b);assert.equal(e.cameraNavigationOwned(),false);e.nodes.push(b);assert.equal(e.cameraNavigationOwned(),true);e.parents.set('a','cam');assert.equal(e.cameraNavigationOwned(),false);e.parents.set('cam','b');assert.equal(e.cameraNavigationOwned(),true);e.channels.clear();assert.equal(e.cameraNavigationOwned(),false);});
+ await test('Per-check dependency index observes removal, reparent and cycles without stale ownership',()=>{const e=fixture(html);
+ e.add('a');
+ const b=e.add('b');e.parents.set('cam','a');e.parents.set('a','b');e.key(b);assert.equal(e.cameraNavigationOwned(),true);e.nodes=e.nodes.filter(n=>n!==b);assert.equal(e.cameraNavigationOwned(),false);e.nodes.push(b);assert.equal(e.cameraNavigationOwned(),true);e.parents.set('a','cam');assert.equal(e.cameraNavigationOwned(),false);e.parents.set('cam','b');assert.equal(e.cameraNavigationOwned(),true);e.channels.clear();assert.equal(e.cameraNavigationOwned(),false);});
  await test('5000-deep unkeyed chain and cycle use linear per-check lookup under CPU latency budgets',()=>{const e=fixture(html);e.key(e.add('unrelated'));let last='cam';for(let i=0;i<5000;i++){const n=e.add('deep'+i);e.parents.set(last,n.nativeHash);last=n.nativeHash;}const durations=[],start=performance.now();for(let i=0;i<100;i++){const at=performance.now();assert.equal(e.cameraNavigationOwned(),false);durations.push(performance.now()-at);}e.parents.set(last,'cam');assert.equal(e.cameraNavigationOwned(),false);const elapsedMs=performance.now()-start,maxMs=Math.max(...durations);assert.ok(elapsedMs<1500,'100 deep checks '+elapsedMs+' ms');assert.ok(maxMs<50,'deep check max '+maxMs+' ms');checks.push({name:'Deep dependency lookup wall time',pass:true,nodes:5001,depth:5000,operations:100,elapsedMs,maxMs,totalBudgetMs:1500,maxBudgetMs:50});});
  await test('Negative control: removing touch-release guard leaves same-pose Camera cache authoritative',async()=>{const gate='if(!touchNavigation?.navigationBlocked&&cameraNavigationOwned()){cancelCameraNavigation();cancelledTouchPointers.delete(event.pointerId);return;}';assert.ok(hasCode(html,gate));const e=fixture(replaceCode(html,gate,''));await e.emit('document','pointerdown',touch(e));await e.emit('document','pointermove',{...touch(e),clientX:200});e.key();await e.emit('document','pointerup',{...touch(e),clientX:200});assert.equal(e.cameraViewKey,'authoritative');assert.notEqual(e.yaw,0);assert.equal(e.writes(),0);});
  await test('Manual touch gesture remains live after keys removed',async()=>{const e=fixture(html);e.key();e.channels.clear();const before=e.pose();await e.emit('document','pointerdown',touch(e));await e.emit('document','pointermove',{...touch(e),clientX:300});await e.emit('document','pointerup',{...touch(e),clientX:300});assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);});
@@ -294,16 +284,10 @@ async function cameraAnimationNavigationChecks(html){
 })(_imp1_performance);
 export {cameraAnimationNavigationChecks};
 
-// --- camera-shader-order.mjs ---
-const {directiveOrder, viewportShaderModules, cameraShaderOrderChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Camera shader order
+const {directiveOrder, viewportShaderModules, cameraShaderOrderChecks} = (() => {
   // Assemble affected shipped WGSL expressions and inspect global directive order.
 // This is not a WGSL compiler, pipeline validation or GPU execution.
-
-
-
-
-
 
 const sha=s=>createHash('sha256').update(s).digest('hex');
 const evaluate=(source,env={})=>vm.runInNewContext('('+source+')',env,{timeout:1000});
@@ -378,16 +362,9 @@ async function cameraShaderOrderChecks(root=new URL('../',import.meta.url)){
 })();
 export {directiveOrder, viewportShaderModules, cameraShaderOrderChecks};
 
-// --- camera-relative-depth.mjs ---
-const {cameraRelativeDepthChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Camera relative depth
+const {cameraRelativeDepthChecks} = (() => {
   // Source/CPU arithmetic contracts only. No browser, adapter or GPU request.
-
-
-
-
-
-
 
 const f=Math.fround,sha=s=>createHash('sha256').update(s).digest('hex'),N=2**24-1;
 const helper='fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}\n';
@@ -446,10 +423,8 @@ async function cameraRelativeDepthChecks(root=new URL('../',import.meta.url)){
 })();
 export {cameraRelativeDepthChecks};
 
-// --- camera-view-state.mjs ---
-const {cameraViewStateChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function cameraViewStateChecks(){
+// Camera view state
+export async function cameraViewStateChecks(){
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
   const defValue=extractValue(html,'render:',findCode(html,'const definitions=').start);
   const [, , fields, {samples}]=Function('return ('+defValue+')')();
@@ -474,14 +449,9 @@ const {cameraViewStateChecks} = await (async () => {
   assert.throws(()=>roundTrip({...base,samples:1.5}));
   return {pass:true};
 }
-  return {cameraViewStateChecks};
-})();
-export {cameraViewStateChecks};
 
-// --- camera-hash-coordinates.mjs ---
-const {cameraHashCoordinateChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function cameraHashCoordinateChecks(html){
+// Camera HASH coordinates
+export async function cameraHashCoordinateChecks(html){
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const checks=[],timings=[],check=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false});throw e;}};
  try{
@@ -510,14 +480,9 @@ const {cameraHashCoordinateChecks} = await (async () => {
  return{pass:true,checks,timings,maxProjectionError};
  }catch(e){return{pass:false,checks,timings,error:e.stack};}
 }
-  return {cameraHashCoordinateChecks};
-})();
-export {cameraHashCoordinateChecks};
 
-// --- spline-palette.mjs ---
-const {checkCageUniformColors, splinePaletteCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function checkCageUniformColors(html){
+// Spline palette
+export function checkCageUniformColors(html){
  const block=extractBetween(html,'const splineUniformValues=','function drawSplineDisplays(');
  const colors=[],[write,tangent]=Function('renderer',block+';return [writeSplineDisplayFrame,splineTangentColor];')({device:{queue:{writeBuffer:(_,offset,data)=>colors.push(Array.from(data.slice(16)))}}});
  const frame=new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]),buffer={},tint=[.35,.28,.21,1];
@@ -525,7 +490,7 @@ const {checkCageUniformColors, splinePaletteCPUChecks} = await (async () => {
  assert.deepEqual(colors,[[.18095,.3542,.4158,1],tint,[.18095,.3542,.4158,1],[.435,.51,.565,1]].map(c=>c.map(Math.fround)));
  return true;
 }
-async function splinePaletteCPUChecks(){
+export async function splinePaletteCPUChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,pass)=>{assert.ok(pass,name);checks.push({name,pass:true});};
  const highlight=Function('return ('+extractFunction(html,'splineWireHighlightWGSL')+')')(),shader=highlight('paletteEdges');
@@ -537,20 +502,10 @@ async function splinePaletteCPUChecks(){
  check('Point colors, tangent handles and shading icons remain unchanged',html.includes('vec4f(.659,.78,.863,1),vec4f(.349,.847,1,1)')&&/^\s*"ICO_SHADING_CAGE":.*#5ab1cf/m.test(html)&&/^\s*"ICO_SHADING_WIRE":.*#9a9a9a/m.test(html));
  return {pass:true,checks};
 }
-  return {checkCageUniformColors, splinePaletteCPUChecks};
-})();
-export {checkCageUniformColors, splinePaletteCPUChecks};
 
-// --- spline-depth.mjs ---
-const {splineCageShaderSource, splineDepthChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline depth
+const {splineCageShaderSource, splineDepthChecks} = (() => {
   // Source and CPU contracts only. No adapter is requested; this is not WGSL compilation.
-
-
-
-
-
-
 
 const f=Math.fround,levels=2**24-1;
 const depth=(z,n,far,bias=0,ortho=false)=>{z=f(z);n=f(n);far=f(far);const p=ortho?f(f(z-n)/f(far-n)):f(f(f(far*z)-f(n*far))/f(far-n)),w=ortho?1:z;return Math.round(f(f(p-f(f(bias)*w))/w)*levels);};
@@ -595,18 +550,10 @@ async function splineDepthChecks(html){
 })();
 export {splineCageShaderSource, splineDepthChecks};
 
-// --- spline-shader-source-contract.mjs ---
-const {splineShaderSourceContractChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline shader source contract
   // CPU-only assembly of the actual native cage shader helper. No Playwright or GPU execution.
 
-
-
-
-
-
-
-async function splineShaderSourceContractChecks(html){
+export async function splineShaderSourceContractChecks(html){
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const checks=[],timings=[],check=async(name,fn)=>{try{await fn();checks.push({name,pass:true});}catch(error){checks.push({name,pass:false,error:error.stack});}};
  let code;
@@ -618,23 +565,18 @@ async function splineShaderSourceContractChecks(html){
  await check('Ten completed actual-builder assemblies fit 250ms CPU budget',async()=>{const start=performance.now();for(let i=0;i<10;i++)await splineCageShaderSource(html);const ms=performance.now()-start;timings.push({name:'Ten actual cage shader source assemblies',ms,budgetMs:250});assert.ok(ms<250);});
  return {pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),assembledShaderSHA256:code&&createHash('sha256').update(code).digest('hex'),native:false};
 }
-  return {splineShaderSourceContractChecks};
-})();
-export {splineShaderSourceContractChecks};
 
-// --- polygon-line-mask.mjs ---
-const {maskPixelCoordinates, projectMaskPoints, polygonLineMask} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Polygon line mask
   // Compare the actual shaded result with Solid at the identical camera. This
 // includes antialiased polygon edges without treating shaded surfaces as lines.
-function maskPixelCoordinates(mask,rect,screens){
+export function maskPixelCoordinates(mask,rect,screens){
  return screens.map(([x,y])=>[(x-rect.left)*mask.width/rect.width,(y-rect.top)*mask.height/rect.height]);
 }
-async function projectMaskPoints(page,mask,points){
+export async function projectMaskPoints(page,mask,points){
  const {screens,rect}=await page.evaluate(points=>{const r=frameEngine.pluginView().rect;return {screens:points.map(p=>frameEngine.pluginProject(p)),rect:{left:r.left,top:r.top,width:r.width,height:r.height}};},points);
  return maskPixelCoordinates(mask,rect,screens);
 }
-async function polygonLineMask(page){
+export async function polygonLineMask(page){
  const capture=phase=>page.evaluate(async phase=>{
   await frameEngine.draw(true);const r=frameEngine.renderer,d=r.device,width=r.width,height=r.height,stride=Math.ceil(width*4/256)*256,read=d.createBuffer({size:stride*height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
   try{const e=d.createCommandEncoder();e.copyTextureToBuffer({texture:r.cachedColor},{buffer:read,bytesPerRow:stride},[width,height]);d.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(read.getMappedRange());if(phase==='lines'){window.__polygonLineCapture={bytes:bytes.slice(),draws:JSON.parse(document.querySelector('#frame-engine-canvas').dataset.surfaceLines||'null')};return;}
@@ -645,14 +587,9 @@ async function polygonLineMask(page){
  try{await capture('lines');await call('view.set',{shading:'solid'});await page.waitForFunction(()=>!frameEngine.renderer.materialState?.pending.size);return await capture('solid');}
  finally{await page.evaluate(()=>delete window.__polygonLineCapture);await call('view.set',{shading});}
 }
-  return {maskPixelCoordinates, projectMaskPoints, polygonLineMask};
-})();
-export {maskPixelCoordinates, projectMaskPoints, polygonLineMask};
 
-// --- polygon-line-mask-contract.mjs ---
-const {polygonLineMaskContractChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function polygonLineMaskContractChecks(){
+// Polygon line mask contract
+export function polygonLineMaskContractChecks(){
  const checks=[],test=(name,mask,rect,screens,expected)=>{const before=structuredClone(screens);assert.deepEqual(maskPixelCoordinates(mask,rect,screens),expected);assert.deepEqual(screens,before);checks.push({name,pass:true});};
  const rect={left:180,top:24,width:800,height:600},points=[[180,24],[280,174],[980,624]];
  test('DPR1 subtracts viewport origin',{width:800,height:600},rect,points,[[0,0],[100,150],[800,600]]);
@@ -667,16 +604,10 @@ const {polygonLineMaskContractChecks} = (() => {
  assert.notDeepEqual(physicalPixelNeighborhoods([[280,174]],rect,{width:1600,height:1200}),physicalPixelNeighborhoods([[280,174]],rect,{width:800,height:600}));checks.push({name:'Negative control rejects a CSS-pixel grid that skips DPR2 neighbours',pass:true});
  return {pass:true,checks,scope:'CPU physical-pixel coordinate contract; native pixels and visibility remain separate hardware gates'};
 }
-  return {polygonLineMaskContractChecks};
-})();
-export {polygonLineMaskContractChecks};
 
-// --- corner-screenshot-evidence.mjs ---
+// Corner screenshot evidence
 const {representativeCorner, cornerScreenshotName, captureCornerEvidence, createCornerScreenshotCapture} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Test-only evidence. No scene, camera, API, shader or acceptance changes.
-
-
 
 const representativeCorner=c=>c.distance===1000&&c.yaw===0&&c.phase===0;
 function cornerScreenshotName(c){
@@ -696,10 +627,8 @@ function createCornerScreenshotCapture(page,output){return async info=>{
 })();
 export {representativeCorner, cornerScreenshotName, captureCornerEvidence, createCornerScreenshotCapture};
 
-// --- corner-screenshot-contract.mjs ---
-const {cornerScreenshotContractChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function cornerScreenshotContractChecks(){
+// Corner screenshot contract
+export async function cornerScreenshotContractChecks(){
  const checks=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  await check('Exactly the declared representative case is eligible, at actual DPR 1 and 2',async()=>{for(const dpr of [1,2]){const requests=[],page={evaluate:async()=>({dpr,backing:[1000*dpr,760*dpr],frameId:12})};for(const distance of [400,1000,2500])for(const yaw of [-.3,0,.3])for(const phase of [0,.5])for(const visibility of ['uncovered','covered'])await captureCornerEvidence(page,async info=>{requests.push(info);return {file:cornerScreenshotName(info),bytes:10,sha256:'mock'};},{distance,yaw,pitch:0,phase},visibility);assert.equal(requests.length,2);assert.deepEqual(requests.map(r=>r.visibility),['uncovered','covered']);assert.ok(requests.every(r=>r.dpr===dpr&&representativeCorner(r)));assert.equal(requests[0].backing[0],1000*dpr);}});
  await check('Evidence duration is explicit and measured independently of surrounding work',async()=>{let time=100;const r=await captureCornerEvidence({evaluate:async()=>({dpr:2})},async()=>{time+=73;return {file:'mock.png'};},{distance:1000,yaw:0,phase:0},'uncovered',()=>time);assert.equal(r.elapsedMs,73);assert.equal(r.file,'mock.png');});
@@ -707,13 +636,9 @@ const {cornerScreenshotContractChecks} = (() => {
  await check('Naming rejects wrong case, unknown phase and invalid DPR',()=>{for(const c of [{distance:400,yaw:0,phase:0,visibility:'uncovered',dpr:1},{distance:1000,yaw:0,phase:.5,visibility:'covered',dpr:2},{distance:1000,yaw:0,phase:0,visibility:'other',dpr:1},{distance:1000,yaw:0,phase:0,visibility:'covered',dpr:NaN}])assert.throws(()=>cornerScreenshotName(c));assert.equal(cornerScreenshotName({distance:1000,yaw:0,phase:0,visibility:'covered',dpr:2}),'spline-corner-dpr2-d1000-yaw0-phase0-covered.png');});
  return {pass:true,checks,native:false,note:'Behavioral helper contract only. No screenshot or GPU run was performed.'};
 }
-  return {cornerScreenshotContractChecks};
-})();
-export {cornerScreenshotContractChecks};
 
-// --- diagnostic-pixels-contract.mjs ---
-const {diagnosticPixelsContractChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Diagnostic pixels contract
+const {diagnosticPixelsContractChecks} = (() => {
   const sha=b=>createHash('sha256').update(b).digest('hex');
 async function diagnosticPixelsContractChecks(html){
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');

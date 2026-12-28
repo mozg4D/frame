@@ -197,8 +197,6 @@ public:
     const std::string& text() const { return text_; }
     u64 epoch() const { return epoch_; }
     u64 revision() const { return revision_; }
-    bool canUndo() const { return !undoStack_.empty(); }
-    bool canRedo() const { return !redoStack_.empty(); }
     size_t undoDepth() const { return undoStack_.size(); }
     size_t redoDepth() const { return redoStack_.size(); }
     static size_t utf16CodeUnitCount(std::string_view s) {

@@ -12,12 +12,10 @@ import {createHash} from "node:crypto";
 import {extractBetween, findCode, hasCode} from "./source-extract.mjs";
 import fs from "node:fs";
 
-// --- documentation-sync.mjs ---
+// Documentation sync
 export async function documentationSyncChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const checks=[];function check(name,fn){fn();checks.push(name);}
 function setup(text='abcdef'){const sent=[],states=[],s=session({send:m=>sent.push(m),changed:m=>states.push(m)});s.snapshot({text,version:'scene:0'});return {s,sent,states};}
 check('disjoint edits rebase without replacing either author',()=>{assert.equal(rebase('abcdef','Abcdef','abcdeF'),'AbcdeF');assert.equal(rebase('abcdef','abcdeF','Abcdef'),'AbcdeF');assert.throws(()=>rebase('abc','aXbc','aYbc'),/overlap/);});
@@ -30,19 +28,15 @@ check('clean editor follows scene switch and stale snapshots ignored',()=>{const
 check('failure and disconnect retain unsaved text',()=>{const {s}=setup();s.input('local');s.reply({id:1,ok:false,error:'too large'});assert.equal(s.state.draft,'local');assert.match(s.state.fault,/too large/);s.disconnect();assert.equal(s.state.draft,'local');});
 check('whitespace normalization acknowledgement does not loop',()=>{const {s,sent}=setup();s.input(' \n');s.reply({id:1,ok:true,state:{text:'',version:'scene:1'}});assert.equal(s.state.draft,'');assert.equal(sent.length,1);});
 console.log(JSON.stringify({pass:true,checks},null,2));
-    return finalizeCapturedScript("documentationSync", _logs, _exitCode);
+    return finalizeCapturedScript("documentationSync", _logs);
   })();
 }
 
-// --- documentation-button-state.mjs ---
+// Documentation button state
 export async function documentationButtonStateChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // CPU regression for markup and host visibility. Does not qualify native UI/GPU.
-
-
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const markup = html.match(/<button\b[^>]*id="btnDocs"[^>]*>[\s\S]*?<\/button>/)?.[0];
@@ -73,21 +67,15 @@ assert.notEqual(opened[0].name, opened[1].name, 'New popup gets a fresh connecti
 const ms = performance.now() - start;
 assert.ok(ms < 1000, 'Visibility and window lifecycle complete within 1000 ms');
 console.log(JSON.stringify({pass: true, assertions: 17, ms, budgetMs: 1000, scope: 'CPU markup and host lifecycle; not native browser/GPU'}, null, 2));
-    return finalizeCapturedScript("documentationButtonState", _logs, _exitCode);
+    return finalizeCapturedScript("documentationButtonState", _logs);
   })();
 }
 
-// --- documentation-empty-editor.mjs ---
+// Documentation empty editor
 export async function documentationEmptyEditorChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Actual editor module and sync with minimal CPU DOM/port fixtures. No GPU claim.
-
-
-
-
 
 class Target {
   listeners = new Map();
@@ -133,20 +121,15 @@ check('No old draft is submitted to newer scene', sent.length, 4);
 const ms = performance.now() - start;
 check('Empty-document lifecycle completes within 1000 ms', ms < 1000);
 console.log(JSON.stringify({pass: true, checks, ms, budgetMs: 1000, scope: 'Actual editor and sync with CPU DOM/port fixtures'}, null, 2));
-    return finalizeCapturedScript("documentationEmptyEditor", _logs, _exitCode);
+    return finalizeCapturedScript("documentationEmptyEditor", _logs);
   })();
 }
 
-// --- documentation-geometry.mjs ---
+// Documentation geometry
 export async function documentationGeometryChecks() {
   return (async (performance) => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Window preference policy and lifecycle without a browser or document data.
-
-
-
 
 const key='frame-docs-window-v1', checks=[];
 const check=(name,actual,expected=true)=>{assert.deepEqual(actual,expected,name);checks.push(name);};
@@ -185,16 +168,14 @@ f=fixture(saved);let resized;f.host.resizeTo=(w,h)=>resized=[w,h];installDocumen
 f=fixture({...saved,width:1660,height:1220});let zoomSize;f.host.resizeTo=(w,h)=>zoomSize=[w,h];installDocumentationGeometry(f.host);check('Zoomed-out content larger than outer window keeps valid bounds',zoomSize,[846,649]);
 const p=fixture(saved),start=performance.now();for(let i=0;i<10000;i++)documentationWindowFeatures(p.host);const ms=performance.now()-start;check('10000 complete preference restores stay within 1000 ms',ms<1000);
 console.log(JSON.stringify({pass:true,assertions:checks.length,checks,timings:[{name:'10000 preference restores',ms,budgetMs:1000}],scope:'CPU geometry policy/lifecycle; not OS popup placement'},null,2));
-    return finalizeCapturedScript("documentationGeometry", _logs, _exitCode);
+    return finalizeCapturedScript("documentationGeometry", _logs);
   })(_imp1_performance);
 }
 
-// --- documentation-close.mjs ---
+// Documentation close
 export async function documentationCloseChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Actual host module + real MessageChannel, synthetic popup lifecycle only.
 
 
@@ -217,16 +198,14 @@ await check('Reopened child cannot be mistaken for the closed child of an old se
 await check('Parent closure aborts rather than authorizes the file operation',async()=>{const f=fixture();try{const p=assert.rejects(f.api.seal({mode:'save',epoch:'epoch',close:f.close}),/Main scene connection closed/);f.host.fire('pagehide');await p;assert.equal(f.closes,1);}finally{f.cleanup();}});
 await check('Late write from a closed child cannot mutate documentation',async()=>{let release,entered,mutations=0;const started=new Promise(r=>entered=r),wait=new Promise(r=>release=r);const f=fixture(async(args,guard)=>{entered();await wait;guard();mutations++;return {text:args.text,version:'epoch:1'};});try{f.child.port.postMessage({kind:'write',id:1,text:'late draft',version:'epoch:0'});await started;const seal=f.api.seal({mode:'save',epoch:'epoch',close:f.close});f.child.closed=true;assert.equal(await seal,null);release();await pause(10);assert.equal(mutations,0);assert.equal(f.closes,1);}finally{release();f.cleanup();}});
 console.log(JSON.stringify({pass:true,assertions:checks.length,checks},null,2));
-    return finalizeCapturedScript("documentationClose", _logs, _exitCode);
+    return finalizeCapturedScript("documentationClose", _logs);
   })();
 }
 
-// --- documentation-history.mjs ---
+// Documentation history
 export async function documentationHistoryChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const checks=[];const check=(name,actual,expected)=>{assert.deepEqual(actual,expected,name);checks.push(name);};
 const s=(start,end=start)=>({start,end,direction:'none'});
 let h=history();h.reset('');let text='',time=0;
@@ -260,20 +239,15 @@ timings.push({name:'128 completed 1-MiB document history writes',ms:performance.
 begin=performance.now();large.remote('PRE'+current);timings.push({name:'Remote transform across 128 entries at document limit',ms:performance.now()-begin,budgetMs:100});
 begin=performance.now();for(let i=0;i<128;i++)assert.ok(large.step());timings.push({name:'128 completed history undo operations',ms:performance.now()-begin,budgetMs:1000});
 for(const t of timings)assert.ok(t.ms<t.budgetMs,t.name);assert.equal(large.state.text,'PRE'+base);console.log(JSON.stringify({pass:true,oracleUndoRedoChecks:1000,timings},null,2));
-    return finalizeCapturedScript("documentationHistory", _logs, _exitCode);
+    return finalizeCapturedScript("documentationHistory", _logs);
   })();
 }
 
-// --- documentation-history-editor.mjs ---
+// Documentation history editor
 export async function documentationHistoryEditorChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Actual editor module, with native-like event/port ordering in a CPU fixture.
-
-
-
 
 class Target {listeners=new Map();addEventListener(n,fn){const a=this.listeners.get(n)||[];a.push(fn);this.listeners.set(n,a);}fire(n,e={}){for(const f of this.listeners.get(n)||[])f(e);}}
 const win=new Target(),area=new Target(),sent=[],saved=new Map(),status={dataset:{},hidden:true};
@@ -305,21 +279,15 @@ check('Composition submitted its final text',sent.at(-1).text,'漢');
 // Faulted draft remains copy-only, including Ctrl-Z.
 receive({kind:'reply',id:sent.at(-1).id,ok:false,code:'FAIL',error:'blocked'});const retained=area.value;key('z');check('Copy-only fault cannot be undone into silent data loss',area.value,retained);check('Faulted draft still has rescue data',saved.has('frame-docs-draft-v1'),true);
 console.log(JSON.stringify({pass:true,assertions:checks.length,checks},null,2));
-    return finalizeCapturedScript("documentationHistoryEditor", _logs, _exitCode);
+    return finalizeCapturedScript("documentationHistoryEditor", _logs);
   })();
 }
 
-// --- documentation-history-ime.mjs ---
+// Documentation history IME
 export async function documentationHistoryImeChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // CPU event-ordering checks. Not an OS IME qualification.
-
-
-
-
 
 class Target {listeners=new Map();addEventListener(n,f){const a=this.listeners.get(n)||[];a.push(f);this.listeners.set(n,a);}fire(n,e={}){for(const f of this.listeners.get(n)||[])f(e);}}
 function setup(initial='') {const win=new Target(),area=new Target(),sent=[],saved=new Map(),status={dataset:{},hidden:true};let h;
@@ -336,20 +304,17 @@ for(const order of ['end-before-final-input','final-input-before-end']){const f=
 {const f=setup('base');f.area.fire('compositionstart');f.insert('漢');f.snapshot('REMOTE base');f.area.fire('compositionend');await wait();assert.equal(f.area.value,'REMOTE base漢');f.undo();assert.equal(f.area.value,'REMOTE base');console.log('Remote rebase across IME and undo PASS');}
 {const f=setup();f.area.fire('compositionstart');f.insert('漢');f.area.fire('compositionend');f.area.fire('compositionstart');f.insert('字');f.area.fire('compositionend');await wait();f.undo();assert.equal(f.area.value,'漢');f.undo();assert.equal(f.area.value,'');console.log('Back-to-back composition same event turn PASS');}
 {const f=setup('base');f.area.fire('compositionstart');f.insert('漢');f.snapshot('REMOTE base');f.area.fire('compositionend');const before={text:f.area.value,start:f.area.selectionStart,end:f.area.selectionEnd};f.area.fire('compositionstart');assert.deepEqual({text:f.area.value,start:f.area.selectionStart,end:f.area.selectionEnd},before);f.insert('字');f.area.fire('compositionend');await wait();assert.equal(f.area.value,'REMOTE base漢字');f.undo();assert.equal(f.area.value,'REMOTE base漢');f.undo();assert.equal(f.area.value,'REMOTE base');console.log('New composition retains hold and both undo steps across remote PASS');}
-    return finalizeCapturedScript("documentationHistoryIme", _logs, _exitCode);
+    return finalizeCapturedScript("documentationHistoryIme", _logs);
   })();
 }
 
-// --- documentation-history-memory.mjs ---
+// Documentation history memory
 export async function documentationHistoryMemoryChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // CPU-only retention regression. A tiny history patch must not retain 128 old documents.
-
-
-
 
 if(!global.gc){const r=spawnSync(process.execPath,['--expose-gc',fileURLToPath(import.meta.url)],{encoding:'utf8'});process.stdout.write(r.stdout);process.stderr.write(r.stderr);process.exit(r.status??1);}
 const h=history(),size=1048576,start=500000;let text='x'.repeat(size);h.reset(text);text.charCodeAt(size-1);global.gc();const before=process.memoryUsage().heapUsed,t=performance.now();
@@ -361,36 +326,29 @@ console.log(JSON.stringify({pass:true,entries:128,payloadCharacters:8192,retaine
   })();
 }
 
-// --- documentation-history-layer-test.mjs ---
+// Documentation history layer test
 export async function documentationHistoryLayerChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Bind the history adapter to the shipped embedded editor, without reconstructing old releases.
-
-
-
 
 const raw=await readFile(new URL('../index.html',import.meta.url)),source=raw.toString('utf8').replaceAll('\r\n','\n'),checks=[];
 const embedded=source.match(/<script id="frame-documentation-editor" type="text\/plain">([\s\S]*?)<\/script>/)?.[1];
 assert.equal(inlineSource,embedded);checks.push('Adapter extracts the shipped editor without rewriting its source');
 assert.ok(inlineSource.includes(history.toString()));checks.push('Executable history helper comes verbatim from the embedded editor');
 console.log(JSON.stringify({pass:true,checks:checks.length,names:checks,sourceBindingOnly:true,behavioralChecks:'documentation-history*.mjs',hardwareGPUValidated:false}));
-    return finalizeCapturedScript("documentationHistoryLayer", _logs, _exitCode);
+    return finalizeCapturedScript("documentationHistoryLayer", _logs);
   })();
 }
 
-// --- help-f1-state.mjs ---
+// Help f1 state
 export async function helpF1StateChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const rawHTML=await readFile(new URL('../index.html',import.meta.url),'utf8'),html=rawHTML;
 const openAt=findCode(html,'function frameOpenHelp(){');assert.ok(openAt);
 const source=extractBetween(html,'function frameOpenHelp(){',"FrameViewWindows.onWindow('keydown',e=>{if(!e.target.closest"),listeners=[],dialog={open:false,opens:0,showModal(){this.open=true;this.opens++;}},menu={closes:0};
-let placements=0;const open=new Function('FrameViewWindows','$','closeMenu',source+'return frameOpenHelp;')({onWindow:(type,fn,capture)=>listeners.push({type,fn,capture}),placeUI(value){assert.strictEqual(value,dialog);placements++;}},id=>{assert.equal(id,'helpDialog');return dialog;},()=>menu.closes++);
+let placements=0;new Function('FrameViewWindows','$','closeMenu',source+'return frameOpenHelp;')({onWindow:(type,fn,capture)=>listeners.push({type,fn,capture}),placeUI(value){assert.strictEqual(value,dialog);placements++;}},id=>{assert.equal(id,'helpDialog');return dialog;},()=>menu.closes++);
 const checks=[];const check=(name,fn)=>{fn();checks.push(name);};const event=(patch={})=>({key:'F1',code:'F1',ctrlKey:false,metaKey:false,altKey:false,shiftKey:false,isComposing:false,repeat:false,defaultPrevented:false,stopped:false,preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.stopped=true;},...patch});
 check('Single capture handler precedes generic tool cancellation',()=>{assert.equal(listeners.length,1);assert.equal(listeners[0].type,'keydown');assert.equal(listeners[0].capture,true);const cancelAt=findCode(html,'window.frameEngine?.cancelPolygonTool?.();',openAt.start);assert.ok(cancelAt&&openAt.start<cancelAt.start);});
 const run=patch=>{const e=event(patch);listeners[0].fn(e);return e;};
@@ -409,16 +367,14 @@ check('Scene Control replaces the Help toolbar button',()=>{assert.ok(!html.incl
 check('F1 gives people and assistants the shared project workflow',()=>{assert.match(html,/id="frame-help-people">Unsure how to use a tool\? Ask AI\./);assert.match(html,/id="frame-help-ai">Start with <code>app\.describe<\/code>/);assert.ok(html.includes('Instance → File'));});
 const sha=s=>createHash('sha256').update(s).digest('hex');
 console.log(JSON.stringify({pass:true,checks:checks.length,names:checks,indexSHA256:sha(rawHTML),sourceMode:'actual current bytes'}));
-    return finalizeCapturedScript("helpF1State", _logs, _exitCode);
+    return finalizeCapturedScript("helpF1State", _logs);
   })();
 }
 
-// --- viewport-prompt.mjs ---
+// Viewport prompt
 export async function viewportPromptChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Exact runtime permission helper under a controlled activation model. Native prompt UI is tested separately.
 
 
@@ -440,19 +396,15 @@ let o=opening();p=o.ctx.openView(0,true);check('No popup or ownership is allocat
 o=opening();p=o.ctx.openView(0,true);o.ctx.navigator.userActivation.isActive=false;o.release();await assert.rejects(p,/Click the view icon again/);check('Expired activation gives retry instruction without blocked popup',o.opened===0);
 o=opening();p=o.ctx.openView(0,true);o.release();await assert.rejects(p,/browser blocked/);check('Resolved permission with activation reaches ordinary popup path',o.opened===1);
 const report={pass:true,checks,scope:'CPU activation model, not native permission UI',sources:{'index.html':createHash('sha256').update(source).digest('hex')}};fs.mkdirSync(new URL('results/',import.meta.url),{recursive:true});fs.writeFileSync(new URL('results/viewport-prompt-cpu.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("viewportPrompt", _logs, _exitCode);
+    return finalizeCapturedScript("viewportPrompt", _logs);
   })();
 }
 
-// --- viewport-placement.mjs ---
+// Viewport placement
 export async function viewportPlacementChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Exact runtime geometry helpers in a CPU-only host. No display permission is changed.
-
-
 
 const source=fs.readFileSync(new URL('../index.html',import.meta.url),'utf8'),vwStart=findCode(source,'const FrameViewWindows=').start,geomBlock=extractBetween(source,'const finite=','function refresh()',vwStart),openBlock=extractBetween(source,'async function open(source,requestPlacement=false)','async function command(',vwStart),checks=[],base={left:4100,top:160,width:884,height:626,outerWidth:900,outerHeight:700,screen:{left:3840,top:12,width:3840,height:2120}},screen={availLeft:0,availTop:0,availWidth:3840,availHeight:2120,isExtended:true},second={availLeft:3840,availTop:12,availWidth:3840,availHeight:2120};
 const check=(name,x)=>{assert.ok(x,name);checks.push(name)};
@@ -473,7 +425,7 @@ for(const reuse of [false,true]){const events=[],owned=new Map(),elem=()=>({clas
 
 const t=performance.now();for(let i=0;i<10000;i++)f.api.bounds(base,{screens:[screen,second]});const ms=performance.now()-t;check('10000 complete bounds calculations within 1000 ms',ms<1000);
 const report={pass:true,checks,assertions:checks.length,timings:[{name:'10000 bounds',ms,budgetMs:1000}],sources:{'index.html':createHash('sha256').update(source).digest('hex')},scope:'CPU policy, not physical monitor placement'};fs.writeFileSync(new URL('results/viewport-placement-cpu.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-    return finalizeCapturedScript("viewportPlacement", _logs, _exitCode);
+    return finalizeCapturedScript("viewportPlacement", _logs);
   })();
 }
 

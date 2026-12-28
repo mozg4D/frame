@@ -22,8 +22,8 @@ const nativeBuildSpec = {
 };
 const hardwareTests = process.env.FRAME_NATIVE_HARDWARE_TESTS || join(root, 'native/build/RelWithDebInfo/frame_tests.exe');
 const nativeDesktop = process.env.FRAME_NATIVE_DESKTOP || join(root, 'native/build/RelWithDebInfo/frame_native.exe');
-const start = new Date(), runId = start.toISOString().replaceAll(/[:.]/g, '-');
-const output = join(root, 'tests/results/comprehensive', runId);
+const start = new Date();
+const output = join(root, 'tests/results/comprehensive', scope);
 await mkdir(output, {recursive: true});
 
 export const jsCpuSuites = [
@@ -146,7 +146,6 @@ report.selection = {
 };
 if (verbose) console.log(`[complete] scope=${scope} stages=${selected.length}; hardware absence never counts as PASS`);
 const save = async () => {
-  await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2));
   await writeFile(join(root, `tests/results/comprehensive-${scope}.json`), JSON.stringify(report, null, 2));
 };
 

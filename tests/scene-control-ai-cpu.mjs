@@ -3,7 +3,6 @@ import {checkCollaborationClaims,checkOwnerActivity,checkUnknownCommand} from '.
 import assert from "node:assert/strict";
 import {webcrypto, createHash} from "node:crypto";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
-import {pathToFileURL, fileURLToPath} from "node:url";
 import {keySource, H as nativeCodec, codecSource} from "./hash-codec-fixture.mjs";
 import {extractBetween, extractFunction, extractStatement, replaceCode, extractScript, extractValue, hasCode, findCode, countCode, extractEntry} from "./source-extract.mjs";
 import {html, fragment, authorRuntime} from "./scene-data-runtime.mjs";
@@ -16,9 +15,8 @@ import fs from "node:fs";
 
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 
-// --- ai-collaboration.mjs ---
+// AI collaboration
 const {collaborationChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const aiSource=extractFunction(html,'initializeFrameAI');
 const fragment=(a,b='\n',src=aiSource)=>b==='\n'?extractStatement(src,a):extractBetween(src,a,b);
@@ -216,10 +214,8 @@ async function collaborationChecks(){
 })();
 export {collaborationChecks};
 
-// --- creation-sanity.mjs ---
-const {creationSanityCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function creationSanityCPUChecks(){
+// Creation sanity
+export async function creationSanityCPUChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
@@ -360,13 +356,9 @@ const {creationSanityCPUChecks} = await (async () => {
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
-  return {creationSanityCPUChecks};
-})();
-export {creationSanityCPUChecks};
 
-// --- scene-create-name.mjs ---
-const {sceneCreateNameCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Scene create name
+const {sceneCreateNameCPUChecks} = (() => {
   // Execute the actual API schema/validator, handler, native factory, defaults and catalogue. Only
 // unrelated editor/rendering ownership is inert; no replacement naming algorithm.
 function harness(html){
@@ -456,15 +448,9 @@ async function sceneCreateNameCPUChecks(){
 })();
 export {sceneCreateNameCPUChecks};
 
-// --- scene-control-data.mjs ---
+// Scene control data
 const {sceneControlDataChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   /** Native-runtime extraction tests. Browser, GPU, UI event delivery are not qualified. */
-
-
-
-
-
 
 const aiSource=extractFunction(html,'initializeFrameAI');
 const aiFragment=(a,b)=>b?extractBetween(aiSource,a,b):extractStatement(aiSource,a);
@@ -545,27 +531,18 @@ const report={pass:results.every(r=>r.pass),checks:results,timings,indexSHA256:c
 })();
 export {sceneControlDataChecks};
 
-// --- scene-control-data-review.mjs ---
-const {sceneControlDataReviewChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Scene control data review
   /** Independent reviewer regressions. Verbatim native helpers + synthetic inert fixtures only.
  * No browser, GPU, installation, document-supplied program execution, or live scene access.
  * Generic native render/GPU effects are inert test adapters, not hardware qualification.
  */
 
-
-
-
-
-
-
-async function sceneControlDataReviewChecks({html:providedHtml}={}){
+export async function sceneControlDataReviewChecks({html:providedHtml}={}){
 const frozenHTML=providedHtml??await readFile(new URL('../index.html',import.meta.url),'utf8');
 const readIndex=async()=>frozenHTML,sha=source=>createHash('sha256').update(source).digest('hex');
 const slice=(source,start,end)=>extractBetween(source,start,end);
 const line=(source,start)=>extractStatement(source,start),plain=value=>JSON.parse(JSON.stringify(value));
 const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
-const tick=async(n=100)=>{for(let i=0;i<n;i++)await Promise.resolve();};
 const groups=[],checks=[],started=performance.now();
 async function suite(label,html,run){assert.equal(html,frozenHTML);const rows=[],t=performance.now();const check=async(name,fn)=>{const at=performance.now();try{await fn();rows.push({name,pass:true,elapsedMs:performance.now()-at});}catch(error){rows.push({name,pass:false,error:error.stack,elapsedMs:performance.now()-at});}};await run(check);checks.push(...rows);groups.push({label,passed:rows.filter(r=>r.pass).length,failed:rows.filter(r=>!r.pass).length,elapsedMs:performance.now()-t});}
 
@@ -599,7 +576,7 @@ await suite('independent-data-probes',html,async check=>{
 
 {
 const html=await readIndex(),service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),duplicate=slice(html,'async function duplicateGizmoObjects(g){','    let nativeClipboard='),remapper=line(html,'function remapAuthoring(');
-const A='a'.repeat(32),B='b'.repeat(32),C='c'.repeat(32),D='d'.repeat(32),E='e'.repeat(32),Z='f'.repeat(32);
+const A='a'.repeat(32), B='b'.repeat(32), C='c'.repeat(32), D='d'.repeat(32), Z='f'.repeat(32);
 const rec=(id,text,refs=[])=>({id,revision:0,name:'Inert',kind:'source',refs,payload:{language:'text',text}}),envelope=records=>({version:1,revision:0,records});
 function env(currentRoot,clipRoot){let root=currentRoot,objects=[],selection=[],count=0;const scene={meshes:[],records:new Map()},renderer={},nodes=[],c={scene,renderer,nodes,objectSelection:selection,FrameHash:{K:{parameters:'root',camera:'camera'},newId:()=>String(++count).padStart(32,'0')},snapshotFrames:()=>[],restoreFrames:()=>{},poseObjects:()=>objects,selectedRoots:()=>selection,objectDescendants:(h,list=objects)=>[h],copyAppearanceTags:()=>[],selectionFrame:()=>null,FrameAuthorData:null,FramePlugins:null,FrameWasmCore:globalThis.frameWasm,cameraConfig:()=>null,frameBatchDepth:0,undoBusy:false,installNativeRecords:specs=>{objects=specs;},publishTopology:()=>{},notifyObjects:()=>{},syncReplicas:()=>{},selectObjects:async(_indices,{objectHashes})=>{selection=objectHashes;},draw:()=>{},undoRAM:[],undoBytes:0,undoReservedBytes:0,RAM_UNDO_LIMIT:100,metaRedo:[],window:{},morphStates:new Map(),discardRecord:()=>{},releaseMetadataAction:()=>{},disposeMesh:()=>{},releaseMorphState:()=>{},crypto:webcrypto};
  const services=new Function('FrameHash','nodes','commit','frameSyncEngineVisibility','crypto','definitions','FramePlugins','timelineFrame',service+';return {FrameAuthorData,FrameFields};')(nativeCodec,nodes,fn=>fn(),()=>{},webcrypto,{}, {owner:()=>null,referenceField:()=>false},0);c.FrameAuthorData=services.FrameAuthorData;c.FrameAuthorData.attach(()=>root,v=>root=v);
@@ -743,11 +720,8 @@ await suite('independent-open-lifecycle-probes',html,async check=>{
 
 return {pass:checks.every(r=>r.pass),indexSHA256:sha(frozenHTML),groups,checks,elapsedMs:performance.now()-started,browserVerified:false,gpuVerified:false,sceneProgramsExecuted:false,scope:'Independent CPU native-extraction regressions; no complete UI/GPU/application qualification.'};
 }
-  return {sceneControlDataReviewChecks};
-})();
-export {sceneControlDataReviewChecks};
 
-// --- scene-data-docs-barrier.mjs ---
+// Scene data docs barrier
 export async function sceneDataDocsBarrierChecks() {
   const commandCore=await loadActualBrowserFrameWasmCore();
   return (async () => {
@@ -756,10 +730,6 @@ export async function sceneDataDocsBarrierChecks() {
     const process = createScopedProcess(code => { _exitCode = code; });
     // Execute the shipped FIFO and registry admission with controllable Doc leases.
 // Native data validation/history are covered by the companion data suites.
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const ai=extractFunction(html,'initializeFrameAI');
@@ -820,17 +790,13 @@ await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeF
   })();
 }
 
-// --- scene-parameters.mjs ---
+// Scene parameters
 export async function sceneParametersChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Shipped scalar parameter resolver/registry, no browser or GPU substitution.
-
-
-
-
 
 const aiSource=extractFunction(html,'initializeFrameAI');
 const aiFragment=(a,b)=>b?extractBetween(aiSource,a,b):extractStatement(aiSource,a);
@@ -887,7 +853,7 @@ const report={pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash
   })();
 }
 
-// --- scene-reservations.mjs ---
+// Scene reservations
 export async function sceneReservationsChecks() {
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   return (async () => {
@@ -895,10 +861,6 @@ export async function sceneReservationsChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     // Document-lifetime author identity reservations: actual native publication helpers.
-
-
-
-
 
 const A='a'.repeat(32),B='b'.repeat(32),R='c'.repeat(32),id=n=>n.toString(16).padStart(32,'0');
 const record=(rid=R,text='original')=>({id:rid,revision:0,name:'Source',kind:'source',refs:[],payload:{language:'text',text}}),envelope=(records=[],retired=[])=>({version:1,revision:0,records,...retired.length?{retired}:{}});
@@ -938,7 +900,7 @@ const report={pass:checks.every(c=>c.pass),checks,indexSHA256:createHash('sha256
   })();
 }
 
-// --- scene-authoring-startup.mjs ---
+// Scene authoring startup
 export async function sceneAuthoringStartupChecks() {
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   return (async () => {
@@ -947,9 +909,6 @@ export async function sceneAuthoringStartupChecks() {
     const process = createScopedProcess(code => { _exitCode = code; });
     // Actual scene construction, root attachment and native records installation.
 // GPU buffer calls are explicit CPU fixtures; this does not qualify GPU startup.
-
-
-
 
 const A='a'.repeat(32),R='c'.repeat(32),data={version:1,revision:0,records:[{id:R,revision:0,name:'Stored',kind:'source',refs:[],payload:{language:'text',text:'inert'}}]};
 const codec=new Function(fragment('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
@@ -980,12 +939,10 @@ const report={pass:checks.every(c=>c.pass),checks,indexSHA256:createHash('sha256
   })();
 }
 
-// --- scene-startup-diagnostics.mjs ---
+// Scene startup diagnostics
 export async function sceneStartupDiagnosticsChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     // Test-only browser report collection/classification, no browser launch.
 
 
@@ -999,14 +956,12 @@ assert.equal(sceneDataStartupStatus({session:undefined,diagnostics:null,startupE
 assert.equal(sceneDataStartupStatus({session:{},diagnostics:{dataset:{ready:'error',operationError:'No WebGPU adapter found.'}},startupErrors:['TypeError: unrelated app exception']}), 'failed');checks.push('Actual page errors cannot be masked by unavailable-adapter classification');
 const unavailable=await sceneDataStartupDiagnostics({evaluate:async()=>{throw Error('Page closed before capture');}});assert.equal(unavailable.readError.message,'Page closed before capture');assert.equal(sceneDataStartupStatus({session:{},diagnostics:unavailable,startupErrors:[]}), 'failed');checks.push('Diagnostic capture failure is explicit and never converted to pass');
 console.log(JSON.stringify({pass:true,checks,browserVerified:false,gpuVerified:false},null,2));
-    return finalizeCapturedScript("sceneStartupDiagnostics", _logs, _exitCode);
+    return finalizeCapturedScript("sceneStartupDiagnostics", _logs);
   })();
 }
 
-// --- scene-documentation.mjs ---
-const {sceneDocumentationChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function sceneDocumentationChecks(){
+// Scene documentation
+export async function sceneDocumentationChecks(){
     globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'const FrameDocumentation=','const FrameUVWindow='),factory=new Function(source+'return FrameDocumentation;')(),checks=[],start=performance.now();
 const check=(name,fn)=>{fn();checks.push({name,pass:true});};
@@ -1023,11 +978,8 @@ check('native imported metadata normalizes whitespace and preserves other author
 check('merge stages document after successful geometry flush and never copies clipboard root docs',()=>{const mergeSrc=extractFunction(html,'mergeFile');assert.ok(hasCode(mergeSrc,'if(!options.clipboard)'));const m1=findCode(mergeSrc,'FrameDocumentation.merge'),m2=findCode(mergeSrc,'await uploadAndCompute'),m3=findCode(mergeSrc,'await FrameSpline.flush()'),m4=findCode(mergeSrc,'importText(mergedDocumentation)');assert.ok(m1&&m2&&m1.start<m2.start);assert.ok(m3&&m4&&m3.start<m4.start);assert.ok(hasCode(mergeSrc,'authorMapping=new Map(plan.objects.map'));assert.ok(hasCode(mergeSrc,'FrameDocumentation.merge(checkedText,importedDocumentation,authorMapping)'));});
 const elapsedMs=performance.now()-start;assert.ok(elapsedMs<2000);return {pass:true,checks,elapsedMs,budgetMs:2000,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};
 }
-  return {sceneDocumentationChecks};
-})();
-export {sceneDocumentationChecks};
 
-// --- scene-field-writes.mjs ---
+// Scene field writes
 export async function sceneFieldWritesChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
@@ -1062,12 +1014,10 @@ const report={pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash
   })();
 }
 
-// --- scene-program-runtime.mjs ---
+// Scene program runtime
 export async function sceneProgramRuntimeChecks() {
   return (async (performance) => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const source=extractFunction(html,'frameJsonStringBytes')+'\n'+extractFunction(html,'createSceneProgramRuntime');
 const createSceneProgramRuntime=Function(keySource+'\n'+source+'\nreturn createSceneProgramRuntime;')();
@@ -1245,16 +1195,14 @@ await test('cooperative Worker stop retains reserved bounded admission at SDK re
 console.log(JSON.stringify({passed:true,assertions:count,timings,sourceSHA256:createHash('sha256').update(source).digest('hex'),scope:'CPU native ESM and actual Node Workers; no browser, WebGPU, Frame UI or HASH qualification'},null,2));
 await writeFile(new URL('./results/scene-program-runtime.json',import.meta.url),JSON.stringify({passed:true,assertions:count,timings,sourceSHA256:createHash('sha256').update(source).digest('hex')},null,2));
 } finally {for(const adapter of workerAdapters)adapter.terminate();}
-    return finalizeCapturedScript("sceneProgramRuntime", _logs, _exitCode);
+    return finalizeCapturedScript("sceneProgramRuntime", _logs);
   })(_imp1_performance);
 }
 
-// --- scene-program-plans.mjs ---
+// Scene program plans
 export async function sceneProgramPlansChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=fs.readFileSync(new URL('../index.html',import.meta.url),'utf8');
 const code=extractFunction(html,'createSceneProgramPlans'),create=new Function('crypto',keySource+'\n'+code+';return createSceneProgramPlans;')(webcrypto),A='a'.repeat(32),B='b'.repeat(32),S='1'.repeat(32),D='2'.repeat(32),I='3'.repeat(32),K='4'.repeat(32),checks=[];
 const src=(text='export function activate(ctx){return {read:()=>ctx.owner}}')=>({id:S,revision:0,name:'Source',kind:'source',refs:[],payload:{language:'javascript',text}}),descriptor=(patch={})=>({id:D,revision:0,name:'Example',kind:'opaque',refs:[{kind:'record',owner:'scene',id:S},{kind:'field',owner:A,field:'param:size x'}],payload:{format:'frame.scene-control',version:1,data:{source:0,context:'main',start:'manual',bindings:{size:1},...patch}}});
@@ -1280,14 +1228,12 @@ check('Document retirement exposes no active plans',()=>{doc={token:'doc-b',read
 check('Shared frameValueKey helper is deduplicated and injected into worker factories',()=>{assert.equal((html.match(/function\s+frameValueKey\b/g)||[]).length,2);assert.ok(!hasCode(code,'function frameValueKey('));assert.ok(hasCode(html,'frameValueKey.toString()'));});
 check('GPU Path Tracer runtime is shipped with native environment and shader modules',()=>{assert.ok(hasCode(html,'function createFramePathTracer('));assert.ok(hasCode(html,'function decodeRGBE(bytes)'));});
 console.log(JSON.stringify({pass:true,checks},null,2));
-    return finalizeCapturedScript("sceneProgramPlans", _logs, _exitCode);
+    return finalizeCapturedScript("sceneProgramPlans", _logs);
   })();
 }
 
-// --- scene-refresh-work.mjs ---
-const {sceneRefreshWorkChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function sceneRefreshWorkChecks(){
+// Scene refresh work
+export async function sceneRefreshWorkChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const line=start=>extractStatement(html,start);
  const counts={},count=name=>(...args)=>{counts[name]=(counts[name]||0)+1;return args;};
@@ -1311,9 +1257,6 @@ const {sceneRefreshWorkChecks} = await (async () => {
  checks.push({name:'100 Scene Control refreshes perform exactly 100 native synchronizations',pass:true});
  return {pass:true,checks,counts,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};
 }
-  return {sceneRefreshWorkChecks};
-})();
-export {sceneRefreshWorkChecks};
 
 export const sceneControlAiCpuStages = [
   {id: "aiCollaborationCPU", run: collaborationChecks},

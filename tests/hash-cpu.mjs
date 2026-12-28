@@ -1,10 +1,10 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import {H, codecSource, FrameValue} from "./hash-codec-fixture.mjs";
-import {extractFunction, extractBetween, extractStatement, replaceCode, hasCode} from "./source-extract.mjs";
+import {extractFunction, extractBetween, extractStatement, replaceCode} from "./source-extract.mjs";
 import {execFileSync} from "node:child_process";
-import {fileURLToPath, pathToFileURL} from "node:url";
+import {fileURLToPath} from "node:url";
 import {join} from "node:path";
 import {randomBytes, createHash, webcrypto} from "node:crypto";
 import {authorRuntime,frameWasm} from "./scene-data-runtime.mjs";
@@ -12,12 +12,10 @@ import vm from "node:vm";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {readFileSync} from "node:fs";
 
-// --- hash-native-state.mjs ---
+// HASH native state
 export async function hashNativeStateChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const value={name:'\ufeffРусский 😀\n\t',empty:'',surrogates:'\ud800x\udfff',nullable:null,missing:undefined,flags:[true,false],numbers:[0,-0,Math.PI,Number.MIN_VALUE,Number.MAX_SAFE_INTEGER,-Number.MAX_SAFE_INTEGER,Infinity,-Infinity,NaN],typed:new Float64Array([0,-0,1/3]),bytes:new Uint8Array([0,255,13]),nested:[{name:'\ufeffРусский 😀\n\t'}]};
 assert.deepEqual(H.values.decode(H.values.encode(value)),value);
@@ -36,11 +34,11 @@ const repeated={nodes:Array.from({length:1000},(_,i)=>({name:'Object',visible:tr
 assert(H.snapshot(repeated).byteLength<JSON.stringify(repeated).length,'Repeated authoring keys must be interned');
 for(const symbol of ['snapshot','checkpoint','restore','frameUndoUI']){const fn=extractFunction(html,symbol);assert(!/JSON\./.test(fn),symbol+' cannot use JSON');}
 console.log({pass:true,checks:14,historyBytes:snapshot.byteLength,nativeType:H.T.value});
-    return finalizeCapturedScript("hashNativeState", _logs, _exitCode);
+    return finalizeCapturedScript("hashNativeState", _logs);
   })();
 }
 
-// --- hash-bulk-reader.mjs ---
+// HASH bulk reader
 export async function hashBulkReaderChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
@@ -83,12 +81,10 @@ console.log(JSON.stringify({pass:true,metadataRecords:rows.length,inputBytes:fil
   })();
 }
 
-// --- hash-binary-contract.mjs ---
+// HASH binary contract
 export async function hashBinaryContractChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const root=fileURLToPath(new URL('../',import.meta.url)),paths=execFileSync('git',['ls-files','-z','--','*.hash'],{cwd:root,encoding:'utf8'}).split('\0').filter(Boolean);
 let metadataRecords=0;
 for(const path of paths){const input=H.reader(new Blob([await readFile(join(root,path))])),index=await input.index(),owners=index.get(H.K.all)?await input.read(index.get(H.K.all)):[],addresses=[H.K.parameters,...owners.map(h=>H.address(h,'parameters'))];
@@ -96,13 +92,12 @@ for(const path of paths){const input=H.reader(new Blob([await readFile(join(root
 const html=await readFile(join(root,'index.html'),'utf8'),reader=extractFunction(html,'nativeDecodePlan');
 assert(!/JSON\.(?:parse|stringify)/.test(reader),'HASH admission cannot contain a JSON codec');assert(!html.includes('binaryValues'),'No legacy plugin JSON migration is retained');
 console.log({pass:true,files:paths.length,binaryMetadataRecords:metadataRecords});
-    return finalizeCapturedScript("hashBinaryContract", _logs, _exitCode);
+    return finalizeCapturedScript("hashBinaryContract", _logs);
   })();
 }
 
-// --- hash-save-streaming.mjs ---
-const {hashSaveStreamingChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// HASH save streaming
+const {hashSaveStreamingChecks} = (() => {
   const createFrameHashWriteBatch=Function(codecSource+'return createFrameHashWriteBatch;')();
 
 async function hashSaveStreamingChecks(){
@@ -190,15 +185,9 @@ async function hashSaveStreamingChecks(){
 })();
 export {hashSaveStreamingChecks};
 
-// --- hash-parent-membership.mjs ---
+// HASH parent membership
 const {hashParentMembershipChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Actual native preflight with explicit inert adapters; no GPU or alternate scene model.
-
-
-
-
-
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 function section(start,end='\n'){return end==='\n'?extractStatement(html,start):extractBetween(html,start,end);}
@@ -254,10 +243,8 @@ async function hashParentMembershipChecks(){
 })();
 export {hashParentMembershipChecks};
 
-// --- hash-best-effort.mjs ---
-const {hashBestEffortChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function hashBestEffortChecks(){
+// HASH best effort
+export async function hashBestEffortChecks(){
  const {FrameAuthorData}=authorRuntime();const runtimeFunction=(...args)=>new Function('FrameAuthorData',...args).bind(null,FrameAuthorData);
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const section=(a,b)=>extractBetween(html,a,b),line=a=>extractStatement(html,a),check=(name,fn)=>{fn();checks.push(name);};
@@ -343,19 +330,11 @@ const {hashBestEffortChecks} = await (async () => {
  return {pass:true,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};
  }catch(error){return {pass:false,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),error:error.stack};}
 }
-  return {hashBestEffortChecks};
-})();
-export {hashBestEffortChecks};
 
-// --- hash-docs-lifecycle.mjs ---
-const {hashDocsLifecycleChecks} = await (async () => {
+// HASH docs lifecycle
+const {hashDocsLifecycleChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   /** CPU-only fault injection against verbatim runtime functions. No browser or GPU validation. */
-
-
-
-
-
 
 const indexURL=new URL('../index.html',import.meta.url);
 const plain=x=>JSON.parse(JSON.stringify(x));
@@ -407,7 +386,7 @@ async function hashDocsLifecycleChecks(){
   for(const mode of ['eager','queued','post-settle']){let ran=0,stopped=0;const c={FrameWasmCore:frameWasm,copy:structuredClone,FrameValue,$:()=>({hidden:true}),nativeIOBusy:mode==='eager',tail:Promise.resolve(),sequence:0,tools:new Map([['animation.pause',{inputSchema:{},annotations:{readOnlyHint:false},run:()=>ran++}]]),validate:()=>{},json:x=>x,stop:()=>stopped++,fail:(code,msg)=>{throw Object.assign(Error(msg),{code});},settle:async()=>{c.nativeIOBusy=true;},window:{dispatchEvent:()=>{}},CustomEvent:class {}};c.scene={};c.FrameAuthorData=authorRuntime().FrameAuthorData;c.FrameAuthorData.installed();vm.createContext(c);vm.runInContext(fragment('let documentationWindow=null;','      async function settleDocument')+apiSource,c);const [operation,,inputSchema]=vm.runInContext("commandCatalog['animation.pause']",c);Object.assign(c.tools.get('animation.pause'),{operation,inputSchema});const pending=c.call('animation.pause');if(mode==='queued')c.nativeIOBusy=true;await assert.rejects(pending,e=>e.code==='BUSY');assert.equal(ran,0);if(mode==='eager')assert.equal(stopped,0);}
  });
  await check('Scene reset handler notifies Docs only after nodes and parents are rebuilt',async()=>{
-  const source=fragment("FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'");let reset=0,serial=0;const c={copy:structuredClone,FrameValue,$:()=>({hidden:true}),nodes:[{nativeHash:'obsolete'}],selected:new Set(),selectedTags:new Set(),frameChannels:new Map(),frameCurves:{ranges:new Map(),timeSeen:new Map()},FrameProjectFile:{reset:()=>{}},FramePlugins:{hooks:()=>[]},FrameMorph:{closePose:()=>{}},FramePluginRecords:{collect:()=>{}},frameChangedMaterials:new Set(),frameShareBoundMaterials:()=>{},frameInstallMaterialState:()=>{},frameRestoreChannels:()=>{},frameUIMaterialSlots:()=>new Map(),frameUITags:x=>x,frameRestoreAuthoring:()=>{},render:()=>{},$:()=>({}),create:(type,parent,name)=>{const n={id:++serial,type,parent,name};c.nodes.push(n);return n;},window:{addEventListener:(name,fn)=>c.handler=fn,frameDocumentation:{reset:()=>{reset++;assert.equal(c.nodes.length,2);const child=c.nodes.find(n=>n.nativeHash==='child'),parent=c.nodes.find(n=>n.nativeHash==='parent');assert.equal(child.parent,parent.id);assert.equal(parent.parent,null);}}}};
+  const source=fragment("FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'");let reset=0,serial=0;const c={copy:structuredClone,FrameValue,nodes:[{nativeHash:'obsolete'}],selected:new Set(),selectedTags:new Set(),frameChannels:new Map(),frameCurves:{ranges:new Map(),timeSeen:new Map()},FrameProjectFile:{reset:()=>{}},FramePlugins:{hooks:()=>[]},FrameMorph:{closePose:()=>{}},FramePluginRecords:{collect:()=>{}},frameChangedMaterials:new Set(),frameShareBoundMaterials:()=>{},frameInstallMaterialState:()=>{},frameRestoreChannels:()=>{},frameUIMaterialSlots:()=>new Map(),frameUITags:x=>x,frameRestoreAuthoring:()=>{},render:()=>{},$:()=>({}),create:(type,parent,name)=>{const n={id:++serial,type,parent,name};c.nodes.push(n);return n;},window:{addEventListener:(name,fn)=>c.handler=fn,frameDocumentation:{reset:()=>{reset++;assert.equal(c.nodes.length,2);const child=c.nodes.find(n=>n.nativeHash==='child'),parent=c.nodes.find(n=>n.nativeHash==='parent');assert.equal(child.parent,parent.id);assert.equal(parent.parent,null);}}}};
   c.frameSetSceneFileName=name=>{c.sceneFileName=name;};c.FrameViewWindows={onWindow:(...args)=>c.window.addEventListener(...args)};c.FrameAuthorData=authorRuntime().FrameAuthorData;vm.createContext(c);vm.runInContext(source,c);c.handler({detail:{name:'new.hash',objects:[{hash:'child',parent:'parent',type:1,flags:3},{hash:'parent',type:0,flags:3}]}});assert.equal(reset,1);
  });
  await check('Successful copy history excludes rollback-only appearance snapshots',async()=>{
@@ -481,12 +460,10 @@ async function hashDocsLifecycleChecks(){
 })();
 export {hashDocsLifecycleChecks};
 
-// --- hash-physical-record-count.mjs ---
+// HASH physical record count
 export async function hashPhysicalRecordCountChecks() {
   return (async (performance) => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const source=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=');
 class MillionRows extends Map {
@@ -508,11 +485,11 @@ await assert.rejects(codec.index(new Blob([header(1),new Uint8Array(25)])),/Trun
 await assert.rejects(codec.index(new Blob([header(1,1n)])),/Invalid HASH record size/);
 assert(performance.now()-started<1500,'Small header validation exceeded 1.5 seconds');
 console.log('HASH physical count and native header integrity: PASS');
-    return finalizeCapturedScript("hashPhysicalRecordCount", _logs, _exitCode);
+    return finalizeCapturedScript("hashPhysicalRecordCount", _logs);
   })(_imp1_performance);
 }
 
-// --- export-streaming-sha256-cpu.mjs ---
+// Export streaming sha256
 export async function exportStreamingSha256Checks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);

@@ -39,8 +39,6 @@ public:
     }
 
     u32 atlasSrvIndex() const { return gpuAtlas_.srvIndex; }
-    f32 currentScale() const { return currentScale_; }
-    u32 rasterizedCount() const { return rasterizedCount_; }
 
     // Standalone CPU test helper (verifies Direct2D SVG/gradient rasterization without needing DX12 upload)
     static bool testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels, u32* outLitRgbPixels = nullptr);
@@ -54,7 +52,6 @@ private:
     std::array<IconAtlasEntry, static_cast<size_t>(IconId::Count)> entries_{};
 
     f32  currentScale_      = 0.0f;
-    u32  rasterizedCount_   = 0;
     bool dirty_             = false;
     bool atlasUploadedOnce_ = false;
 };

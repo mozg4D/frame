@@ -1,27 +1,19 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import {isMainModule, runCPUSuite, createCapturedConsole} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
+import {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {fileURLToPath, pathToFileURL} from "node:url";
+import {pathToFileURL} from "node:url";
 import {authoringStampFixture} from "./plugins-core-cpu.mjs";
 import {html} from "./scene-data-runtime.mjs";
-import {extractBetween, extractFunction, extractScript, extractStatement, findCode, hasCode, replaceCode, countCode} from "./source-extract.mjs";
+import {extractBetween, extractFunction, extractStatement, hasCode, replaceCode, countCode} from "./source-extract.mjs";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
-// --- animation-transaction.mjs ---
+// Animation transaction
 const {animationTransactionFixture, animationTransactionChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // CPU execution of shipped curve math, transactions, native snapshots and history.
 // Rendering/DOM/engine transport adapters are inert; this is not a native GPU claim.
-
-
-
-
-
-
-
 
 const negative=JSON.parse(await readFile(new URL('fixtures/animation-contract-negative.json',import.meta.url),'utf8'));
 const sha=s=>createHash('sha256').update(s).digest('hex'),plain=v=>JSON.parse(JSON.stringify(v));
@@ -126,16 +118,10 @@ async function animationTransactionChecks(){
 })();
 export {animationTransactionFixture, animationTransactionChecks};
 
-// --- motion-path-perspective.mjs ---
+// Motion path perspective
 const {motionPathFixture, motionPathPerspectiveChecks} = await (async (performance) => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Real runtime functions in a DOM-attribute mock. No browser/GPU or native attribution.
-
-
-
-
-
-
 
 const sha=x=>createHash('sha256').update(x).digest('hex'),plain=x=>JSON.parse(JSON.stringify(x));
 function motionPathFixture(source,index=0,kind=0){
@@ -196,16 +182,10 @@ async function motionPathPerspectiveChecks(source){
 })(_imp1_performance);
 export {motionPathFixture, motionPathPerspectiveChecks};
 
-// --- morph-input-settlement.mjs ---
-const {morphInputSettlementChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Morph input settlement
+const {morphInputSettlementChecks} = (() => {
   // CPU ordering regression using the actual shipped coalescer and API settle.
 // GPU/Morph arithmetic is not emulated or qualified here; native jobs are gates.
-
-
-
-
-
 
 const oldAnchor='await editSerial;await appearanceQueue;await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag)';
 const newAnchor='await editSerial;await appearanceQueue;if(allowGesture){if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;if(gizmoSession&&!gizmoSession.ending)applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();}await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag)';

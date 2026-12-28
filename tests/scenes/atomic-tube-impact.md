@@ -1,6 +1,6 @@
 # Moving nanotube clamp and diamond impact
 
-Open `atomic-tube-impact.hash`; the rendered result is `atomic-tube-impact.mp4`.
+Open [the scene](../../scenes/atomic-tube-impact.hash) to reproduce the [rendered result](atomic-tube-impact.mp4).
 
 - Orange: bottom nanotube rings held by a Fixed selection. Their native Position track moves +1 angstrom along X at frame 120, then returns at frame 240.
 - Green: free tip with continuous Force X = 0.025 eV/angstrom and a 0.02 angstrom/fs speed cap.

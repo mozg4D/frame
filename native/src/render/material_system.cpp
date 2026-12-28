@@ -929,8 +929,6 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
 
     std::vector<GpuMaterial> packed(std::max<u32>(materialCount_, 1u));
     matKindFlags_.assign(materialCount_, 0u);
-    hasTransparentMaterials_ = false;
-    hasAlphaCutoutMaterials_ = false;
     for (u32 i = 0; i < materialCount_; ++i) {
         const MaterialRecord& m = mats[i];
         GpuMaterial gm{};
@@ -985,8 +983,8 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
         const bool isCutout = (effAlphaMode == 2u) && (gm.mapSrv0[0] != kInvalidU32 || gm.mapSrv0[1] != kInvalidU32);
         const bool hasTexBlend = (effAlphaMode != 1u) && (effAlphaMode == 3u || gm.mapSrv0[1] != kInvalidU32);
         const bool isTrans  = !isCutout && (m.opac > 0.1 || hasTexBlend);
-        if (isTrans)  { hasTransparentMaterials_ = true; matKindFlags_[i] |= 1u; }
-        if (isCutout) { hasAlphaCutoutMaterials_ = true; matKindFlags_[i] |= 2u; }
+        if (isTrans)  matKindFlags_[i] |= 1u;
+        if (isCutout) matKindFlags_[i] |= 2u;
         gm.channels[0] = m.opacityChannel;
         gm.channels[1] = m.roughChannel;
         gm.channels[2] = m.metalChannel;

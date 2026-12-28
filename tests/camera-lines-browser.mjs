@@ -1,26 +1,16 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
-import {chromium} from "playwright";
-import {serve, readyWithDiagnostics as ready, launch} from "../tools/browser.mjs";
+import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
-import {captureCornerEvidence, polygonLineMask, projectMaskPoints, createCornerScreenshotCapture, splineCageShaderSource} from "./camera-lines-cpu.mjs";
+import {captureCornerEvidence, polygonLineMask, projectMaskPoints, splineCageShaderSource} from "./camera-lines-cpu.mjs";
 import {physicalPixelNeighborhoods, readDiagnosticPixels} from "./view-suite.js";
-import {replaceCode} from "./source-extract.mjs";
-import {resolve} from "node:path";
 
-// --- perspective-clipping-browser.mjs ---
-const {perspectiveClippingBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Perspective clipping
   // Native GPU regression. Owns an isolated browser/context; never touches a user tab.
 
-
-
-
-
-
-async function perspectiveClippingBrowserChecks(page){
+export async function perspectiveClippingBrowserChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const measure=async(name,fn,budgetMs=2500)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,budgetMs});check(name+' latency',ms<budgetMs,{ms,budgetMs});return r;};
@@ -48,21 +38,11 @@ async function perspectiveClippingBrowserChecks(page){
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}
  finally{await call('render.stop').catch(()=>{});}
 }
-  return {perspectiveClippingBrowserChecks};
-})();
-export {perspectiveClippingBrowserChecks};
 
-// --- spline-palette-browser.mjs ---
-const {splinePaletteBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline palette
   // Real native GPU pixels in an isolated browser/context. Never use a user tab.
 
-
-
-
-
-
-async function splinePaletteBrowserChecks(page){
+export async function splinePaletteBrowserChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const measure=async(name,fn)=>{const start=performance.now(),out=await fn(),ms=performance.now()-start;timings.push({name,ms});check(name+' settles within 2500 ms',ms<2500,{ms});return out;};
@@ -90,17 +70,12 @@ async function splinePaletteBrowserChecks(page){
   return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}
 }
-  return {splinePaletteBrowserChecks};
-})();
-export {splinePaletteBrowserChecks};
 
-// --- spline-corner-browser.mjs ---
-const {splineCornerBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline corner
   // Measure concave-corner coverage separately from the mandatory occlusion gate.
 // A visibility loss is reported, never compensated by revealing geometry through an occluder.
 
-async function splineCornerBrowserChecks(page,{strict=true,captureScreenshot=null}={}){
+export async function splineCornerBrowserChecks(page,{strict=true,captureScreenshot=null}={}){
  const checks=[],cases=[],temporal=[],samples=[],screenshots=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const cyan=c=>[46,90,106].every((v,k)=>Math.abs(c[k]-v)<=2);
@@ -123,21 +98,12 @@ async function splineCornerBrowserChecks(page,{strict=true,captureScreenshot=nul
   return {pass:true,strict,checks,cases,temporal,samples,screenshots,timings,frames,cornerVisibility:{visibleRows:cases.reduce((s,c)=>s+c.exposedRows,0),totalRows:cases.reduce((s,c)=>s+c.totalRows,0),minimumFraction:Math.min(...cases.map(c=>c.exposedRows/c.totalRows)),positiveCases:cases.filter(c=>c.exposedRows>0).length,casesWithoutPositive:cases.filter(c=>c.exposedRows===0).length,validatedHiddenRows:cases.reduce((sum,c)=>sum+c.validatedHiddenRows,0),qualification:cases.every(c=>c.exposedRows>0)?'Limited to observed positive probes, not full corner coverage':'INCONCLUSIVE corner coverage: some uncovered probes are empty',note:'Raw assertion pass is not complete occlusion/visibility qualification. Stable empty masks do not establish visible corners. Strict opaque occlusion has priority.'}};
  }catch(error){return {pass:false,strict,checks,cases,temporal,samples,screenshots,timings,frames,error:error.stack};}
 }
-  return {splineCornerBrowserChecks};
-})();
-export {splineCornerBrowserChecks};
 
-// --- surface-wire-pan-browser.mjs ---
+// Surface wire pan
 const {surfaceWirePanBrowserChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Camera pan is split between view translation and viewport offset. With a fixed
 // physical eye, changing that split must never expose a covered surface edge.
-
-
-
-
-
-
 
 async function surfaceWirePanBrowserChecks(page){
  const checks=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
@@ -174,18 +140,10 @@ async function surfaceWirePanBrowserChecks(page){
 })();
 export {surfaceWirePanBrowserChecks};
 
-// --- surface-wire-stability-browser.mjs ---
-const {surfaceWireStabilityBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Surface wire stability
   // Compare actual native pixels, including silhouettes, occlusion and shared instances.
 
-
-
-
-
-
-
-async function surfaceWireStabilityBrowserChecks(page){
+export async function surfaceWireStabilityBrowserChecks(page){
  const checks=[],raster=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const warm=async()=>{await call('diagnostics.frame',{frames:3});await page.waitForFunction(()=>!frameEngine.renderer.materialState?.pending.size&&frameEngine.scene.meshes.filter(m=>!(m.parts||[m]).some(p=>p.splineWireEdges)).every(m=>frameEngine.renderer.plainWireSurfaces?.get((!!frameEngine.pluginView().index)+':'+!!m.posed)?.pipeline),{},{timeout:10000});await call('diagnostics.frame',{frames:2});};
@@ -298,23 +256,11 @@ async function surfaceWireStabilityBrowserChecks(page){
   return {pass:true,checks,raster,frames};
  }catch(error){return {pass:false,checks,raster,frames,error:error.stack};}
 }
-  return {surfaceWireStabilityBrowserChecks};
-})();
-export {surfaceWireStabilityBrowserChecks};
 
-// --- spline-depth-browser.mjs ---
-const {splineDepthBrowserChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Spline depth
   // Isolated native WebGPU occlusion fixture. No user tab, scene or file is modified.
 
-
-
-
-
-
-
-
-async function splineDepthBrowserChecks(page,{legacy=false,requireLegacyLeak=false,captureScreenshot=null}={}){
+export async function splineDepthBrowserChecks(page,{legacy=false,requireLegacyLeak=false,captureScreenshot=null}={}){
  const checks=[],timings=[],frames=[],observations=[],coplanarStability=[],thinCovers=[],nearFarCloseups=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const measure=async(name,fn,budgetMs=2500)=>{const start=performance.now(),result=await fn(),ms=performance.now()-start;timings.push({name,ms,budgetMs});check(name+' completed latency',ms<budgetMs,{ms,budgetMs});return result;};
@@ -357,15 +303,10 @@ async function splineDepthBrowserChecks(page,{legacy=false,requireLegacyLeak=fal
   return {pass:true,legacy,closeDetailsQualification:requireLegacyLeak?'EXCLUDED: historical fixed-ratio diagnostic, not v2 acceptance':'REQUIRED: scene-safe v2 close geometry',checks,timings,frames,observations,coplanarStability,thinCovers,nearFarCloseups,leaks,corners};
  }catch(error){return {pass:false,legacy,checks,timings,frames,observations,coplanarStability,thinCovers,nearFarCloseups,leaks,error:error.stack};}
 }
-  return {splineDepthBrowserChecks};
-})();
-export {splineDepthBrowserChecks};
 export {splineCageShaderSource};
 
-// --- plain-polygon-lines-browser.mjs ---
-const {plainPolygonLinesBrowserChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  function lightness(rgb){
+// Plain polygon lines
+function lightness(rgb){
  const linear=rgb.slice(0,3).map(byte=>{const c=byte/255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4;});
  const y=.2126*linear[0]+.7152*linear[1]+.0722*linear[2];
  return y<=216/24389?(24389/27)*y:116*Math.cbrt(y)-16;
@@ -489,15 +430,11 @@ async function plainPolygonLinesBrowserChecks(page){
   await call('scene.new');return {pass:true,checks};
  }catch(error){await mkdir(new URL('results/',import.meta.url),{recursive:true});await page.screenshot({path:fileURLToPath(new URL('results/plain-polygon-lines-failure.png',import.meta.url))});return {pass:false,checks,error:error.stack,state:await call('view.set'),pipelines:await page.evaluate(()=>[...frameEngine.renderer.plainWireSurfaces||[]].map(([k,v])=>[k,!!v.pipeline]))};}
 }
-  return {plainPolygonLinesBrowserChecks};
-})();
 export {plainPolygonLinesBrowserChecks};
 
-// --- camera-view.mjs ---
-const {holdCameraReadback, cameraViewChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Camera view
   // Pause the real camera readback so cancellation can be exercised even on fast GPUs.
-async function holdCameraReadback(page){
+export async function holdCameraReadback(page){
   await page.evaluate(()=>{
     const original=GPUBuffer.prototype.mapAsync;
     let release;const gate=new Promise(resolve=>release=resolve);
@@ -509,7 +446,7 @@ async function holdCameraReadback(page){
   });
 }
 
-async function cameraViewChecks(page){
+export async function cameraViewChecks(page){
   const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
   await call('scene.new');
   const object=await call('scene.create',{type:'cube'});
@@ -573,11 +510,8 @@ async function cameraViewChecks(page){
   await call('scene.new');assert.equal((await call('render.inspect')).hasImage,false);
   return {pass:true,width:output.width,height:output.height};
 }
-  return {holdCameraReadback, cameraViewChecks};
-})();
-export {holdCameraReadback, cameraViewChecks};
 
-// --- camera-antialias.mjs ---
+// Camera antialias
 const {cameraAntialiasChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   const width=193,height=129;
@@ -686,10 +620,8 @@ async function cameraAntialiasChecks(page){
 })();
 export {cameraAntialiasChecks};
 
-// --- camera-pathtracer-browser.mjs ---
-const {cameraPathTracerChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function cameraPathTracerChecks(page){
+// Camera pathtracer
+export async function cameraPathTracerChecks(page){
   const errors=[],checks=[],timings=[];
   const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
@@ -1405,9 +1337,6 @@ const {cameraPathTracerChecks} = (() => {
     page.off('pageerror',onPageErr);page.off('console',onConsole);
   }
 }
-  return {cameraPathTracerChecks};
-})();
-export {cameraPathTracerChecks};
 
 // Watch the real renderer's worker replies. A matching image alone cannot
 // distinguish an off-thread BLAS build from a main-thread retry.
@@ -1469,10 +1398,8 @@ export async function cameraBVHWorkerChecks(page) {
 }
 
 
-// --- camera-hash-browser.mjs ---
-const {cameraHashBrowserChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function cameraHashBrowserChecks(page){
+// Camera HASH
+export async function cameraHashBrowserChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},near=(a,b)=>a?.length===b?.length&&a.every((v,k)=>Math.abs(v-b[k])<1e-5*Math.max(1,Math.abs(v),Math.abs(b[k]))),measure=async(name,fn,limit=5000)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed latency',ms<limit,{ms,limit});return r;};
  const inspect=()=>call('scene.inspect'),project=p=>call('view.project',{point:p}),normalizer=()=>page.evaluate(()=>({center:[...frameEngine.scene.center],scale:frameEngine.scene.scale}));
  const canvas=page.locator('#frame-engine-canvas');
@@ -1504,14 +1431,11 @@ const {cameraHashBrowserChecks} = (() => {
  await call('scene.new');return{pass:true,checks,timings};
  }catch(e){return{pass:false,checks,timings,error:e.stack};}
 }
-  return {cameraHashBrowserChecks};
-})();
-export {cameraHashBrowserChecks};
 
-// --- recent-camera-lines-browser.mjs ---
+// Recent camera lines
 export async function recentCameraLinesBrowserChecks(pool) {
   return (async () => {
-    const {launch, serve, ready, root, chromium} = pool;
+    const {launch, ready} = pool;
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
@@ -1566,9 +1490,8 @@ try{
   })();
 }
 
-// --- shader-compile-status.mjs ---
+// Shader compile status
 const {shaderCompileStatusChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   function hookShaderCompile(){
   const gate={pending:{},seenSlow:false,seenReject:false,seenBg:false};
   window.__shaderStatusTest=gate;
@@ -1704,9 +1627,8 @@ async function shaderCompileStatusChecks(page){
 })();
 export {shaderCompileStatusChecks};
 
-// --- lighting-feedback.mjs ---
+// Lighting feedback
 const {lightingFeedbackChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   // Probe the actual production cubemap on its existing GPUDevice; no replacement shader or scene.
 async function radiance(page,directions,roughness=0){return page.evaluate(async({directions,roughness})=>{await frameAI.call('diagnostics.frame',{frames:1});const r=frameEngine.renderer,d=r.device,count=directions.length,input=d.createBuffer({size:count*16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),output=d.createBuffer({size:count*16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),read=d.createBuffer({size:count*16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{d.queue.writeBuffer(input,0,Float32Array.from(directions.flatMap(v=>[...v,roughness*8])));const module=d.createShaderModule({code:'@group(0) @binding(0) var image:texture_cube<f32>;@group(0) @binding(1) var sample:sampler;@group(0) @binding(2) var<storage,read> directions:array<vec4f>;@group(0) @binding(3) var<storage,read_write> output:array<vec4f>;@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){output[id.x]=textureSampleLevel(image,sample,directions[id.x].xyz,directions[id.x].w);}'}),p=await d.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}}),g=d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:r.environment.specular.createView({dimension:'cube'})},{binding:1,resource:r.environment.sampler},{binding:2,resource:{buffer:input}},{binding:3,resource:{buffer:output}}]}),e=d.createCommandEncoder(),pass=e.beginComputePass();pass.setPipeline(p);pass.setBindGroup(0,g);pass.dispatchWorkgroups(count);pass.end();e.copyBufferToBuffer(output,0,read,0,count*16);d.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const values=Array.from(new Float32Array(read.getMappedRange()));read.unmap();return directions.map((_,i)=>values.slice(i*4,i*4+3));}finally{input.destroy();output.destroy();read.destroy();}},{directions,roughness});}
 async function lightingFeedbackChecks(page){
@@ -1721,10 +1643,8 @@ async function lightingFeedbackChecks(page){
 })();
 export {lightingFeedbackChecks};
 
-// --- heavy-live.mjs ---
-const {heavyLiveChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function heavyLiveChecks(page){
+// Heavy live
+export async function heavyLiveChecks(page){
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),checks=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{await call('scene.open',{url:'tests/scenes/unique-patches.hash'});const n=(await call('scene.inspect')).objects.find(n=>n.type==='spline_patch');await call('view.set',{index:2,single:true,mode:'vertex',shading:'solid-isoparms',coordinates:'world',focus:n.hash});const cage=await call('spline.inspect',{id:n.hash});await call('scene.select',{ids:[n.sources[0]],mode:'vertex',components:[Object.keys(cage.data.vertices)[1200]]});const before=await call('diagnostics.mesh',{id:n.hash,geometry:true,cells:[0,2303]}),b=await page.locator('#frame-gizmo [data-part="move0"]').boundingBox(),x=b.x+b.width*.6,y=b.y+b.height*.5;
  await page.mouse.move(x,y);await page.mouse.down();let changed=false,mid;const started=Date.now();await page.mouse.move(x+35,y,{steps:4});await page.waitForFunction(()=>JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}').inPlace===true);const local=await page.evaluate(()=>JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild));check('Held native vertex edit updates GPU RMF-Ribbon surface in place',local.inPlace===true&&local.cells===2304&&local.triangles===before.triangles&&local.backend==='gpu-rmf-patch',local);for(let i=0;i<200;i++){mid=await call('diagnostics.mesh',{id:n.hash,geometry:true,cells:[0,2303]});if(mid.positionsSHA256!==before.positionsSHA256){changed=true;break;}await page.waitForTimeout(30);}check('2304 distinct cells rebuild while pointer is held',changed&&mid.finite&&mid.indicesValid,{elapsedMs:Date.now()-started,triangles:mid.triangles,report:JSON.parse(await page.locator('#frame-engine-canvas').getAttribute('data-spline-build'))});
@@ -1736,14 +1656,9 @@ const {heavyLiveChecks} = (() => {
  // Cancel while a live update can still be in flight; a stale result must not overwrite the original cage.
  const box=await page.locator('#frame-gizmo [data-part="move0"]').boundingBox();await page.mouse.move(box.x+box.width*.6,box.y+box.height*.5);await page.mouse.down();await page.mouse.move(box.x+box.width*.6+25,box.y+box.height*.5,{steps:2});await page.keyboard.press('Escape');await page.mouse.up();const cancel=await call('diagnostics.mesh',{id:n.hash,geometry:true,cells:[0,2303]});check('cancel rejects stale heavy surface build',cancel.positionsSHA256===before.positionsSHA256&&cancel.indicesSHA256===before.indicesSHA256,{before,cancel,originalVertex:cage.data.vertices[Object.keys(cage.data.vertices)[1200]],cancelVertex:(await call('spline.inspect',{id:n.hash})).data.vertices[Object.keys(cage.data.vertices)[1200]],report:JSON.parse(await page.locator('#frame-engine-canvas').getAttribute('data-spline-build'))});const angleStart=performance.now();await call('scene.update',{id:n.sources[0],params:{'angle approximation':15}});const angle=await call('spline.inspect',{id:n.hash}),angleMesh=await call('diagnostics.mesh',{id:n.hash,geometry:true}),angleMs=performance.now()-angleStart;check('Global approximation rebuilds 2304 cells cleanly on GPU within 5 s',angle.report.cells===2304&&angle.report.backend==='gpu-rmf-patch'&&angleMesh.finite&&angleMesh.indicesValid&&angleMesh.triangles<before.triangles&&angleMs<5000,{angleMs,triangles:angleMesh.triangles,beforeTriangles:before.triangles,report:angle.report});return checks;}catch(e){e.checks=checks;throw e;}
 }
-  return {heavyLiveChecks};
-})();
-export {heavyLiveChecks};
 
-// --- view-live.mjs ---
-const {viewShadingChecks, viewLiveChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function viewShadingChecks(page,check){
+// View live
+export async function viewShadingChecks(page,check){
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  await call('view.set',{index:0,shading:'solid-isoparms'});await call('view.set',{index:2,shading:'isoparms'});const before=(await call('scene.inspect')).view.shadings;
  await page.getByRole('button',{name:'Lines: Isoparms',exact:true}).click();
@@ -1758,7 +1673,7 @@ const {viewShadingChecks, viewLiveChecks} = (() => {
  await call('view.set',{index:0});
  check('Both controls reflect the active view combination',await page.locator('#btnShading').getAttribute('title')==='Lines: Isoparms'&&await page.locator('#btnShading').getAttribute('aria-pressed')==='true'&&await page.locator('#btnSolid').getAttribute('aria-pressed')==='true');
 }
-async function viewLiveChecks(page){
+export async function viewLiveChecks(page){
  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),checks=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
   await page.evaluate(()=>{window.__viewGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__viewGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});
@@ -1774,9 +1689,6 @@ async function viewLiveChecks(page){
   await page.evaluate(()=>{window.__viewGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__viewGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});checks.push(...await heavyLiveChecks(page));const gpu2=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message,uncaptured:__viewGPU}));check('heavy live WebGPU validation',!gpu2.validation&&!gpu2.uncaptured.length,gpu2);return {pass:true,checks};
  }catch(e){if(e.checks)checks.push(...e.checks);await page.mouse.up().catch(()=>{});return {pass:false,checks,error:e.stack};}
 }
-  return {viewShadingChecks, viewLiveChecks};
-})();
-export {viewShadingChecks, viewLiveChecks};
 
 export const cameraLinesBrowserStages = [
   {id: "perspectiveClippingBrowser", run: perspectiveClippingBrowserChecks},

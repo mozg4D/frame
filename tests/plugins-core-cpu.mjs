@@ -1,19 +1,16 @@
-import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, testDprs} from "./test-policy.mjs";
+import {convertBinarySTL} from './reference/stl.mjs';
+import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript, testDprs} from "./test-policy.mjs";
 import {atomicDisplayBoundsChecks, atomicMaterialReadinessChecks} from "../plugins/atomic/tests/display-bounds.mjs";
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
 import vm, {runInNewContext} from "node:vm";
 import {extractCommandCatalog, extractStatement, extractValue, hasCode, replaceCode, extractBetween, extractFunction, findCode} from "./source-extract.mjs";
 import {keySource, codecSource} from "./hash-codec-fixture.mjs";
 import {authorRuntime, html, fragment} from "./scene-data-runtime.mjs";
 import {createHash, webcrypto} from "node:crypto";
-import {resolve} from "node:path";
 
-// --- plugin-navigation.mjs ---
-const {pluginNavigationChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function pluginNavigationChecks(){
+// Plugin navigation
+export async function pluginNavigationChecks(){
  const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),line=extractStatement(source,'function dispatch(method,...args)'),checks=[];
  assert.ok(line,'Native plugin dispatcher exists');
  const dispatch=hooks=>vm.runInNewContext(line+';dispatch',{hooks:()=>hooks});
@@ -27,13 +24,9 @@ const {pluginNavigationChecks} = await (async () => {
  await test('Navigation provider errors remain observable',async()=>{await assert.rejects(dispatch([{navigation:async()=>{throw Error('Navigation failed');}}])('navigation'),/Navigation failed/);});
  return {pass:true,checks,timings:[]};
 }
-  return {pluginNavigationChecks};
-})();
-export {pluginNavigationChecks};
 
-// --- plugin-overlay-refresh.mjs ---
+// Plugin overlay refresh
 const {pluginOverlayRefreshChecks, pluginOverlayRefreshNegatives} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
   const sourceLine=(source,prefix)=>extractStatement(source,prefix);
 function requestAttributesSource(source){return extractValue(source,'requestAttributes:');}
 function harness(source,atomic){
@@ -86,12 +79,10 @@ function pluginOverlayRefreshNegatives(source,atomic){
 })();
 export {pluginOverlayRefreshChecks, pluginOverlayRefreshNegatives};
 
-// --- plugin-references.mjs ---
-const {pluginReferenceChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Plugin references
   // Execute the shipped helpers, whole native copy function, and HASH spec path.
 // Scene bookkeeping is stubbed; no browser/GPU qualification is implied.
-async function pluginReferenceChecks(){
+export async function pluginReferenceChecks(){
  let FramePlugins;const {FrameAuthorData,FrameParameters}=authorRuntime({FramePlugins:{owner:n=>FramePlugins?.owner(n)}});const runtimeFunction=(...args)=>new Function('FrameAuthorData','FrameParameters',...args).bind(null,FrameAuthorData,FrameParameters);
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const between=(start,end)=>extractBetween(html,start,end),line=start=>extractStatement(html,start);
@@ -217,16 +208,11 @@ async function pluginReferenceChecks(){
  return {pass:true,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false,knownLimitations:{nonPluginType7TextStillRemaps:knownNonPluginTextRemap}};
  }catch(error){return {pass:false,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),error:error.stack};}
 }
-  return {pluginReferenceChecks};
-})();
-export {pluginReferenceChecks};
 
-// --- plugin-tag-fields.mjs ---
+// Plugin tag fields
 export async function pluginTagFieldsChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    let _exitCode = 0;
-    const process = createScopedProcess(code => { _exitCode = code; });
     const bytes=await readFile(new URL('../index.html',import.meta.url)),html=bytes.toString(),checks=[],timings=[];
 const section=(a,b)=>extractBetween(html,a,b),line=a=>extractStatement(html,a),check=(name,fn)=>{fn();checks.push(name);};
 const tags=new Function(section('const FramePluginTags=','// Author data')+';return FramePluginTags;')();
@@ -304,22 +290,16 @@ check('native Attributes update executes strict before-mutation validation',()=>
 check('API schemas expose params/read and validate before module activation',()=>{const tagSet=line("register('tag.set'");const planAt=findCode(tagSet,'FramePlugins.tagPlan('),ensureAt=findCode(tagSet,'await FramePlugins.ensureTag');assert.ok(planAt&&ensureAt&&planAt.start<ensureAt.start);const {catalog}=extractCommandCatalog(html);assert.deepEqual(catalog['tag.read'][2].required,['ids','kind']);assert.equal(catalog['tag.set'][2].properties.params.type,'object');assert.ok(line("register('tag.read'"));});
 const start=performance.now();for(let i=0;i<100;i++)runtime.setTags(owners,'magneto',true,{Material:materials[i%6]});const ms=performance.now()-start;timings.push({name:'100 completed two-owner edits',ms,limit:500});check('completed-operation CPU latency under 500ms',()=>assert.ok(ms<500));
 const result={pass:true,indexSHA256:createHash('sha256').update(bytes).digest('hex'),checks,timings,scope:'CPU source-extracted native paths only. Browser/GPU/full suite not run.'};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/plugin-tag-fields-cpu.json',import.meta.url),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
-    return finalizeCapturedScript("pluginTagFields", _logs, _exitCode);
+    return finalizeCapturedScript("pluginTagFields", _logs);
   })();
 }
 
-// --- authoring-stamp.mjs ---
+// Authoring stamp
 const {authoringStampFixture, authoringStampCPUChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   // Execute shipped authoring/transaction/tag/field/FIFO functions, not counter mocks.
 
-
-
-
-
-
-
-const A='a'.repeat(32),B='b'.repeat(32),plain=v=>JSON.parse(JSON.stringify(v));
+const A='a'.repeat(32);
 function authoringStampFixture(){
  const c={crypto:webcrypto,console,performance,structuredClone,TextEncoder,TextDecoder,DOMException,frameWasm:globalThis.frameWasm,FrameWasmCore:globalThis.frameWasm,scene:{},nativeIOBusy:false,undoBusy:false,frameUITransaction:0,frameBatchDepth:0,numericSession:null,treeGesture:null,api:{transforming:false,ready:Promise.resolve()},heldPointers:new Set(),boxDrag:null,drag:null,editFinishing:false,
   nodes:[{id:'a',nativeHash:A,type:'cube',name:'Native',visible:true,enabled:true,parent:null,params:{'size x':100},tags:[]}],definitions:{cube:['Cube','cube',{'size x':100},{'size x':{unit:'mm',minimum:0,access:'read-write'}}]},timelineFrame:0,timelineTotal:120,
@@ -376,17 +356,16 @@ async function authoringStampCPUChecks(){
 })();
 export {authoringStampFixture, authoringStampCPUChecks};
 
-// --- simd.mjs ---
-const {simdChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function simdChecks(){
+// Simd
+export async function simdChecks(){
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const wasmCore=await loadActualBrowserFrameWasmCore();
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),parse=Function('return ('+extractFunction(html,'convertBinarySTL')+')')(),checks=[];
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,pass)=>{checks.push({name,pass:!!pass});if(!pass)throw Error(name);},digest=a=>createHash('sha256').update(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)).digest('hex');
+ check('STL scalar reference stays outside the runtime', !html.includes('function convertBinarySTL('));
  check('Standalone stl-simd base64 blobs are removed from index.html',!html.includes('function FrameAffineSIMD(')&&(html.match(/AGFzbQE/g)||[]).length===0);
  function stl(count,repeat=false){const bytes=new ArrayBuffer(84+count*50),v=new DataView(bytes);v.setUint32(80,count,true);for(let t=0;t<count;t++){const x=repeat?0:t*4;for(let i=0;i<3;i++)for(let k=0;k<3;k++)v.setFloat32(96+t*50+i*12+k*4,k===0?x+(i===1?1:0):k===1?(i===2?1:-0):0,true);}return bytes;}
- for(const repeat of [false,true]){const input=stl(12288,repeat),js=parse(input,true),wasm=wasmCore.parseMeshFormat('stl',new Uint8Array(input));check((repeat?'repeated':'independent')+' STL runs in frame-core.wasm',wasm.backend==='wasm-core');check((repeat?'repeated':'independent')+' STL exact position/index bits',digest(js.vertices)===digest(wasm.vertices)&&digest(js.indices)===digest(wasm.indices));check('STL exact unique vertex count '+repeat,wasm.vertexCount===(repeat?3:36864));}
+ for(const repeat of [false,true]){const input=stl(12288,repeat),js=convertBinarySTL(input),wasm=wasmCore.parseMeshFormat('stl',new Uint8Array(input));check((repeat?'repeated':'independent')+' STL runs in frame-core.wasm',wasm.backend==='wasm-core');check((repeat?'repeated':'independent')+' STL exact position/index bits',digest(js.vertices)===digest(wasm.vertices)&&digest(js.indices)===digest(wasm.indices));check('STL exact unique vertex count '+repeat,wasm.vertexCount===(repeat?3:36864));}
  for(const value of [NaN,Infinity,-Infinity]){const input=stl(8192);new DataView(input).setFloat32(input.byteLength-14,value,true);let rejected=false;try{wasmCore.parseMeshFormat('stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}check('WASM STL rejects '+value+' in final coordinate',rejected);}
  const workerAffine=Function(wasmCore.booleanWorkerRuntimeSource()+';return mod=>createWasmAffineTransform(createWorkerWasmRuntime(mod));')()(wasmCore.compiledModule());
  check('SIMD affine kernel available in frame-core.wasm and boolean worker runtime',typeof wasmCore.affineTransform==='function'&&typeof workerAffine==='function');
@@ -400,18 +379,10 @@ const {simdChecks} = await (async () => {
  check('Boolean worker affineTransform destination+offset is bit-identical',digest(dest.subarray(9))===digest(expectedF32));
  return {pass:true,checks};
 }
-  return {simdChecks};
-})();
-export {simdChecks};
 
-// --- plugin-icon-alignment.mjs ---
-const {validatePluginIconAlignment, pluginIconAlignmentChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Plugin icon alignment
+const {validatePluginIconAlignment, pluginIconAlignmentChecks} = (() => {
   // Native-size artwork contract; no Frame runtime or GPU is loaded by this test.
-
-
-
-
 
 const ids=['cfd','optics','magneto'];
 const originalCFD=[
@@ -487,15 +458,9 @@ async function pluginIconAlignmentChecks(){
 })();
 export {validatePluginIconAlignment, pluginIconAlignmentChecks};
 
-// --- icon-raster-contract.mjs ---
-const {iconIds, iconRasterReferences, deriveIconRasterExpectation, opticsIncomingComponent, opticsIncomingMutants, renderIconRasterVariants, decodeIconRasterVariants, shiftRaster, rasterDifference, alphaDifference, rasterBounds, iconRasterMutants, iconRasterContractCPUChecks} = await (async () => {
-  const _logs = [], console = createCapturedConsole(_logs);
+// Icon raster contract
+const {iconIds, iconRasterReferences, deriveIconRasterExpectation, opticsIncomingComponent, opticsIncomingMutants, renderIconRasterVariants, decodeIconRasterVariants, shiftRaster, rasterDifference, alphaDifference, rasterBounds, iconRasterMutants, iconRasterContractCPUChecks} = (() => {
   // Independent main artwork references. Only tests import this file or its fixture.
-
-
-
-
-
 
 const iconIds=['cfd','magneto','structural','optics','cut'];
 const main='42f64a46d18f9a4a77c0c6e34ce92384b6d28fe0';

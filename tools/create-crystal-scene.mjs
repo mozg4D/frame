@@ -1,5 +1,5 @@
 // Reproducible native HASH fixture. The resulting file contains all extension code.
-import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {launch,ready} from './browser.mjs';

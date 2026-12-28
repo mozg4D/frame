@@ -1,4 +1,4 @@
-import {mkdir, writeFile, readFile, stat, readdir} from 'node:fs/promises';
+import {mkdir, writeFile, readFile, stat, readdir, rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {launch, ready, root} from '../tools/browser.mjs';
@@ -483,8 +483,10 @@ try {
     report.heavyFixture = await runStage('heavyFixture', ensureHeavyScene);
     report.fixtures = [];
     for (const name of ['frame-spline-regular.hash', 'test.stl', 'stress-mesh-100m.hash']) {
-      try { await stat(join(root, 'tests', 'scenes', name)); }
-      catch { report.fixtures.push({name, skipped: 'Not present in tests/scenes/'}); if (verbose) console.log('[tests] SKIP fixture ' + name); continue; }
+      const fixtureURL = name === 'stress-mesh-100m.hash' ? report.heavyFixture.url : 'tests/scenes/' + name;
+      if (!fixtureURL) continue; // The failed generator is already reported by heavyFixture.
+      try { await stat(join(root, fixtureURL)); }
+      catch { report.fixtures.push({name, skipped: 'Not present at ' + fixtureURL}); if (verbose) console.log('[tests] SKIP fixture ' + name); continue; }
       const result = await runStage('fixture:' + name, async () => {
         const context = await session.browser.newContext({viewport: {width: 1280, height: 900}, deviceScaleFactor: report.dpr});
         try {
@@ -498,10 +500,14 @@ try {
             frameEngine.renderer.device.pushErrorScope('validation');
           });
           const started = performance.now();
-          await fixture.evaluate(url => frameAI.call('scene.open', {url}), 'tests/scenes/' + name);
+          await fixture.evaluate(url => frameAI.call('scene.open', {url}), fixtureURL);
           const state = await fixture.evaluate(() => frameAI.call('scene.inspect'));
           if (!state.objects.length || !state.stats.triangles) throw Error('Fixture is empty: ' + name);
-          if (name !== 'frame-spline-regular.hash' && state.stats.triangles !== (name === 'test.stl' ? 1571067 : 100548288)) throw Error('Unexpected heavy fixture topology: ' + name);
+          // Authoring imports exact STL vertices. The saved benchmark uses an additional GPU weld.
+          if (name === 'test.stl' && (state.stats.triangles !== 1571149 || state.objects.find(o => o.mesh)?.mesh.vertices !== 785534)) {
+            throw Error('Unexpected exact STL topology');
+          }
+          if (name === 'stress-mesh-100m.hash' && state.stats.triangles !== 100548288) throw Error('Unexpected stress mesh topology');
           const heavyPerformance = name === 'stress-mesh-100m.hash' ? await heavyPerformanceChecks(fixture, state) : null;
           if (heavyPerformance && !heavyPerformance.pass) throw Error(heavyPerformance.error);
           const loadMs = performance.now() - started, focus = state.objects.find(n => !n.parent)?.hash || state.objects.find(n => n.mesh)?.hash;
@@ -539,8 +545,8 @@ try {
     report.pass = false;
     report.errors.push('index.html changed while tests were running');
   }
-  await writeFile(join(output, 'latest.json'), JSON.stringify(report, null, 2));
-  await writeFile(join(output, report.started.replace(/[:.]/g, '-') + '.json'), JSON.stringify(report, null, 2));
+  await writeFile(join(output, 'partial.json'), JSON.stringify(report, null, 2));
+  await rename(join(output, 'partial.json'), join(output, 'latest.json'));
 }
 
 const totalAssertions = Object.values(report).reduce((sum, r) => sum + (Array.isArray(r?.checks) ? r.checks.length : Number.isInteger(r?.checks) ? r.checks : 0), report.suite?.assertions || 0);

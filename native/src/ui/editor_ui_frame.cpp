@@ -6252,7 +6252,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         const EntityId arr[1] = {dropRowEnt};
                         scene.setEntityMaterialWithUndo(arr, activeMaterial_);
                     } else if (droppedInVp) {
-                        pendingDropPx_ = {input.mouseX, input.mouseY};
                         hostEvent      = EditorHostEvent::AssignMaterialAtViewport;
                     }
                 } else if (assetDragKind_ == DragAssetKind::Texture && (assetDragTexAssetIdx_ != kInvalidU32 || !assetDragTexPath_.empty())) {
@@ -6316,7 +6315,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             hostEvent           = EditorHostEvent::ApplyLibraryTexture;
                         }
                     } else if (!droppedSlot && droppedInVp && (assetDragTexAssetIdx_ != kInvalidU32 || !assetDragTexPath_.empty())) {
-                        pendingDropPx_          = {input.mouseX, input.mouseY};
                         pendingTexturePath_     = assetDragTexPath_;
                         pendingTextureAssetIdx_ = assetDragTexAssetIdx_;
                         hostEvent               = EditorHostEvent::AssignTextureAtViewport;
@@ -6326,7 +6324,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         scene.selectSingle(dropRowEnt);
                         hostEvent = EditorHostEvent::CurvatureAttachToggle;
                     } else if (droppedInVp) {
-                        pendingDropPx_ = {input.mouseX, input.mouseY};
                         hostEvent      = EditorHostEvent::ApplyCurvatureAtViewport;
                     }
                 } else if (assetDragKind_ == DragAssetKind::QuadPatch) {
@@ -6334,7 +6331,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         scene.selectSingle(dropRowEnt);
                         hostEvent = EditorHostEvent::QuadPatchAttachToggle;
                     } else if (droppedInVp) {
-                        pendingDropPx_ = {input.mouseX, input.mouseY};
                         hostEvent      = EditorHostEvent::ApplyQuadPatchAtViewport;
                     }
                 }
