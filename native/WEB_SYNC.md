@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3av Duplicate history
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/86f40f2d7d8c7236b83e7f71e480b51aed830244) · [Evidence](evidence/U3av.json) · Source `2cb2ae69` · Version `2026 28 dec 12:54` · Core `9f9a3455140356081fbbc15bd5eb729a708e240d1f93647c2d0b9191c14e7290`
+
+A single C++ owner and parent check now covers desktop replay, web group edits and ordinary web Duplicate. A displaced non-group copy used to pass desktop admission. Refusal keeps the original entry available after repair. Web retains the new rows, exact selection and focus when the root and old rows are unchanged. Merge, placement, paste, batches and nonlocal edits still use full snapshots. Cancellation keeps a temporary rollback state.
+
+Passed 3,764 native assertions, 232 WASM cases and 32 web lifetime conflict and retry cases. The first gesture run caught an invalid optional lookup on removal. All 15 final buffer and paged gesture checks passed, including Escape with prior Redo. With 2 or 1,024 other groups, an instrumented mesh, Target and Instance copy retained 5,680 B, then 5,824 B after archiving. GPU digests and references survived replay and HASH reopen.
+
+In 12 release samples per build one leaf among 10,000 groups retained 29,554,406 → 2,472 B on web. Median Duplicate fell from 201.8 to 123.8 ms. Undo and Redo still cost 125.3 and 129.1 ms with full record and UI publication. Desktop medians were 0.23–0.32 ms. With 384 branches, web Undo and Redo rose from 11.5 and 34.3 to 12.1 and 35.9 ms. Maximum desktop Redo rose from 1.03 to 3.09 ms. In a separate browser run, six leaf copies raised post-GC heap by 33.43 → 0.49 MB and backing storage by 16.56 MB → 792 B. Chromium reported these counters after collection.
+
+Inventory counts 49 shared decisions, 35 partial operations, 2 separate implementations, 7 host adapters and 133 retired paths. JS grew by 3,444 B. Common C++ fell by 217 B. WASM grew by 1 B, EXE by 1,033 B and standalone by 1,364 B.
+
 ## U3au Author snapshot reuse
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/c4a834f8f3d99f47b0313818e621251f4f3a068b) · [Evidence](evidence/U3au.json) · Source `c1535c5d` · Version `2026 28 dec 12:36` · Core `01aded0013dd7e8e3243ed8e078f8d799b9dedd0690b4f7b3c40c67663ea176d`
