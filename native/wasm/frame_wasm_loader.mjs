@@ -143,6 +143,30 @@ function readFrameParsedMesh(buffer, header, kind) {
   return out;
 }
 
+function readSplineCellReport(bytes, d, ref, decoder) {
+    const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+    const rdI32 = () => { const v = d.getInt32(ref.o, true); ref.o += 4; return v; };
+    const rdStr = () => { const n = rd32(); const s = n ? decoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+    const builder = rdStr(), version = rdStr(), algorithm = rdStr(), method = rdStr();
+    const parameterization = rdStr(), qualityStage = rdStr();
+    const sides = rd32(), loops = rd32(), holes = rd32(), boundary = rd32(), interior = rd32(), triangles = rd32();
+    const preservedCollinearSamples = rd32(), boundaryChordSplits = rd32();
+    const angleMax = rdI32(), probeBudget = rdI32(), probes = rd32(), fl = bytes[ref.o++];
+    if (builder === 'frame-planar') {
+        return { builder, algorithm, sides, loops, holes, boundary, interior, triangles, preservedCollinearSamples, boundaryChordSplits };
+    }
+    const limited = (fl & 2) !== 0;
+    const underresolved = (fl & 4) !== 0;
+    const qualityGuaranteed = (fl & 8) !== 0;
+    return {
+        builder, version, algorithm, sides, loops, boundary, interior, triangles,
+        angleMax, probeBudget, probes, parameterization,
+        boundaryPrecisionLimited: (fl & 1) !== 0,
+        limited, underresolved, qualityGuaranteed, qualityStage,
+        plan: { algorithm, method, angleMax, probeBudget, limited, underresolved, qualityGuaranteed },
+    };
+}
+
 function readFrameBooleanResult(buffer, header, sources) {
   const h = new Uint32Array(buffer, header, 16);
   const r = new DataView(buffer, h[13]), offsets = new Uint16Array(buffer, h[14], 69);
@@ -355,6 +379,65 @@ export async function loadFrameWasm(wasmSource) {
             return (ptr && len) ? new Uint8Array(mem.buffer, ptr, len).slice() : new Uint8Array(0);
         } finally {
             ex.frame_wasm_bytes_free(handle);
+        }
+    }
+
+    function runClearance(setA, setB, opts, swept) {
+        const encSet = (list) => (list || []).map((m) => {
+            const idB = textEncoder.encode(String(m?.id ?? ''));
+            const occB = textEncoder.encode(String(m?.occurrenceId ?? m?.id ?? ''));
+            const pos = m?.positions instanceof Float32Array ? m.positions : Float32Array.from(m?.positions || []);
+            const idx = m?.indices instanceof Uint32Array ? m.indices : Uint32Array.from(m?.indices || []);
+            const wm = m?.worldMatrix && m.worldMatrix.length === 16 ? m.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+            const vc = Math.floor(pos.length / 3);
+            const ic = idx.length;
+            return { idB, occB, pos, idx, wm, cs: Number.isFinite(+m?.coordScale) ? +m.coordScale : 1, vc, ic, sz: 8 + idB.byteLength + occB.byteLength + 8 + 128 + 8 + vc * 12 + ic * 4 };
+        });
+        const aL = encSet(setA), bL = encSet(setB);
+        const exIds = (opts.excludedIds || []).map((s) => textEncoder.encode(String(s)));
+        const exPairs = (opts.excludedPairs || []).map((s) => textEncoder.encode(String(s)));
+        let sz = 4 + 24 + (swept ? 32 : 0) + 16;
+        for (const m of aL) sz += m.sz;
+        for (const m of bL) sz += m.sz;
+        for (const b of exIds) sz += 4 + b.byteLength;
+        for (const b of exPairs) sz += 4 + b.byteLength;
+        const buf = new Uint8Array(sz);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+        const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
+        const wSet = (list) => {
+            d.setUint32(o, list.length >>> 0, true); o += 4;
+            for (const m of list) {
+                wS(m.idB); wS(m.occB); d.setFloat64(o, m.cs, true); o += 8;
+                for (let k = 0; k < 16; k++) { d.setFloat64(o, +m.wm[k] || 0, true); o += 8; }
+                d.setUint32(o, m.vc >>> 0, true); o += 4;
+                if (m.vc) { buf.set(new Uint8Array(m.pos.buffer, m.pos.byteOffset, m.vc * 12), o); o += m.vc * 12; }
+                d.setUint32(o, m.ic >>> 0, true); o += 4;
+                if (m.ic) { buf.set(new Uint8Array(m.idx.buffer, m.idx.byteOffset, m.ic * 4), o); o += m.ic * 4; }
+            }
+        };
+        // CLC1 uses a translation. CLS1 carries a direction and four travel controls.
+        buf.set([0x43, 0x4c, swept ? 0x53 : 0x43, 0x31]); o = 4;
+        if (swept) {
+            w3(opts.direction || [1, 0, 0]);
+            d.setFloat64(o, Number.isFinite(+opts.travelMin) ? +opts.travelMin : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.travelMax) ? +opts.travelMax : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.clearanceMargin) ? +opts.clearanceMargin : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.tolerance) ? +opts.tolerance : 1e-4, true); o += 8;
+        } else {
+            w3(opts.shiftA || [0, 0, 0]);
+        }
+        wSet(aL); wSet(bL);
+        d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
+        d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
+        const pIn = allocBytes(buf);
+        try {
+            const h = swept ? ex.frame_wasm_clearance_swept(pIn, buf.byteLength >>> 0)
+                            : ex.frame_wasm_clearance_closest(pIn, buf.byteLength >>> 0);
+            return takeBytesHandle(h);
+        } finally {
+            ex.frame_wasm_free(pIn);
         }
     }
 
@@ -3269,54 +3352,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         clearanceClosest(setA, setB, opts = {}) {
-            const encSet = (list) => (list || []).map((m) => {
-                const idB = textEncoder.encode(String(m?.id ?? ''));
-                const occB = textEncoder.encode(String(m?.occurrenceId ?? m?.id ?? ''));
-                const pos = m?.positions instanceof Float32Array ? m.positions : Float32Array.from(m?.positions || []);
-                const idx = m?.indices instanceof Uint32Array ? m.indices : Uint32Array.from(m?.indices || []);
-                const wm = m?.worldMatrix && m.worldMatrix.length === 16 ? m.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
-                const vc = Math.floor(pos.length / 3);
-                const ic = idx.length;
-                return { idB, occB, pos, idx, wm, cs: Number.isFinite(+m?.coordScale) ? +m.coordScale : 1, vc, ic, sz: 8 + idB.byteLength + occB.byteLength + 8 + 128 + 8 + vc * 12 + ic * 4 };
-            });
-            const aL = encSet(setA), bL = encSet(setB);
-            const exIds = (opts.excludedIds || []).map((s) => textEncoder.encode(String(s)));
-            const exPairs = (opts.excludedPairs || []).map((s) => textEncoder.encode(String(s)));
-            let sz = 4 + 24 + 16;
-            for (const m of aL) sz += m.sz;
-            for (const m of bL) sz += m.sz;
-            for (const b of exIds) sz += 4 + b.byteLength;
-            for (const b of exPairs) sz += 4 + b.byteLength;
-            const buf = new Uint8Array(sz);
-            const d = new DataView(buf.buffer);
-            let o = 0;
-            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
-            const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
-            const wSet = (list) => {
-                d.setUint32(o, list.length >>> 0, true); o += 4;
-                for (const m of list) {
-                    wS(m.idB); wS(m.occB); d.setFloat64(o, m.cs, true); o += 8;
-                    for (let k = 0; k < 16; k++) { d.setFloat64(o, +m.wm[k] || 0, true); o += 8; }
-                    d.setUint32(o, m.vc >>> 0, true); o += 4;
-                    if (m.vc) { buf.set(new Uint8Array(m.pos.buffer, m.pos.byteOffset, m.vc * 12), o); o += m.vc * 12; }
-                    d.setUint32(o, m.ic >>> 0, true); o += 4;
-                    if (m.ic) { buf.set(new Uint8Array(m.idx.buffer, m.idx.byteOffset, m.ic * 4), o); o += m.ic * 4; }
-                }
-            };
-            buf[o++] = 0x43; buf[o++] = 0x4c; buf[o++] = 0x43; buf[o++] = 0x31;
-            w3(opts.shiftA || [0, 0, 0]);
-            wSet(aL); wSet(bL);
-            d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
-            d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_clearance_closest(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runClearance(setA, setB, opts, false);
             const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f434c43) throw new Error('Invalid CLCO response');
             const ref = { o: 4 };
@@ -3335,58 +3371,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         clearanceSwept(movingSet, staticSet, opts = {}) {
-            const encSet = (list) => (list || []).map((m) => {
-                const idB = textEncoder.encode(String(m?.id ?? ''));
-                const occB = textEncoder.encode(String(m?.occurrenceId ?? m?.id ?? ''));
-                const pos = m?.positions instanceof Float32Array ? m.positions : Float32Array.from(m?.positions || []);
-                const idx = m?.indices instanceof Uint32Array ? m.indices : Uint32Array.from(m?.indices || []);
-                const wm = m?.worldMatrix && m.worldMatrix.length === 16 ? m.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
-                const vc = Math.floor(pos.length / 3);
-                const ic = idx.length;
-                return { idB, occB, pos, idx, wm, cs: Number.isFinite(+m?.coordScale) ? +m.coordScale : 1, vc, ic, sz: 8 + idB.byteLength + occB.byteLength + 8 + 128 + 8 + vc * 12 + ic * 4 };
-            });
-            const aL = encSet(movingSet), bL = encSet(staticSet);
-            const exIds = (opts.excludedIds || []).map((s) => textEncoder.encode(String(s)));
-            const exPairs = (opts.excludedPairs || []).map((s) => textEncoder.encode(String(s)));
-            let sz = 4 + 24 + 32 + 16;
-            for (const m of aL) sz += m.sz;
-            for (const m of bL) sz += m.sz;
-            for (const b of exIds) sz += 4 + b.byteLength;
-            for (const b of exPairs) sz += 4 + b.byteLength;
-            const buf = new Uint8Array(sz);
-            const d = new DataView(buf.buffer);
-            let o = 0;
-            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
-            const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
-            const wSet = (list) => {
-                d.setUint32(o, list.length >>> 0, true); o += 4;
-                for (const m of list) {
-                    wS(m.idB); wS(m.occB); d.setFloat64(o, m.cs, true); o += 8;
-                    for (let k = 0; k < 16; k++) { d.setFloat64(o, +m.wm[k] || 0, true); o += 8; }
-                    d.setUint32(o, m.vc >>> 0, true); o += 4;
-                    if (m.vc) { buf.set(new Uint8Array(m.pos.buffer, m.pos.byteOffset, m.vc * 12), o); o += m.vc * 12; }
-                    d.setUint32(o, m.ic >>> 0, true); o += 4;
-                    if (m.ic) { buf.set(new Uint8Array(m.idx.buffer, m.idx.byteOffset, m.ic * 4), o); o += m.ic * 4; }
-                }
-            };
-            buf[o++] = 0x43; buf[o++] = 0x4c; buf[o++] = 0x53; buf[o++] = 0x31;
-            w3(opts.direction || [1, 0, 0]);
-            d.setFloat64(o, Number.isFinite(+opts.travelMin) ? +opts.travelMin : 0, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+opts.travelMax) ? +opts.travelMax : 0, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+opts.clearanceMargin) ? +opts.clearanceMargin : 0, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+opts.tolerance) ? +opts.tolerance : 1e-4, true); o += 8;
-            wSet(aL); wSet(bL);
-            d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
-            d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
-            const pIn = allocBytes(buf);
-            let bytes;
-            try {
-                const h = ex.frame_wasm_clearance_swept(pIn, buf.byteLength >>> 0);
-                if (!h) throw new Error(lastError());
-                bytes = takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(pIn);
-            }
+            const bytes = runClearance(movingSet, staticSet, opts, true);
             const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f534c43) throw new Error('Invalid CLSO response');
             const ref = { o: 4 };
@@ -5961,43 +5946,6 @@ export async function loadFrameWasm(wasmSource) {
         };
     }
 
-    function readSplineCellReport(bytes, d, ref) {
-        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
-        const rdI32 = () => { const v = d.getInt32(ref.o, true); ref.o += 4; return v; };
-        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
-        const builder = rdStr();
-        const version = rdStr();
-        const algorithm = rdStr();
-        const method = rdStr();
-        const parameterization = rdStr();
-        const qualityStage = rdStr();
-        const sides = rd32();
-        const loops = rd32();
-        const holes = rd32();
-        const boundary = rd32();
-        const interior = rd32();
-        const triangles = rd32();
-        const preservedCollinearSamples = rd32();
-        const boundaryChordSplits = rd32();
-        const angleMax = rdI32();
-        const probeBudget = rdI32();
-        const probes = rd32();
-        const fl = bytes[ref.o++];
-        if (builder === 'frame-planar') {
-            return { builder, algorithm, sides, loops, holes, boundary, interior, triangles, preservedCollinearSamples, boundaryChordSplits };
-        }
-        const limited = (fl & 2) !== 0;
-        const underresolved = (fl & 4) !== 0;
-        const qualityGuaranteed = (fl & 8) !== 0;
-        return {
-            builder, version, algorithm, sides, loops, boundary, interior, triangles,
-            angleMax, probeBudget, probes, parameterization,
-            boundaryPrecisionLimited: (fl & 1) !== 0,
-            limited, underresolved, qualityGuaranteed, qualityStage,
-            plan: { algorithm, method, angleMax, probeBudget, limited, underresolved, qualityGuaranteed },
-        };
-    }
-
     function collectEdgeSamplesForLoops(loops, sIdx, sampleSegment) {
         if (typeof sampleSegment !== 'function') return null;
         const seen = new Set();
@@ -6116,7 +6064,7 @@ export async function loadFrameWasm(wasmSource) {
         const fl = bytes[ref.o++];
         let enclosure = null;
         if (fl & 1) enclosure = { min: [rd64(), rd64(), rd64()], max: [rd64(), rd64(), rd64()] };
-        const report = readSplineCellReport(bytes, d, ref);
+        const report = readSplineCellReport(bytes, d, ref, textDecoder);
         return { positions, indices, boundary, crossTangents, report, enclosure };
     }
 
@@ -6202,7 +6150,7 @@ export async function loadFrameWasm(wasmSource) {
         const loops = rd32();
         const frCount = rd32();
         const fillReports = new Array(frCount);
-        for (let i = 0; i < frCount; i++) fillReports[i] = readSplineCellReport(bytes, d, ref);
+        for (let i = 0; i < frCount; i++) fillReports[i] = readSplineCellReport(bytes, d, ref, textDecoder);
         const hasCgo = bytes[ref.o++] !== 0;
         const s = hasCgo ? unpackCgo1(bytes.subarray(ref.o), data, null) : preCells;
         return {

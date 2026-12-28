@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-hSSanHY3bcq66AriuBOBcUpDYp6wFfuJP9Ow+TAecd0=">
-<meta name="frame-version" content="2026 28 dec 21:01">
+<meta name="frame-version" content="2026 28 dec 23:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36774,6 +36774,31 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(statsOut){statsOut.disjointGroups=st.disjointGroups;statsOut.inputEdges=st.inputEdges;statsOut.pairTests=st.pairTests;statsOut.crossings=st.crossings;}
       return loops;
     }
+    // generated readSplineCellReport
+    function readSplineCellReport(bytes, d, ref, decoder) {
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdI32 = () => { const v = d.getInt32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? decoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const builder = rdStr(), version = rdStr(), algorithm = rdStr(), method = rdStr();
+        const parameterization = rdStr(), qualityStage = rdStr();
+        const sides = rd32(), loops = rd32(), holes = rd32(), boundary = rd32(), interior = rd32(), triangles = rd32();
+        const preservedCollinearSamples = rd32(), boundaryChordSplits = rd32();
+        const angleMax = rdI32(), probeBudget = rdI32(), probes = rd32(), fl = bytes[ref.o++];
+        if (builder === 'frame-planar') {
+            return { builder, algorithm, sides, loops, holes, boundary, interior, triangles, preservedCollinearSamples, boundaryChordSplits };
+        }
+        const limited = (fl & 2) !== 0;
+        const underresolved = (fl & 4) !== 0;
+        const qualityGuaranteed = (fl & 8) !== 0;
+        return {
+            builder, version, algorithm, sides, loops, boundary, interior, triangles,
+            angleMax, probeBudget, probes, parameterization,
+            boundaryPrecisionLimited: (fl & 1) !== 0,
+            limited, underresolved, qualityGuaranteed, qualityStage,
+            plan: { algorithm, method, angleMax, probeBudget, limited, underresolved, qualityGuaranteed },
+        };
+    }
+    // end readSplineCellReport
     function encCage(data){
       const vE=Object.entries(data?.vertices||{}),sE=Object.entries(data?.segments||{}),seqs=Array.isArray(data?.sequences)?data.sequences:[],fhE=Object.entries(data?.freeHandles||{});
       const vIdx=new Map(),sIdx=new Map(),vIds=vE.map(([id],i)=>{vIdx.set(id,i);return te.encode(id);}),sIds=sE.map(([id],i)=>{sIdx.set(id,i);return te.encode(id);});
@@ -37330,7 +37355,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
       },
       buildSplineCell(ex,mem,err,alloc,takeBytes,data,fill,angle=10,sampleSegment=null,preview=false,creaseEdges=null){
         const rec=encCage(data),loops=fill?.loops||[];
-        const rdRep=(b,d,ref)=>{const r32=()=>{const v=d.getUint32(ref.o,true);ref.o+=4;return v;},ri32=()=>{const v=d.getInt32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(b.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};const builder=rStr(),version=rStr(),algorithm=rStr(),method=rStr(),parameterization=rStr(),qualityStage=rStr(),sides=r32(),lps=r32(),holes=r32(),boundary=r32(),interior=r32(),triangles=r32(),preservedCollinearSamples=r32(),boundaryChordSplits=r32(),angleMax=ri32(),probeBudget=ri32(),probes=r32(),fl=b[ref.o++];if(builder==='frame-planar')return {builder,algorithm,sides,loops:lps,holes,boundary,interior,triangles,preservedCollinearSamples,boundaryChordSplits};const limited=(fl&2)!==0,underresolved=(fl&4)!==0,qualityGuaranteed=(fl&8)!==0;return {builder,version,algorithm,sides,loops:lps,boundary,interior,triangles,angleMax,probeBudget,probes,parameterization,boundaryPrecisionLimited:(fl&1)!==0,limited,underresolved,qualityGuaranteed,qualityStage,plan:{algorithm,method,angleMax,probeBudget,limited,underresolved,qualityGuaranteed}};};
         const smEntries=[];let smSz=4;
         if(typeof sampleSegment==='function'){const seen=new Set();for(const lp of loops)for(const r of lp){const eid=String(r.edge);if(seen.has(eid)||!rec.sIdx.has(eid))continue;seen.add(eid);const raw=sampleSegment(eid);if(!Array.isArray(raw)||raw.length<2)continue;const list=raw.map((q,ix)=>({t:Number.isFinite(q.bezierT??q.t)?+(q.bezierT??q.t):ix/(raw.length-1),p:q.position||q.p,tn:q.exactTangent||q.tangent||[0,0,0],ix:ix>>>0,fl:(q.stationary?1:0)|(q.precisionLimited?2:0)}));smEntries.push([rec.sIdx.get(eid),list]);smSz+=8+list.length*61;}}
         const cIdx=[];if(creaseEdges?.size)for(const k of creaseEdges.keys()){const ks=String(k);if(rec.sIdx.has(ks))cIdx.push(rec.sIdx.get(ks));}
@@ -37351,11 +37375,10 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const bc=r32(),boundary=new Array(bc);for(let i=0;i<bc;i++)boundary[i]=[rStr(),r32()];
         const ctc=r32(),crossTangents={};for(let i=0;i<ctc;i++){const ei=r32(),ln=r32(),vals=ln?new Float64Array(bytes.slice(ref.o,ref.o+ln*8).buffer):new Float64Array(0);ref.o+=ln*8;crossTangents[rec.sE[ei][0]]=vals;}
         const rfl=bytes[ref.o++],enclosure=(rfl&1)?{min:[r64(),r64(),r64()],max:[r64(),r64(),r64()]}:null;
-        return {positions,indices,boundary,crossTangents,report:rdRep(bytes,d2,ref),enclosure};
+        return {positions,indices,boundary,crossTangents,report:readSplineCellReport(bytes,d2,ref,td),enclosure};
       },
       buildSplineSurface(ex,mem,err,alloc,takeBytes,data,opts={}){
         const t0=performance.now(),rec=encCage(data),ang=Math.max(1,Math.min(180,Math.round(+opts.angle||+data?.approximation?.angle||10))),pre=opts.cells||null,hasPre=!!pre;
-        const rdRep=(b,d,ref)=>{const r32=()=>{const v=d.getUint32(ref.o,true);ref.o+=4;return v;},ri32=()=>{const v=d.getInt32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(b.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};const builder=rStr(),version=rStr(),algorithm=rStr(),method=rStr(),parameterization=rStr(),qualityStage=rStr(),sides=r32(),lps=r32(),holes=r32(),boundary=r32(),interior=r32(),triangles=r32(),preservedCollinearSamples=r32(),boundaryChordSplits=r32(),angleMax=ri32(),probeBudget=ri32(),probes=r32(),fl=b[ref.o++];if(builder==='frame-planar')return {builder,algorithm,sides,loops:lps,holes,boundary,interior,triangles,preservedCollinearSamples,boundaryChordSplits};const limited=(fl&2)!==0,underresolved=(fl&4)!==0,qualityGuaranteed=(fl&8)!==0;return {builder,version,algorithm,sides,loops:lps,boundary,interior,triangles,angleMax,probeBudget,probes,parameterization,boundaryPrecisionLimited:(fl&1)!==0,limited,underresolved,qualityGuaranteed,qualityStage,plan:{algorithm,method,angleMax,probeBudget,limited,underresolved,qualityGuaranteed}};};
         const smEntries=[];let smSz=4;
         if(typeof opts.sampleSegment==='function'){const seen=new Set();const ids=hasPre?(pre.fills||[]).flatMap(f=>(f.loops||[]).flatMap(lp=>lp.map(r=>String(r.edge)))):rec.sE.map(([id])=>id);for(const eid of ids){if(seen.has(eid)||!rec.sIdx.has(eid))continue;seen.add(eid);const raw=opts.sampleSegment(eid);if(!Array.isArray(raw)||raw.length<2)continue;const list=raw.map((q,ix)=>({t:Number.isFinite(q.bezierT??q.t)?+(q.bezierT??q.t):ix/(raw.length-1),p:q.position||q.p,tn:q.exactTangent||q.tangent||[0,0,0],ix:ix>>>0,fl:(q.stationary?1:0)|(q.precisionLimited?2:0)}));smEntries.push([rec.sIdx.get(eid),list]);smSz+=8+list.length*61;}}
         let sz=9+rec.size;
@@ -37374,7 +37397,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const iL=r32(),indices=iL?new Uint32Array(bytes.slice(ref.o,ref.o+iL*4).buffer):new Uint32Array(0);ref.o+=iL*4;
         const meshValidation={boundaryEdges:r32(),nonManifoldEdges:r32(),windingErrors:r32(),degenerate:r32(),volume:r64(),components:r32()};
         const boundarySamples=r32(),interiorVertices=r32(),triangles=r32(),loops=r32(),frc=r32(),fillReports=new Array(frc);
-        for(let i=0;i<frc;i++)fillReports[i]=rdRep(bytes,d2,ref);
+        for(let i=0;i<frc;i++)fillReports[i]=readSplineCellReport(bytes,d2,ref,td);
         const s=bytes[ref.o++]?unpackCgo1(bytes.subarray(ref.o),data,null):pre;
         return {positions,indices,cells:s.fills,uv:[],report:{builder:'surface-builder-345-r5',meshValidation,adapter:'spline-cage',status:s.status,closed:s.status==='closed-candidate',patchCells:s.fills.length,boundarySamples,interiorVertices,triangles,loops,fillReports,topologyDiagnostics:s.diagnostics,buildMilliseconds:performance.now()-t0}};
       },

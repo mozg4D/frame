@@ -131,7 +131,8 @@ if count != 1:
 # The module loader and the self-contained editor read the same borrowed views.
 # Keep each worker helper in its own script or factory, including offline players.
 loader = (root / "native/wasm/frame_wasm_loader.mjs").read_text(encoding="utf-8")
-for name in ("readFrameParsedMesh", "readFrameBooleanResult", "readFrameHardware", "readFramePresets", "readFrameFieldOptions"):
+for name in ("readFrameParsedMesh", "readFrameBooleanResult", "readFrameHardware", "readFramePresets",
+             "readFrameFieldOptions", "readSplineCellReport"):
     code = re.findall(r"^function " + name + r"\(.*?^\}$", loader, re.M | re.S)
     if len(code) != 1:
         raise SystemExit(f"Expected one module reader for {name}")
