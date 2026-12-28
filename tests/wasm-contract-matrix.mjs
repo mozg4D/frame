@@ -521,6 +521,38 @@ export async function wasmContractMatrix() {
     } finally {api.exports.frame_wasm_free(p);}
   });
 
+  await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{
+    const count=100003,none=0xffffffff,check=api.exports.frame_wasm_replica_links_v1;
+    const p=api.exports.frame_wasm_alloc(24*(count+1));
+    assert.ok(p);
+    try{
+      const rows=new Uint32Array(api.memory.buffer,p,(count+1)*6),end=api.memory.buffer.byteLength;
+      const set=(i,parent=none,source=none,flags=0)=>{rows[6*i]=parent;rows[6*i+1]=source;rows[6*i+2]=flags;};
+      rows.fill(0xa5a5a5a5);
+      for(const [ptr,n] of [[0,1],[p,0],[p+1,1],[end-20,1],[p,0x0aaaaaab],[p,none]])
+        assert.equal(check(ptr,n),0);
+      assert(rows.every(n=>n===0xa5a5a5a5));
+      for(const bad of [[1],[none,1],[0],[none,0],[none,none,8]]){
+        set(0,...bad);
+        assert.equal(check(p,1),0);
+      }
+      const chain=()=>{for(let i=0;i<count;i++)set(i,i?i-1:none)};
+      chain();assert.equal(check(p,count),1);
+      chain();set(count-1,count-2,0,4);assert.equal(check(p,count),0);
+      chain();set(0,none,count-1,4);assert.equal(check(p,count),1,'leave an existing dormant branch repairable');
+      chain();set(0,none,count-1,6);assert.equal(check(p,count),0,'new binding inside a deep branch');
+      chain();set(0,none,count-1,4);set(1,0,none,1);
+      assert.equal(check(p,count),0,'newly adopted path');
+      for(let i=0;i<count;i++)set(i,none,i?i-1:none,4);
+      assert.equal(check(p,count),1,'deep alias chain');
+      set(0,count-1,none,1);
+      assert.equal(check(p,count),0,'chain reaches an adopted source');
+      set(0);for(let i=1;i<count;i++)set(i,none,0,4);
+      assert.equal(check(p,count),1,'wide fanout');
+      assert(rows.subarray(6*count).every(n=>n===0xa5a5a5a5));
+    }finally{api.exports.frame_wasm_free(p);}
+  });
+
   await check('Target graphs cover both edge directions and long paths in caller scratch',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const none=0xffffffff,unbound=none-1;

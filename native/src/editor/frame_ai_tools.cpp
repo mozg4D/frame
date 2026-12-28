@@ -1753,9 +1753,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* object = pView.find("object")) {
                     reference = resolveObjectReference(scene, object->s);
                     if (!reference) return {false, "Object reference does not exist", {}, "INVALID_ARGUMENT"};
-                    if (reference->isValid() && explicitParent.isValid() &&
-                        !scene.isInstanceLinkValid(EntityId::invalid(), scene.findByGuid(*reference), explicitParent))
-                        return {false, "Cloner parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
                 }
                 res = createCloner(scene, readClonerMode(pView).value_or(ClonerMode::Grid), sources,
                                    explicitParent, hasExplicitInputs, reference.value_or(Guid128{}));

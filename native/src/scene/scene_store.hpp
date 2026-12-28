@@ -1513,7 +1513,7 @@ private:
 
     void installTargetParams(EntityId id, const TargetParams& value);
     bool applyParentChange(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
-                           HistoryEntry* transaction, bool replacesSource = false);
+                           HistoryEntry* transaction, std::optional<EntityId> replacement = std::nullopt);
     std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
@@ -1749,8 +1749,9 @@ private:
     // Conservative across Undo, Redo and deletion. All keys ever assigned
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
-    void queueReplicaReferences(EntityId id, std::vector<EntityId>& queue, std::unordered_set<u32>& visited) const;
-    bool inputsCreateInstanceCycle(std::span<const EntityId> inputs, EntityId parent, bool replacesSource = false) const;
+    bool validReplicaGraph(std::span<const EntityId> roots, EntityId parent,
+                           std::optional<EntityId> replacement = std::nullopt,
+                           const EntityCreateDesc* pending = nullptr) const;
     bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local, const EntityCreateDesc* pending = nullptr) const;
     void publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
                             const SceneFrame* parentWorld = nullptr);

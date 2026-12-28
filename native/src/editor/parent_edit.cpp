@@ -79,6 +79,93 @@ static bool solveTargetGraph(std::span<TargetRow> rows, u32* order) {
     return true;
 }
 
+bool validReplicaLinks(std::span<ReplicaRow> rows) {
+    using R = ReplicaRow;
+    constexpr u32 none = R::none, adopted = 8;
+    const auto n = rows.size();
+    if (n >= none) return false;
+    for (auto& r : rows) {
+        if ((r.parent != none && r.parent >= n) || (r.source != none && r.source >= n) ||
+            (r.flags & ~(R::Moved | R::Bound | R::Independent))) return false;
+        r.first = r.next = none;
+        r.work = r.parent != none;
+    }
+    for (u32 i = 0; i < n; ++i) {
+        auto& r = rows[i];
+        if (r.parent != none) {
+            auto& head = rows[r.parent].first;
+            r.next = head;
+            head = i;
+        }
+        if (r.source != none) ++rows[r.source].work;
+    }
+
+    // A count that falls to zero becomes a queue link, then a reverse
+    // topological link. All released parent and source edges are already gone.
+    u32 ready = none, done = none, count = 0;
+    auto push = [&](u32 i) { rows[i].work = ready; ready = i; };
+    for (u32 i = 0; i < n; ++i) if (!rows[i].work) push(i);
+    while (ready != none) {
+        const u32 i = ready;
+        auto& r = rows[i];
+        ready = r.work;
+        r.work = done;
+        done = i;
+        ++count;
+        for (auto c = r.first; c != none; c = rows[c].next) if (!--rows[c].work) push(c);
+        if (r.source != none && !--rows[r.source].work) push(r.source);
+    }
+    if (count != n) return false;
+    while (done != none) {
+        auto& r = rows[done];
+        if (r.parent != none && (r.flags & (R::Moved | adopted))) rows[r.parent].flags |= adopted;
+        done = r.work;
+        r.work = 0;
+    }
+
+    // An edge into an owner's subtree need not form a graph cycle. Test
+    // newly adopted branches and fresh bindings only, so old dormant links
+    // can be repaired. Follow aliases and generators in the proposed graph.
+    // The retired counts now hold a queue shared by both walks. Any
+    // intersection is a conflict, so at most n distinct indices are stored.
+    constexpr u32 below = 16, path = 32, seen = 64;
+    for (const auto& owner : rows) {
+        if (owner.source == none || owner.first == none) continue;
+        const bool bind = owner.flags & R::Bound;
+        if (!bind && (!(owner.flags & R::Independent) || !(owner.flags & adopted))) continue;
+        u32 used = 0;
+        auto children = [&](const R& row) {
+            for (auto c = row.first; c != none; c = rows[c].next) {
+                auto& child = rows[c];
+                if (bind || (row.flags & below) || (child.flags & R::Moved)) child.flags |= below;
+                else if (!(child.flags & adopted)) continue;
+                child.flags |= path;
+                rows[used++].work = c;
+            }
+        };
+        children(owner);
+        for (u32 j = 0; j < used; ++j) children(rows[rows[j].work]);
+        const u32 end = used;
+        if (!end) continue;
+        auto follow = [&](u32 i) {
+            if (i != none && !(rows[i].flags & seen)) {
+                if (rows[i].flags & path) return false;
+                rows[i].flags |= seen;
+                rows[used++].work = i;
+            }
+            return true;
+        };
+        if (!follow(owner.source)) return false;
+        for (u32 j = end; j < used; ++j) {
+            const auto& r = rows[rows[j].work];
+            if (!follow(r.source)) return false;
+            for (auto c = r.first; c != none; c = rows[c].next) if (!follow(c)) return false;
+        }
+        for (u32 j = 0; j < used; ++j) rows[rows[j].work].flags &= ~(below | path | seen);
+    }
+    return true;
+}
+
 bool validTargetLinks(std::span<TargetRow> rows) {
     return solveTargetGraph(rows, nullptr);
 }

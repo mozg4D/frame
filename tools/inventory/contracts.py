@@ -400,6 +400,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameAuthorData.inspect(', 'function availability(ref,') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::classifyReferenceStatus('),
         'Compare unresolved, missing, ambiguous and available references using the live owners and field descriptors.')
+    for name in ('scene.create', 'scene.update', 'scene.group'):
+        add(name, 'portable replica dependencies',
+            locate(sources, 'editor/parent_edit.cpp', 'bool validReplicaLinks(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::validReplicaGraph(',
+                   'editor::validReplicaLinks(rows)', 'validReplicaGraph(inputs, parent, {}, &desc)',
+                   'validReplicaGraph({&id, 1}, newParent, replacement)', 'validReplicaGraph(adopted, parent)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_replica_links_v1(',
+                   'editor::validReplicaLinks({rows, count})') +
+            locate(sources, WEB, 'globalThis.frameWasm.replicaLinks(', 'ex.frame_wasm_replica_links_v1(',
+                   'FrameSpline.dependencyValid(parents, new Map(), [pending])',
+                   'FrameSpline.dependencyValid(a.parent', 'FrameSpline.dependencyValid(parents,new Map(),[group])'),
+            'Validate the final child and replica edges together, including newly adopted paths and indirect placement sources.',
+            'U3', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

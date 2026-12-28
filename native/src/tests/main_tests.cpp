@@ -23924,6 +23924,40 @@ static void testPortableUngroup(JobSystem& jobs) {
               binding(ClonerMode::Surface, {}), "F27 refuse dormant child activation, retain Redo and permit clearing");
     }
 
+    // The placement surface resolves through a separate alias. A proposed
+    // adoption, including a freshly created Cloner, must not capture it.
+    for (const auto kind : {EntityKind::Instance, EntityKind::Cloner}) {
+        SceneStore doc;
+        CommandBus api;
+        registerCoreSceneCommands(api, doc);
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        const auto branch = doc.createEntity(d);
+        d.parent = branch;
+        const auto part = doc.createEntity(d);
+        const auto guidOf = [&](EntityId e) { return doc.guids()[doc.toDense(e)]; };
+        d.kind = EntityKind::Instance;
+        d.parent = EntityId::invalid();
+        d.instanceParams.sourceGuid = guidOf(part);
+        const auto sourceAlias = doc.createEntity(d);
+        d = {};
+        d.kind = kind;
+        d.instanceParams.sourceGuid = guidOf(sourceAlias);
+        d.clonerParams.mode = ClonerMode::Surface;
+        d.clonerParams.targetGuid = guidOf(sourceAlias);
+        const auto replica = doc.createEntity(d);
+        CHECK(doc.setNameWithUndo(branch, "Pending") && doc.undo(), "Stage a rename before replica checks");
+        const auto original = doc.orderedGuids();
+        const auto retained = doc.historyBytes();
+        CHECK(!doc.reparentEntity(branch, replica) &&
+              !doc.reparentOrReorderRootsWithUndo(std::array{branch}, replica, 0, false) &&
+              !api.dispatch("scene.create", {{"type", std::string("cloner")}, {"inputs", std::vector{branch}},
+                  {"params", std::string(R"({"type":"object","object":")") + guidOf(sourceAlias).toHex() + R"("})"}}).ok &&
+              doc.orderedGuids() == original && doc.historyBytes() == retained && !doc.parentOf(branch).isValid() &&
+              doc.parentOf(part) == branch && doc.redo() && doc.names()[doc.toDense(branch)] == "Pending",
+              "Adopting an indirect source is rejected before writes and retains Redo");
+    }
+
     // The old branch A -> J -> I reaches I through J, an Instance of I.
     // Moving both rows to a generator under a reference to A releases both
     // child edges. Testing I alone would retain A -> J and reject the edit.
@@ -23951,6 +23985,14 @@ static void testPortableUngroup(JobSystem& jobs) {
         const auto original = doc.orderedGuids();
         const auto childPose = docWorld(child), refPose = docWorld(ref);
         const auto inputOrder = reverse ? std::vector{ref, child} : std::vector{child, ref};
+        CHECK(doc.selectObjectRows(inputOrder) && doc.reparentOrReorderRootsWithUndo(inputOrder, parent, 0, false) &&
+              doc.parentOf(child) == parent && doc.parentOf(ref) == parent &&
+              docWorld(child) == childPose && docWorld(ref) == refPose &&
+              doc.undo() && doc.parentOf(child) == branch && doc.parentOf(ref) == branch &&
+              doc.redo() && doc.parentOf(child) == parent && doc.parentOf(ref) == parent &&
+              doc.undo() && doc.orderedGuids() == original && doc.undoDepth() == 0,
+              "One Browser drop releases both original edges and replays in either identity order");
+        doc.selectSingle(parent);
         const auto made = api.dispatch("scene.create", {{"type", std::string("symmetry")}, {"parent", parent},
                                                        {"inputs", inputOrder}});
         CHECK(made.ok && doc.isAlive(made.affectedEntity), "F27 both old parents are released before testing links");

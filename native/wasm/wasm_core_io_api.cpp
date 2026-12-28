@@ -766,6 +766,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_freeze_targets_v1(editor::TargetFreeze* ro
     return 1;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_replica_links_v1(editor::ReplicaRow* rows, uint32_t count) {
+    static_assert(sizeof(editor::ReplicaRow) == 24);
+    if (!rows || !count || count > UINT32_MAX / sizeof(*rows) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::ReplicaRow) ||
+        !validInputBytes(rows, count * sizeof(*rows))) return 0;
+    return editor::validReplicaLinks({rows, count});
+}
+
 static bool validTargetRows(editor::TargetRow* rows, uint32_t count) {
     static_assert(sizeof(editor::TargetRow) == 16);
     return rows && count && count <= UINT32_MAX / sizeof(*rows) &&

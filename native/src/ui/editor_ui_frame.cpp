@@ -6453,8 +6453,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (!scene.isAlive(owner) || owner == browserDragEntity_) continue;
                         const EntityKind ok = scene.kinds()[scene.toDense(owner)];
                         if (ok == EntityKind::Cloner) {
-                            if (!scene.isAncestorOf(owner, browserDragEntity_) &&
-                                !scene.isAncestorOf(browserDragEntity_, owner)) {
+                            if (scene.isInstanceLinkValid(owner, browserDragEntity_)) {
                                 if (const auto* cp = scene.clonerParams(owner)) {
                                     ClonerParams next = *cp; next.targetGuid = srcGuid;
                                     scene.setClonerParams(owner, next, false);
@@ -8095,6 +8094,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 else if (actClicked == kActClnAlignTangent)  next.splineAlignTangent = true;
                                 else if (actClicked == kActClnSurfDistCyc)   next.surfaceDistribution = nextDist;
                                 else                                         next.uniformScale = nextUni;
+                                if (next.mode == ClonerMode::Surface && cp->mode != next.mode && next.targetGuid.isValid()) {
+                                    const auto target = scene.findByGuid(next.targetGuid);
+                                    if (!scene.isAlive(target) || !scene.isInstanceLinkValid(tgt, target)) return false;
+                                }
                                 scene.setClonerParams(tgt, next, false);
                                 return true;
                             }

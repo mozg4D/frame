@@ -8,6 +8,20 @@
 
 namespace frame::editor {
 
+// Proposed replica graph. Parent -> child and owner -> source edges coexist,
+// including children of an Instance. Indices belong to this call only.
+struct ReplicaRow {
+    static constexpr u32 none = 0xffffffffu;
+    enum : u32 {
+        Moved = 1,       // new incoming parent edge
+        Bound = 2,       // newly assigned or activated source
+        Independent = 4 // Instance or Object Cloner
+    };
+    u32 parent = none, source = none, flags = 0;
+    u32 first = none, next = none, work = 0;
+};
+bool validReplicaLinks(std::span<ReplicaRow> rows);
+
 // Each row is a transform owner. A Target may refer to one object whose
 // orientation depends on it. Each owner also depends on its parent.
 // Use dense, call-local indices. Both hosts discard this scratch after use.

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-mQ+Y+LpoEhoNxhzYzQH9pK++BNOtMYzbWfoxfyP1DcI=">
-<meta name="frame-version" content="2026 28 dec 08:46">
+<meta name="frame-wasm" content="sha256-Zh+wVQqpYZMenqJ54ynMcTEE/FqF2AKAs7CrAFFNTlo=">
+<meta name="frame-version" content="2026 28 dec 09:43">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18070,13 +18070,12 @@ function frameSetObjectReference(field, source = null) {
     for (const t of targets) {
       if (source !== null && (!ref?.nativeHash || ref === t))
         throw Error('Invalid object reference');
-      if (t.type === 'instance' && ref && descendants(t.id).includes(ref.id))
-        throw Error('Invalid instance source');
-      if (t.type === 'instance' && !FrameSpline.dependencyValid(new Map(), new Map([[t.id, value]])))
-        throw Error('Instance/generator dependency cycle');
       if (t.type === 'target' && !frameTargetValid(t, value))
         throw Error('Target link would create a transform cycle');
     }
+    if ((n.type === 'instance' || n.type === 'cloner') &&
+        !FrameSpline.dependencyValid(new Map(), new Map(targets.map(t=>[t.id,value]))))
+      throw Error('Instance/generator dependency cycle');
     const patches = targets.map(t => [t, FramePlugins.parameterPatch(t, { [key]: value })]);
     commit(() => {
         for (const [t, patch] of patches) {
@@ -18376,6 +18375,14 @@ function renderAttributes(){
     }
     if (!tag && n.type === 'target' && key === 'object' && !frameTargetValid(n, value))
       throw Error('Target link would create a transform cycle');
+    if (!tag && n.type === 'cloner' && key === 'type' && value === 'object') {
+      for (const id of new Set([n.id, ...selected])) {
+        const owner = node(id);
+        if (owner?.type === 'cloner' && owner.params.type !== value &&
+            !FrameSpline.dependencyValid(new Map(),new Map(),[],{owner,mode:value}))
+          throw Error('Instance/generator dependency cycle');
+      }
+    }
     const prior = hardwareName(n), auto = prior === n.name;
     const patch = !tag ? FramePlugins.parameterPatch(n, { [key]: value }) : null;
     if (!tag) Object.assign(values, patch);
@@ -19166,6 +19173,8 @@ async function moveRows(ids, target, mode, copy) {
     globalThis.frameWasm.finishGesture(5,()=>{
       const edit=globalThis.frameWasm.moveRows(nodes,ids,target,mode,frameLookupNode);
       if(!edit)return;
+      const parents=new Map(edit.roots.filter(r=>r.node.parent!==r.parent).map(r=>[r.node.id,r.parent]));
+      if(parents.size&&!FrameSpline.dependencyValid(parents))return;
       const apply=()=>{
         if(!window.frameEngine?.scene)
           for(const {node,parent} of edit.roots)node.parent=parent;
@@ -27850,51 +27859,7 @@ window.FrameSpline=(()=>{
       active.delete(n.id); }
   }
   function dependencyValid(parents=new Map(),references=new Map(),extra=[],cloner=null){
-    const all = [...nodes, ...extra], byId = new Map(all.map(n => [n.id, n])), byRef = new Map(), kids =
-      new Map(), parentOf = n => parents.has(n.id) ? parents.get(n.id) : n.parent;
-    const destinations = new Set();
-    for (const [id, p] of parents) if (p !== byId.get(id)?.parent)
-      for (let n = byId.get(p); n && !destinations.has(n.id); n = byId.get(parentOf(n)))
-        destinations.add(n.id);
-    // Object placement requires a target outside the Cloner. Inspect only a
-    // new binding, activation or adopted path. Allow repairs of old scenes.
-    function containsNewSource(owner, source) {
-      const mode = cloner?.owner === owner ? cloner.mode : owner.params?.type;
-      if (mode !== 'object') return false;
-      let changed = references.has(owner.id) || owner.params?.type !== 'object' || extra.includes(owner);
-      if (!changed && !destinations.has(owner.id)) return false;
-      for (let row = source, depth = 0; row && depth < byId.size; depth++) {
-        if (row === owner) return changed;
-        const p = parentOf(row);
-        changed ||= p !== row.parent;
-        row = byId.get(p);
-      }
-      return false;
-    }
-    for (const n of all) {
-      if (n.nativeHash) byRef.set(n.nativeHash, n);
-      if (n.name && !byRef.has(n.name)) byRef.set(n.name, n);
-      const p = parentOf(n);
-      if (!kids.has(p)) kids.set(p, []);
-      kids.get(p).push(n);
-    }
-    const active = new Set(), done = new Set();
-    function visit(n) {
-      if (active.has(n.id)) return false;
-      if (done.has(n.id)) return true;
-      active.add(n.id);
-      const reference = references.has(n.id) ? references.get(n.id) : n.params?.object,
-        ref = byId.get(reference) || byRef.get(reference) || (!references.has(n.id) &&
-          n.params?.file ? objectReference('', n) : null),
-        next = n.type === 'instance' ? (ref ? [ref] : []) : kids.get(n.id) || [];
-      if (n.type === 'cloner' && ref && reference !== 'Drop object' &&
-          (containsNewSource(n,ref) || !visit(ref))) return false;
-      for (const c of next) if (!visit(c)) return false;
-      active.delete(n.id);
-      done.add(n.id);
-      return true;
-    }
-    return all.every(visit);
+    return globalThis.frameWasm.replicaLinks(nodes,parents,references,extra,cloner,frameLookupNode,objectReference);
   }
   function addGenerator(type){
     if(type==='unite'){frameObjectSelectionAction();selectionArea='objects';numericSession?.input.blur();numericSession?.finish(true);}
@@ -38542,6 +38507,43 @@ const {FrameWasmCore,measureClearance}=(()=>{
         }
         if(!ex.frame_wasm_freeze_targets_v1(ptr,count))throw Error('Invalid Target frame');
         for(let i=0;i<count;i++)rows[i].object.matrix=data.slice(i*stride,i*stride+12);
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    replicaLinks(nodes,parents,references,extra,cloner,lookup,resolve){
+      requireReady();
+      const start=nodes.length,count=start+extra.length,none=0xffffffff;
+      if(!count)return true;
+      if(count>Math.floor(none/24))return false;
+      const ptr=ex.frame_wasm_alloc(count*24)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const words=new Uint32Array(mem.buffer,ptr,count*6);
+        const slot=id=>{
+          if(id==null)return none;
+          for(let i=0;i<extra.length;i++)if(id===extra[i].id)return start+i;
+          return lookup(id,'slot');
+        };
+        for(let i=0;i<count;i++){
+          const fresh=i>=start,n=fresh?extra[i-start]:nodes[i],params=n.params;
+          const parent=parents.has(n.id)?parents.get(n.id):n.parent,p=slot(parent);
+          if(p===undefined)return false;
+          let flags=(parent??null)!==(n.parent??null)?1:0,ref=none;
+          if(n.type==='instance'||n.type==='cloner'){
+            const explicit=references.has(n.id),object=explicit?references.get(n.id):params?.object;
+            const active=n.type==='instance'||(cloner?.owner===n?cloner.mode:params?.type)==='object';
+            const file=!explicit&&n.type==='instance'&&params?.file;
+            if(file||object&&object!=='Drop object'){
+              const source=resolve(object,file?n:null);
+              if(source)ref=slot(source.id)??none;
+            }
+            if(explicit||fresh&&active||n.type==='cloner'&&active&&params?.type!=='object')flags|=2;
+            if(active)flags|=4;
+          }
+          words[6*i]=p;
+          words[6*i+1]=ref;
+          words[6*i+2]=flags;
+        }
+        return ex.frame_wasm_replica_links_v1(ptr,count)===1;
       }finally{ex.frame_wasm_free(ptr);}
     },
     // Validate proposed edits or materialize the active dependency order.
@@ -64834,6 +64836,11 @@ state.pending = false; }
     function commitHierarchyRows(op,ids,children){
       const writes=FrameWasmCore.editHierarchy(op,ids,frameLookupNode,children,hierarchyPose);
       if(!writes)return null;
+      if(op===2){
+        const group={id:Symbol(),type:'group',parent:writes[0].parent?.id??null};
+        const parents=new Map(writes.filter(w=>w.node&&w.parent===undefined).map(w=>[w.node.id,group.id]));
+        if(!FrameSpline.dependencyValid(parents,new Map(),[group]))throw Error('Instance/generator dependency cycle');
+      }
       const groupEdits=frameGroupJournal(writes);
       const group=op===2?{nativeHash:writes[0].hash}:null;
       const changes=[];
@@ -75243,8 +75250,7 @@ return splinePipelinePromise;
           let source = null;
           if (n.type === 'instance' && a.params?.object) {
             source = objectReference(a.params.object, a);
-            if (!source || source === n || descendants(n.id).includes(source.id))
-              fail('INVALID_ARGUMENT', 'Invalid instance source');
+            if (!source) fail('INVALID_ARGUMENT', 'Invalid instance source');
           } else if (n.type === 'cloner') {
             const activate = checked.type === 'object' && n.params.type !== 'object';
             const value = checked.object ?? (activate ? n.params.object : null);

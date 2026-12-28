@@ -37,6 +37,7 @@ DECISIONS = {
     'portable Instance source patch': 'instanceSource',
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
+    'portable replica dependencies': 'replicaLinks',
     'portable admission and transaction policy': 'commands',
     'portable batch reference binding': 'commands',
     'portable polygon crease cosine': 'creaseCosine',
@@ -89,13 +90,17 @@ PARTIAL = {
     'scene.merge': 'separate geometry, material and document publication',
     'scene.export': 'separate scene dependency discovery and HASH assembly',
     'scene.create': 'separate constructors, input resolution and placement',
-    'scene.update': 'separate metadata writers and dependency checks',
+    'scene.update': 'separate metadata writers, asset resolution and history',
     'scene.convert': 'separate Instance materialization and generator conversion',
     'scene.connect': 'separate editable conversion, grouping and resource lifetimes',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ao', WEB, 'function containsNewSource(', 'Web Cloner adoption walk'),
+    ('U3ao', WEB, "next = n.type === 'instance' ? (ref ? [ref] : []) : kids.get(n.id) || [];", 'Web recursive replica graph'),
+    ('U3ao', 'native/src/scene/scene_hierarchy.cpp', 'void SceneStore::queueReplicaReferences(', 'Desktop source walk'),
+    ('U3ao', 'native/src/scene/scene_hierarchy.cpp', 'bool SceneStore::inputsCreateInstanceCycle(', 'Desktop forward and reverse input validation'),
     ('U3an', WEB, 'function fastPatchJobs(', 'Web incident cell and range tiling'),
     ('U3an', WEB, 'function cadEdgeKnots(', 'Web held CAD knot interpolation'),
     ('U3an', WEB, 'function cadEdgeSamples(', 'Web CAD cage display sampler'),
@@ -276,8 +281,6 @@ def architecture(rows, links, sources, index):
     separate = {
         'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
             + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
-        'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')
-            + locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::isInstanceLinkValid('),
         'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
             + locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger('),
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',

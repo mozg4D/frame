@@ -15,12 +15,21 @@ const {instanceSplineCPUChecks} = await (async () => {
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const supported=new Set(['cube','spline','extrude','sweep','lathe','spline_patch']),nodes=[],children=id=>nodes.filter(n=>n.parent===id),objectReference=ref=>nodes.find(n=>n.id===ref||n.nativeHash===ref||n.name===ref);
-  const api=Function('nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')(nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
+  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  const frameWasm=await loadActualBrowserFrameWasmCore();
+  const lookup=Function(extractBetween(html,'function createFrameNodeLookup(', 'const frameLookupNode=')+';return createFrameNodeLookup;')()(()=>nodes);
+  const api=Function('globalThis','frameLookupNode','nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')({frameWasm},lookup,nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
   const add=(id,type,parent=null,object)=>{const n={id,nativeHash:'h'+id,name:id,type,parent,params:{object}};nodes.push(n);return n;};
   const stock=add('stock','group'),source=add('source','spline','stock'),copy=add('copy','instance',null,'hsource'),extrude=add('ex','extrude'),second=add('second','instance',null,'hcopy');
   check('Direct spline, Instance and nested Instance retain one authored cage',()=>{assert.equal(api.splineSources(source)[0].node,source);assert.deepEqual(api.splineSources(copy).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['copy']]]);assert.deepEqual(api.splineSources(second).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['second','copy']]]);assert.equal(nodes.filter(n=>n.type==='spline').length,1);});
   check('Valid generator reparent is accepted without changing the source hierarchy',()=>{assert.ok(api.dependencyValid(new Map([['copy','ex']])));assert.equal(source.parent,'stock');});
   check('Direct self, chained Instance and generator-source cycles reject before mutation',()=>{assert.equal(api.dependencyValid(new Map(),new Map([['copy','hcopy']])),false);assert.equal(api.dependencyValid(new Map(),new Map([['copy','hsecond']])),false);assert.equal(api.dependencyValid(new Map([['copy','ex']]),new Map([['copy','hex']])),false);assert.equal(api.dependencyValid(new Map([['copy','stock']]),new Map([['copy','hstock']])),false);assert.equal(copy.parent,null);});
+  check('A moved source must stay independent of its direct and nested Instances',()=>{
+    for(const parent of ['copy','second'])assert.equal(api.dependencyValid(new Map([['source',parent]])),false);
+    assert.equal(api.dependencyValid(new Map([['source','copy']]),new Map([['copy','']])),true);
+    assert.equal(api.dependencyValid(new Map([['stock','second']])),false);
+    assert.equal(source.parent,'stock');
+  });
   check('Creation validates the proposed hierarchy including a new generator',()=>{const n={id:Symbol('new'),type:'extrude',parent:'stock',params:{}};assert.equal(api.dependencyValid(new Map([['copy',n.id]]),new Map([['copy','hstock']]),[n]),false);});
   const group=add('group','group'),leaf=add('leaf','spline','group'),groupCopy=add('groupCopy','instance',null,'hgroup');
   check('Only Spline Patch follows a direct Instance into a group of profile cages',()=>{

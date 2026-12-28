@@ -235,12 +235,14 @@ async function cpu() {
   // Exercise the web predicates before the command reaches createOwner.
   const objects = new Map(), resolve = id=>objects.get(id);
   const sceneRows = [];
-  const shapes = Function('objectReference','nodes',
+  const lookup = Function(fragment('function createFrameNodeLookup(', 'const frameLookupNode=')+
+    ';return createFrameNodeLookup;')()(()=>sceneRows);
+  const shapes = Function('objectReference','nodes','frameLookupNode',
     'const '+fragment("solids = new Set(['cube',", 'const special=new Set(') +
     fragment("supported.add('unite')","const source=()=>document.getElementById('frame-spline-kernel')") +
     fragment('function acceptsInput(n)', 'function profileNode(n)') +
     fragment('function dependencyValid(', 'function addGenerator(') +
-    ';return {generators,acceptsInput,dependencyValid};')(resolve,sceneRows);
+    ';return {generators,acceptsInput,dependencyValid};')(resolve,sceneRows,lookup);
   const constraints = Function('nodes','node','objectReference',
     fragment('function frameTargetRows(', 'function frameTargetValid(') +
     ';return frameConstraintHierarchyValid;')(sceneRows,resolve,resolve);
@@ -579,6 +581,24 @@ async function editor(host, call) {
     await history('undo');
     await call('scene.update',{id:n.hash,params:{type:'object',object:''}});
     assert.equal(binding(await capture()).source,'',host+' dormant child can be cleared');
+  }
+  for(const type of ['instance','cloner']) for(const indirect of [false,true]){
+    await call('scene.new');
+    const a=await call('scene.create',{type:'cube'});
+    const source=indirect?await call('scene.create',{type:'instance',params:{object:a.hash}}):a;
+    const owner=await call('scene.create',type==='instance'?{type,params:{object:source.hash}}:
+      {type,inputs:[],params:{type:'object',object:source.hash}});
+    await call('scene.update',{id:a.hash,name:'Pending'});
+    const pending=await capture();
+    await history('undo');
+    const before=await capture();
+    await reject('scene.update',{id:a.hash,parent:owner.hash,name:'Invalid'});
+    await reject('scene.create',{type:'symmetry',parent:owner.hash,inputs:[a.hash]});
+    if(indirect)await reject('scene.create',{type:'cloner',inputs:[a.hash],params:{type:'object',object:source.hash}});
+    const label=host+' source under '+type+' indirect='+indirect;
+    assert.deepEqual(await capture(),before,label+' keeps the scene and Redo');
+    await history('redo');
+    assert.deepEqual(await capture(),pending,label+' replays the previous edit');
   }
   // The old source points at the new parent, directly or through an alias.
   for (const type of ['instance','cloner']) for (const indirect of [false,true]) {

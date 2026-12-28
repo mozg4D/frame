@@ -278,6 +278,20 @@ def require_patch_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=decision in pc, wasmStandalone=decision in web)
 
 
+def require_replica_links(pc, web, objects, functions, exports, refs):
+    decision = 'frame::editor::validReplicaLinks'
+    caller = 'frame::SceneStore::validReplicaGraph'
+    entry = 'frame_wasm_replica_links_v1'
+    # Both optimizers may inline the single-call solver. Require its linked
+    # unit, desktop consumers and the actual WASM entry used by the editor.
+    if ({'parent_edit.cpp', 'scene_hierarchy.cpp'} - objects or
+            {caller, 'frame::SceneStore::isInstanceLinkValid', 'frame::SceneStore::createGeneratorWithInputs'} - pc or
+            entry not in functions & set(exports) & refs):
+        raise ValueError('Missing replica dependency evidence')
+    return dict(implementation=decision, desktop=caller, wasmExport=entry,
+                desktopStandalone=decision in pc, wasmStandalone=decision in web)
+
+
 def require_patch_drag_links(pc, web, objects, functions, exports, refs):
     """Incident lists can inline. Check the retained planners, both dispatches and every export."""
     linked = functions & set(exports) & refs
@@ -774,6 +788,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),
+                   replicaLinks=require_replica_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    **require_patch_drag_links(pc, web, objects, functions, exports, refs),
                    **require_spline_links(pc, web, objects, functions, exports, refs),
