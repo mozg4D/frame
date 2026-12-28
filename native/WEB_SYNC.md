@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3aw Duplicate command and replay
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/a31667cfbb0fdfed8d9a9068c8d6135d9fde4697) · [Evidence](evidence/U3aw.json) · Source `635abdfc` · Version `2026 28 dec 13:22` · Core `49d65c1a5e116376537c77397de844ca977f85d9ebbfd694b8454db030acafd9`
+
+Duplicate now uses the portable command registry and group inspection. Both editors expose ordered roots through `objects`. The desktop pipe retains primary identity and status. Browser replay projects new GUIDs before dependent position, parent and selection writes. It resolves UI handles after publication. Copy payload installation still belongs to each host.
+
+Both prior releases failed six browser Redo cases. Desktop could not bind `copy.objects.0.hash`. Eight transactions now replay twice on both hosts and failure on step three preserves the old Redo. An eight-command chain survived three cycles and reciprocal HASH opens. All 37 browser lifetime conflicts remained retryable. Hardware tests used RTX 2080 Ti at DPR 1. No physical input.
+
+ABBA medians for one leaf among 10,000 groups changed from 116 to 118 ms on web and 0.24 to 0.28 ms on desktop. History stayed at 2,472 and 8,128 bytes respectively. For 384 two-row branches desktop API latency rose from 5.63 to 14.40 ms with full descriptors. Menu actions skip projection. JS grew 1,837 B, WASM 342 B, EXE 2,143 B and standalone 864 B. The inventory retains 49 shared algorithms and 35 partial routes, with two more redundant definitions removed.
+
 ## U3av Duplicate history
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/86f40f2d7d8c7236b83e7f71e480b51aed830244) · [Evidence](evidence/U3av.json) · Source `2cb2ae69` · Version `2026 28 dec 12:54` · Core `9f9a3455140356081fbbc15bd5eb729a708e240d1f93647c2d0b9191c14e7290`
