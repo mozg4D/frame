@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-SyiIYOCYrdVxK1yWCe2j6wh9UOPRIRfJM0yS1KEAQZ0=">
-<meta name="frame-version" content="2026 28 dec 14:42">
+<meta name="frame-wasm" content="sha256-gSSChw+pYcqOwPMe1o4/ng07mIfTwMgV9j1XOhTy+e8=">
+<meta name="frame-version" content="2026 28 dec 15:05">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8655,19 +8655,29 @@ function framePackTrack(t, copy = true) {
     keys: frameSortedFrames(t).map(f => [f, copy ? structuredClone(t.keys.get(f)) : t.keys.get(f)])
   };
 }
-function frameUnpackTrack(t){return {...structuredClone(t),keys:new Map(t.keys.map(([f,k])=>[f,structuredClone(k)]))};}
+function frameUnpackTrack(t){
+  const track=structuredClone(t);
+  track.keys=new Map(track.keys);
+  return track;
+}
 function frameSerializeChannels(copy=true){return [...frameChannels].flatMap(([h,tracks])=>[...tracks].map(([path,t])=>[h,path,framePackTrack(t,copy)]));}
 function frameWithdrawChannels(ids) {
   const channels = FrameMorph.sceneChannels();
+  const before = channels.size;
   for (const id of ids) {
     channels.delete(id);
     frameCurves.hiddenPSR?.delete(id);
   }
   frameChannelSelection = frameChannelSelection.filter(d => !ids.has(d.h));
   frameCurves.context = frameCurves.context.filter(d => !ids.has(d.h));
-  frameCurves.editing = false;
-  frameCurves.selection = [];
-  frameAnimationRevision++;
+  if (frameCurves.selection?.length) {
+    const retired = new Set(frameCurves.channels?.filter(d => ids.has(d.h)).map(d => d.id));
+    if (retired.size) {
+      frameCurves.selection = frameCurves.selection.filter(d => !retired.has(d.id));
+      if (!frameCurves.selection.length) frameCurves.editing = false;
+    }
+  }
+  if (channels.size !== before) frameAnimationRevision++;
 }
 function frameRestoreChannels(rows, owners = null, channels = frameChannels) {
   if (owners) for (const h of owners) channels.delete(h);
@@ -13451,7 +13461,7 @@ const FrameAuthorData=(()=>{
    const old = new Map(current.map(o => [o.hash, o]));
    return target.map(o => {
        const authorData = history(o.authoring?.authorData, old.get(o.hash)?.authoring?.authorData, o.hash);
-       return authorData ? {
+       return authorData && authorData !== o.authoring?.authorData ? {
          ...o, authoring: { version: 1, tags: [], animation: [], ...o.authoring, authorData }
        }: o;
      });
@@ -18911,6 +18921,8 @@ function applyHierarchy(writes,name,type='group') {
       if(!removed.has(n))next.push(n);
       else if(replace.has(n))for(const child of replace.get(n))next.push(child);
     }
+    if (replace.size && FrameMorph.sceneChannels().size)
+      frameWithdrawChannels(new Set(Array.from(replace.keys(), n => n.id)));
     nodes=next;
   }
   selected=new Set(selection.map(n=>n.id));
@@ -23950,7 +23962,14 @@ FrameViewWindows.onWindow('frame-engine-objects',
     const old = new Map(nodes.map(n => [n.nativeHash, n])), next = [], byHash = new Map(), slots =
       frameUIMaterialSlots();
     for (const o of e.detail.objects) {
-      const n = old.get(o.hash) || create(o.type === 0 ? 'group' : o.type === 2 ? 'infinite' : 'mesh', null,
+      const resident = old.get(o.hash);
+      if (resident && next.length >= e.detail.reuseFrom) {
+        resident.engineIndex = o.index;
+        next.push(resident);
+        byHash.set(o.hash, resident);
+        continue;
+      }
+      const n = resident || create(o.type === 0 ? 'group' : o.type === 2 ? 'infinite' : 'mesh', null,
         o.name
       );
       n.nativeHash = o.hash;
@@ -38524,6 +38543,19 @@ const {FrameWasmCore,measureClearance}=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    restoreSlots(slots,entries){
+      requireReady();
+      const count=entries.length;
+      if(!slots.length||slots.length>count||count>0x3fffffff)return null;
+      const ptr=ex.frame_wasm_alloc(count*4)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const order=new Uint32Array(mem.buffer,ptr,count);
+        order.set(slots);
+        if(!ex.frame_wasm_restore_slots_v1(ptr,slots.length,count))return null;
+        return Array.from(order,i=>entries[i]);
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     writeRowOrder(links,capacity){
       requireReady();
       const count=links.length/2,bytes=count*20;
@@ -43883,7 +43915,10 @@ window.frameEngine=(()=>{
       return {timeSec,frame,fps:FRAME_FPS,objects};
     }
     function motionTrack(n){return !frameCurves.morphPose&&frameGetTrack(n.id,'position');}
-    function motionPoint(n,t,frame){return FM.point(animationWorld(transformParent(n.nativeHash),frame),frameSampleRaw(t,frame));}
+    function motionPoint(n,t,frame,parent=transformParent(n.nativeHash)){
+      const point=frameSampleRaw(t,frame);
+      return parent?FM.point(animationWorld(parent,frame),point):point;
+    }
     function motionHandle(t,frame,side){return [0,1,2].map(a=>frameHasAxis(t,t.keys.get(frame),a)?frameAxisHandle(t,frame,a,side)[1]:0);}
     function motionInfo(n){
       const t=motionTrack(n);if(!t?.keys.size)return {id:n.nativeHash,keys:[]};
@@ -44105,24 +44140,21 @@ window.frameEngine=(()=>{
         svg.dataset.signature = signature;
         svg.style.cssText = `display:block;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
         svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
-        const fragment = document.createDocumentFragment(),
-          project = p => {
-          const q = worldScreen(p);
-          return [q[0] - rect.left, q[1] - rect.top];
-        },
-          visible = p => frameViewKind(i) || 3.2 - rotatePoint(
-          p.map((v, k) => (v - scene.center[k]) * scene.scale)
-        )[2] - orbitOffset[2] > 0;
+        const fragment = document.createDocumentFragment();
+        const project = p => {
+          const q=projectOrbitPoint(p.map((v,k)=>(v-scene.center[k])*scene.scale),rect,true);
+          return q&&[q[0]-rect.left,q[1]-rect.top];
+        };
         const make=(tag,attrs)=>{const el=document.createElementNS(svgNS,tag);for(const [key,value]of Object.entries(attrs))el.setAttribute(key,value);fragment.append(el);return el;};
-        for(const n of owners){const t=motionTrack(n),frames=frameSortedFrames(t),first=Math.max(0,frames[0]),last=Math.min(timelineTotal,frames.at(-1));let path='',drawing=false;
+        for(const n of owners){const t=motionTrack(n),parentHash=transformParent(n.nativeHash),frames=frameSortedFrames(t),first=Math.max(0,frames[0]),last=Math.min(timelineTotal,frames.at(-1));let path='',drawing=false;
           const times=new Set(frames);for(let k=0;k+1<frames.length;k++)for(let j=1;j<16;j++)times.add(frames[k]+(frames[k+1]-frames[k])*j/16);
-          for(const f of [...times].sort((a,b)=>a-b)){const p=motionPoint(n,t,f);if(!visible(p)){drawing=false;continue;}const q=project(p);path+=(drawing?'L':'M')+q.join(',');drawing=true;}
+          for(const f of [...times].sort((a,b)=>a-b)){const q=project(motionPoint(n,t,f,parentHash));if(!q){drawing=false;continue;}path+=(drawing?'L':'M')+q.join(',');drawing=true;}
           make('path',{d:path,fill:'none',stroke:'#aa86e8','stroke-width':1,'data-motion-owner':n.nativeHash});
           const pixels=new Set(),stride=Math.max(1,Math.ceil((last-first)/8192));
           for (let f = Math.ceil(first); f <= last; f += stride) {
-            const p = motionPoint(n, t, f);
-            if (!visible(p)) continue;
-            const q = project(p), pixel = q.map(Math.round).join(',');
+            const q = project(motionPoint(n,t,f,parentHash));
+            if (!q) continue;
+            const pixel = q.map(Math.round).join(',');
             if (q[0] < 0 || q[1] < 0 || q[0] > rect.width || q[1] > rect.height || pixels.has(pixel))
               continue;
             pixels.add(pixel);
@@ -44133,13 +44165,15 @@ window.frameEngine=(()=>{
               }
             );
           }
-          for(const f of frames){const p=motionPoint(n,t,f);if(!visible(p))continue;const q=project(p),base=frameSampleRaw(t,f),parent=animationWorld(transformParent(n.nativeHash),f);
+          for(const f of frames){
+            const base=frameSampleRaw(t,f),parent=parentHash&&animationWorld(parentHash,f);
+            const q=project(parent?FM.point(parent,base):base);
+            if(!q)continue;
             for (const side of ['in', 'out']) {
               const vector = motionHandle(t, f, side);
               if (!vector.some(v => Math.abs(v) > 1e-12)) continue;
-              const end = FM.point(parent, FM.add(base, vector));
-              if (!visible(end)) continue;
-              const h = project(end);
+              const end=FM.add(base,vector),h=project(parent?FM.point(parent,end):end);
+              if(!h)continue;
               make('path',
                 { d: 'M' + q.join(',') + 'L' + h.join(','), stroke: '#809bab', 'stroke-width': 1 }
               );
@@ -44504,7 +44538,7 @@ window.frameEngine=(()=>{
       publishRestoredFrames(true);
     }
     function restoreFrames(snapshot,notify=true,opposite=null){
-      poseRecordCache=null;
+      if(snapshot.records.size)poseRecordCache=null;
       for (const [h, v] of snapshot.records) {
         for (const field of ['matrix', 'pivot', 'projection']) {
           if (field === 'matrix' && opposite && (frameNodeByHash(h)?.type === 'render') &&
@@ -47979,9 +48013,9 @@ window.frameEngine=(()=>{
     function polygonSet(uid){return polygonResources.get(uid)||appearanceValue(uid,'faces');}
     function rememberAppearance(id,type,value){invalidateRenderMaterials();scene.appearanceIds??=new Set();scene.appearanceIds.add(id);scene.records.set(id,nativeRecord(id,type,value));return id;}
     function putAppearance(h,f,type,value){if(f==='uv'&&value?.kind==='imported-uv')uvResources.set(h,value);return rememberAppearance(appearanceId(h,f),type,value);}
-    function appearanceTags(hash) {
-      return (appearanceValue(hash, 'tags') || []).map(uid => {
-          const refs = appearanceValue(uid, 'material'), mask = appearanceValue(uid, 'faces');
+    function appearanceTags(hash, read = appearanceValue) {
+      return (read(hash, 'tags') || []).map(uid => {
+          const refs = read(uid, 'material'), mask = read(uid, 'faces');
           return refs ? {
             uid, kind: 'material', materialUID: refs[0], mask: mask?.token || null, params: {}
           }: { uid, kind: 'uv', params: {} };
@@ -55202,9 +55236,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const x=cy*p[0]+sy*p[2],y=sx*sy*p[0]+cx*p[1]-sx*cy*p[2],z=-cx*sy*p[0]+sx*p[1]+cx*cy*p[2],c=Math.cos(index?0:cameraRoll),r=Math.sin(index?0:cameraRoll);return [c*x+r*y,(index===1?-1:1)*(-r*x+c*y),z];
     }
 
-    function projectOrbitPoint(p) {
-      const r=rotatePoint(p),rect=canvas.getBoundingClientRect();
-      const depth=3.2-r[2]-orbitOffset[2],pixels=rect.height*0.5*(frameViewKind(viewIndex)?zoom:cameraFocal()/depth);
+    function projectOrbitPoint(p,rect=canvas.getBoundingClientRect(),clipEye=false) {
+      const r=rotatePoint(p),depth=3.2-r[2]-orbitOffset[2],ortho=frameViewKind(viewIndex);
+      if(clipEye&&!ortho&&!(depth>0))return null;
+      const pixels=rect.height*0.5*(ortho?zoom:cameraFocal()/depth);
       return [rect.left+rect.width*0.5+(r[0]+orbitOffset[0]+panX)*pixels,rect.top+rect.height*0.5-(r[1]+orbitOffset[1]+panY)*pixels];
     }
 
@@ -56883,38 +56918,53 @@ fn occupied(p:vec2i,channel:u32)->bool{
       canvas.dataset.transform=JSON.stringify({kind:s.kind,translation,scale,angle,matrix:Array.from(matrix),gpu:true,objects:(s.targets||[s]).length});
     }
     function canonicalMeshIndices(){const indices=new Map();for(let i=0;i<scene.meshes.length;i++){const mesh=scene.meshes[i];if(!mesh.replicaMatrix)indices.set(mesh.hashId,i);}return indices;}
-    function notifyObjects(runtime = false, primary) {
+    function notifyObjects(runtime = false, primary, reuseFrom, plainGroups = false) {
       FrameAuthorData.changed(runtime);
       const indices = canonicalMeshIndices();
       window.dispatchEvent(new CustomEvent('frame-engine-objects',
           {
             detail: {
               objects: poseObjects().map(o => ({ ...o, index: indices.get(o.hash) })),
-              selection: [...objectSelection], primary
+              selection: [...objectSelection], primary, reuseFrom
             }
           }
         ));
-      appearanceSignature = '';
-      syncMaterials();
+      // A clean, default-only document stays clean when a branch has
+      // no geometry, tags, image references or external content.
+      if (!plainGroups || !appearanceSignature || scene.records.has(FrameHash.K.materials)) {
+        appearanceSignature = '';
+        syncMaterials();
+      }
       if(!runtime)globalThis.frameProgramNotifyChange?.({type:'objects',reason:'objects'});
     }
-    async function restoreStructure(objects, selection, preserveCameras = false, runtime = false, primary) {
+    async function restoreStructure(objects, selection, preserveCameras = false, runtime = false, primary, copiedMeshes = null) {
       FrameAuthorData.reset(runtime);
-      objects = window.frameFiles?.mergeRuntimeObjects(objects, poseObjects()) || objects;
-      objects = FrameAuthorData.restoreObjects(objects, poseObjects());
-      if (preserveCameras) {
+      const live=poseObjects();
+      objects = window.frameFiles?.mergeRuntimeObjects(objects, live) || objects;
+      objects = FrameAuthorData.restoreObjects(objects, live);
+      // A plain Duplicate prepends its branch. Reuse the suffix only while
+      // every survivor is still the exact validated live record in order.
+      const delta=objects.length-live.length,added=Math.max(delta,0);
+      const copy=copiedMeshes&&delta&&objects.every((o,i)=>i<added||o===live[i-delta])?
+        {all:objects,removed:delta<0?live.slice(0,-delta):[]}:null;
+      if (preserveCameras && !copy) {
         const cameras = new Set(nodes.filter(n => n.type === 'render').map(n => n.nativeHash));
         objects = objects.map(o => cameras.has(o.hash) && nativeValue(o.hash, 'type') ?
             { ...o, matrix: nativeValue(o.hash, 'matrix')?.slice() || FM.pack(FM.I()) }: o);
       }
       const index = canonicalMeshIndices();
-      installNativeRecords(objects.map(o => ({ ...o, index: index.get(o.hash) })),
-        scene.records.get(FrameHash.K.camera)?.value
+      const owners=copy?objects.slice(0,added):objects;
+      installNativeRecords(owners.map(o => ({ ...o, index: index.get(o.hash) })),
+        scene.records.get(FrameHash.K.camera)?.value,copy
       );
-      publishTopology(renderer, []);
+      const plainGroups=copy&&!copiedMeshes.length&&(added?owners:copy.removed).every(o=>
+        o.type===0&&!o.tags?.length&&!o.spline&&!o.projection&&!o.light&&
+        (!o.authoring||!o.authoring.tags?.length&&Object.keys(o.authoring).every(
+          k=>k==='version'||k==='animation'||k==='tags')));
+      if(!plainGroups)publishTopology(renderer, []);
       objectSelection = [...selection];
       selectionScope = 'objects';
-      notifyObjects(runtime, primary);
+      notifyObjects(runtime,primary,copy?added:undefined,plainGroups);
       syncReplicas();
       const hashes = scene.meshes.length && new Set(selection.flatMap(h => objectDescendants(h)));
       const indices = scene.meshes.map((m, i) => hashes.has(m.hashId) ? i : -1).filter(i => i >= 0);
@@ -57063,7 +57113,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const selection = roots.map(h => mapping.get(h));
         const cut = drop.cut || 0;
         await restoreStructure(cut ? [...currentObjects.slice(0, cut), ...specs, ...currentObjects.slice(cut)] :
-          [...specs, ...currentObjects], selection);
+          [...specs, ...currentObjects], selection, false, false, undefined, !g.clipboard&&!g.destination?created:null);
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         frameBatchDepth++;
         try {
@@ -57790,12 +57840,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       }
       const set = new Set(action.created);
-      scene.meshes = scene.meshes.filter(m => !set.has(m));
+      if(set.size)scene.meshes = scene.meshes.filter(m => !set.has(m));
       action.removed = [...set];
       if (!action.held) for (const m of set) disposeMesh(m);
       action.created = [];
       FrameAuthorData.restoreRoot(before.authorData || null);
-      await restoreStructure(before.objects, before.selection, true, false, before.primary);
+      await restoreStructure(before.objects, before.selection, true, false, before.primary, action.after.copyLinks?action.removed:null);
       restoreFrames(before.frames, true, true);
       replayMergedDocumentation(before.documentation, true);
     }
@@ -57816,7 +57866,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.created = action.held;
         action.held = null;
         FrameAuthorData.restoreRoot(after.authorData || null);
-        await restoreStructure(after.objects, after.selection, true, false, after.primary);
+        await restoreStructure(after.objects, after.selection, true, false, after.primary, after.copyLinks?action.created:null);
         restoreFrames(after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
         return;
@@ -57856,7 +57906,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.created = created;
         action.removed = null;
         FrameAuthorData.restoreRoot(after.authorData || null);
-        await restoreStructure(after.objects, after.selection, true, false, after.primary);
+        await restoreStructure(after.objects, after.selection, true, false, after.primary, after.copyLinks?action.created:null);
         restoreFrames(after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
       } catch (error) {
@@ -63078,8 +63128,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const key = field ? FrameHash.address(id, field) : id;
       map.set(key, nativeRecord(key, type, value));
     }
-    function nativeObjects(records=scene.records){
-      const {K}=FrameHash,ids=records.get(K.all)?.value||[],ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;
+    function nativeObjects(records=scene.records,ids=records.get(FrameHash.K.all)?.value||[]){
+      const ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;
+      const read=records===scene.records?appearanceValue:(h,f)=>records.get(appearanceId(h,f))?.value;
       return ids.map(hash => {
           const address = ownerAddress ? ownerAddress(hash) : field => FrameHash.address(hash, field),
             get = f => records.get(address(f))?.value, type = get('type')?.[0] ?? 1;
@@ -63094,7 +63145,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             projection: get('projection'),
             light: get('light'),
             spline: get('spline') ? FrameSpline.decodeShape(get('spline')) : null,
-            tags: appearanceTags(hash),
+            tags: appearanceTags(hash,read),
             authoring: (() => {
                 const a = frameValidateAuthoring(get('parameters'));
                 if (a?.pluginRecords)
@@ -63106,39 +63157,43 @@ fn occupied(p:vec2i,channel:u32)->bool{
           };
         });
     }
-    function installNativeRecords(objects,camera=null){
-      const publishAuthorData=FrameAuthorData.reserveObjects(objects);
+    function installNativeRecords(objects,camera=null,copy=null){
+      const all=copy?.all||objects,publishAuthorData=FrameAuthorData.reserveObjects(all);
       const { K, T }= FrameHash, prior = scene.records, records = new Map();
-      for (const id of scene.appearanceIds || [])
-        if (prior?.has(id)) records.set(id, prior.get(id));
-      const {headers,owners}=globalThis.frameWasm.hashLayout(),unit=prior?.get(K.units);
-      const header=headers[(unit?1:0)|(camera?2:0)];
-      for(const {id,key,type} of header){
-        if(key==='units')records.set(id,unit);
-        else nativePut(records,id,null,type,key==='version'?new Uint32Array([1]):
-          key==='all'?objects.map(o=>o.hash):camera);
+      const {headers,owners}=globalThis.frameWasm.hashLayout();
+      if(copy)nativePut(records,K.all,null,T.ids,all.map(o=>o.hash));
+      else {
+        for (const id of scene.appearanceIds || [])
+          if (prior?.has(id)) records.set(id, prior.get(id));
+        const unit=prior?.get(K.units);
+        const header=headers[(unit?1:0)|(camera?2:0)];
+        for(const {id,key,type} of header){
+          if(key==='units')records.set(id,unit);
+          else nativePut(records,id,null,type,key==='version'?new Uint32Array([1]):
+            key==='all'?objects.map(o=>o.hash):camera);
+        }
+        const global = {
+          version: 1,
+          frame: frameCurves.morphPose?.saved.frame ?? timelineFrame,
+          total: frameCurves.morphPose?.saved.total ?? timelineTotal,
+          materials: [...FrameMorph.sceneChannels()].flatMap(([h, tracks]) =>
+              [...tracks].filter(() => h.startsWith('mat:')).map(
+              ([path, t]) => [h, path, framePackTrack(t, false)]
+            ))
+        };
+        if (prior?.has(K.parameters)) {
+          const saved = prior.get(K.parameters).value;
+          if (saved.authorData)
+            global.authorData = FrameAuthorData.envelope(saved.authorData);
+        }
+        const previousGlobal = prior?.get(K.parameters)?.value;
+        const documentation = previousGlobal?.documentation;
+        if (typeof documentation === 'string' && FrameDocumentation.normalize(documentation))
+          global.documentation = FrameDocumentation.normalize(documentation);
+        if (global.authorData || global.frame || global.total !== 120 ||
+            global.materials.length || global.documentation)
+          nativePut(records, K.parameters, null, T.value, global);
       }
-      const global = {
-        version: 1,
-        frame: frameCurves.morphPose?.saved.frame ?? timelineFrame,
-        total: frameCurves.morphPose?.saved.total ?? timelineTotal,
-        materials: [...FrameMorph.sceneChannels()].flatMap(([h, tracks]) =>
-            [...tracks].filter(() => h.startsWith('mat:')).map(
-            ([path, t]) => [h, path, framePackTrack(t, false)]
-          ))
-      };
-      if (prior?.has(K.parameters)) {
-        const saved = prior.get(K.parameters).value;
-        if (saved.authorData)
-          global.authorData = FrameAuthorData.envelope(saved.authorData);
-      }
-      const previousGlobal = prior?.get(K.parameters)?.value;
-      const documentation = previousGlobal?.documentation;
-      if (typeof documentation === 'string' && FrameDocumentation.normalize(documentation))
-        global.documentation = FrameDocumentation.normalize(documentation);
-      if (global.authorData || global.frame || global.total !== 120 ||
-          global.materials.length || global.documentation)
-        nativePut(records, K.parameters, null, T.value, global);
       const ownerAddress=objects.length>=4096?FrameHash.addressOwner:null;
       // Resolve sparse prior values once. Keep references only for the
       // current window, including the large-document address functions.
@@ -63210,11 +63265,25 @@ fn occupied(p:vec2i,channel:u32)->bool{
           );
         }
       }
-      scene.records = records;
+      if(copy){
+        // Finish validation and decoding before publishing the new owner list.
+        // Shared material and UV resources follow the existing appearance lease.
+        const added=nativeObjects(records,objects.map(o=>o.hash));
+        for(let i=0;i<added.length;i++)all[i]=added[i];
+        for(const o of copy.removed){
+          const key=FrameHash.addressOwner(o.hash);
+          for(const field of owners.at(-1))prior.delete(key(field.key));
+          for(const field of ['parameters','spline','projection','light','positions','indices'])
+            prior.delete(key(field));
+          for(const field of Object.keys(o.authoring?.recordValues||{}))prior.delete(key(field));
+        }
+        for(const [id,row] of records)prior.set(id,row);
+        poseRecordCache={records:prior,objects:all};
+      }else scene.records=records;
       publishAuthorData();
-      scene.lightObjects = objects.filter(o => o.type === 2).map(o => o.hash);
+      scene.lightObjects = all.filter(o => o.type === 2).map(o => o.hash);
       syncPoseWorld();
-      return records;
+      return scene.records;
     }
     function deformationRevision(mesh){return (mesh.version||0)-(mesh.frameRevision||0);}
     function polygonDeformationAccuracy(mesh,surfaceError,bounds){
@@ -65083,6 +65152,20 @@ state.pending = false; }
           if(pivot)row.creationPivot=pivot;
           rows.push(row);
         }
+        const channels=FrameMorph.sceneChannels();
+        if(channels.size&&rows.some(n=>channels.has(n.id))){
+          const ids=new Set(rows.map(n=>n.id)),slots=[],saved=[];
+          let i=0;
+          for(const [id,tracks] of channels){
+            if(ids.has(id)){
+              slots.push(i);
+              saved.push([id,Array.from(tracks,([path,t])=>[path,framePackTrack(t,false)])]);
+            }
+            ++i;
+          }
+          state.groupSlots=Uint32Array.from(slots);
+          state.groupChannels=saved;
+        }
         state.groupPayload=FrameWasmCore.ownerPayload(rows,1);
         if(!state.groupPayload)parentConflict();
         for(const row of rows){
@@ -65135,11 +65218,22 @@ state.pending = false; }
       }
       nodes=next;
     }
+    function restoreGroupChannels(state){
+      const channels=FrameMorph.sceneChannels(),entries=[...channels];
+      for(const [id,tracks] of state.groupChannels){
+        if(channels.has(id))parentConflict();
+        entries.push([id,new Map(tracks.map(([path,t])=>[path,frameUnpackTrack(t)]))]);
+      }
+      const next=FrameWasmCore.restoreSlots(state.groupSlots,entries);
+      if(!next)parentConflict();
+      return next;
+    }
     function exchangeHierarchyEdit(state,writes){
       let reverse;
       frameUITransaction++;
       try{
         const placement=writes.placement;
+        const channels=state.groupChannels&&restoreGroupChannels(state);
         if(placement?.targets)placement.plan=resolveRowOrder(placement.targets,writes.groupRows);
         else if(placement)placement.slot=resolveGroupSlot(writes);
         const order=placement?.plan?.inverse;
@@ -65152,7 +65246,15 @@ state.pending = false; }
         // Full UI snapshots reset them in restore() after preflight.
         FrameAuthorData.reset();
         if(writes.binding)frameNodeByHash(writes.binding.hash).params.object=writes.binding.source;
+        if(writes.groups&&!writes.groupRows&&FrameMorph.sceneChannels().size)
+          frameWithdrawChannels(new Set(Array.from(writes.groups.keys(),h=>frameNodeByHash(h).id)));
         if(writes.placement)publishPlacements(writes);
+        if(channels){
+          const live=FrameMorph.sceneChannels();
+          live.clear();
+          for(const [id,tracks] of channels)live.set(id,tracks);
+          frameAnimationRevision++;
+        }
         if(writes.parents)publishParentWrites(writes.parents);
         if(state.fold)frameNodeByHash(state.fold.hash).folded=state.fold.folded;
         const {members,primary}=writes.selection;
@@ -65206,11 +65308,10 @@ state.pending = false; }
       for(const {node:owner,parent,anchor,local} of writes)if(owner&&owner!==anchor)
         changes.push({changed:true,owner,before:node(owner.parent),after:parent===undefined?group:parent,local});
       let result;
-      // Material retirement, animation and non-object tools keep their
-      // full UI history until those owners have their own replay records.
+      // Material retirement and component tools keep full UI history.
       const compact=elementMode==='object'&&!frameBatchDepth&&
         writes.every(({node:n})=>!n||n.type==='group'&&!n.tags.length&&!n.librarySlots?.length&&
-          !n.fileSource&&!frameChannels.has(n.nativeHash))&&(groupEdits.create||nodes.every(n=>n.nativeHash));
+          !n.fileSource)&&(groupEdits.create||nodes.every(n=>n.nativeHash));
       commitParentChanges(changes,()=>{result=applyHierarchy(writes);},{compact,pending:group?.nativeHash,groupEdits});
       return result;
     }
@@ -65220,7 +65321,7 @@ state.pending = false; }
       // The core marks complete branches, including interleaved children.
       // Reordering alone is an edit even when no root changes parent.
       const compact=elementMode==='object'&&!frameBatchDepth&&nodes.every(n=>n.nativeHash)&&
-        moving.every(n=>n.type==='group'&&!n.fileSource&&!n.tags.length&&!frameChannels.has(n.nativeHash));
+        moving.every(n=>n.type==='group'&&!n.fileSource&&!n.tags.length);
       const drop=compact?{moved:new Set(moving.map(n=>n.nativeHash)),
         fold:target?.folded?target.nativeHash:undefined}:undefined;
       commitParentChanges(changes,action,{compact,drop});

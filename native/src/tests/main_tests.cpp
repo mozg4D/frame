@@ -22436,6 +22436,13 @@ static void testPositionPrecision(JobSystem& jobs) {
 static void testMotionOwnership() {
     using Ch = AnimChannelKind;
     using editor::channelReference;
+    {
+        std::array<size_t, 6> slots{1, 2, 9};
+        const auto first = editor::restoreSlots(3, 3, std::span{slots}.first<3>(),
+            [&](size_t out, size_t source) { slots[out] = source; });
+        CHECK((first == 1 && slots == std::array<size_t, 6>{1,3,4,1,2,5}),
+              "Restore adjacent and trailing slots without touching the surviving prefix");
+    }
     CHECK(channelReference("tag:face:jaw:upper") == "face" && channelReference("pose:p") == "p" &&
           channelReference("mat:m:r") == "m" && channelReference("param:face:jaw").empty() &&
           channelReference("tag::jaw").empty(), "Remap references without editing literal channel suffixes");

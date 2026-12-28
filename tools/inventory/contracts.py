@@ -731,6 +731,12 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function resolveRowOrder(', 'function resolveGroupSlot(', 'ex.frame_wasm_write_row_order_v1('),
         'Resolve drops, group insertion and promotion by live GUID. Preserve untouched row order and exchange prior neighbors on replay.',
         'U2.2', 'shared')
+    add('scene.ungroup', 'portable motion slot restoration',
+        locate(sources, 'editor/ungroup.hpp', 'std::size_t restoreSlots(') +
+        locate(sources, 'scene/animation.cpp', '#include "editor/ungroup.hpp"', 'HistoryMotionOp::exchange(', 'editor::restoreSlots(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', '#include "editor/ungroup.hpp"', 'frame_wasm_restore_slots_v1(', 'editor::restoreSlots(') +
+        locate(sources, WEB, 'function restoreGroupChannels(', 'FrameWasmCore.restoreSlots(', 'ex.frame_wasm_restore_slots_v1('),
+        'Reinsert withdrawn animation at saved slots in live order. Each host owns the track payload. WASM passes indices only.', 'U3', 'shared')
     add('scene.duplicate', 'portable duplicate branch plan',
         locate(sources, 'editor/ungroup.cpp', 'uint32_t duplicateRows(', 'duplicateRows(rows, &preferred)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities(', 'editor::duplicateRows(rows)', 'copy.members[row.source]') +
@@ -757,9 +763,10 @@ def public_rows(scan, sources, registry):
                'globalThis.frameWasm.channelPath(path,', 'globalThis.frameWasm.transferCameras(specs,'),
         'Retain one authored camera and identify the referenced channel token. Track and point storage, local ID maps and replay remain with the hosts.', 'U3', 'shared')
     add('scene.duplicate', 'host copy payload installation and history',
-        locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(') +
+        locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(',
+               'const added=nativeObjects(records,objects.map(', 'function notifyObjects(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
-        'Allocate GUIDs, bind transferred animation to its owners, clone geometry and exchange the payload through the host journal.', 'U3')
+        'Allocate GUIDs, bind transferred animation to its owners, clone geometry and exchange the payload through the host journal. Browser prefix edits retain identical live suffix rows.', 'U3')
     add('scene.update', 'portable Browser copy placement',
         locate(sources, 'editor/ungroup.cpp', 'uint32_t planDrop(', 'uint32_t copyRows(', 'return planDrop(rows, target, zone, true)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copyRows(', 'SceneStore::reparentOrReorderRootsWithUndo(') +

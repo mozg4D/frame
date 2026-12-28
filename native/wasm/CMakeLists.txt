@@ -212,6 +212,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_channel_reference_v1
     _frame_wasm_freeze_targets_v1
     _frame_wasm_write_row_order_v1
+    _frame_wasm_restore_slots_v1
     _frame_wasm_write_selection_v1
     _frame_wasm_order_selection_v1
     _frame_wasm_toggle_selection_v1

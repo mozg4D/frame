@@ -738,6 +738,10 @@ def link_report(registry, sources, desktop, wasm_dir):
     row_abi = 'frame_wasm_write_row_order_v1'
     if row_order not in pc or row_abi not in functions or row_abi not in exports or row_abi not in refs:
         raise ValueError('Missing portable row order link evidence')
+    slot_abi = 'frame_wasm_restore_slots_v1'
+    exchange = 'frame::HistoryMotionOp::exchange'
+    if exchange not in pc or slot_abi not in functions or slot_abi not in exports or slot_abi not in refs:
+        raise ValueError('Missing animation slot consumers')
     parent = 'frame::editor::changeParent'
     parent_helper = has_lto_parent_helper(native)
     selection = 'frame::editor::orderSelection'
@@ -833,7 +837,9 @@ def link_report(registry, sources, desktop, wasm_dir):
                    authorContract=author_links,
                    authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),
                    **require_transfer_links(pc, web, objects, functions, exports, refs, merge_helper=merge_helper),
-                   rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
+                   rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web,
+                                 restoreSlots=dict(desktopCaller=exchange, wasmExport=slot_abi,
+                                                   templateHeader='native/src/editor/ungroup.hpp')),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,

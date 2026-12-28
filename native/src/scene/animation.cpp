@@ -1,6 +1,7 @@
 #include "scene/animation.hpp"
 
 #include "scene/animation_eval.hpp"
+#include "editor/ungroup.hpp"
 #include "scene/scene_store.hpp"
 
 #include <algorithm>
@@ -493,16 +494,11 @@ void HistoryMotionOp::exchange(AnimationSystem& live, bool install) {
             rows.resize(kept);
         } else if (!saved.empty()) {
             // A first copy appends its tracks. Undo and Redo restore their slots.
-            size_t liveCount = rows.size(), remaining = saved.size();
-            rows.resize(liveCount + remaining);
-            while (remaining) {
-                const auto slot = slots.empty() ? liveCount + remaining - 1 : slots[remaining - 1];
-                auto& dest = rows[liveCount + remaining - 1];
-                if (liveCount && slot < liveCount + remaining - 1)
-                    dest = std::move(rows[--liveCount]);
-                else
-                    dest = std::move(saved[--remaining]);
-            }
+            const size_t liveCount = rows.size();
+            rows.resize(liveCount + saved.size());
+            editor::restoreSlots(liveCount, saved.size(), slots, [&](size_t out, size_t source) {
+                rows[out] = std::move(source < liveCount ? rows[source] : saved[source - liveCount]);
+            });
             saved.clear();
             slots.clear();
         }

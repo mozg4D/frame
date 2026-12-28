@@ -710,6 +710,100 @@ export async function cameraTransfers(web,hosts){
   return checks;
 }
 
+export async function animatedHierarchy(web,hosts,page){
+  const {save,history}=await import('./document-author-checks.mjs');
+  await web('scene.new');
+  const group=(name,parent)=>web('scene.create',{type:'group',name,...parent&&{parent}}).then(o=>o.hash);
+  const rig=await group('Rig'),slide=await group('Slide',rig),station=await group('Station');
+  for(const [i,id] of [rig,slide,station].entries())for(const frame of [0,20])
+    await web('animation.key',{id,path:'position',frame,value:[(i+1)*frame,0,3],interpolation:'hard'});
+  const file=await save(web);
+  let checks=0;
+  for(const [host,call] of hosts){
+    const axes=host==='PWA'?1:3;
+    await call('scene.open',file);
+    const inspect=async(stage,grouped,order)=>{
+      const ids=(await call('scene.inspect')).objects.map(o=>o.hash);
+      const channels=(await call('animation.inspect')).channels.map(c=>c.target??c.id);
+      const sample=await call('animation.sampleTransforms',{ids,timeSec:1/6});
+      const matrices=sample.objects?.map(o=>o.world)??sample.items.map(o=>o.matrix);
+      const label=host+' animated Ungroup '+stage;
+      assert.deepEqual(ids,grouped?[station,slide,rig]:[station,slide],label);
+      assert.deepEqual(matrices.map(m=>m[12]),grouped?[30,30,10]:[30,20],label+' frame 10');
+      assert.deepEqual([...channels].sort(),ids.flatMap(h=>Array(axes).fill(h)).sort(),label+' live channels');
+      if(order)assert.deepEqual(channels,order,label+' track order');
+      ++checks;
+      return channels;
+    };
+    const before=await inspect('open',true),after=before.filter(id=>id!==rig);
+    await call('scene.ungroup',{ids:[rig]});
+    await inspect('release',false,after);
+    for(const action of ['undo','redo','undo','redo']){
+      assert.ok((await history(call,action)).changed);
+      await inspect(action,action==='undo',action==='undo'?before:after);
+    }
+    await call('scene.open',await save(call));
+    await inspect('reopen',false);
+  }
+  await web('scene.open',file);
+  assert.deepEqual(await page.evaluate(([retired,live])=>{
+    const saved={channels:frameCurves.channels,selection:frameCurves.selection,editing:frameCurves.editing};
+    try{
+      const id=frameNodeByHash(retired).id;
+      frameCurves.channels=[{id:'gone',h:id},{id:'keep',h:frameNodeByHash(live).id}];
+      frameCurves.selection=[{id:'gone',f:0},{id:'keep',f:0}];
+      frameCurves.editing=true;
+      frameWithdrawChannels(new Set([id]));
+      return [frameCurves.editing,...frameCurves.selection.map(k=>k.id)];
+    }finally{Object.assign(frameCurves,saved);}
+  },[slide,station]),[true,'keep']);
+  await web('scene.open',file);
+  await page.evaluate(hash=>{
+    // Removing the final animated attribute leaves a live, empty owner map.
+    frameChannels.get(frameNodeByHash(hash).id).delete('position');
+  },rig);
+  await web('scene.ungroup',{ids:[rig]});
+  assert.ok((await history(web,'undo')).changed);
+  assert.equal(await page.evaluate(hash=>frameChannels.get(frameNodeByHash(hash).id)?.size,rig),0);
+  await web('scene.open',file);
+  const mesh=(await web('mesh.create',{vertices:[-60,-40,0,60,-40,0,60,40,0],indices:[0,1,2]})).hash;
+  const order=(await web('scene.inspect')).objects.map(o=>o.hash);
+  assert.ok(order.includes(mesh));
+  // The event projection, animation maps and resident records must survive
+  // prepend, withdrawal and replay without retaining withdrawn owner data.
+  await page.evaluate(([hash,id])=>{
+    const n=frameNodeByHash(hash),s=frameEngine.scene;
+    const mesh=s.meshes.find(m=>m.hashId===id);
+    window.copyProbe=[n,frameChannels.get(n.id),s.records.get(FrameHash.address(hash,'name')),mesh,s.topologyRevision];
+  },[station,mesh]);
+  try{
+    await web('scene.duplicate',{ids:[rig]});
+    const ids=(await web('scene.inspect')).objects.map(o=>o.hash),added=ids.slice(0,2);
+    assert.deepEqual(ids.slice(2),order);
+    for(const step of ['duplicate','undo','redo']){
+      if(step!=='duplicate')assert.ok((await history(web,step)).changed);
+      const present=step!=='undo';
+      const actual=await page.evaluate(([hash,added])=>{
+        const n=frameNodeByHash(hash),m=frameEngine.scene.records;
+        const [owner,tracks,name,mesh,revision]=window.copyProbe;
+        return {
+          geometry:!!mesh&&frameEngine.scene.meshes.includes(mesh)&&revision===frameEngine.scene.topologyRevision,
+          order:m.get(FrameHash.K.all).value,
+          stable:owner===n&&tracks===frameChannels.get(n.id)&&!!name&&name===m.get(FrameHash.address(hash,'name')),
+          rows:added.map(id=>['name','matrix','parameters'].map(k=>m.has(FrameHash.address(id,k))))
+        };
+      },[station,added]);
+      assert.deepEqual(actual.order,present?ids:ids.slice(2),step+' owner list');
+      assert.ok(actual.geometry,step+' keeps existing topology');
+      assert.ok(actual.stable,step+' keeps the original rows');
+      assert.deepEqual(actual.rows,added.map(()=>[present,present,present]),step+' copy records');
+      ++checks;
+    }
+  }finally{await page.evaluate(()=>{delete window.copyProbe;});}
+  console.log('PASS',checks,'animated hierarchy states and empty track restoration');
+  return checks;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

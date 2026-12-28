@@ -743,6 +743,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_parents_v1(void* memory, uint32_t co
     return 1;
 }
 
+// Place the saved ascending slots at the front of the output buffer.
+// Check the whole packet before overwriting even one source position.
+FRAME_WASM_EXPORT uint32_t frame_wasm_restore_slots_v1(size_t* rows, uint32_t saved, uint32_t total) {
+    static_assert(sizeof(size_t) == 4);
+    if (!rows || !saved || saved > total || total > UINT32_MAX / sizeof(size_t) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(size_t) || !validInputBytes(rows, total * sizeof(size_t)))
+        return 0;
+    for (uint32_t i = 1; i < saved; ++i) if (rows[i] <= rows[i - 1]) return 0;
+    const auto first = editor::restoreSlots(total - saved, saved, {rows, saved},
+        [&](size_t out, size_t source) { rows[out] = source; });
+    for (size_t i = 0; i < first; ++i) rows[i] = i;
+    return 1;
+}
+
 // One (source, neighbor, scratch) triplet followed by one inverse pair
 // per affected row. No full document, retained pointer or nested browser call.
 FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* writes, uint32_t count, uint32_t capacity) {

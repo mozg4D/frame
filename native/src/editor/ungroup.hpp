@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
@@ -78,6 +79,23 @@ struct RowWrite {
 // success the writes are in output order and the inverse in input order.
 // The caller can stream unchanged ranges between these sparse writes.
 bool writeRowOrder(std::span<RowWrite> writes, std::span<RowPlacement> inverse, uint32_t count);
+
+// Reinsert withdrawn tracks in their original slots. Sources address the
+// live prefix followed by the journal. Walk backwards so both a native
+// vector and the browser slot buffer can serve as their own destination.
+// Missing trailing neighbors clamp to the end. Return the untouched prefix.
+template<class Emit>
+std::size_t restoreSlots(std::size_t live, std::size_t saved,
+                         std::span<const std::size_t> slots, Emit emit) {
+    const auto start = live;
+    while (saved) {
+        const auto out = live + saved - 1;
+        const auto slot = slots.empty() ? out : slots[saved - 1];
+        const auto source = live && slot < out ? --live : start + --saved;
+        emit(out, source);
+    }
+    return live;
+}
 
 using PackedFrame = std::array<double, 12>;
 Mat4d unpackLocal(const PackedFrame& value);

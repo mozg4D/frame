@@ -652,6 +652,27 @@ export async function wasmContractMatrix() {
       assert.ok(raw.slice(4).every(n=>n===none));
     }finally{api.exports.frame_wasm_free(p);}
   });
+  await check('Restore interleaved motion rows through one in-place slot projection',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    for(let n=1;n<=8;n++)for(let mask=1;mask<1<<n;mask++){
+      const original=Array.from({length:n},(_,i)=>i);
+      const saved=original.filter(i=>mask>>i&1),live=original.filter(i=>!(mask>>i&1));
+      const entries=[...live,...saved];
+      assert.deepEqual(core.restoreSlots(Uint32Array.from(saved),entries),original);
+    }
+    assert.deepEqual(core.restoreSlots(Uint32Array.of(1,2,9),[0,1,2,3,4,5]),[0,3,4,1,2,5]);
+    const restore=api.exports.frame_wasm_restore_slots_v1,p=api.exports.frame_wasm_alloc(16);
+    try{
+      const rows=new Uint32Array(api.memory.buffer,p,4);
+      rows.set([1,1,2,3]);
+      for(const args of [[0,1,4],[p+1,1,3],[api.memory.buffer.byteLength-4,1,4],[p,3,2],
+                         [p,0,2],[p,2,4],[p,1,0x40000000]])assert.equal(restore(...args),0);
+      assert.deepEqual([...rows],[1,1,2,3]);
+      rows.set([1,0]);
+      assert.equal(restore(p,2,4),0);
+      assert.deepEqual([...rows],[1,0,2,3]);
+    }finally{api.exports.frame_wasm_free(p);}
+  });
   await check('Transfer one active camera and rebind only channel identifiers',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const rows=()=>[0,1,7,2,3].map(flags=>({spline:{type:'render'},flags})).concat({flags:7});

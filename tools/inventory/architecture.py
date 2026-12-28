@@ -30,6 +30,7 @@ DECISIONS = {
     'portable oriented boundary check': 'splineBoundary',
     'portable object selection and focus': 'selection',
     'portable Browser row order': 'rowOrder',
+    'portable motion slot restoration': 'rowOrder',
     'portable Browser drop': 'browserDrop',
     'portable Browser copy placement': 'browserCopy',
     'portable duplicate branch plan': 'duplicateRows',
@@ -104,6 +105,9 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3az', 'native/src/scene/animation.cpp', 'liveCount + remaining - 1', 'Desktop-only backward merge of live and journal tracks'),
+    ('U3az', WEB, 'frameChannels.has(n.nativeHash)', 'Hierarchy eligibility keyed by a native GUID instead of the UI owner'),
+    ('U3az', WEB, 'keys:new Map(t.keys.map', 'Second deep copy of every restored key'),
     ('U3ay', WEB, 'replace(/^(pose|tag|mat):', 'Browser channel reference pattern in copy and import'),
     ('U3ay', WEB, "if(cameraConfig())for(const o of specs)", 'Browser camera override on Merge'),
     ('U3ay', 'native/src/scene/scene_store.cpp', 'if (hasEnabledCam) copy.flags', 'Clipboard camera search and override'),

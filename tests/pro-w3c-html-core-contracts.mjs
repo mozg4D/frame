@@ -1443,7 +1443,7 @@ function historyChecks() {
       await e.redoObjectCopy(action);
       assert.deepEqual(Array.from(e.scene.meshes), created);
       assert.deepEqual(trace, [action.before, action.after].flatMap(s => [
-        [s.objects, s.selection, true, false, s.primary], [s.frames, true, true]
+        [s.objects, s.selection, true, false, s.primary, null], [s.frames, true, true]
       ]));
     }
   });
