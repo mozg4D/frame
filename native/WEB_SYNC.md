@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ay Animation ownership on transfer
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/c8256c774f9d9d43dde758893513c051433aa6a2) · [Evidence](evidence/U3ay.json) · Source `fa49dacb` · Version `2026 28 dec 14:42` · Core `e49bf4e178defc5c8177c253e480399c87a211d03f78acd370c376260a114794`
+
+The previous EXE dropped keys when duplicating or pasting a camera. Existing copies saved without keys need the original animation. Both builds now use `editor::CameraTransfer` and `channelReference` to retain the resident camera and find referenced IDs. Desktop moves scalar tracks, point keys and alias bindings between live owners and history. The browser retires channels with their UI owners. Track storage and history publication remain separate.
+
+The pair passed 64 states including edited copies, a frozen clipboard, empty Paste and reciprocal HASH. Both browser meshes reached 20 mm at frame 15 after Paste, Duplicate, replay and reopen. Native checks included Ctrl cancellation, interleaved removal and group dissolution.
+
+For 64 copies among 512 animated groups, the old PWA accumulated 1,280 channels after six cycles. The new PWA held the expected 576. Desktop retained 1,728 axes, previously 1,536. Median API Duplicate, Undo and Redo took 159.19, 70.06 and 81.21 ms in PWA, 2.11, 0.40 and 0.41 ms in EXE. Browser history charged 531,132 bytes and desktop charged 292,792 live or 369,400 after Undo. Ten samples per build and host. The old results omit work or retain dead rows.
+
+Inventory now records 51 shared, 35 partial, two separate and seven adapter entries. Five more paths retired. JavaScript grew by 1,408 B, WASM by 268 B, standalone HTML by 692 B and EXE by 24,121 B. DPR 1, headless WebGPU and DX12 on RTX 2080 Ti. Physical input and broad acceptance remain open.
+
 ## U3ax Camera dependencies and navigation
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/a66d7ca3e5a90bf40c8ef4eb19c03cdbd2ad1747) · [Evidence](evidence/U3ax.json) · Source `2d4bea26` · Version `2026 28 dec 14:10` · Core `30840fb2a5bb4256673fde8a6afaa791c0451641bad33ebd7a6b55ecede2fc96`
