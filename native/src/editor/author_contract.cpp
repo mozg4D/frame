@@ -371,7 +371,7 @@ const char* statusErrorCode(AuthorStatus status) {
     }
 }
 
-bool appendFrameValueJson(const FV& value, std::string& out) {
+bool appendFrameValueJson(const FV& value, std::string& out, bool preserveNegativeZero) {
     switch (value.kind) {
     case K::Null: out += "null"; return true;
     case K::Bool: out += value.boolVal ? "true" : "false"; return true;
@@ -384,7 +384,7 @@ bool appendFrameValueJson(const FV& value, std::string& out) {
     }
     case K::Double: {
         if (!std::isfinite(value.dblVal)) return false;
-        const f64 v = (value.dblVal == 0.0) ? 0.0 : value.dblVal;
+        const f64 v = (!preserveNegativeZero && value.dblVal == 0.0) ? 0.0 : value.dblVal;
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "%.17g", v);
         out += buf;
@@ -397,7 +397,7 @@ bool appendFrameValueJson(const FV& value, std::string& out) {
         out.push_back('[');
         for (size_t i = 0u; i < value.arrayVal.size(); ++i) {
             if (i > 0u) out.push_back(',');
-            if (!appendFrameValueJson(value.arrayVal[i], out)) return false;
+            if (!appendFrameValueJson(value.arrayVal[i], out, preserveNegativeZero)) return false;
         }
         out.push_back(']');
         return true;
@@ -407,7 +407,7 @@ bool appendFrameValueJson(const FV& value, std::string& out) {
             if (i > 0u) out.push_back(',');
             appendJsonEscaped(out, value.objectVal[i].first);
             out.push_back(':');
-            if (!appendFrameValueJson(value.objectVal[i].second, out)) return false;
+            if (!appendFrameValueJson(value.objectVal[i].second, out, preserveNegativeZero)) return false;
         }
         out.push_back('}');
         return true;

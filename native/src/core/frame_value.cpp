@@ -353,6 +353,8 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
     return true;
 }
 
+// Drop command-only key ordering when linking the document codec alone.
+template<bool CommandKey>
 static bool encodeValues(const FrameValue* value, std::span<const FrameValue* const> fields,
                          std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
@@ -449,7 +451,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
             case FrameValue::Kind::Object:
                 outBytes.push_back(10);
                 writeUint(v.objectVal.size());
-                if (!value && !std::ranges::is_sorted(v.objectVal, {}, &std::pair<std::string, FrameValue>::first)) {
+                if (CommandKey && !std::ranges::is_sorted(v.objectVal, {}, &std::pair<std::string, FrameValue>::first)) {
                     std::vector<const std::pair<std::string, FrameValue>*> ordered;
                     ordered.reserve(v.objectVal.size());
                     for (const auto& field : v.objectVal) ordered.push_back(&field);
@@ -469,7 +471,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
         return false;
     };
 
-    if (!value) {
+    if constexpr (CommandKey) {
         outBytes.push_back(9);
         writeUint(fields.size());
         for (const auto* field : fields) {
@@ -484,11 +486,11 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
 }
 
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
-    return encodeValues(&value, {}, outBytes, outError);
+    return encodeValues<false>(&value, {}, outBytes, outError);
 }
 
 bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes) {
-    return encodeValues(nullptr, fields, outBytes, nullptr);
+    return encodeValues<true>(nullptr, fields, outBytes, nullptr);
 }
 
 } // namespace frame::hash

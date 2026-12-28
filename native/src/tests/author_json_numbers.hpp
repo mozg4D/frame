@@ -106,6 +106,13 @@ void authorJsonNumbers(Check check) {
                   9,4,7,2,111,112,10,3,7,1,97,13,3,0,0,0,0,0,0,240,63,0,0,0,0,0,0,244,
                   63,1,0,0,0,0,0,0,0,7,3,238,128,128,8,0,7,4,240,144,128,128,6,0,0,0,0,0,0,0,128,0,1} &&
               input.objectVal.back().first == "a", "Request key is ordered without changing document member order");
+        std::string webView, authorText;
+        FrameValue args;
+        check(decodeArgumentText(R"([{"args":[-0,1.25,5e-324]}])", args) &&
+              editor::author::appendFrameValueJson(args, webView, true) &&
+              editor::author::appendFrameValueJson(args, authorText) &&
+              webView.starts_with(R"([{"args":[-0,1.25,)") && authorText.starts_with(R"([{"args":[0,1.25,)"),
+              "Live WebView2 arguments preserve signed zero, author projection keeps its wire format");
         FrameValue repeated;
         check(!decodeArgumentText(R"({"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"b":-0})", repeated),
               "Wide inputs reject repeated keys across the small dictionary threshold");

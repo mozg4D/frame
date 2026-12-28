@@ -52,7 +52,8 @@ enum class AuthorStatus : u32 {
 const char* statusErrorCode(AuthorStatus status);
 
 using unicode::appendJsonEscaped;
-bool appendFrameValueJson(const hash::FrameValue& value, std::string& out);
+// Author data follows JSON.stringify. A live Scene Control call preserves -0.
+bool appendFrameValueJson(const hash::FrameValue& value, std::string& out, bool preserveNegativeZero = false);
 
 // Semantic FrameValue equality: treats Int and Double safe-integer representations
 // as equal (e.g. Web wire Int(0) vs JSON Double(0.0), -0.0 == 0.0) and compares

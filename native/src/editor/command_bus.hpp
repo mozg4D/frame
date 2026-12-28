@@ -121,7 +121,7 @@ public:
     // the scene. Menu commands and the log keep only the handler's status.
     std::function<void(Operation, CommandResult&)> projectReply;
     // API-only activity observer. A null result marks entry. Target hints
-    // are bounded JSON from the resolved public arguments, never geometry.
+    // borrow up to 32 strings from the resolved public arguments.
     std::function<void(std::string_view, std::span<const std::string_view>, const CommandResult*)> observeApiCommand;
     CommandService service;
     std::function<bool()> gestureActive;

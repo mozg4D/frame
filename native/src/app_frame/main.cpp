@@ -3,6 +3,7 @@
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
+#include "editor/author_contract.hpp"
 #include "render/sample_count.hpp"
 #include <cstring>
 
@@ -5599,14 +5600,18 @@ int main(int argc, char** argv) {
                 const std::string& ow = *editor::CommandBus::getArg<std::string>(args, "owner");
                 const std::string& id = *editor::CommandBus::getArg<std::string>(args, "id");
                 const std::string& mt = *editor::CommandBus::getArg<std::string>(args, "method");
-                const auto* aRaw = editor::CommandBus::getArg<std::string>(args, "args");
-                const std::string argsArr = (aRaw && !aRaw->empty()) ? *aRaw : "[]";
+                // WebView2 consumes the Scene Control protocol at this boundary.
+                std::string request = "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) +
+                                      ",\"method\":" + jsonStrEsc(mt) + ",\"args\":";
+                if (const auto* input = editor::CommandBus::getArg<editor::CommandValue>(args, "args")) {
+                    if (!editor::author::appendFrameValueJson(input->get(), request, true))
+                        return {false, "Invalid Scene Control arguments", {}, "INVALID_ARGUMENT"};
+                } else if (!args.contains("args")) request += "[]";
+                else return {false, "Expected Scene Control arguments array", {}, "INVALID_ARGUMENT"};
+                request += '}';
                 std::string out;
                 const bool ok = sceneControlHost.callRuntimeCommand(
-                    "invoke",
-                    "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) +
-                    ",\"method\":" + jsonStrEsc(mt) + ",\"args\":" + argsArr + "}",
-                    cmdBus, scene, out, 8000u, onScToolExecuted);
+                    "invoke", request, cmdBus, scene, out, 8000u, onScToolExecuted);
                 return {ok, out};
             });
 
@@ -5858,52 +5863,44 @@ int main(int argc, char** argv) {
                 << ",\"dataUrl\":\"data:image/png;base64," << base64EncodeBytes(pngBytes) << "\"}";
             return {true, oss.str()};
         });
+    // Both pixel operations borrow the same validated list of coordinates.
+    const auto pixelPoints = [](const editor::CommandArgs& args) -> const std::vector<hash::FrameValue>* {
+        const auto* input = editor::CommandBus::getArg<editor::CommandValue>(args, "points");
+        if (!input || input->get().kind != hash::FrameValue::Kind::Array) return nullptr;
+        const auto& points = input->get().arrayVal;
+        for (const auto& point : points) if (point.arrayVal.size() != 2) return nullptr;
+        return &points;
+    };
+    const auto pixelIndex = [](f64 coordinate, u32 extent) -> u32 {
+        if (!extent || !(coordinate > 0.0)) return 0;
+        return coordinate >= extent ? extent - 1 : static_cast<u32>(coordinate);
+    };
     cmdBus.registerCommand({"render.pixels", "Sample display RGBA or linear radiance at coordinates in the rendered buffer",
         {{"points", editor::ArgType::Any, true}, {"linear", editor::ArgType::Bool, false}, {"view", editor::ArgType::Int, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const auto* points = pixelPoints(args);
+            if (!points) return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
             if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
                 renderAiOffscreenSync(0u, 0u, 0u, true);
             }
             const bool linear = editor::CommandBus::getArg<bool>(args, "linear") && *editor::CommandBus::getArg<bool>(args, "linear");
-            std::vector<std::pair<f64, f64>> pts;
-            if (const auto* raw = editor::CommandBus::getArg<std::string>(args, "points")) {
-                // Parse JSON array of [x, y] pairs
-                size_t p = 0;
-                while (p < raw->size() && pts.size() < 64u) {
-                    const size_t lb = raw->find('[', p);
-                    if (lb == std::string::npos) break;
-                    if (lb + 1 < raw->size() && (*raw)[lb + 1] == '[') { p = lb + 1; continue; }
-                    const size_t rb = raw->find(']', lb + 1);
-                    if (rb == std::string::npos) break;
-                    const std::string inner = raw->substr(lb + 1, rb - lb - 1);
-                    const size_t comma = inner.find(',');
-                    if (comma != std::string::npos) {
-                        char* e1 = nullptr; char* e2 = nullptr;
-                        const f64 x = std::strtod(inner.c_str(), &e1);
-                        const f64 y = std::strtod(inner.c_str() + comma + 1, &e2);
-                        if (e1 != inner.c_str() && e2 != inner.c_str() + comma + 1 && std::isfinite(x) && std::isfinite(y)) {
-                            pts.emplace_back(x, y);
-                        }
-                    }
-                    p = rb + 1;
-                }
-            }
             std::ostringstream oss, colsOss;
             oss << "{\"sampled\":true,\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH << ",\"pixels\":[";
             colsOss << "[";
             f64 lumaSum = 0.0;
             u32 lumaCnt = 0;
-            for (size_t i = 0; i < pts.size(); ++i) {
+            for (size_t i = 0; i < points->size(); ++i) {
                 if (i > 0) { oss << ","; colsOss << ","; }
-                f64 sx = pts[i].first, sy = pts[i].second;
+                const auto& point = (*points)[i].arrayVal;
+                const f64 sx = point[0].asNumber(), sy = point[1].asNumber();
                 u32 px = 0, py = 0;
                 if (aiLastRenderW > 0 && aiLastRenderH > 0) {
                     if (sx >= 0.0 && sx <= 1.0 && sy >= 0.0 && sy <= 1.0) {
                         px = std::min(aiLastRenderW - 1u, static_cast<u32>(std::llround(sx * static_cast<f64>(aiLastRenderW - 1u))));
                         py = std::min(aiLastRenderH - 1u, static_cast<u32>(std::llround(sy * static_cast<f64>(aiLastRenderH - 1u))));
                     } else {
-                        px = std::min(aiLastRenderW - 1u, static_cast<u32>(std::max(0.0, std::floor(sx))));
-                        py = std::min(aiLastRenderH - 1u, static_cast<u32>(std::max(0.0, std::floor(sy))));
+                        px = pixelIndex(sx, aiLastRenderW);
+                        py = pixelIndex(sy, aiLastRenderH);
                     }
                 }
                 const size_t off = (static_cast<size_t>(py) * aiLastRenderW + px) * 4u;
@@ -6000,28 +5997,8 @@ int main(int argc, char** argv) {
     cmdBus.registerCommand({"diagnostics.pixels", "Read exact DX12 viewport framebuffer RGBA colors at CSS screen coordinates",
         {{"points", editor::ArgType::Any, true}, {"presentation", editor::ArgType::Bool, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            std::vector<std::pair<f64, f64>> pts;
-            if (const auto* raw = editor::CommandBus::getArg<std::string>(args, "points")) {
-                size_t p = 0;
-                while (p < raw->size() && pts.size() < 64u) {
-                    const size_t lb = raw->find('[', p);
-                    if (lb == std::string::npos) break;
-                    if (lb + 1 < raw->size() && (*raw)[lb + 1] == '[') { p = lb + 1; continue; }
-                    const size_t rb = raw->find(']', lb + 1);
-                    if (rb == std::string::npos) break;
-                    const std::string inner = raw->substr(lb + 1, rb - lb - 1);
-                    const size_t comma = inner.find(',');
-                    if (comma != std::string::npos) {
-                        char* e1 = nullptr; char* e2 = nullptr;
-                        const f64 x = std::strtod(inner.c_str(), &e1);
-                        const f64 y = std::strtod(inner.c_str() + comma + 1, &e2);
-                        if (e1 != inner.c_str() && e2 != inner.c_str() + comma + 1 && std::isfinite(x) && std::isfinite(y)) {
-                            pts.emplace_back(x, y);
-                        }
-                    }
-                    p = rb + 1;
-                }
-            }
+            const auto* points = pixelPoints(args);
+            if (!points) return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
             render::ViewportTargets diagTargets;
             u32 rw = 0u, rh = 0u;
             renderActiveViewportForDiagnostics(diagTargets, rw, rh);
@@ -6032,10 +6009,11 @@ int main(int argc, char** argv) {
             oss << "{\"available\":true,\"width\":" << rw << ",\"height\":" << rh << ",\"pixels\":[";
             colsOss << "[";
             u32 nonBg = 0u;
-            for (size_t i = 0; i < pts.size(); ++i) {
+            for (size_t i = 0; i < points->size(); ++i) {
                 if (i > 0) { oss << ","; colsOss << ","; }
-                const u32 px = (rw > 0u) ? std::min(rw - 1u, static_cast<u32>(std::max(0.0, std::floor(pts[i].first)))) : 0u;
-                const u32 py = (rh > 0u) ? std::min(rh - 1u, static_cast<u32>(std::max(0.0, std::floor(pts[i].second)))) : 0u;
+                const auto& point = (*points)[i].arrayVal;
+                const u32 px = pixelIndex(point[0].asNumber(), rw);
+                const u32 py = pixelIndex(point[1].asNumber(), rh);
                 const size_t off = (static_cast<size_t>(py) * rw + px) * 4u;
                 u32 r8 = 0, g8 = 0, b8 = 0, a8 = 255;
                 if (off + 3u < rgba.size()) {
