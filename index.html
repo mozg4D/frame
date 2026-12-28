@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-xkiMMJonV8+nhH/OdICwis41lLeNo9++Or+oHJ36T7s=">
-<meta name="frame-version" content="2026 28 dec 10:08">
+<meta name="frame-version" content="2026 28 dec 10:51">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -41265,6 +41265,7 @@ window.frameEngine=(()=>{
               const clear=()=>{if(gpu.navigationFrameFence===submitted)gpu.navigationFrameFence=null;};
               submitted.done=gpu.device.queue.onSubmittedWorkDone().then(clear,clear);
               gpu.navigationFrameFence=submitted;
+              if(navigationScene?.wheel?.prime)warmWheelDepth(gpu,navigationScene).catch(()=>{});
             }
             resolve();
           }catch(error){reject(error);fileOperationError(error);}
@@ -55414,7 +55415,21 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }).map(entry=>entry.row.mesh);
       return p.extraSurfaces?.length?hit.concat(p.extraSurfaces):hit;
     }
-    function createRayPick(gpu,target,ray,preferredSources=null,excludedHashes=null,surfaceOnly=false){
+    function createRayPick(gpu,target,ray,preferredSources=null,excludedHashes=null,surfaceOnly=false,skipEmpty=false){
+      let meshes=preferredSources?target.meshes||[target]:rayPickMeshes(target,ray);
+      const clouds=surfaceOnly?surfaceProbeClouds(target,ray):[],temporary=[];
+      if(clouds.length)meshes=[...meshes,...clouds];
+      const editableSources=new Set(preferredSources||(surfaceOnly||elementMode==='object'?[]:meshes.filter(editingSource))),candidates=[];
+      for(const mesh of meshes){
+        if(excludedHashes?.size&&excludedHashes.has(objectPickHash(mesh))||mesh.frameVisible===false&&!editableSources.has(mesh)||editableSources.size&&replicaEditingSource(mesh,editableSources))continue;
+        for(let i=0;i<(mesh.parts?mesh.parts.length:1);i++){
+          const part=mesh.parts?mesh.parts[i]:mesh,distance=rayBox(ray,target,part);
+          if(distance!==null)candidates.push({mesh,part,distance});
+        }
+      }
+      candidates.sort((a,b)=>a.distance-b.distance);
+      canvas.dataset.pickCandidates=String(candidates.length);
+      if(skipEmpty&&!candidates.length)return null;
       const d=gpu.device;let slot=gpu.pickPool.find(s=>!s.busy);
       if (!slot) {
         slot = {
@@ -55435,19 +55450,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         };
         gpu.pickPool.push(slot);
       }
-      slot.busy=true;const initial=new ArrayBuffer(16);new Float32Array(initial)[0]=ray.clip[1];new Uint32Array(initial)[1]=0xffffffff;d.queue.writeBuffer(slot.closest,0,initial);
-      let meshes=preferredSources?target.meshes||[target]:rayPickMeshes(target,ray);
-      const clouds=surfaceOnly?surfaceProbeClouds(target,ray):[],temporary=[];
-      if(clouds.length)meshes=[...meshes,...clouds];
-      const editableSources=new Set(preferredSources||(surfaceOnly||elementMode==='object'?[]:meshes.filter(editingSource))),candidates=[];
-      for(const mesh of meshes){
-        if(excludedHashes?.size&&excludedHashes.has(objectPickHash(mesh))||mesh.frameVisible===false&&!editableSources.has(mesh)||editableSources.size&&replicaEditingSource(mesh,editableSources))continue;
-        for(let i=0;i<(mesh.parts?mesh.parts.length:1);i++){
-          const part=mesh.parts?mesh.parts[i]:mesh,distance=rayBox(ray,target,part);
-          if(distance!==null)candidates.push({mesh,part,distance});
-        }
-      }
-      candidates.sort((a,b)=>a.distance-b.distance);
+      const initial=new ArrayBuffer(16);new Float32Array(initial)[0]=ray.clip[1];new Uint32Array(initial)[1]=0xffffffff;d.queue.writeBuffer(slot.closest,0,initial);
       const groups=candidates.map(({mesh,part})=>{
         let value=slot.groups.get(part);
         if (!value) {
@@ -55493,7 +55496,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         d.queue.writeBuffer(value.params, 0, data);
         return {mesh,part,group:value.group,resolveGroup:value.resolveGroup};
       });
-      canvas.dataset.pickCandidates=String(candidates.length);
+      slot.busy=true;
       return {closest:slot.closest,read:slot.read,ray,clouds,destroy(){for(const b of temporary)releaseGPU(b);slot.busy=false;},encode(encoder,resolveFace=false){
         for(let phase=0;phase<(resolveFace?2:1);phase++){
           const p = encoder.beginComputePass();
@@ -55518,7 +55521,36 @@ fn occupied(p:vec2i,channel:u32)->bool{
         ray.direction,memory&&FM.unit(inverseView([0,0,1])),memory,scene.scale);
     }
     function navigationHit(point){if(!frameViewKind(viewIndex))navigationSurfaces.set(viewIndex,point.slice());return point;}
-    async function pickWorldPoint(x,y,valid=()=>true){
+    async function navigationDepth(gpu,pick){
+      const read=pick.read;
+      try{
+        const e=gpu.device.createCommandEncoder();
+        pick.encode(e);
+        e.copyBufferToBuffer(pick.closest,0,read,0,4);
+        gpu.device.queue.submit([e.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const depth=new Float32Array(read.getMappedRange())[0];
+        read.unmap();
+        return depth;
+      }finally{releaseGPU(pick);}
+    }
+    const wheelIdleMs=180;
+    // At most one optional read for the camera just submitted. Busy streams
+    // already share their depth read across coalesced ticks.
+    async function warmWheelDepth(gpu,plan){
+      const sample=plan.wheel;
+      sample.prime=false;
+      if(gpu.pickPool.some(slot=>slot.busy)||gpu.lastFrameRaw?.gpuMs>16.7||wheelBusy||pendingWheel||drag||
+         sample.view!==viewIndex||sample.generation!==orbitGeneration||!plan.ready||plan.scene!==scene||
+         plan.epoch!==poseEpoch||performance.now()-sample.time>=wheelIdleMs||frameReplicaViewportStale())return;
+      const ray=cameraRay(sample.x,sample.y);
+      const pick=createRayPick(gpu,scene,ray,null,null,false,true);
+      if(!pick)return;
+      Object.assign(sample,{ray,center:scene.center,scale:scene.scale,poseEpoch,geometryPoseEpoch,visibilityEpoch,topology:scene.topologyRevision,
+        rebases:floatingOriginRebases});
+      sample.depth=await navigationDepth(gpu,pick);
+    }
+    async function pickWorldPoint(x,y,valid=()=>true,wheel=false){
       if (!renderer || !scene || frameReplicaViewportStale())
         return null;
       const instance = viewIndex, generation = orbitGeneration, gpu = renderer,
@@ -55528,37 +55560,43 @@ fn occupied(p:vec2i,channel:u32)->bool{
         frameViewVisible(instance);
       const plugin = await FramePlugins.dispatch('navigation', x, y);
       if (!current()) return null;
-      const ray = plugin && cameraRay(x, y),
-        surface = plugin && {
-        depth: plugin.depth,
-        point: ray.origin.map((v, i) => (v + ray.direction[i] * plugin.depth) / scene.scale +
-            scene.center[i])
-      };
-      const hasMeshes=space.meshes.some(m=>m.frameVisible!==false);
-      if(!hasMeshes){const spline=splineNavigationPoint(x,y),curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;return curve?navigationHit(curve.point):navigationMiss(x,y);}
-      const pick=createRayPick(gpu,space,cameraRay(x,y)),read=pick.read;
-      try {
-        const e = gpu.device.createCommandEncoder();
-        pick.encode(e);
-        e.copyBufferToBuffer(pick.closest, 0, read, 0, 4);
-        gpu.device.queue.submit([e.finish()]);
-        const mapJob = read.mapAsync(GPUMapMode.READ);
-        const spline = splineNavigationPoint(x, y, isSurfaceShading(shadingMode)),
-          curve = surface && (!spline || surface.depth < spline.depth) ? surface : spline;
-        await mapJob;
-        const t = new Float32Array(read.getMappedRange())[0];
-        read.unmap();
-        checkSession(gpu);
-        if (!current()) return null;
-        if (curve && curve.depth <= t) return navigationHit(curve.point);
-        if (!(t < Math.fround(pick.ray.clip[1])))
-          return curve ? navigationHit(curve.point) : navigationMiss(x, y);
-        return navigationHit(pick.ray.origin.map((v, i) =>
-              (v + pick.ray.direction[i] * t) / space.scale + space.center[i]));
-      } finally {
-        releaseGPU(pick); }
+      // Floating Origin can move while a pick is in flight. Decode depth
+      // using the center and scale that were current at submission.
+      const {center,scale}=space,hasMeshes=space.meshes.some(m=>m.frameVisible!==false);
+      const ray=(plugin||hasMeshes)&&cameraRay(x,y);
+      const world=t=>ray.origin.map((v,i)=>(v+ray.direction[i]*t)/scale+center[i]);
+      const surface=plugin&&{depth:plugin.depth,point:world(plugin.depth)};
+      const plan=wheel&&hasMeshes&&navigationScene;
+      let sample,read;
+      if(plan?.ready&&plan.scene===space&&plan.meshes===space.meshes&&plan.count===space.meshes.length&&
+         plan.epoch===poseEpoch&&
+         plan.view===instance&&plan.mode===shadingMode&&elementMode==='object'&&!plan.camera){
+        const prev=plan.wheel,time=performance.now();
+        const repeated=sameWheelAnchor(prev,x,y)&&time-prev.time<wheelIdleMs;
+        if(repeated&&time-prev.time<16.7)plan.lastBurst=time;
+        sample=plan.wheel={x,y,view:instance,generation,time,prime:repeated&&time-(plan.lastBurst??-Infinity)>=wheelIdleMs};
+        if(repeated&&prev.depth!==undefined&&prev.poseEpoch===poseEpoch&&prev.geometryPoseEpoch===geometryPoseEpoch&&
+           prev.visibilityEpoch===visibilityEpoch&&prev.topology===space.topologyRevision&&
+           prev.rebases===floatingOriginRebases&&prev.center===center&&prev.scale===scale&&
+           ['origin','direction','clip'].every(
+             k=>ray[k].every((v,i)=>v===prev.ray[k][i])))read=prev.depth;
+      }
+      if(hasMeshes&&read===undefined){
+        const pick=createRayPick(gpu,space,ray,null,null,false,true);
+        if(pick)read=navigationDepth(gpu,pick);
+        else if(sample)sample.prime=false;
+      }
+      const spline=splineNavigationPoint(x,y,hasMeshes&&isSurfaceShading(shadingMode));
+      const curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;
+      if(read===undefined)return curve?navigationHit(curve.point):navigationMiss(x,y);
+      const t=await read;
+      checkSession(gpu);
+      if(!current())return null;
+      if(sample?.prime&&performance.now()-sample.time>16.7)sample.prime=false;
+      if(curve&&curve.depth<=t)return navigationHit(curve.point);
+      if(!(t<Math.fround(ray.clip[1])))return curve?navigationHit(curve.point):navigationMiss(x,y);
+      return navigationHit(world(t));
     }
-
     function fallbackZoomPoint(x, y) {
       const curve = !frameViewKind(viewIndex) && splineNavigationPoint(x, y, isSurfaceShading(shadingMode));
       if (curve) return navigationHit(curve.point);
@@ -55590,9 +55628,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
     async function wheelSurfacePoint(x,y){
       const gpu=renderer;
       if(gpu.wheelSurfacePick)return null;
-      if(!gpu.navigationFrameFence&&!(gpu.lastFrameRaw?.gpuMs>16.7))return pickWorldPoint(x,y);
+      if(!gpu.navigationFrameFence&&!(gpu.lastFrameRaw?.gpuMs>16.7))return pickWorldPoint(x,y,undefined,true);
       let active=true,timer;
-      const pick=pickWorldPoint(x,y,()=>active);
+      const pick=pickWorldPoint(x,y,()=>active,true);
       gpu.wheelSurfacePick=pick;
       const clear=()=>{if(gpu.wheelSurfacePick===pick)gpu.wheelSurfacePick=null;};
       pick.then(clear,clear);

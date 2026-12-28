@@ -211,6 +211,51 @@ async function cameraAnimationNavigationChecks(html){
   assert.equal(picks,1);assert.equal(e.writes(),0);assert.equal(e.pose(),pose);
   assert.equal(e.state().pendingWheel,null);assert.equal(e.state().wheelBusy,false);
  });
+ await test('An empty navigation ray needs no GPU slot and still compares spline and plugin depth',async()=>{
+  const e=fixture(html);
+  e.scene.meshes=[{}];
+  Object.assign(e,{shadingMode:'solid',frameReplicaViewportStale:()=>false,frameViewElement:()=>e.canvas,
+   rayPickMeshes:()=>[],cameraRay:()=>({origin:[0,0,3],direction:[0,0,-1],clip:[0,10]}),
+   isSurfaceShading:()=>true,navigationSurfaces:new Map(),FramePlugins:{dispatch:()=>({depth:2})},
+   splineNavigationPoint:()=>({depth:1,point:[1,1,2]})});
+  vm.runInContext(fn(html,'createRayPick')+'\n'+take(html,'function navigationHit(point)','function fallbackZoomPoint('),e);
+  assert.deepEqual(await e.pickWorldPoint(100,130),[1,1,2]);
+  e.splineNavigationPoint=()=>({depth:3,point:[1,1,0]});
+  assert.deepEqual(await e.pickWorldPoint(100,130),[0,0,1]);
+  assert.equal(e.canvas.dataset.pickCandidates,'0');
+ });
+ await test('Wheel depth keeps the submitted origin and requires an exact current ray and geometry',async()=>{
+  const e=fixture(html),s=e.scene;
+  let depth=2,time=0,picks=0,released=0,dx=0;
+  s.meshes=[{}];s.topologyRevision=1;s.center=[11,13,17];s.scale=.5;
+  Object.assign(e,{shadingMode:'solid',performance:{now:()=>time},frameReplicaViewportStale:()=>false,
+   poseEpoch:0,geometryPoseEpoch:0,visibilityEpoch:0,floatingOriginRebases:0,frameViewElement:()=>e.canvas,
+   isSurfaceShading:()=>true,navigationSurfaces:new Map(),splineNavigationPoint:()=>null,
+   cameraRay:()=>({origin:[dx,0,3],direction:[0,0,-1],clip:[0,100]}),
+   GPUMapMode:{READ:1},checkSession(){},releaseGPU(){released++;},
+   createRayPick:(_gpu,space,ray)=>({ray,encode(){picks++;},read:{
+    async mapAsync(){if(picks===1){space.center=[500011,13,17];e.floatingOriginRebases++;}},
+    getMappedRange:()=>new Float32Array([depth]).buffer,unmap(){}}})});
+  e.renderer={pickPool:[],device:{queue:{submit(){}},createCommandEncoder:()=>({copyBufferToBuffer(){},finish(){}})}};
+  vm.runInContext(take(html,'function navigationHit(point)','function fallbackZoomPoint('),e);
+  const tick=()=>{time+=34;return e.pickWorldPoint(100,130,undefined,true);};
+  assert.deepEqual(await tick(),[11,13,19]);
+  const plan=e.navigationScene={scene:s,meshes:s.meshes,count:1,view:0,mode:e.shadingMode,epoch:0,ready:true};
+  await tick();await tick();
+  const warm=async()=>{assert.equal(plan.wheel.prime,true);await e.warmWheelDepth(e.renderer,plan);};
+  await warm();
+  const before=picks;
+  assert.deepEqual(await tick(),[500011,13,19]);
+  assert.equal(picks,before);
+  for(const change of [()=>dx++,()=>s.topologyRevision++,()=>e.geometryPoseEpoch++,()=>e.visibilityEpoch++,
+    ()=>plan.epoch=++e.poseEpoch,()=>e.floatingOriginRebases++,()=>time+=300]){
+   await warm();const n=picks;
+   change();depth++;
+   assert.deepEqual(await tick(),[500011+2*dx,13,17+2*(3-depth)]);
+   assert.equal(picks,n+1);
+  }
+  assert.equal(picks,released);
+ });
  await test('Wheel starts its frame before the depth reply and uses the reserved frame exactly once',async()=>{
   const e=fixture(html);
   let finish,release,frames=0,draws=0;

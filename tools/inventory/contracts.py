@@ -774,7 +774,8 @@ def public_rows(scan, sources, registry):
         'Recover the local parameter of a projected chord after the host screens candidates.', 'U3', 'shared')
     add('Cursor zoom', 'host input, depth sampling and publication',
         locate(sources, APP, 'activeCam.zoomAtCursor(', 'dCam.zoomAtCursor(') +
-        locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(', 'drawCameraMotion(frame)'),
+        locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(',
+               'async function warmWheelDepth(', 'async function navigationDepth(', 'drawCameraMotion(frame)'),
         'Normalize inputs, sample the current viewport, enforce camera limits and schedule a draw.', 'U3')
     add('view.project', 'Point projection',
         locate(sources, 'core/pure_math.cpp', 'ProjectedPoint projectPointMm(') +

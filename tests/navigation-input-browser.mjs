@@ -124,6 +124,30 @@ async function navigationInput(page) {
   const close = await picture(false);
   check('Near view restores more triangles than the distant view', close.total > distant.total, [close.total,distant.total]);
 
+  // Drive the same visible ray beyond the floating origin radius and back.
+  // Frame timing can change the number of coalesced packets in either direction.
+  await page.mouse.move(Math.round(canvas.x + close.sample.x), Math.round(canvas.y + close.sample.y));
+  const center = () => page.evaluate(() => [...frameEngine.scene.center]);
+  const startCenter = await center();
+  for (let i = 0; i < 18; i++) await page.mouse.wheel(0, 260);
+  await page.waitForFunction(p => Math.hypot(...frameEngine.scene.center.map((v,i) => v-p[i])) > 128000,
+    startCenter, {timeout: 2000});
+  for (let i = 0; i < 18; i++) await page.mouse.wheel(0, -260);
+  await settle(false);
+  const back = (await call('view.set', {index: 0})).camera;
+  const drift = Math.hypot(...back.slice(8,11).map((v,i) => v - near[8+i]));
+  check('Trusted surface wheel reversal retains scale and eye after rebasing',
+    Math.abs(back[2] / near[2] - 1) < 1e-10 && drift < .05, {driftMm: drift});
+  // A reversed wheel can finish in a different sector. Check the world hit
+  // there, then compare the full raster and IDs in the original sector.
+  await set(near);
+  const hit = await call('view.pick', {x: canvas.x + close.sample.x, y: canvas.y + close.sample.y});
+  const offset = Math.hypot(...hit.point.map((v,i) => v - close.point[i]));
+  check('Ray hit stays within the floating origin precision budget', offset < .015, offset);
+  assert.deepEqual(await load(), near);
+  await set(near);
+  assert.deepEqual(await picture(false), close, 'Original sector pixels, IDs and world hit after wheel and reopen');
+
   const watch = () => page.evaluate(() => {
     const view = document.querySelector('#frame-engine-canvas'), r = frameEngine.renderer;
     const events = [], frames = [], changes = [];
