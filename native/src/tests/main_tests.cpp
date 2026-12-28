@@ -979,7 +979,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
 
             // Dead-entity track + PLA must be dropped on export
             const Guid128 deadGuid = sc.allocateFreshGuid();
-            sc.animation().setKey(deadGuid, AnimChannelKind::PosX, 0.0, 5.0);
+            sc.animation().setKey(deadGuid, AnimChannelKind::PosX, 0.0, 5000.0);
             sc.animation().setPointDeformKey(deadGuid, false, 0.0, {{0, 0, 0}});
 
             // SceneControlProgram formulas + widget.formula
@@ -1036,7 +1036,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
             sc.animation().setKey(mr.uid, AnimChannelKind::MatHue, 0.0, 100.0);
             sc.animation().setKey(mr.uid, AnimChannelKind::MatHue, 30.0, 220.0);
             sc.animation().setKey(cg, AnimChannelKind::PosX, 0.0, 0.0);
-            sc.animation().setKey(cg, AnimChannelKind::PosX, 30.0, 2.0);
+            sc.animation().setKey(cg, AnimChannelKind::PosX, 30.0, 2000.0);
             std::vector<Vec3f> p0 = ms[0].positions, p1 = p0;
             for (auto& v : p1) v = v * 2.0f;
             sc.animation().setPointDeformKey(cg, false, 0.0, p0, InterpMode::Linear);
@@ -2789,7 +2789,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         const Guid128 ga = s8.guids()[s8.toDense(ea)];
         const Guid128 gb = s8.guids()[s8.toDense(eb)];
         s8.animation().setKey(ga, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
-        s8.animation().setKey(ga, AnimChannelKind::PosX, 60.0, 1.0, InterpMode::Linear);
+        s8.animation().setKey(ga, AnimChannelKind::PosX, 60.0, 1000.0, InterpMode::Linear);
         s8.animation().evaluateIntoScene(s8, 0.0);
         const SceneFrame beforeA = s8.localFrames()[s8.toDense(ea)];
         const SceneFrame afterA = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0}));
@@ -2797,7 +2797,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         TransformDeltaEntry tde{};
         tde.items.push_back({ea, beforeA, afterA, {}, {}, false, ga});
         s8.commitTransformDelta(std::move(tde));
-        s8.animation().setSingleChannelKeyWithUndo(s8, gb, AnimChannelKind::PosY, 0.0, 2.0);
+        s8.animation().setSingleChannelKeyWithUndo(s8, gb, AnimChannelKind::PosY, 0.0, 2000.0);
         s8.setNameWithUndo(eo, "Renamed8");
         CHECK(s8.undo() && std::abs(s8.localFrames()[s8.toDense(ea)].millimetres().m[12] - 50.0) < 1e-6,
               "C-73 manual animation override survives unrelated entity key + unrelated Undo");
@@ -2807,7 +2807,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(s8.undo() && std::abs(s8.localFrames()[s8.toDense(ea)].millimetres().m[12] - 50.0) < 1e-6,
               "C-73 Redo re-stamps manual animation override across subsequent unrelated Undo");
 
-        // C-74: Cloner child ignores Cloner transform in evaluateEntityWorldAt & sampleEntityMotionPath
+        // C-74: Cloner child ignores Cloner transform in evaluateEntityWorldMm & sampleEntityMotionPath
         EntityCreateDesc cl8d{}; cl8d.name = "Cl8"; cl8d.kind = EntityKind::Cloner;
         cl8d.local = SceneFrame::fromMm(Mat4d::trs({1000.0, 0.0, 0.0}, {0.0, kPiD * 0.5, 0.0}, {1, 1, 1}));
         const EntityId cl8 = s8.createEntity(cl8d);
@@ -2815,14 +2815,14 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         ch8d.local = SceneFrame::fromMm(Mat4d::translation({10.0, 20.0, 30.0}));
         const EntityId ch8 = s8.createEntity(ch8d);
         const Guid128 gch8 = s8.guids()[s8.toDense(ch8)];
-        s8.animation().setKey(gch8, AnimChannelKind::PosX, 0.0, 0.01, InterpMode::Linear);
-        s8.animation().setKey(gch8, AnimChannelKind::PosX, 60.0, 0.05, InterpMode::Linear);
-        const Vec3d w30 = s8.animation().evaluateEntityWorldAt(s8, ch8, 30.0).translationVec() * 1000.0;
+        s8.animation().setKey(gch8, AnimChannelKind::PosX, 0.0, 10.0, InterpMode::Linear);
+        s8.animation().setKey(gch8, AnimChannelKind::PosX, 60.0, 50.0, InterpMode::Linear);
+        const Vec3d w30 = s8.animation().evaluateEntityWorldMm(s8, ch8, 30.0).translationVec();
         std::vector<Vec3d> mpPts8, mpKeys8;
         const bool mpOk8 = s8.animation().sampleEntityMotionPath(s8, ch8, 8u, mpPts8, mpKeys8);
         CHECK(std::abs(w30.x - 30.0) < 1e-6 && std::abs(w30.y - 20.0) < 1e-6 && std::abs(w30.z - 30.0) < 1e-6 &&
               mpOk8 && !mpKeys8.empty() && std::abs(mpKeys8[0].x * 1000.0 - 10.0) < 1e-6,
-              "C-74 evaluateEntityWorldAt & sampleEntityMotionPath honor Cloner parent policy");
+              "C-74 evaluateEntityWorldMm & sampleEntityMotionPath honor Cloner parent policy");
 
         // C-76 & C-80: uv.unwrap scale overflow rejected preserving Redo; mesh.replace clamps OOB material tags
         m8.push_back(primitives::makeCube(0.2f));
@@ -5649,7 +5649,7 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
 
         // C-27: animation.sampleTransforms is strictly read-only
         s5d.animation().setKey(bg, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
-        s5d.animation().setKey(bg, AnimChannelKind::PosX, 60.0, 1.0, InterpMode::Linear);
+        s5d.animation().setKey(bg, AnimChannelKind::PosX, 60.0, 1000.0, InterpMode::Linear);
         s5d.setLocalTransform(box5d, SceneFrame::fromMm(Mat4d::translation({250.0, 0.0, 0.0})));
         const u64 revBefore = s5d.transformRevision();
         CHECK(b5d.dispatch("animation.sampleTransforms", {{"ids", std::vector<EntityId>{box5d}}, {"timeSec", 0.5}}).ok,
@@ -6611,7 +6611,7 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
                 movedDesc.flags = kEntityVisible | kEntityEnabled | kEntitySelected;
                 const EntityId eid = temp.createEntityWithUndo(movedDesc, "Create");
                 createdGuid = temp.guids()[temp.toDense(eid)];
-                temp.animation().setSingleChannelKeyWithUndo(temp, createdGuid, AnimChannelKind::PosX, 0.0, 5.0);
+                temp.animation().setSingleChannelKeyWithUndo(temp, createdGuid, AnimChannelKind::PosX, 0.0, 5000.0);
                 movedDst = std::move(temp);
             }
             CHECK(movedDst.undo(), "Animation HistoryCustomOp survives SceneStore move");
@@ -7418,7 +7418,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         writePart(rootFile, 0.0, nullptr);
         mgr.noteRootDocumentEvent(rootFile, "opened", fSc);
         CHECK(!mgr.isLocalDirty(fSc), "C-40 clean right after noteRootDocumentEvent");
-        fSc.animation().setKey(fSc.guids()[fSc.toDense(chId)], AnimChannelKind::PosX, 0.0, 1.0);
+        fSc.animation().setKey(fSc.guids()[fSc.toDense(chId)], AnimChannelKind::PosX, 0.0, 1000.0);
         CHECK(mgr.isLocalDirty(fSc), "C-40 animation edit marks isLocalDirty");
         mgr.refreshLocalSavedRev(fSc);
         AuthorRecord ar{}; ar.id = "k1"; ar.payload = "v";
@@ -9700,7 +9700,7 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 EntityId eid = scA.createEntity(sd);
                 const Guid128 eg = scA.guids()[scA.toDense(eid)];
                 scA.animation().setKey(eg, AnimChannelKind::PosX, 0.0, 0.0);
-                scA.animation().setKey(eg, AnimChannelKind::PosX, 60.0, 1.0);
+                scA.animation().setKey(eg, AnimChannelKind::PosX, 60.0, 1000.0);
                 const SceneFrame bF = scA.localFrames()[scA.toDense(eid)];
                 const SceneFrame aF = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0}));
                 scA.setLocalTransform(eid, aF);
@@ -10950,8 +10950,8 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         CHECK(!ui.isContextMenuOpen(), "Viewport Object-mode Mesh opens NO context menu");
 
         // Motion keyframe hit opens Soft / Hard + Equal Tangents, ZERO Delete
-        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 0.0, 1.0, InterpMode::CubicBezier);
-        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 30.0, 5.0, InterpMode::CubicBezier);
+        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 0.0, 1000.0, InterpMode::CubicBezier);
+        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 30.0, 5000.0, InterpMode::CubicBezier);
         ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Object, nullptr, &closedCube, true);
         CHECK(ui.isContextMenuOpen() && hasLabel("Hard") && hasLabel("Equal Tangents") && !hasDeleteLabel(),
               "Motion Keyframe context menu matches HTML without Delete");
@@ -12735,7 +12735,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
             // Keyframe animation + Documentation
             const Guid128 cubeGuid = rich.guids()[rich.toDense(cubeId)];
             rich.animation().setKey(cubeGuid, AnimChannelKind::PosX, 0.0, 0.0);
-            rich.animation().setKey(cubeGuid, AnimChannelKind::PosX, 30.0, 0.5);
+            rich.animation().setKey(cubeGuid, AnimChannelKind::PosX, 30.0, 500.0);
             rich.documentation().setText("Wave 6.1 rich scene doc", false);
             rich.evaluateHierarchy(jobs);
 
@@ -16445,7 +16445,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         // Camera navigation lock when animated (directly, via ancestor, or via enabled Target!)
         CHECK(!sc.isCameraNavigationOwnedByAnimation(cam1), "OP-14.02 Static Camera is not navigation-locked");
         sc.animation().setKey(sc.guids()[sc.toDense(cam1)], AnimChannelKind::PosX, 0.0, 0.0);
-        sc.animation().setKey(sc.guids()[sc.toDense(cam1)], AnimChannelKind::PosX, 30.0, 2.0);
+        sc.animation().setKey(sc.guids()[sc.toDense(cam1)], AnimChannelKind::PosX, 30.0, 2000.0);
         CHECK(sc.isCameraNavigationOwnedByAnimation(cam1), "OP-14.02 Keyframed Camera sets navigationOwnedByAnimation=true");
         const std::string inspMsg = bus.dispatch("scene.inspect", {}).message;
         CHECK(inspMsg.find("\"navigationOwnedByAnimation\":true") != std::string::npos,
@@ -16842,10 +16842,10 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         const Guid128 parG = sc.guids()[sc.toDense(parId)];
         const Guid128 chG  = sc.guids()[sc.toDense(chId)];
         sc.animation().setKey(parG, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
-        sc.animation().setKey(parG, AnimChannelKind::PosX, 60.0, 2.0, InterpMode::Linear);
+        sc.animation().setKey(parG, AnimChannelKind::PosX, 60.0, 2000.0, InterpMode::Linear);
         sc.animation().setKey(chG,  AnimChannelKind::PosY, 0.0, 0.0, InterpMode::CubicBezier);
-        sc.animation().setKey(chG,  AnimChannelKind::PosY, 30.0, 1.5, InterpMode::CubicBezier);
-        sc.animation().setKey(chG,  AnimChannelKind::PosY, 60.0, 0.5, InterpMode::CubicBezier);
+        sc.animation().setKey(chG,  AnimChannelKind::PosY, 30.0, 1500.0, InterpMode::CubicBezier);
+        sc.animation().setKey(chG,  AnimChannelKind::PosY, 60.0, 500.0, InterpMode::CubicBezier);
 
         // Prev / Next keyframe does NOT wrap around!
         CHECK(std::abs(sc.animation().findNextKeyFrame(60.0, chG) - 60.0) < 1e-6,
@@ -16857,9 +16857,9 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
               "OP-15.01 findNextKeyFrame/findPrevKeyFrame step accurately to interior keys");
 
         // Animated parent world transform evaluated at target frame for Motion Path!
-        const Mat4d parAt30 = sc.animation().evaluateParentWorldAt(sc, chId, 30.0);
-        CHECK(std::abs(parAt30.translationVec().x - 1.0) < 1e-4,
-              "OP-15.01 evaluateParentWorldAt evaluates animated parent at frame 30");
+        const Mat4d parAt30 = sc.animation().evaluateParentWorldMm(sc, chId, 30.0);
+        CHECK(std::abs(parAt30.translationVec().x - 1000.0) < 1e-4,
+              "OP-15.01 evaluateParentWorldMm evaluates animated parent at frame 30");
 
         std::vector<Vec3d> pathPts, keyPts;
         std::vector<f64> keyFrames;
@@ -17189,7 +17189,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         sc.animation().timeline().currentFrame = 15.0;
         const Guid128 boxG = sc.guids()[sc.toDense(boxId)];
         sc.animation().setKey(boxG, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
-        sc.animation().setKey(boxG, AnimChannelKind::PosX, 30.0, 4.0, InterpMode::Linear);
+        sc.animation().setKey(boxG, AnimChannelKind::PosX, 30.0, 4000.0, InterpMode::Linear);
 
         const EntityId extraId = bus.dispatch("scene.create", {{"type", std::string("sphere")}, {"name", std::string("Extra")}}).affectedEntity;
         CHECK(extraId.isValid() && sc.undo(), "OP-16.01 Unrelated Undo removes Extra");
@@ -17424,19 +17424,19 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
 
             // Non-collinear 3-channel animation (PosX, PosY, PosZ) -> 3D Bowyer-Watson Delaunay MUST produce triangles > 0!
             scUi.animation().setKey(gObj, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2.0, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 40.0, 0.5, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 60.0, 3.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2000.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 40.0, 500.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 60.0, 3000.0, InterpMode::CubicBezier);
 
             scUi.animation().setKey(gObj, AnimChannelKind::PosY, 0.0, 0.0, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 0.5, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 40.0, 2.5, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 60.0, 1.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 500.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 40.0, 2500.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 60.0, 1000.0, InterpMode::CubicBezier);
 
             scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 0.0, 0.0, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 1.5, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 40.0, 0.2, InterpMode::CubicBezier);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 60.0, 2.8, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 1500.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 40.0, 200.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 60.0, 2800.0, InterpMode::CubicBezier);
 
             AnimationTrack fitPeak;
             fitPeak.keys.resize(2);
@@ -17541,11 +17541,11 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             // Collinear 3-channel data gracefully yields 0 Delaunay triangles (no crash!)
             scUi.animation().removeAllTracksFor(gObj);
             scUi.animation().setKey(gObj, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2000.0, InterpMode::Linear);
             scUi.animation().setKey(gObj, AnimChannelKind::PosY, 0.0, 0.0, InterpMode::Linear);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 2.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 2000.0, InterpMode::Linear);
             scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 0.0, 0.0, InterpMode::Linear);
-            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 2.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 2000.0, InterpMode::Linear);
             editorUi.setCurvesViewFromApi(scUi, true, "3d", {0u, 1u, 2u}, true);
             CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
                   cTris == 0u,

@@ -2993,7 +2993,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         }
                         for (int a = 0; a < 3; ++a) upsertTrack(std::move(trs[a]));
                     };
-                    if (path == "position")      addVec3Tracks(AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, mmToSceneScale);
+                    if (path == "position")      addVec3Tracks(AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, mmToSceneScale * 1000.0);
                     else if (path == "rotation") addVec3Tracks(AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0);
                     else if (path == "scale")    addVec3Tracks(AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0);
                     else {
@@ -5549,7 +5549,8 @@ bool exportSceneToHash(const SceneStore& scene,
                     row.arrayVal.push_back(std::move(trObj));
                     animArr.arrayVal.push_back(std::move(row));
                 };
-                emitVec3Anim("position", AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, sceneToMmScale, locals[i].translationVec());
+                emitVec3Anim("position", AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ,
+                             sceneToMmScale * 0.001, scene.localFrames()[i].millimetres().translationVec());
                 emitVec3Anim("rotation", AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0, Mat4d::extractEulerXYZ(locals[i]) * (180.0 / kPiD));
                 emitVec3Anim("scale",    AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0, locals[i].columnLengths());
                 for (const auto& tr : scene.animation().tracks()) {

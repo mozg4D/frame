@@ -7,6 +7,19 @@ namespace frame::ui {
 
 using namespace ui_detail;
 
+namespace {
+
+// The native Time and Y(X) plots display lengths in metres. Keep their
+// established tick spacing, fit range and drag distances at the UI boundary.
+f64 plotValue(const AnimationTrack& track, f64 value) {
+    return track.channel <= AnimChannelKind::PosZ ? value * 0.001 : value;
+}
+f64 authoredValue(const AnimationTrack& track, f64 value) {
+    return track.channel <= AnimChannelKind::PosZ ? value * 1000.0 : value;
+}
+
+} // namespace
+
 // =============================================================================
 // Main Frame-Exact Update & Emit
 // =============================================================================
@@ -4643,7 +4656,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (track.keys.empty()) continue;
                     kMinF = std::min(kMinF, track.keys.front().frame);
                     kMaxF = std::max(kMaxF, track.keys.back().frame);
-                    track.extendValueBounds(minV, maxV);
+                    f64 lo = std::numeric_limits<f64>::infinity(), hi = -lo;
+                        track.extendValueBounds(lo, hi);
+                        minV = std::min(minV, plotValue(track, lo));
+                        maxV = std::max(maxV, plotValue(track, hi));
                 }
                 if (kMaxF >= kMinF) {
                     minF = std::min(tl.startFrame, kMinF);
@@ -4776,7 +4792,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         size_t bestTi = kInvalidU32;
                         f64 bestVal = 0.0;
                         for (size_t ti : visTrackIndices) {
-                            const f64 ev = allTracks[ti].evaluate(clickF);
+                            const f64 ev = plotValue(allTracks[ti], allTracks[ti].evaluate(clickF));
                             const f32 d = std::abs(input.mouseY - valToY(ev));
                             if (d <= bestD) { bestD = d; bestTi = ti; bestVal = ev; }
                         }
@@ -4791,19 +4807,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (curvesSelKey_ >= 0 && static_cast<size_t>(curvesSelKey_) < str.keys.size() &&
                             str.keys[static_cast<size_t>(curvesSelKey_)].interp == InterpMode::CubicBezier) {
                             const auto& kf = str.keys[static_cast<size_t>(curvesSelKey_)];
-                            const Vec2f inPx{frameToX(kf.frame + kf.inTangent.x), valToY(kf.value + kf.inTangent.y)};
-                            const Vec2f outPx{frameToX(kf.frame + kf.outTangent.x), valToY(kf.value + kf.outTangent.y)};
+                            const Vec2f inPx{frameToX(kf.frame + kf.inTangent.x), valToY(plotValue(str, kf.value + kf.inTangent.y))};
+                            const Vec2f outPx{frameToX(kf.frame + kf.outTangent.x), valToY(plotValue(str, kf.value + kf.outTangent.y))};
                             const f32 hr = 9.0f * sc;
                             if (std::hypot(input.mouseX - inPx.x, input.mouseY - inPx.y) <= hr) {
                                 curvesDragKind_     = 2u;
                                 curvesDragMoved_    = false;
-                                curvesDragOppLen_   = std::hypot(kf.outTangent.x, kf.outTangent.y);
+                                curvesDragOppLen_   = std::hypot(kf.outTangent.x, plotValue(str, kf.outTangent.y));
                                 curvesBeforeTracks_ = allTracks;
                                 hitSomething        = true;
                             } else if (std::hypot(input.mouseX - outPx.x, input.mouseY - outPx.y) <= hr) {
                                 curvesDragKind_     = 3u;
                                 curvesDragMoved_    = false;
-                                curvesDragOppLen_   = std::hypot(kf.inTangent.x, kf.inTangent.y);
+                                curvesDragOppLen_   = std::hypot(kf.inTangent.x, plotValue(str, kf.inTangent.y));
                                 curvesBeforeTracks_ = allTracks;
                                 hitSomething        = true;
                             }
@@ -4815,7 +4831,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         for (size_t ti : visTrackIndices) {
                             const auto& tr = allTracks[ti];
                             for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
-                                const Vec2f kp{frameToX(tr.keys[ki].frame), valToY(tr.keys[ki].value)};
+                                const Vec2f kp{frameToX(tr.keys[ki].frame), valToY(plotValue(tr, tr.keys[ki].value))};
                                 const f32 d = std::hypot(input.mouseX - kp.x, input.mouseY - kp.y);
                                 if (d <= bestD) {
                                     bestD  = d;
@@ -4876,7 +4892,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             for (size_t ti : visTrackIndices) {
                                 const auto& tr = allTracks[ti];
                                 for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
-                                    const Vec2f kp{frameToX(tr.keys[ki].frame), valToY(tr.keys[ki].value)};
+                                    const Vec2f kp{frameToX(tr.keys[ki].frame), valToY(plotValue(tr, tr.keys[ki].value))};
                                     if (kp.x >= mx0 && kp.x <= mx1 && kp.y >= my0 && kp.y <= my1) {
                                         const std::pair<i32, i32> pair{static_cast<i32>(ti), static_cast<i32>(ki)};
                                         if (std::find(curvesMultiSel_.begin(), curvesMultiSel_.end(), pair) == curvesMultiSel_.end()) {
@@ -4914,7 +4930,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         auto& mtr = mutTracks[static_cast<size_t>(mti)];
                                         if (mki >= 0 && static_cast<size_t>(mki) < mtr.keys.size()) {
                                             mtr.keys[static_cast<size_t>(mki)].frame = std::clamp(mtr.keys[static_cast<size_t>(mki)].frame + dFrame, tl.startFrame, tl.endFrame);
-                                            mtr.keys[static_cast<size_t>(mki)].value += dVal;
+                                            mtr.keys[static_cast<size_t>(mki)].value += authoredValue(mtr, dVal);
                                         }
                                     }
                                 }
@@ -4929,14 +4945,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     auto& kf = tr.keys[static_cast<size_t>(curvesSelKey_)];
                                     if (curvesDragKind_ == 1u) {
                                         const f64 nf = std::clamp(std::round(xToFrame(input.mouseX)), tl.startFrame, tl.endFrame);
-                                        const f64 nv = yToVal(input.mouseY);
+                                        const f64 nv = authoredValue(tr, yToVal(input.mouseY));
                                         kf.frame = nf;
                                         kf.value = nv;
                                         std::sort(tr.keys.begin(), tr.keys.end(),
                                                   [](const Keyframe& a, const Keyframe& b) { return a.frame < b.frame; });
                                         for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
                                             if (std::abs(tr.keys[ki].frame - nf) < 1e-6 &&
-                                                std::abs(tr.keys[ki].value - nv) < 1e-6) {
+                                                std::abs(plotValue(tr, tr.keys[ki].value - nv)) < 1e-6) {
                                                 curvesSelKey_ = static_cast<i32>(ki);
                                                 break;
                                             }
@@ -4946,9 +4962,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         kf.autoTangent  = false;
                                         kf.hasInTangent = true;
                                         kf.inTangent.x  = std::min(-0.1, xToFrame(input.mouseX) - kf.frame);
-                                        kf.inTangent.y  = yToVal(input.mouseY) - kf.value;
+                                        kf.inTangent.y  = authoredValue(tr, yToVal(input.mouseY)) - kf.value;
                                         if (!input.ctrlDown && !input.shiftDown) {
-                                            const f64 len = std::hypot(kf.inTangent.x, kf.inTangent.y);
+                                            const f64 len = std::hypot(kf.inTangent.x, plotValue(tr, kf.inTangent.y));
                                             if (len > 1e-9 && curvesDragOppLen_ > 1e-9) {
                                                 kf.outTangent.x = std::max(0.1, -(kf.inTangent.x / len) * curvesDragOppLen_);
                                                 kf.outTangent.y = -(kf.inTangent.y / len) * curvesDragOppLen_;
@@ -4959,9 +4975,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         kf.autoTangent   = false;
                                         kf.hasOutTangent = true;
                                         kf.outTangent.x  = std::max(0.1, xToFrame(input.mouseX) - kf.frame);
-                                        kf.outTangent.y  = yToVal(input.mouseY) - kf.value;
+                                        kf.outTangent.y  = authoredValue(tr, yToVal(input.mouseY)) - kf.value;
                                         if (!input.ctrlDown && !input.shiftDown) {
-                                            const f64 len = std::hypot(kf.outTangent.x, kf.outTangent.y);
+                                            const f64 len = std::hypot(kf.outTangent.x, plotValue(tr, kf.outTangent.y));
                                             if (len > 1e-9 && curvesDragOppLen_ > 1e-9) {
                                                 kf.inTangent.x = std::min(-0.1, -(kf.outTangent.x / len) * curvesDragOppLen_);
                                                 kf.inTangent.y = -(kf.outTangent.y / len) * curvesDragOppLen_;
@@ -5010,11 +5026,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
                     // Pre-first and post-last flat extrapolation spans
                     if (tr.keys.front().frame > curvesViewF0_) {
-                        const f32 y0 = valToY(tr.keys.front().value);
+                        const f32 y0 = valToY(plotValue(tr, tr.keys.front().value));
                         uiRenderer.pushLine({plotR.x, y0}, {frameToX(tr.keys.front().frame), y0}, plotR, lw * 0.8f, col);
                     }
                     if (tr.keys.back().frame < curvesViewF1_) {
-                        const f32 y1 = valToY(tr.keys.back().value);
+                        const f32 y1 = valToY(plotValue(tr, tr.keys.back().value));
                         uiRenderer.pushLine({frameToX(tr.keys.back().frame), y1}, {plotR.z, y1}, plotR, lw * 0.8f, col);
                     }
                     for (size_t ki = 0; ki + 1 < tr.keys.size(); ++ki) {
@@ -5023,21 +5039,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (k1.frame < curvesViewF0_ || k0.frame > curvesViewF1_) continue;
                         const auto mode = k0.segmentModeTo(k1);
                         if (mode == InterpMode::Step) {
-                            const Vec2f p0{frameToX(k0.frame), valToY(k0.value)};
-                            const Vec2f pm{frameToX(k1.frame), valToY(k0.value)};
-                            const Vec2f p1{frameToX(k1.frame), valToY(k1.value)};
+                            const Vec2f p0{frameToX(k0.frame), valToY(plotValue(tr, k0.value))};
+                            const Vec2f pm{frameToX(k1.frame), valToY(plotValue(tr, k0.value))};
+                            const Vec2f p1{frameToX(k1.frame), valToY(plotValue(tr, k1.value))};
                             uiRenderer.pushLine(p0, pm, plotR, lw, col);
                             uiRenderer.pushLine(pm, p1, plotR, lw, col);
                         } else if (mode == InterpMode::Linear) {
-                            uiRenderer.pushLine({frameToX(k0.frame), valToY(k0.value)},
-                                                {frameToX(k1.frame), valToY(k1.value)}, plotR, lw, col);
+                            uiRenderer.pushLine({frameToX(k0.frame), valToY(plotValue(tr, k0.value))},
+                                                {frameToX(k1.frame), valToY(plotValue(tr, k1.value))}, plotR, lw, col);
                         } else {
                             const f32 segPx = std::abs(frameToX(k1.frame) - frameToX(k0.frame));
                             const u32 segSteps = static_cast<u32>(std::clamp(std::lround(segPx / (3.0f * sc)), 12l, 64l));
-                            Vec2f prev{frameToX(k0.frame), valToY(k0.value)};
+                            Vec2f prev{frameToX(k0.frame), valToY(plotValue(tr, k0.value))};
                             for (u32 s = 1; s <= segSteps; ++s) {
                                 const f64 f = k0.frame + (k1.frame - k0.frame) * (static_cast<f64>(s) / static_cast<f64>(segSteps));
-                                const Vec2f pt{frameToX(f), valToY(tr.evaluate(f))};
+                                const Vec2f pt{frameToX(f), valToY(plotValue(tr, tr.evaluate(f)))};
                                 uiRenderer.pushLine(prev, pt, plotR, lw, col);
                                 prev = pt;
                             }
@@ -5054,10 +5070,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 if (mk.first == static_cast<i32>(ti) && mk.second == static_cast<i32>(ki)) { isSelKey = true; break; }
                             }
                         }
-                        const Vec2f kp{frameToX(kf.frame), valToY(kf.value)};
+                        const Vec2f kp{frameToX(kf.frame), valToY(plotValue(tr, kf.value))};
                         if (isSelKey && kf.interp == InterpMode::CubicBezier) {
-                            const Vec2f inPx{frameToX(kf.frame + kf.inTangent.x), valToY(kf.value + kf.inTangent.y)};
-                            const Vec2f outPx{frameToX(kf.frame + kf.outTangent.x), valToY(kf.value + kf.outTangent.y)};
+                            const Vec2f inPx{frameToX(kf.frame + kf.inTangent.x), valToY(plotValue(tr, kf.value + kf.inTangent.y))};
+                            const Vec2f outPx{frameToX(kf.frame + kf.outTangent.x), valToY(plotValue(tr, kf.value + kf.outTangent.y))};
                             const u32 hCol = packRgba8(120, 232, 255, 230);
                             uiRenderer.pushLine(kp, inPx, plotR, 1.2f * sc, hCol);
                             uiRenderer.pushLine(kp, outPx, plotR, 1.2f * sc, hCol);
@@ -5089,9 +5105,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
             const auto plot = anim::curvesDependency(trX, trY);
             const auto& samples = plot.points;
-            const auto point2 = [&](size_t i) { return Vec2d{samples[i].value[0], samples[i].value[1]}; };
-            const f64 mnX = plot.bounds[0].lo, mxX = plot.bounds[0].hi;
-            const f64 mnY = plot.bounds[1].lo, mxY = plot.bounds[1].hi;
+            const auto point2 = [&](size_t i) { return Vec2d{plotValue(trX, samples[i].value[0]), plotValue(trY, samples[i].value[1])}; };
+            const f64 mnX = plotValue(trX, plot.bounds[0].lo), mxX = plotValue(trX, plot.bounds[0].hi);
+            const f64 mnY = plotValue(trY, plot.bounds[1].lo), mxY = plotValue(trY, plot.bounds[1].hi);
             const f64 spanX = std::max(mxX - mnX, 1e-3);
             const f64 spanY = std::max(mxY - mnY, 1e-3);
             const f64 midX  = 0.5 * (mnX + mxX);
@@ -5141,12 +5157,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             kFrames.erase(std::unique(kFrames.begin(), kFrames.end(), [](f64 a, f64 b) { return std::abs(a - b) < 1e-4; }), kFrames.end());
 
             for (f64 kf : kFrames) {
-                const Vec2f kp = toPx2D({trX.evaluate(kf), trY.evaluate(kf)});
+                const Vec2f kp = toPx2D({plotValue(trX, trX.evaluate(kf)), plotValue(trY, trY.evaluate(kf))});
                 const f32 ks = (curvesDragKind_ == 4u && std::abs(kf - curves2dDragFrame_) < 1e-4) ? (5.0f * sc) : (3.8f * sc);
                 uiRenderer.pushRect({kp.x - ks, kp.y - ks, kp.x + ks, kp.y + ks}, plotR,
                                     palette::kAnimKeyed, 1.0f, palette::kBgBlack, 1.0f);
             }
-            const Vec2f curPx = toPx2D({trX.evaluate(tl.currentFrame), trY.evaluate(tl.currentFrame)});
+            const Vec2f curPx = toPx2D({plotValue(trX, trX.evaluate(tl.currentFrame)), plotValue(trY, trY.evaluate(tl.currentFrame))});
             const f32 cs = 4.5f * sc;
             uiRenderer.pushRect({curPx.x - cs, curPx.y - cs, curPx.x + cs, curPx.y + cs}, plotR,
                                 packRgba8(255, 255, 255, 255), cs, palette::kBgBlack, 1.0f);
@@ -5162,14 +5178,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
                 if (bestSampleD <= 18.0f * sc && bestSi < samples.size()) {
                     const std::string ro = "f=" + fmtCompact(samples[bestSi].frame, 1) +
-                                           "  X=" + fmtCompact(samples[bestSi].value[0], 3) +
-                                           "  Y=" + fmtCompact(samples[bestSi].value[1], 3);
+                                           "  X=" + fmtCompact(plotValue(trX, samples[bestSi].value[0]), 3) +
+                                           "  Y=" + fmtCompact(plotValue(trY, samples[bestSi].value[1]), 3);
                     uiRenderer.pushText(ro, plotR.x + 6.0f * sc, plotR.y + 4.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kTextEdit);
                 }
                 if (input.leftJustPressed && !input.altDown && curvesDragKind_ == 0u) {
                     bool hitKey2d = false;
                     for (f64 kf : kFrames) {
-                        const Vec2f kp = toPx2D({trX.evaluate(kf), trY.evaluate(kf)});
+                        const Vec2f kp = toPx2D({plotValue(trX, trX.evaluate(kf)), plotValue(trY, trY.evaluate(kf))});
                         if (std::hypot(input.mouseX - kp.x, input.mouseY - kp.y) <= 10.0f * sc) {
                             curvesDragKind_     = 4u;
                             curvesDragMoved_    = false;
@@ -5202,8 +5218,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                     if (curvesDragMoved_) {
                         const Vec2d v2 = pxTo2D(input.mouseX, input.mouseY);
-                        scene.animation().setKey(trX.targetGuid, trX.channel, curves2dDragFrame_, v2.x, InterpMode::CubicBezier, trX.propertyPath);
-                        scene.animation().setKey(trY.targetGuid, trY.channel, curves2dDragFrame_, v2.y, InterpMode::CubicBezier, trY.propertyPath);
+                        scene.animation().setKey(trX.targetGuid, trX.channel, curves2dDragFrame_, authoredValue(trX, v2.x), InterpMode::CubicBezier, trX.propertyPath);
+                        scene.animation().setKey(trY.targetGuid, trY.channel, curves2dDragFrame_, authoredValue(trY, v2.y), InterpMode::CubicBezier, trY.propertyPath);
                         scene.animation().evaluateIntoScene(scene, tl.currentFrame);
                     }
                 } else {
@@ -7190,17 +7206,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 kf.hasOutTangent = false;
                                 changed = true;
                             } else {
-                                const f64 li = std::hypot(kf.inTangent.x, kf.inTangent.y);
-                                const f64 lo = std::hypot(kf.outTangent.x, kf.outTangent.y);
+                                const f64 li = std::hypot(kf.inTangent.x, plotValue(tr, kf.inTangent.y));
+                                const f64 lo = std::hypot(kf.outTangent.x, plotValue(tr, kf.outTangent.y));
                                 const f64 mean = 0.5 * (li + lo);
                                 if (mean > 1e-12) {
-                                    Vec2d dir{kf.outTangent.x - kf.inTangent.x, kf.outTangent.y - kf.inTangent.y};
+                                    Vec2d dir{kf.outTangent.x - kf.inTangent.x, plotValue(tr, kf.outTangent.y - kf.inTangent.y)};
                                     const f64 dn = std::hypot(dir.x, dir.y);
                                     if (dn > 1e-12) {
                                         dir.x /= dn; dir.y /= dn;
                                         if (dir.x < 0.0) { dir.x = -dir.x; dir.y = -dir.y; }
-                                        kf.inTangent  = {-dir.x * mean, -dir.y * mean};
-                                        kf.outTangent = {dir.x * mean,  dir.y * mean};
+                                        kf.inTangent  = {-dir.x * mean, -authoredValue(tr, dir.y * mean)};
+                                        kf.outTangent = {dir.x * mean,  authoredValue(tr, dir.y * mean)};
                                         kf.interp = InterpMode::CubicBezier;
                                         kf.autoTangent = false;
                                         kf.hasInTangent = kf.hasOutTangent = true;

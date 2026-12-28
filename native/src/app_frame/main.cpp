@@ -10069,12 +10069,12 @@ int main(int argc, char** argv) {
                         if (std::abs(den) > 1e-8) {
                             const Vec3d hitW = rayO + rayD * (dot(motionKeyStartW - rayO, motionKeyPlaneN) / den);
                             const u32 sl = scene.toDense(motionKeyEntity);
-                            const Mat4d parentW   = scene.animation().evaluateParentWorldAt(scene, motionKeyEntity, motionKeyFrame);
+                            const Mat4d parentW   = scene.animation().evaluateParentWorldMm(scene, motionKeyEntity, motionKeyFrame);
                             const Mat4d invParent = Mat4d::inverseAffine(parentW);
                             const Guid128 g = scene.guids()[sl];
                             constexpr AnimChannelKind kChs[3] = {AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ};
                             if (motionKeyDragPart == 0u) {
-                                const Vec3d localP = invParent.transformPoint(hitW);
+                                const Vec3d localP = invParent.transformPoint(hitW * 1000.0);
                                 const f64 pArr[3] = {localP.x, localP.y, localP.z};
                                 for (int a = 0; a < 3; ++a) {
                                     bool updatedExisting = false;
@@ -10101,8 +10101,8 @@ int main(int argc, char** argv) {
                                 if (!breakTan && tanLen > 1e-9 && motionKeyDragOppLen > 1e-9) {
                                     oppLocal = tanLocal * (-motionKeyDragOppLen / tanLen);
                                 }
-                                const f64 comps[3] = {tanLocal.x, tanLocal.y, tanLocal.z};
-                                const f64 oppC[3]  = {oppLocal.x, oppLocal.y, oppLocal.z};
+                                const f64 comps[3] = {tanLocal.x * 1000.0, tanLocal.y * 1000.0, tanLocal.z * 1000.0};
+                                const f64 oppC[3]  = {oppLocal.x * 1000.0, oppLocal.y * 1000.0, oppLocal.z * 1000.0};
                                 for (int a = 0; a < 3; ++a) {
                                     if (auto* tr = scene.animation().findTrack(g, kChs[a])) {
                                         for (auto& kf : tr->keys) {
@@ -11087,12 +11087,12 @@ int main(int argc, char** argv) {
 
                                 for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
                                     const f64 kfFrame = keyFrames[ki];
-                                    const Mat4d parentW = scene.animation().evaluateParentWorldAt(scene, selM, kfFrame);
+                                    const Mat4d parentW = scene.animation().evaluateParentWorldMm(scene, selM, kfFrame);
                                     const Keyframe* kx = findKfAt(tx, kfFrame);
                                     const Keyframe* ky = findKfAt(ty, kfFrame);
                                     const Keyframe* kz = findKfAt(tz, kfFrame);
-                                    const Vec3d inLocal{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0};
-                                    const Vec3d outLocal{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0};
+                                    const Vec3d inLocal = Vec3d{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0} * 0.001;
+                                    const Vec3d outLocal = Vec3d{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0} * 0.001;
                                     if (ki > 0 && length(inLocal) > 1e-6) {
                                         const Vec3d inW = keyPts[ki] + parentW.transformVector(inLocal);
                                         Vec2f hp{};

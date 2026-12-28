@@ -1,5 +1,8 @@
 #include "frame_ai_internal.hpp"
 
+#include <algorithm>
+#include <limits>
+
 namespace frame::editor::ai_detail {
 
 void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -160,7 +163,6 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                         }
                     }
                 }
-                const f64 unitMul = (pLo == "position") ? 0.001 : 1.0;
                 const AnimChannelKind chs[3] = {
                     (pLo == "position") ? AnimChannelKind::PosX : (pLo == "rotation" ? AnimChannelKind::RotX : AnimChannelKind::SclX),
                     (pLo == "position") ? AnimChannelKind::PosY : (pLo == "rotation" ? AnimChannelKind::RotY : AnimChannelKind::SclY),
@@ -168,16 +170,16 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 };
                 for (int k = 0; k < 3; ++k) {
                     noteRestorer(chs[k]);
-                    anim.setKey(g, chs[k], frame, vals[k] * unitMul, interp);
+                    anim.setKey(g, chs[k], frame, vals[k], interp);
                 }
                 auto worldMatSafe = [](const Mat4d& m) -> bool {
                     for (f64 v : m.m) {
                         if (!std::isfinite(v)) return false;
                     }
-                    return SceneFrame(m).finite();
+                    return SceneFrame::fromMm(m).finite();
                 };
-                if (!worldMatSafe(anim.evaluateEntityWorldAt(scene, id, frame)) ||
-                    !worldMatSafe(anim.evaluateEntityWorldAt(scene, id, anim.timeline().currentFrame))) {
+                if (!worldMatSafe(anim.evaluateEntityWorldMm(scene, id, frame)) ||
+                    !worldMatSafe(anim.evaluateEntityWorldMm(scene, id, anim.timeline().currentFrame))) {
                     anim.tracksMut() = std::move(beforeTracks);
                     anim.timeline().endFrame = beforeEndFrame;
                     return {false, "Animated transform overflows finite range", {}, "INVALID_ARGUMENT"};
@@ -287,20 +289,19 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const auto& tl = scene.animation().timeline();
             const f64 targetF = tSec * std::max(1.0, tl.fps);
             std::ostringstream oss;
-            oss.precision(12);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             oss << "{\"timeSec\":" << tSec << ",\"items\":[";
             for (size_t i = 0; i < ids.size(); ++i) {
                 // Pure read-only world evaluation at targetF (never clobbers live transforms or transformRevision, C13-01c)
-                const Mat4d wm = scene.animation().evaluateEntityWorldAt(scene, ids[i], targetF);
-                const Vec3d wp = wm.translationVec();
+                const Mat4d wm = scene.animation().evaluateEntityWorldMm(scene, ids[i], targetF);
+                const Vec3d wp = wm.translationVec() * 0.001; // Legacy desktop pos is in metres.
                 if (i > 0) oss << ",";
                 oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(ids[i])].toHex())
                     << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]"
                     << ",\"matrix\":[";
                 for (int c = 0; c < 16; ++c) {
                     if (c > 0) oss << ",";
-                    const f64 val = (c == 12 || c == 13 || c == 14) ? (wm.m[c] * 1000.0) : wm.m[c];
-                    oss << val;
+                    oss << wm.m[c];
                 }
                 oss << "]}";
             }
@@ -344,30 +345,30 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             };
             std::vector<TrackKeysSnap> beforeSnaps, afterSnaps;
             // Compute existing 3D spatial in/out lengths BEFORE editing so opposite handle preserves |other|/|old| ratio!
-            Vec3d oldInM{0, 0, 0}, oldOutM{0, 0, 0};
+            Vec3d oldInMm{0, 0, 0}, oldOutMm{0, 0, 0};
             for (const auto& tr : scene.animation().tracks()) {
                 if (tr.targetGuid != g) continue;
                 const int ax = (tr.channel == AnimChannelKind::PosX) ? 0 : (tr.channel == AnimChannelKind::PosY ? 1 : (tr.channel == AnimChannelKind::PosZ ? 2 : -1));
                 if (ax < 0) continue;
                 for (const auto& k : tr.keys) {
                     if (std::abs(k.frame - targetF) <= 1e-3) {
-                        if (ax == 0) { oldInM.x = k.inTangent.y; oldOutM.x = k.outTangent.y; }
-                        else if (ax == 1) { oldInM.y = k.inTangent.y; oldOutM.y = k.outTangent.y; }
-                        else { oldInM.z = k.inTangent.y; oldOutM.z = k.outTangent.y; }
+                        if (ax == 0) { oldInMm.x = k.inTangent.y; oldOutMm.x = k.outTangent.y; }
+                        else if (ax == 1) { oldInMm.y = k.inTangent.y; oldOutMm.y = k.outTangent.y; }
+                        else { oldInMm.z = k.inTangent.y; oldOutMm.z = k.outTangent.y; }
                     }
                 }
             }
-            const f64 oldSideLen = (side == "in") ? length(oldInM) : length(oldOutM);
-            const f64 oldOtherLen = (side == "in") ? length(oldOutM) : length(oldInM);
-            const f64 oppRatio = (oldSideLen > 1e-9 && oldOtherLen > 1e-9) ? (oldOtherLen / oldSideLen) : 1.0;
+            const f64 oldSideLen = (side == "in") ? length(oldInMm) : length(oldOutMm);
+            const f64 oldOtherLen = (side == "in") ? length(oldOutMm) : length(oldInMm);
+            const f64 oppRatio = (oldSideLen > 1e-6 && oldOtherLen > 1e-6) ? (oldOtherLen / oldSideLen) : 1.0;
 
             u32 touched = 0;
             for (auto& tr : scene.animation().tracksMut()) {
                 if (tr.targetGuid != g) continue;
-                f64 dvMeters = 0.0;
-                if (tr.channel == AnimChannelKind::PosX) dvMeters = vec.x * 0.001;
-                else if (tr.channel == AnimChannelKind::PosY) dvMeters = vec.y * 0.001;
-                else if (tr.channel == AnimChannelKind::PosZ) dvMeters = vec.z * 0.001;
+                f64 dvMm = 0.0;
+                if (tr.channel == AnimChannelKind::PosX) dvMm = vec.x;
+                else if (tr.channel == AnimChannelKind::PosY) dvMm = vec.y;
+                else if (tr.channel == AnimChannelKind::PosZ) dvMm = vec.z;
                 else continue;
 
                 bool hitTrack = false;
@@ -387,13 +388,13 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     const f64 inDt  = (k.inTangent.x < -1e-6) ? k.inTangent.x : -dtPrev;
                     const f64 outDt = (k.outTangent.x >  1e-6) ? k.outTangent.x :  dtNext;
                     if (side == "in") {
-                        k.inTangent = {inDt, dvMeters};
+                        k.inTangent = {inDt, dvMm};
                         k.hasInTangent = true;
-                        if (!indep) { k.outTangent = {outDt, -dvMeters * oppRatio}; k.hasOutTangent = true; }
+                        if (!indep) { k.outTangent = {outDt, -dvMm * oppRatio}; k.hasOutTangent = true; }
                     } else {
-                        k.outTangent = {outDt, dvMeters};
+                        k.outTangent = {outDt, dvMm};
                         k.hasOutTangent = true;
-                        if (!indep) { k.inTangent = {inDt, -dvMeters * oppRatio}; k.hasInTangent = true; }
+                        if (!indep) { k.inTangent = {inDt, -dvMm * oppRatio}; k.hasInTangent = true; }
                     }
                     ++touched;
                 }
@@ -403,10 +404,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 return a.frame == b.frame && a.value == b.value && a.interp == b.interp &&
                        a.autoTangent == b.autoTangent &&
                        a.hasInTangent == b.hasInTangent && a.hasOutTangent == b.hasOutTangent &&
-                       std::abs(a.inTangent.x - b.inTangent.x) <= 1e-12 &&
-                       std::abs(a.inTangent.y - b.inTangent.y) <= 1e-12 &&
-                       std::abs(a.outTangent.x - b.outTangent.x) <= 1e-12 &&
-                       std::abs(a.outTangent.y - b.outTangent.y) <= 1e-12;
+                       a.inTangent.x == b.inTangent.x &&
+                       a.inTangent.y == b.inTangent.y &&
+                       a.outTangent.x == b.outTangent.x &&
+                       a.outTangent.y == b.outTangent.y;
             };
             bool anyChanged = (beforeSnaps.size() != afterSnaps.size());
             for (size_t si = 0; !anyChanged && si < beforeSnaps.size(); ++si) {
@@ -449,25 +450,28 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             std::vector<Vec3d> pts, keys;
             std::vector<f64> keyFrames;
-            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys, &keyFrames)) {
+            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys, &keyFrames, 1.0)) {
                 return {true, "{\"samples\":[],\"keys\":[],\"sample\":null}", id};
             }
             const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
                                      ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
                                      : scene.animation().timeline().currentFrame;
             // Pure read-only world evaluation at reqFrame preserving shear & reflection (C20-05c)
-            const Mat4d acc = scene.animation().evaluateEntityWorldAt(scene, id, reqFrame);
-            const Vec3d sampleW = acc.translationVec() * 1000.0;
+            const Mat4d acc = scene.animation().evaluateEntityWorldMm(scene, id, reqFrame);
+            const Vec3d sampleW = acc.translationVec();
 
             std::ostringstream oss;
-            oss.precision(12);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             oss << "{\"samples\":[";
             for (size_t i = 0; i < pts.size(); ++i) {
                 if (i > 0) oss << ",";
-                oss << "[" << (pts[i].x * 1000.0) << "," << (pts[i].y * 1000.0) << "," << (pts[i].z * 1000.0) << "]";
+                oss << "[" << pts[i].x << "," << pts[i].y << "," << pts[i].z << "]";
             }
             const Guid128 ownerGuid = scene.guids()[scene.toDense(id)];
-            const Mat4d& ownerLoc = scene.localTransforms()[scene.toDense(id)];
+            const Mat4d ownerLoc = scene.localFrames()[scene.toDense(id)].millimetres();
+            const AnimationTrack* channels[3]{};
+            for (int a = 0; a < 3; ++a)
+                channels[a] = scene.animation().findTrack(ownerGuid, static_cast<AnimChannelKind>(a));
             oss << "],\"keys\":[";
             for (size_t i = 0; i < keys.size(); ++i) {
                 if (i > 0) oss << ",";
@@ -475,24 +479,23 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 Vec3d localPos = ownerLoc.translationVec();
                 Vec3d inV{0, 0, 0}, outV{0, 0, 0};
                 for (int a = 0; a < 3; ++a) {
-                    const auto* tr = scene.animation().findTrack(ownerGuid, static_cast<AnimChannelKind>(a));
+                    const auto* tr = channels[a];
                     if (!tr || tr->keys.empty()) continue;
                     const f64 v = tr->evaluate(kf);
                     if (a == 0) localPos.x = v; else if (a == 1) localPos.y = v; else localPos.z = v;
-                    for (const auto& k : tr->keys) {
-                        if (std::abs(k.frame - kf) <= 1e-3) {
-                            if (a == 0) { inV.x = k.inTangent.y; outV.x = k.outTangent.y; }
-                            else if (a == 1) { inV.y = k.inTangent.y; outV.y = k.outTangent.y; }
-                            else { inV.z = k.inTangent.y; outV.z = k.outTangent.y; }
-                            break;
-                        }
+                    const auto it = std::lower_bound(tr->keys.begin(), tr->keys.end(), kf,
+                        [](const Keyframe& k, f64 f) { return k.frame < f; });
+                    if (it != tr->keys.end() && it->frame == kf) {
+                        if (a == 0) { inV.x = it->inTangent.y; outV.x = it->outTangent.y; }
+                        else if (a == 1) { inV.y = it->inTangent.y; outV.y = it->outTangent.y; }
+                        else { inV.z = it->inTangent.y; outV.z = it->outTangent.y; }
                     }
                 }
                 oss << "{\"frame\":" << kf
-                    << ",\"position\":[" << (localPos.x * 1000.0) << "," << (localPos.y * 1000.0) << "," << (localPos.z * 1000.0) << "]"
-                    << ",\"in\":[" << (inV.x * 1000.0) << "," << (inV.y * 1000.0) << "," << (inV.z * 1000.0) << "]"
-                    << ",\"out\":[" << (outV.x * 1000.0) << "," << (outV.y * 1000.0) << "," << (outV.z * 1000.0) << "]"
-                    << ",\"world\":[" << (keys[i].x * 1000.0) << "," << (keys[i].y * 1000.0) << "," << (keys[i].z * 1000.0) << "]}";
+                    << ",\"position\":[" << localPos.x << "," << localPos.y << "," << localPos.z << "]"
+                    << ",\"in\":[" << inV.x << "," << inV.y << "," << inV.z << "]"
+                    << ",\"out\":[" << outV.x << "," << outV.y << "," << outV.z << "]"
+                    << ",\"world\":[" << keys[i].x << "," << keys[i].y << "," << keys[i].z << "]}";
             }
             oss << "],\"sample\":{\"frame\":" << reqFrame << ",\"world\":[" << sampleW.x << "," << sampleW.y << "," << sampleW.z << "]}}";
             return {true, oss.str(), id};

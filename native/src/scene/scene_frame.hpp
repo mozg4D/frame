@@ -51,8 +51,7 @@ public:
         }
         return result;
     }
-    // Native animation and program values are in metres. Replace only the
-    // authored channels, without rescaling the unkeyed axes.
+    // Replace only the authored channels and preserve the representation of unkeyed axes.
     SceneFrame withComponents(const SceneFrame& source, unsigned axes, bool linear) const {
         auto result = *this;
         if (linear) std::copy_n(source.values_.begin(), 9, result.values_.begin());

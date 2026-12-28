@@ -904,12 +904,12 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
                 const bool isCurKey = (ki < keyFrames.size() && std::abs(keyFrames[ki] - curFrame) <= 0.25);
                 if (ki < keyFrames.size()) {
                     const f64 kfFrame = keyFrames[ki];
-                    const Mat4d parentW = scene.animation().evaluateParentWorldAt(scene, sel, kfFrame);
+                    const Mat4d parentW = scene.animation().evaluateParentWorldMm(scene, sel, kfFrame);
                     const Keyframe* kx = findKfAt(tx, kfFrame);
                     const Keyframe* ky = findKfAt(ty, kfFrame);
                     const Keyframe* kz = findKfAt(tz, kfFrame);
-                    const Vec3d inLocal{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0};
-                    const Vec3d outLocal{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0};
+                    const Vec3d inLocal = Vec3d{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0} * 0.001;
+                    const Vec3d outLocal = Vec3d{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0} * 0.001;
                     if (ki > 0 && length(inLocal) > 1e-6) {
                         Vec2f hp{};
                         if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(inLocal), paneW, paneH, hp, nullptr, false)) {

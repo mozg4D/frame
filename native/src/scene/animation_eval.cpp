@@ -7,6 +7,14 @@
 
 namespace frame::anim {
 
+f64 segmentFraction(f64 first, f64 last, f64 frame) {
+    const f64 duration = last - first;
+    if (!(duration > 0.0)) return 0.0;
+    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
+    return std::clamp((frame * scale - first * scale) /
+                      (last * scale - first * scale), 0.0, 1.0);
+}
+
 namespace {
 
 // A Step key holds its outgoing segment. A handle on the preceding
@@ -14,14 +22,6 @@ namespace {
 bool hasIncomingCurve(const AxisKey& key) {
     return key.mode == static_cast<u8>(KeyMode::Soft) ||
         (key.mode == static_cast<u8>(KeyMode::Step) && (key.autoTangent || key.hasTin || key.hasHin));
-}
-
-f64 segmentFraction(f64 first, f64 last, f64 frame) {
-    const f64 duration = last - first;
-    if (!(duration > 0.0)) return 0.0;
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    return std::clamp((frame * scale - first * scale) /
-                      (last * scale - first * scale), 0.0, 1.0);
 }
 
 // JS-compatible Math.round for integer track clamping.
@@ -150,18 +150,21 @@ f64 keySecantSlope(const AxisKey* keys, u32 count, u32 idx) {
     return std::isfinite(slope) ? slope : 0.0;
 }
 
-bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
-    if (!keys || !out8 || segIdx + 1u >= count) return false;
+namespace {
+
+struct Handles {
+    f64 da = 0, ha = 0, db = 0, hb = 0;
+};
+
+// Resolve the packed track's optional and automatic handles. The native
+// track stores this result directly on its keys. Both use the same limiter.
+Handles resolveHandles(const AxisKey* keys, u32 count, u32 segIdx) {
     const AxisKey& a = keys[segIdx];
     const AxisKey& b = keys[segIdx + 1u];
     const f64 fa = a.frame;
     const f64 fb = b.frame;
     const f64 va = a.value;
     const f64 vb = b.value;
-    if (!std::isfinite(fa) || !std::isfinite(fb) || !std::isfinite(va) || !std::isfinite(vb)) {
-        for (int i = 0; i < 8; ++i) out8[i] = 0.0;
-        return false;
-    }
     const f64 span = fb - fa;
     const bool finiteSpan = std::isfinite(span);
     const f64 thirdSpan = finiteSpan ? (span / 3.0) : (fb / 3.0 - fa / 3.0);
@@ -215,37 +218,48 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     }
     if (!std::isfinite(hb)) hb = 0.0;
 
-    if (finiteSpan && span > 0.0 && (da > span || db > span - da)) {
-        const f64 largest = std::max(da, db);
-        if (largest > 0.0) {
-            const f64 sum = da / largest + db / largest;
-            const f64 sc = (span / largest) / sum;
-            if (std::isfinite(sc)) {
-                da *= sc;
-                db *= sc;
-                ha *= sc;
-                hb *= sc;
-            }
-        }
-    } else if (!finiteSpan) {
-        const f64 dtHalf = fb * 0.5 - fa * 0.5;
-        const f64 daHalf = da * 0.5;
-        const f64 dbHalf = db * 0.5;
-        if (dtHalf > 0.0 && (daHalf > dtHalf || dbHalf > dtHalf - daHalf)) {
-            const f64 largest = std::max(daHalf, dbHalf);
-            if (largest > 0.0) {
-                const f64 sum = daHalf / largest + dbHalf / largest;
-                const f64 sc = (dtHalf / largest) / sum;
-                if (std::isfinite(sc)) {
-                    da *= sc;
-                    db *= sc;
-                    ha *= sc;
-                    hb *= sc;
-                }
-            }
-        }
-    }
+    return {da, ha, db, hb};
+}
 
+// Return normalized time controls without adding short handles to large
+// absolute frame numbers. The curve editor also needs the limited deltas.
+void limitHandles(f64 fa, f64 fb, Handles& h, f64& u1, f64& u2) {
+    const f64 scale = std::isfinite(fb - fa) ? 1.0 : 0.5;
+    const f64 dt = fb * scale - fa * scale;
+    const f64 da = h.da * scale, db = h.db * scale;
+    u1 = 0.0;
+    u2 = 1.0;
+    if (!(dt > 0.0)) return;
+    if (da > dt || db > dt - da) {
+        const f64 largest = std::max(da, db);
+        const f64 sum = da / largest + db / largest;
+        const f64 sc = (dt / largest) / sum;
+        u1 = (da / largest) / sum;
+        u2 = 1.0 - (db / largest) / sum;
+        h.da *= sc;
+        h.db *= sc;
+        h.ha *= sc;
+        h.hb *= sc;
+    } else {
+        u1 = da / dt;
+        u2 = 1.0 - db / dt;
+    }
+}
+
+} // namespace
+
+bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
+    if (!keys || !out8 || count < 2u || segIdx >= count - 1u) return false;
+    const f64 fa = keys[segIdx].frame, fb = keys[segIdx + 1u].frame;
+    const f64 va = keys[segIdx].value, vb = keys[segIdx + 1u].value;
+    if (!std::isfinite(fa) || !std::isfinite(fb) || !std::isfinite(va) || !std::isfinite(vb)) {
+        std::fill_n(out8, 8, 0.0);
+        return false;
+    }
+    Handles handles = resolveHandles(keys, count, segIdx);
+    f64 u1, u2;
+    limitHandles(fa, fb, handles, u1, u2);
+    const auto& [da, ha, db, hb] = handles;
     out8[0] = fa;
     out8[1] = va;
     out8[2] = std::isfinite(fa + da) ? (fa + da) : fa;
@@ -357,34 +371,17 @@ f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
         return std::lerp(v0, v1, segmentFraction(f0, f1, targetF));
     }
 
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    const f64 dt = f1 * scale - f0 * scale;
-    const f64 da = (mode0 == KeyMode::Hard || !std::isfinite(outDt0)) ? 0.0 : std::max(0.0, outDt0) * scale;
-    const f64 db = (mode1 == KeyMode::Hard || !std::isfinite(inDt1))  ? 0.0 : std::max(0.0, -inDt1) * scale;
-    f64 ha = (mode0 == KeyMode::Hard || !std::isfinite(outDv0)) ? 0.0 : outDv0;
-    f64 hb = (mode1 == KeyMode::Hard || !std::isfinite(inDv1))  ? 0.0 : inDv1;
-
-    f64 u1 = 0.0, u2 = 1.0;
-    if (da > dt || db > dt - da) {
-        const f64 largest = std::max(da, db);
-        if (largest > 0.0) {
-            const f64 sum = da / largest + db / largest;
-            const f64 sc = (dt / largest) / sum;
-            if (std::isfinite(sc)) {
-                u1 = (da / largest) / sum;
-                u2 = 1.0 - (db / largest) / sum;
-                ha *= sc;
-                hb *= sc;
-            }
-        }
-    } else {
-        u1 = da / dt;
-        u2 = 1.0 - db / dt;
-    }
-
+    Handles h{
+        mode0 == KeyMode::Hard || !std::isfinite(outDt0) ? 0.0 : std::max(0.0, outDt0),
+        mode0 == KeyMode::Hard || !std::isfinite(outDv0) ? 0.0 : outDv0,
+        mode1 == KeyMode::Hard || !std::isfinite(inDt1)  ? 0.0 : std::max(0.0, -inDt1),
+        mode1 == KeyMode::Hard || !std::isfinite(inDv1)  ? 0.0 : inDv1
+    };
+    f64 u1, u2;
+    limitHandles(f0, f1, h, u1, u2);
     const f64 u = solveBezierTime(0.0, u1, u2, 1.0, segmentFraction(f0, f1, targetF));
-    const f64 y1 = std::isfinite(v0 + ha) ? (v0 + ha) : v0;
-    const f64 y2 = std::isfinite(v1 + hb) ? (v1 + hb) : v1;
+    const f64 y1 = std::isfinite(v0 + h.ha) ? (v0 + h.ha) : v0;
+    const f64 y2 = std::isfinite(v1 + h.hb) ? (v1 + h.hb) : v1;
     const f64 res = evalCubicScalar(v0, y1, y2, v1, u);
     return std::isfinite(res) ? res : v0;
 }
@@ -415,18 +412,13 @@ f64 evalTrackAxis(const AxisKey* keys,
 
     const AxisKey& k0 = keys[lo];
     const AxisKey& k1 = keys[lo + 1u];
-    if (kind == TrackKind::Discrete || k0.mode == static_cast<u8>(KeyMode::Step)) {
+    if (kind == TrackKind::Discrete)
         return clampTrackOutput(k0.value, kind, minVal, maxVal);
-    }
-    if (k0.mode == static_cast<u8>(KeyMode::Hard) && k1.mode == static_cast<u8>(KeyMode::Hard)) {
-        const f64 v = std::lerp(k0.value, k1.value, segmentFraction(k0.frame, k1.frame, frame));
-        return clampTrackOutput(v, kind, minVal, maxVal);
-    }
-
-    f64 ctrl[8]{};
-    segmentControl(keys, count, lo, ctrl);
-    const f64 u = solveBezierTime(ctrl[0], ctrl[2], ctrl[4], ctrl[6], frame);
-    const f64 v = evalCubicScalar(ctrl[1], ctrl[3], ctrl[5], ctrl[7], u);
+    const auto left = static_cast<KeyMode>(k0.mode), right = static_cast<KeyMode>(k1.mode);
+    const auto h = left == KeyMode::Soft || hasIncomingCurve(k1)
+        ? resolveHandles(keys, count, lo) : Handles{};
+    const f64 v = evalCubicSegment(k0.frame, k0.value, left, h.da, h.ha,
+                                   k1.frame, k1.value, right, -h.db, h.hb, frame);
     return clampTrackOutput(v, kind, minVal, maxVal);
 }
 

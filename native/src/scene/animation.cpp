@@ -17,32 +17,13 @@ namespace frame {
 
 namespace {
 
-f64 segmentFraction(f64 first, f64 last, f64 frame) {
-    const f64 duration = last - first;
-    if (!(duration > 0.0)) return 0.0;
-    // Halving only on overflow also supports intervals spanning finite values
-    // of opposite signs, without sacrificing subnormal interval precision.
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    return std::clamp((frame * scale - first * scale) /
-                      (last * scale - first * scale), 0.0, 1.0);
-}
-
 anim::KeyMode toAnimMode(InterpMode m) {
     if (m == InterpMode::Step)   return anim::KeyMode::Step;
     if (m == InterpMode::Linear) return anim::KeyMode::Hard;
     return anim::KeyMode::Soft;
 }
 
-// Evaluates 1D value of 2D cubic Bezier via single-source frame::anim::evalCubicSegment.
-f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) {
-    return anim::evalCubicSegment(
-        k0.frame, k0.value, toAnimMode(k0.interp), k0.outTangent.x, k0.outTangent.y,
-        k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y,
-        targetT);
-}
-
 struct PsrEval {
-    bool touched = false;
     Vec3d pos{}, rotDeg{}, scl{1.0, 1.0, 1.0};
     u16 mask = 0;
 };
@@ -60,15 +41,11 @@ struct PointAliasAttributesHash {
     }
 };
 
-void setPsrValue(PsrEval& pe, const Mat4d& local, AnimChannelKind channel, f64 value) {
+void setPsrValue(PsrEval& pe, const SceneFrame& local, AnimChannelKind channel, f64 value) {
     const u8 bit = static_cast<u8>(channel);
     if (bit > 8u) return;
-    if (!pe.touched) {
-        pe.pos = local.translationVec();
-        pe.rotDeg = Mat4d::extractEulerXYZ(local) * (180.0 / kPiD);
-        pe.scl = local.columnLengths();
-        pe.touched = true;
-    }
+    if (bit >= 3 && bit <= 5 && !(pe.mask & 0x38u))
+        pe.rotDeg = Mat4d::extractEulerXYZ(local.millimetres()) * (180.0 / kPiD);
     pe.mask |= static_cast<u16>(1u << bit);
     switch (channel) {
     case AnimChannelKind::PosX: pe.pos.x = value; break;
@@ -371,14 +348,9 @@ f64 AnimationTrack::evaluate(f64 frame) const {
     const Keyframe& k1 = *it;
     const Keyframe& k0 = *(it - 1);
 
-    const auto mode = k0.segmentModeTo(k1);
-    if (mode == InterpMode::Step) {
-        return k0.value;
-    }
-    if (mode == InterpMode::Linear) {
-        return std::lerp(k0.value, k1.value, segmentFraction(k0.frame, k1.frame, frame));
-    }
-    return evalCubicBezierSegment(k0, k1, frame);
+    return anim::evalCubicSegment(
+        k0.frame, k0.value, toAnimMode(k0.interp), k0.outTangent.x, k0.outTangent.y,
+        k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y, frame);
 }
 
 void AnimationTrack::extendValueBounds(f64& lo, f64& hi) const {
@@ -430,7 +402,7 @@ bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
         outPos = k0.positions;
         return !outPos.empty();
     }
-    const f32 t = static_cast<f32>(segmentFraction(k0.frame, k1.frame, frame));
+    const f32 t = static_cast<f32>(anim::segmentFraction(k0.frame, k1.frame, frame));
     outPos.resize(k0.positions.size());
     for (size_t i = 0; i < k0.positions.size(); ++i) {
         outPos[i] = k0.positions[i] * (1.0f - t) + k1.positions[i] * t;
@@ -708,7 +680,7 @@ bool AnimationSystem::setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<co
         if (!id.isValid() || !scene.isAlive(id)) continue;
         const u32 slot = scene.toDense(id);
         const Guid128 guid = scene.guids()[slot];
-        const Mat4d& loc = scene.localTransforms()[slot];
+        const Mat4d loc = scene.localFrames()[slot].millimetres();
         const Vec3d pos = loc.translationVec();
         const Vec3d rotDeg = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
         const Vec3d scl = loc.columnLengths();
@@ -751,7 +723,7 @@ bool AnimationSystem::setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f
     if (!id.isValid() || !scene.isAlive(id) || !std::isfinite(frame)) return false;
     const u32 slot = scene.toDense(id);
     const Guid128 guid = scene.guids()[slot];
-    const Mat4d& loc = scene.localTransforms()[slot];
+    const Mat4d loc = scene.localFrames()[slot].millimetres();
     const Vec3d pos = loc.translationVec();
     const Vec3d rotDeg = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
     const Vec3d scl = loc.columnLengths();
@@ -1055,7 +1027,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         if (bit <= 8u) {
             if (!std::isfinite(val)) continue;
             auto& pe = psrByEntityRaw[eid.raw];
-            setPsrValue(pe, scene.localTransforms()[scene.toDense(eid)], tr.channel, val);
+            setPsrValue(pe, scene.localFrames()[scene.toDense(eid)], tr.channel, val);
         }
     }
 
@@ -1063,7 +1035,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
         const auto& local = scene.localFrames()[scene.toDense(eid)];
-        const SceneFrame nextLocal = local.withComponents(applyPsrValues(local.metres(), pe), pe.mask, (pe.mask & 0x1f8u) != 0);
+        const SceneFrame nextLocal = local.withComponents(SceneFrame::fromMm(applyPsrValues(local.millimetres(), pe)), pe.mask, (pe.mask & 0x1f8u) != 0);
         if (!nextLocal.finite()) continue;
         scene.setLocalTransform(eid, nextLocal);
         anyMutated = true;
@@ -1279,13 +1251,15 @@ bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     if (playbackAccumSec_ < 0.0) playbackAccumSec_ = 0.0;
 
     const f64 span = timeline_.endFrame - timeline_.startFrame;
-    const f64 curInt = std::round(timeline_.currentFrame);
-    f64 next = curInt + 1.0;
+    // A fractional terminal frame is a real sample, even when rounding the
+    // playhead to the next fixed step would land beyond the authored range.
+    const f64 current = timeline_.currentFrame;
+    f64 next = std::clamp(std::round(current) + 1.0, timeline_.startFrame, timeline_.endFrame);
     if (!std::isfinite(span) || !std::isfinite(next)) return false;
     if (span <= 0.0) {
         next = timeline_.startFrame;
         timeline_.playing = false;
-    } else if (curInt >= timeline_.endFrame) {
+    } else if (current >= timeline_.endFrame) {
         if (timeline_.loop) {
             next = timeline_.startFrame;
             lastAdvanceWrappedLoop_ = true;
@@ -1333,27 +1307,62 @@ u64 AnimationSystem::entityTrackFingerprint(Guid128 target, f64 frame) const {
     return h;
 }
 
-Mat4d AnimationSystem::evaluateEntityWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {
-    if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
-    std::vector<EntityId> chain;
-    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
-        chain.push_back(cur);
-        if (chain.size() > 64) break;
-    }
-    std::reverse(chain.begin(), chain.end());
-    Mat4d acc = Mat4d::identity();
-    for (EntityId node : chain) {
-        const u32 ns = scene.toDense(node);
-        const Guid128 ng = scene.guids()[ns];
-        const Mat4d& loc = scene.localTransforms()[ns];
-        PsrEval pe;
-        for (const auto& tr : tracks_) {
-            if (tr.targetGuid != ng || tr.keys.empty()) continue;
-            setPsrValue(pe, loc, tr.channel, tr.evaluate(frame));
+namespace {
+
+// Build the transform path once for all curve samples. The scene owns both
+// frames and tracks for the duration of this synchronous read.
+struct MotionPath {
+    struct Node {
+        const SceneFrame* local;
+        const AnimationTrack* channels[9]{};
+    };
+    std::vector<Node> nodes;
+    f64 first = std::numeric_limits<f64>::infinity();
+    f64 last = -std::numeric_limits<f64>::infinity();
+
+    MotionPath(const SceneStore& scene, EntityId id, std::span<const AnimationTrack> tracks) {
+        if (!id.isValid() || !scene.isAlive(id)) return;
+        const Guid128 owner = scene.guids()[scene.toDense(id)];
+        std::unordered_map<Guid128, size_t, Guid128Hash> ancestors;
+        for (auto cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
+            if (nodes.size() == scene.count()) { nodes.clear(); return; }
+            const u32 slot = scene.toDense(cur);
+            if (cur != id) ancestors.emplace(scene.guids()[slot], nodes.size());
+            nodes.push_back({&scene.localFrames()[slot]});
         }
-        acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
+        for (const auto& tr : tracks) {
+            const u8 axis = static_cast<u8>(tr.channel);
+            if (axis > 8 || tr.keys.empty()) continue;
+            size_t index = 0;
+            if (tr.targetGuid != owner) {
+                if (ancestors.empty()) continue;
+                const auto it = ancestors.find(tr.targetGuid);
+                if (it == ancestors.end()) continue;
+                index = it->second;
+            }
+            nodes[index].channels[axis] = &tr;
+            first = std::min(first, tr.keys.front().frame);
+            last = std::max(last, tr.keys.back().frame);
+        }
     }
-    return acc;
+
+    Mat4d worldMm(f64 frame) const {
+        Mat4d acc = Mat4d::identity();
+        for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+            PsrEval pe;
+            for (const auto* tr : it->channels)
+                if (tr) setPsrValue(pe, *it->local, tr->channel, tr->evaluate(frame));
+            const auto local = it->local->millimetres();
+            acc = Mat4d::mulAffine(acc, pe.mask ? applyPsrValues(local, pe) : local);
+        }
+        return acc;
+    }
+};
+
+} // namespace
+
+Mat4d AnimationSystem::evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {
+    return MotionPath(scene, id, tracks_).worldMm(frame);
 }
 
 std::function<void(SceneStore&)> AnimationSystem::captureUnkeyedAuthoringRestorer(
@@ -1361,29 +1370,9 @@ std::function<void(SceneStore&)> AnimationSystem::captureUnkeyedAuthoringRestore
     return captureUnkeyedAuthoring(scene, target, channel, propertyPath);
 }
 
-Mat4d AnimationSystem::evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {
+Mat4d AnimationSystem::evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {
     if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
-    const EntityId parentId = scene.transformParentOf(id);
-    if (!parentId.isValid() || !scene.isAlive(parentId)) return Mat4d::identity();
-    std::vector<EntityId> chain;
-    for (EntityId cur = parentId; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
-        chain.push_back(cur);
-        if (chain.size() > 64) break;
-    }
-    std::reverse(chain.begin(), chain.end());
-    Mat4d acc = Mat4d::identity();
-    for (EntityId node : chain) {
-        const u32 ns = scene.toDense(node);
-        const Guid128 ng = scene.guids()[ns];
-        const Mat4d& loc = scene.localTransforms()[ns];
-        PsrEval pe;
-        for (const auto& tr : tracks_) {
-            if (tr.targetGuid != ng || tr.keys.empty()) continue;
-            setPsrValue(pe, loc, tr.channel, tr.evaluate(frame));
-        }
-        acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
-    }
-    return acc;
+    return evaluateEntityWorldMm(scene, scene.transformParentOf(id), frame);
 }
 
 bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
@@ -1391,7 +1380,7 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
                                              u32 samples,
                                              std::vector<Vec3d>& outWorldPts,
                                              std::vector<Vec3d>& outKeyWorldPts,
-                                             std::vector<f64>* outKeyFrames) const {
+                                             std::vector<f64>* outKeyFrames, f64 mmToOutput) const {
     outWorldPts.clear();
     outKeyWorldPts.clear();
     if (outKeyFrames) outKeyFrames->clear();
@@ -1400,48 +1389,16 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
     const u32 slot = scene.toDense(id);
     const Guid128 guid = scene.guids()[slot];
 
-    // Check if entity or any transform-inheriting ancestor (stopping at Cloner) has PSR tracks
-    std::vector<EntityId> chain;
-    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
-        chain.push_back(cur);
-        if (chain.size() > 64) break;
-    }
-    std::reverse(chain.begin(), chain.end());
-
-    bool hasAnyTrack = false;
-    f64 minKey = +1e30, maxKey = -1e30;
-    for (EntityId anc : chain) {
-        const Guid128 ag = scene.guids()[scene.toDense(anc)];
-        for (const auto& tr : tracks_) {
-            if (tr.targetGuid == ag && static_cast<u8>(tr.channel) <= 8u && !tr.keys.empty()) {
-                hasAnyTrack = true;
-                minKey = std::min(minKey, tr.keys.front().frame);
-                maxKey = std::max(maxKey, tr.keys.back().frame);
-            }
-        }
-    }
-    if (!hasAnyTrack) return false;
-
-    auto evalWorldAt = [&](f64 f) -> Vec3d {
-        Mat4d acc = Mat4d::identity();
-        for (EntityId node : chain) {
-            const u32 ns = scene.toDense(node);
-            const Guid128 ng = scene.guids()[ns];
-            const Mat4d& loc = scene.localTransforms()[ns];
-            PsrEval pe;
-            for (const auto& tr : tracks_) {
-                if (tr.targetGuid != ng || tr.keys.empty()) continue;
-                setPsrValue(pe, loc, tr.channel, tr.evaluate(f));
-            }
-            acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
-        }
-        return acc.translationVec();
+    const MotionPath path(scene, id, tracks_);
+    if (path.first > path.last) return false;
+    const auto evalWorldAt = [&](f64 frame) {
+        return path.worldMm(frame).translationVec() * mmToOutput;
     };
 
     const u32 n = std::clamp(samples, 8u, 256u);
     outWorldPts.reserve(n + 1);
-    const f64 f0 = (minKey <= maxKey) ? std::max(timeline_.startFrame, minKey) : timeline_.startFrame;
-    const f64 f1 = (minKey <= maxKey) ? std::min(std::max(timeline_.endFrame, maxKey), maxKey) : timeline_.endFrame;
+    const f64 f0 = std::max(timeline_.startFrame, path.first);
+    const f64 f1 = path.last;
     if (!std::isfinite(f0) || !std::isfinite(f1) || f1 < f0) return false;
     for (u32 i = 0; i <= n; ++i) {
         const f64 f = (f1 > f0) ? std::lerp(f0, f1, static_cast<f64>(i) / static_cast<f64>(n)) : f0;

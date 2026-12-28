@@ -18,6 +18,7 @@ class SceneStore;
 struct CanonicalMesh;
 
 enum class AnimChannelKind : u8 {
+    // Position values and handle deltas use authored millimetres. Handle times stay in frames.
     PosX = 0,
     PosY = 1,
     PosZ = 2,
@@ -176,8 +177,8 @@ public:
     f64  lastPlaybackSpeed() const { return lastPlaybackSpeed_; }
 
     // Evaluates animated parent / entity world transform chain at `frame` read-only (preserving shear & reflection)
-    Mat4d evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const;
-    Mat4d evaluateEntityWorldAt(const SceneStore& scene, EntityId id, f64 frame) const;
+    Mat4d evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
+    Mat4d evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
 
     // Captures a GUID-keyed restorer for an unkeyed channel/property so Undo of the first keyframe restores authored values
     std::function<void(SceneStore&)> captureUnkeyedAuthoringRestorer(SceneStore& scene,
@@ -191,7 +192,8 @@ public:
                                 u32 samples,
                                 std::vector<Vec3d>& outWorldPts,
                                 std::vector<Vec3d>& outKeyWorldPts,
-                                std::vector<f64>* outKeyFrames = nullptr) const;
+                                std::vector<f64>* outKeyFrames = nullptr,
+                                f64 mmToOutput = 0.001) const;
 
     // Navigation helpers for Timeline UI
     std::vector<f64> collectKeyFrames(Guid128 filterTarget = {}) const;

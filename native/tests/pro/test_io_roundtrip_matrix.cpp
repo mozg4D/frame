@@ -1335,7 +1335,18 @@ Tests buildNegativeCases(const std::filesystem::path& repo,const std::filesystem
     {auto r=hashRecords();r[0].payload=words({2});add("hash","unsupported-version",encodedHash(r));}
     {auto b=hashGood;put64(b,18,std::numeric_limits<u64>::max());add("hash","oversized-record-length",b);}
     {auto r=hashRecords();r.push_back(r.front());add("hash","duplicate-record-id",encodedHash(r));}
-    {auto r=hashRecords();r[4].payload.push_back(0);add("hash","misaligned-position-payload",encodedHash(r));}
+    {
+        // The writer rejects misaligned typed data. Corrupt the encoded record
+        // so the reader sees a 37-byte Float32 payload and an intact next record.
+        auto rows=hashRecords();
+        auto bytes=hashGood;
+        const auto size=rows[4].payload.size();
+        rows.resize(4);
+        const auto header=encodedHash(rows).size();
+        put64(bytes,header+18,size+1);
+        bytes.insert(bytes.begin()+header+26+size,0);
+        add("hash","misaligned-position-payload",bytes);
+    }
     {auto r=hashRecords();r[5].payload=words({0,1,999});add("hash","index-out-of-range",encodedHash(r));}
     {auto r=hashRecords();put32(r[4].payload,0,0x7fc00000);add("hash","nan-uncompressed-position",encodedHash(r));}
     {auto r=hashRecords();put32(r[4].payload,0,0x7f800000);add("hash","inf-uncompressed-position",encodedHash(r));}
@@ -2003,11 +2014,11 @@ std::vector<rt::Case> buildCases() {
             const auto id = rt::add(source, "Per-owner animation witness", 5001, EntityKind::Group, EntityId::invalid(), local);
             const Mat4d pivot = Mat4d::translation({.002, -.001, .005});
             source.scene.setLocalPivot(id, pivot);
-            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosX, 0, .025, InterpMode::Linear);
-            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosX, 90, .075, InterpMode::Linear);
+            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosX, 0, 25.0, InterpMode::Linear);
+            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosX, 90, 75.0, InterpMode::Linear);
             // A keyed position channel owns the whole evaluated vector; author the other axes explicitly.
-            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosY, 0, .003, InterpMode::Linear);
-            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosZ, 0, -.004, InterpMode::Linear);
+            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosY, 0, 3.0, InterpMode::Linear);
+            source.scene.animation().setKey(rt::guid(5001), AnimChannelKind::PosZ, 0, -4.0, InterpMode::Linear);
             source.scene.evaluateHierarchy(source.jobs);
             std::vector<u8> bytes; std::string error; hash::HashDocument document;
             rt::expect(hash::exportSceneToHash(source.scene, source.meshes, bytes, 1000, true), "animation witness export");

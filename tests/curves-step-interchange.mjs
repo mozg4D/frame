@@ -30,10 +30,6 @@ export async function stepFixture(modes=mixed) {
 
 const incomingFrames=[0,1,2,3,4,5,6],holdFrames=[0,1,2,3];
 const incomingValues=[[0,0,0],[0,3,3],[9,6,6]];
-// hash_codec.cpp imports position keys in metres (x * .001) and writes
-// millimetres (x * 1000). For 9 mm these are consecutive Float64 values
-// after zero, one and two native saves. A browser save must keep every bit.
-const wireX=[9,9.000000000000002,9.000000000000004];
 export async function incomingFixture() {
   return pack({kind:'number',dimensions:3,base:[0,0,0],keys:incomingValues.map((v,i)=>[i*3,{
     v,axes:[0,1,2],modes:i===1?mixed:hard,interp:i===1?'step':'hard',auto:[false,false,false],
@@ -54,7 +50,7 @@ function incomingExpected() {
   });
 }
 
-async function wire(base64,incoming=false,nativeSaves=0) {
+async function wire(base64,incoming=false) {
   const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
   const read=key=>H.read(blob,index.get(key));
   const [id]=await read(H.K.all);
@@ -62,7 +58,7 @@ async function wire(base64,incoming=false,nativeSaves=0) {
   const track=data.animation.find(([path])=>path==='position')?.[1];
   assert.equal(track?.kind,'number');
   assert.deepEqual(track.keys.map(([f])=>f),incoming?[0,3,6]:[0,3]);
-  assert.deepEqual(track.keys.map(([,k])=>k.v),incoming?[[0,0,0],[0,3,3],[wireX[nativeSaves],6,6]]:[[0,0,0],[6,6,6]]);
+  assert.deepEqual(track.keys.map(([,k])=>k.v),incoming?incomingValues:[[0,0,0],[6,6,6]]);
   if(incoming) {
     const key=track.keys[1][1];
     assert.equal(key.tin[0],1);
@@ -166,21 +162,80 @@ async function cpu() {
 }
 
 const save=async api=>(await api.call('scene.export',{includeData:true})).base64;
-export async function stepRoundTrip(api,base64,modes,label,incoming=false,[before,after]=[0,0]) {
+export async function stepRoundTrip(api,base64,modes,label,incoming=false) {
   const open=data=>api.call('scene.open',{name:'curves-step.hash',base64:data});
   const sample=async id=>{
     const result=[];
     for(const frame of incoming?incomingFrames:holdFrames) result.push((await api.call('animation.trajectory',{id,frame})).sample.world);
     return result;
   };
-  const first=await wire(base64,incoming,before);
+  const first=await wire(base64,incoming);
   await open(base64);
-  const samples=await sample(first.id),output=await save(api),second=await wire(output,incoming,after);
+  const samples=await sample(first.id),output=await save(api),second=await wire(output,incoming);
   await open(output);
   const reopened=await sample(second.id);
   const report={label,wanted:incoming?[hard,mixed,hard]:[modes,hard],initial:first.modes,saved:second.modes,samples,reopened};
   if(incoming)report.wireXmm={input:first.track.keys[2][1].v[0],saved:second.track.keys[2][1].v[0]};
   return {output,report};
+}
+
+async function positionEdits(api,label) {
+  const open=base64=>api.call('scene.open',{name:'position.hash',base64});
+  const key=[9,-9.000000000000002,123456789.01234567],handle=[9,-9.000000000000002,0.12345678901234567];
+  const lastKey=async base64=>{
+    const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
+    const data=await H.read(blob,index.get(H.address(owner,'parameters')));
+    return data.animation.find(([path])=>path==='position')[1].keys.at(-1);
+  };
+  await open(await incomingFixture());
+  const history=action=>api.call('edit.history',{action});
+  await api.call('animation.key',{id:owner,path:'position',frame:9,value:key,interpolation:'soft'});
+  await api.call('animation.seek',{frame:9});
+  const point=async()=>assert.deepEqual((await api.call('animation.trajectory',{id:owner,frame:9})).sample.world,key,label);
+  await point();
+  await history('undo');
+  assert.equal((await lastKey(await save(api)))[0],6,label);
+  await history('redo');
+  await point();
+  await api.call('animation.tangent',{id:owner,frame:9,side:'in',vector:handle,independent:true});
+  const check=async()=>{
+    const bytes=await save(api),[f,k]=await lastKey(bytes);
+    assert.equal(f,9,label);
+    assert.deepEqual(k.v,key,label);
+    assert.deepEqual(k.hin,handle,label);
+    assert.deepEqual(k.tin,[1,1,1],label);
+    return bytes;
+  };
+  await check();
+  await history('undo');
+  assert.notDeepEqual((await lastKey(await save(api)))[1].hin,handle,label);
+  await history('redo');
+  await open(await check());
+  await point();
+  await check();
+  console.log('PASS',label,'exact position and handle edit, seek, Undo, Redo and two saves');
+}
+
+async function parentPath(api,label) {
+  const {address,K,T}=H,ids=Array.from({length:96},(_,i)=>(i+1).toString(16).padStart(32,'0'));
+  const rows=[[K.version,T.uint32,Uint32Array.of(1)],[K.all,T.ids,ids],
+    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}]];
+  for(const [i,id] of ids.entries()){
+    const key=x=>({v:[x,0,0],axes:[0,1,2],modes:hard,interp:'hard',auto:[false,false,false]});
+    const track={kind:'number',dimensions:3,base:[0,0,0],keys:[[0,key(0)],[6,key(i?1:9)]]};
+    rows.push([address(id,'type'),T.bytes,Uint8Array.of(0)],
+      [address(id,'parameters'),T.value,{version:1,tags:[],animation:[['position',track]]}]);
+    if(i)rows.push([address(id,'parent'),T.ids,[ids[i-1]]]);
+  }
+  const parts=await Promise.all(rows.map(async ([id,type,value])=>(await H.pack({id,type,value})).blob));
+  await api.call('scene.open',{name:'chain.hash',base64:Buffer.from(await new Blob(parts).arrayBuffer()).toString('base64')});
+  const id=ids.at(-1),q=await api.call('animation.trajectory',{id,frame:3});
+  assert.deepEqual(q.keys[1].world,[104,0,0],label);
+  assert.deepEqual(q.sample.world,[52,0,0],label);
+  const transforms=await api.call('animation.sampleTransforms',{ids:[ids[0],ids[31],id],timeSec:0.1});
+  const matrices=transforms.objects?.map(x=>x.world)??transforms.items.map(x=>x.matrix);
+  assert.deepEqual(matrices.map(m=>m[12]),[9,40,104],label);
+  console.log('PASS',label,'motion and timed transforms through 96 animated ancestors including owner');
 }
 
 async function hosts() {
@@ -200,25 +255,27 @@ async function hosts() {
     }
   };
   await desktop(async exe=>{
+    if(process.argv.includes('--incoming')){await positionEdits(exe,'EXE');await parentPath(exe,'EXE');}
     const cases=[{modes:hard},{modes:mixed}];
     if(process.argv.includes('--incoming'))cases.push({modes:mixed,incoming:true});
     for(const {modes,incoming} of cases) {
       const name=incoming?'incoming':modes[0],fixture=await (incoming?incomingFixture():stepFixture(modes));
-      const {output,report}=await stepRoundTrip(exe,fixture,modes,'EXE '+name,incoming,[0,1]);
+      const {output,report}=await stepRoundTrip(exe,fixture,modes,'EXE '+name,incoming);
       reports.push(report);
       files.push({native:output,modes,incoming,name});
     }
   });
   const web=await webHost(root);
   try {
+    if(process.argv.includes('--incoming')){await positionEdits(web,'PWA');await parentPath(web,'PWA');}
     for(const row of files){
-      const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.name,row.incoming,[1,1]);
+      const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.name,row.incoming);
       reports.push(report);
       row.web=output;
     }
   } finally {await web.close();}
   await desktop(async exe=>{
-    for(const row of files)reports.push((await stepRoundTrip(exe,row.web,row.modes,'PWA to EXE '+row.name,row.incoming,[1,2])).report);
+    for(const row of files)reports.push((await stepRoundTrip(exe,row.web,row.modes,'PWA to EXE '+row.name,row.incoming)).report);
   });
   verify(reports);
 }

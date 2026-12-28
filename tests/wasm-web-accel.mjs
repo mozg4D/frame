@@ -3524,6 +3524,16 @@ async function main() {
                 { frame: 0, value: 0, mode: 'soft', auto: false, tout: 8, hout: 8 },
                 { frame: 10, value: 10, mode: 'soft', auto: false, tin: 8, hin: -8 },
             ];
+            // Adding subframe times to a large frame origin can lose the
+            // handles before the cubic solve. A translated curve has the
+            // same samples as the original, including interior extrema.
+            const shifted = (core, origin) => Array.from(core.animSampleBatch([
+                {frame:origin, value:9, mode:'soft', auto:false, tout:0.25, hout:4.5},
+                {frame:origin+4, value:-7, mode:'soft', auto:false, tin:0.75, hin:11}
+            ], 'number', -Infinity, Infinity, 0, [origin+1,origin+2,origin+3]));
+            const localSamples = shifted(loader, 0);
+            for (const core of [loader, browserCore])
+                assert.deepEqual(shifted(core, 2 ** 52), localSamples, 'relative handle times survive a translated interval');
             const cClamp = loader.animSegmentControl(clampedKeys, 0);
             assert.ok(Math.abs((cClamp[2] - 0) - 5) < 1e-12 && Math.abs((10 - cClamp[4]) - 5) < 1e-12, 'segmentControl clamps overlapping handles proportionally');
             const uMid = loader.animBezierTime(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], 5);

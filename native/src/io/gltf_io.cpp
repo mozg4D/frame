@@ -411,15 +411,16 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
 
             if ((ch.path == "translation" || ch.path == "scale") && sp.comps == 3u) {
                 const size_t nk = std::min(sp.times.size(), sp.values.size() / 3u);
+                const f64 scale = ch.path == "translation" ? 1000.0 : 1.0;
                 const AnimChannelKind cx = (ch.path == "translation") ? AnimChannelKind::PosX : AnimChannelKind::SclX;
                 const AnimChannelKind cy = (ch.path == "translation") ? AnimChannelKind::PosY : AnimChannelKind::SclY;
                 const AnimChannelKind cz = (ch.path == "translation") ? AnimChannelKind::PosZ : AnimChannelKind::SclZ;
                 for (size_t k = 0; k < nk; ++k) {
                     const f64 fr = sp.times[k] * 60.0;
                     maxFrame = std::max(maxFrame, fr);
-                    scene.animation().setKey(tg, cx, fr, sp.values[k * 3u + 0u]);
-                    scene.animation().setKey(tg, cy, fr, sp.values[k * 3u + 1u]);
-                    scene.animation().setKey(tg, cz, fr, sp.values[k * 3u + 2u]);
+                    scene.animation().setKey(tg, cx, fr, sp.values[k * 3u + 0u] * scale);
+                    scene.animation().setKey(tg, cy, fr, sp.values[k * 3u + 1u] * scale);
+                    scene.animation().setKey(tg, cz, fr, sp.values[k * 3u + 2u] * scale);
                 }
             } else if (ch.path == "rotation" && sp.comps == 4u) {
                 const size_t nk = std::min(sp.times.size(), sp.values.size() / 4u);

@@ -127,6 +127,7 @@ EntityId channelEntity(SceneStore& scene, EntityKind kind = EntityKind::Group) {
 }
 void twoKeys(AnimationSystem& anim, Guid128 target, AnimChannelKind channel, double a, double b,
              InterpMode mode, std::string_view path = {}) {
+    if (channel <= AnimChannelKind::PosZ) { a *= 1000.0; b *= 1000.0; }
     anim.setKey(target, channel, -3.5, a, mode, path);
     anim.setKey(target, channel, 8.5, b, mode, path);
 }
@@ -391,8 +392,8 @@ void addPointApplicationTests(Suite& suite) {
                 c.require(actual.size()==a.size(),"translation retains logical vertex cardinality");
                 for (size_t i=0;i<a.size();++i)
                     c.vec3(actual[i],doubleVec(a[i])+(doubleVec(b[i])-doubleVec(a[i]))*t,1e-6,"absolute local positions");
-                c.mat(s.localTransforms()[s.toDense(id)],d.local,0,"deformation does not bake object transform");
-                c.mat(s.localPivots()[s.toDense(id)],d.pivot,0,"deformation leaves custom pivot fixed");
+                c.mat(s.localTransforms()[s.toDense(id)],d.local.metres(),0,"deformation does not bake object transform");
+                c.mat(s.localPivots()[s.toDense(id)],d.pivot.metres(),0,"deformation leaves custom pivot fixed");
                 if (spline) {
                     c.expect(rebuilt.empty(),"spline marks CAD dirty without claiming polygon rebuild");
                     const auto& cage = s.splineData(id)->cage;
@@ -565,7 +566,7 @@ static void addHistoryHashTests(Suite& suite) {
         c.require(scene.undo(), "undo replacement");
         histSameTracks(c, anim, before, "undo replacement exact keys");
         c.near(anim.timeline().currentFrame, 7.375, 0.0, "key undo retains playhead");
-        c.near(scene.localTransforms()[scene.toDense(id)].m[12], before[0].evaluate(7.375), 1e-10, "key undo evaluates at current playhead");
+        c.near(scene.localFrames()[scene.toDense(id)].millimetres().m[12], before[0].evaluate(7.375), 1e-10, "key undo evaluates at current playhead");
         c.require(scene.redo(), "redo replacement");
         histSameTracks(c, anim, after, "redo replacement exact keys");
         c.require(anim.deleteSingleChannelKeyWithUndo(scene, g, AnimChannelKind::PosX, 3.125), "delete middle key");
@@ -584,7 +585,7 @@ static void addHistoryHashTests(Suite& suite) {
         const auto initial = scene.localTransforms()[scene.toDense(id)];
         auto& anim = scene.animation();
         const auto guid = scene.guids()[scene.toDense(id)];
-        c.require(anim.setSingleChannelKeyWithUndo(scene, guid, AnimChannelKind::PosX, 0.0, 15.0), "first animated key created");
+        c.require(anim.setSingleChannelKeyWithUndo(scene, guid, AnimChannelKind::PosX, 0.0, 15000.0), "first animated key created");
         anim.timeline().currentFrame = 3.5;
         anim.evaluateIntoScene(scene, 3.5);
         c.near(scene.localTransforms()[scene.toDense(id)].m[12], 15.0, 0.0, "new key is evaluated");
@@ -630,7 +631,11 @@ static void addHistoryHashTests(Suite& suite) {
         for (size_t i = 0; i < 3; ++i) {
             const auto& k = symmetric[i].keys[1];
             c.expect(!k.autoTangent && k.hasInTangent && k.hasOutTangent, "symmetric command authors both tangent flags");
-            c.near(k.inTangent.y, -k.outTangent.y, 0.0, "symmetric spatial offsets oppose");
+            // Adjacent spans are 9 and 15 frames. Coupled spatial edits
+            // preserve the incoming/outgoing length ratio across all axes.
+            constexpr double outMm[]{1000.0, -2000.0, 3000.0};
+            c.near(k.outTangent.y, outMm[i], 0.0, "outgoing spatial offset in mm");
+            c.near(k.inTangent.y, -outMm[i] * (9.0 / 15.0), 1e-12, "coupled spatial offset in mm");
             c.near(k.inTangent.x, before[i].keys[1].inTangent.x, 0.0, "spatial edit preserves incoming time handle");
             c.near(k.outTangent.x, before[i].keys[1].outTangent.x, 0.0, "spatial edit preserves outgoing time handle");
         }
@@ -828,11 +833,12 @@ static EntityId rigTarget(SceneStore& scene, EntityId owner, Vec3d position) {
     d.targetParams.targetGuid=scene.guids()[scene.toDense(owner)];
     return scene.createEntity(d);
 }
-static const Mat4d& rigWorld(const SceneStore& scene, EntityId id) {
+static Mat4d rigWorld(const SceneStore& scene, EntityId id) {
     return scene.worldTransforms()[scene.toDense(id)];
 }
 static void rigLinearKeys(AnimationSystem& a, Guid128 g, AnimChannelKind channel,
                           double f0, double v0, double f1, double v1) {
+    if (channel <= AnimChannelKind::PosZ) { v0 *= 1000.0; v1 *= 1000.0; }
     a.setKey(g,channel,f0,v0,InterpMode::Linear);
     a.setKey(g,channel,f1,v1,InterpMode::Linear);
 }
@@ -880,8 +886,15 @@ void addRigCameraTests(Suite& suite) {
             rigGram(c,evaluatedChild,authoredChild,label+" Target preserves stretch/shear");
             c.mat(rigWorld(scene,sibling),Mat4d::mulAffine(expectedParent,siblingLocal),1e-9,label+" sibling untouched");
             const Mat4d expectedCameraLocal=Mat4d::trs({1,0.5,-0.25},{0,(-20+60*t)*kPiD/180.0,0},{1,1,1});
-            c.mat(rigWorld(scene,camera),Mat4d::mulAffine(evaluatedChild,expectedCameraLocal),1e-8,
-                  label+" animated Camera follows constrained ancestry");
+            c.mat(scene.localTransforms()[scene.toDense(camera)],expectedCameraLocal,1e-8,
+                  label+" authored camera keeps its roll");
+            const Mat4d raw=Mat4d::mulAffine(evaluatedChild,expectedCameraLocal), world=rigWorld(scene,camera);
+            c.vec3(world.translationVec(),raw.translationVec(),1e-8,label+" animated camera follows constrained ancestry");
+            rigGram(c,world,raw,label+" leveling preserves shear");
+            const auto optical=Mat4d::polarDecomposeBasis(world), original=Mat4d::polarDecomposeBasis(raw);
+            c.vec3(rigColumn(optical,0),rigColumn(original,0),1e-8,label+" optical axis");
+            c.near(rigColumn(optical,2).y,0,1e-8,label+" level horizon");
+            c.expect(dot(rigColumn(optical,2),rigColumn(original,2))>=0,label+" up hemisphere");
             for (double v : evaluatedChild.m) c.expect(std::isfinite(v),label+" finite constrained matrix");
         }
     });
@@ -1122,8 +1135,8 @@ static EntityId interpPlaybackEntity(SceneStore& scene) {
     d.guid = Guid128::fromSeed(0x4100);
     const EntityId id = scene.createEntity(d);
     const Guid128 guid = scene.guids()[scene.toDense(id)];
-    scene.animation().setKey(guid, AnimChannelKind::PosX, -100.0, -100.0, InterpMode::Linear);
-    scene.animation().setKey(guid, AnimChannelKind::PosX, 1000.0, 1000.0, InterpMode::Linear);
+    scene.animation().setKey(guid, AnimChannelKind::PosX, -100.0, -100000.0, InterpMode::Linear);
+    scene.animation().setKey(guid, AnimChannelKind::PosX, 1000.0, 1000000.0, InterpMode::Linear);
     return id;
 }
 
@@ -1490,30 +1503,35 @@ void addInterpolationPlaybackTests(Suite& suite) {
         c.near(tl.currentFrame, -5.5, 0.0, "paused playhead is unchanged");
         tl.playing = true;
         c.expect(anim.advancePlayback(scene, 0.125), "running playback evaluates animated entity");
-        c.near(tl.currentFrame, -2.5, 0.0, "24 fps advances by delta seconds times fps");
-        c.near(scene.localTransforms()[scene.toDense(id)].m[12], -2.5, 1e-12,
-               "evaluated scene is at new fractional playhead");
+        c.near(tl.currentFrame, -5.0, 0.0, "delayed tick advances one frame from nearest frame");
+        c.near(scene.localTransforms()[scene.toDense(id)].m[12], -5.0, 1e-12, "one fixed step evaluated");
         tl.fps = 60.0;
-        anim.advancePlayback(scene, 0.125);
-        c.near(tl.currentFrame, 5.0, 0.0, "fps change affects subsequent elapsed time only");
+        anim.resetPlaybackClock();
+        c.expect(!anim.advancePlayback(scene, 0.01), "short tick waits for the new frame period");
+        c.expect(anim.advancePlayback(scene, 0.01), "accumulated ticks advance one frame");
+        c.near(tl.currentFrame, -4.0, 0.0, "fractional seconds do not skip simulation frames");
         c.expect(anim.tracks().front().keys[0].frame == -100.0 && anim.tracks().front().keys[1].frame == 1000.0,
                  "fps changes do not rewrite keyframe times");
         tl.fps = 1.0;
+        anim.resetPlaybackClock();
         tl.currentFrame = 16.5;
         anim.advancePlayback(scene, 1.0);
         c.near(tl.currentFrame, 17.5, 0.0, "inclusive end frame is evaluated before loop wrapping");
         c.expect(tl.playing, "looped playback remains playing at exact end");
-        anim.advancePlayback(scene, 0.25);
-        c.near(tl.currentFrame, -10.25, 1e-12, "loop preserves fractional overflow relative to negative start");
+        c.expect(!anim.advancePlayback(scene, 0.25), "last frame stays for the full period");
+        anim.advancePlayback(scene, 0.75);
+        c.near(tl.currentFrame, -10.5, 0.0, "loop returns to the authored start frame");
+        c.expect(anim.lastAdvanceWrappedLoop(), "loop transition reported");
         anim.advancePlayback(scene, 28.0 * 13.0 + 3.125);
-        c.near(tl.currentFrame, -7.125, 1e-12, "multi-loop jump retains overflow phase");
+        c.near(tl.currentFrame, -10.0, 0.0, "long stalls advance a single frame");
         tl.currentFrame = 17.0;
         tl.loop = false;
         anim.advancePlayback(scene, 3.0);
         c.near(tl.currentFrame, 17.5, 0.0, "nonloop playback clamps at end");
-        c.expect(!tl.playing, "nonloop playback stops after overshoot");
         c.near(scene.localTransforms()[scene.toDense(id)].m[12], 17.5, 1e-12,
                "nonloop playback evaluates final scene before stopping");
+        anim.advancePlayback(scene, 1.0);
+        c.expect(!tl.playing, "nonloop playback stops after displaying the final frame");
         c.expect(!anim.advancePlayback(scene, 100.0), "stopped playback remains idle");
         c.near(tl.currentFrame, 17.5, 0.0, "stopped playback preserves final frame");
     });

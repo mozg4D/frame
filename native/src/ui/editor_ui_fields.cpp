@@ -45,7 +45,7 @@ bool EditorUi::resolveFieldAnimChannel(const SceneStore& scene,
     if (fid >= kPosX && fid <= kSclZ) {
         outCh = static_cast<AnimChannelKind>(fid - kPosX);
         if (outRawVal) {
-            const Mat4d& lf = scene.localTransforms()[sl];
+            const Mat4d lf = scene.localFrames()[sl].millimetres();
             const Vec3d tr  = lf.translationVec();
             const Vec3d rt  = Mat4d::extractEulerXYZ(lf) * (180.0 / kPiD);
             const Vec3d scv = lf.columnLengths();
