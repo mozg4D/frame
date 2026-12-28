@@ -487,13 +487,13 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        decodeRGBE(bytes) {
+        decodeRGBE(bytes, cameraSample = false) {
             const p = allocBytes(bytes);
             try {
-                const raw = takeBytesHandle(ex.frame_wasm_decode_rgbe(p, bytes.byteLength));
+                const raw = takeBytesHandle(ex.frame_wasm_decode_rgbe(p, bytes.byteLength, cameraSample ? 1 : 0));
                 const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
                 const width = view.getUint32(0, true), height = view.getUint32(4, true);
-                return { width, height, data: new Float32Array(raw.buffer, raw.byteOffset + 8, width * height * 4).slice() };
+                return { width, height, data: new Float32Array(raw.buffer, raw.byteOffset + 8, width * height * 4) };
             } finally {
                 ex.frame_wasm_free(p);
             }
@@ -506,7 +506,7 @@ export async function loadFrameWasm(wasmSource) {
                 const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
                 const totalWeight = view.getFloat64(0, true);
                 const halfBytes = width * height * 8;
-                const half = new Uint16Array(raw.buffer, raw.byteOffset + 8, width * height * 4).slice();
+                const half = new Uint16Array(raw.buffer, raw.byteOffset + 8, width * height * 4);
                 const cdfFloats = (raw.byteLength - 8 - halfBytes) / 4;
                 const cdf = new Float32Array(raw.buffer, raw.byteOffset + 8 + halfBytes, cdfFloats).slice();
                 return { totalWeight, half, cdf };

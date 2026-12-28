@@ -72,6 +72,7 @@ set(FRAME_IO_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/io/gltf_io.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/hash_codec.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/mesh_io.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/io/radiance.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/step_io.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/web_io_dxf.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/web_io_gltf.cpp"

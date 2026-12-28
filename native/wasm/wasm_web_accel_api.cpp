@@ -19,6 +19,7 @@
 #include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
 #include "io/mesh_io.hpp"
+#include "io/radiance.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
 
@@ -1086,113 +1087,27 @@ FRAME_WASM_EXPORT void frame_wasm_bvh_tlas_free(uint32_t handle) {
 // 3. Radiance HDR (.hdr RGBE+RLE) Decoder & Env Float16 + 2D CDF Packer
 // =============================================================================
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint32_t byteLen) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint32_t byteLen, uint32_t cameraSample) {
     setLastError("");
-    if (!bytesPtr || byteLen < 10u || !readableRange(bytesPtr, byteLen, 1u)) {
+    if (!bytesPtr || !readableRange(bytesPtr, byteLen, 1u) || cameraSample > 1) {
         setLastError("Invalid RGBE input bytes");
         return 0u;
     }
-    size_t at = 0;
-    auto readLine = [&]() -> std::string {
-        std::string s;
-        while (at < byteLen) {
-            const uint8_t c = bytesPtr[at++];
-            if (c == 10u) break;
-            if (c != 13u) s.push_back(static_cast<char>(c));
-        }
-        return s;
-    };
-    const std::string header = readLine();
-    if (header.size() < 2 || header[0] != '#' || header[1] != '?') {
-        setLastError("Invalid RGBE header");
+    const auto image = frame::io::inspectRadiance({bytesPtr, byteLen}, 8192, 4096);
+    if (!image) {
+        setLastError("Invalid RGBE header or scanlines");
         return 0u;
     }
-    while (at < byteLen) {
-        if (readLine().empty()) break;
-    }
-    const std::string resLine = readLine();
-    std::vector<std::string_view> tok;
-    splitWS(resLine, tok);
-    uint32_t height = 0u, width = 0u;
-    for (size_t i = 0; i + 3u < tok.size(); ++i) {
-        if (tok[i] == "-Y" && tok[i + 2u] == "+X") {
-            int64_t h = 0, w = 0;
-            if (parseStrictInt64(tok[i + 1u].data(), tok[i + 1u].size(), h) &&
-                parseStrictInt64(tok[i + 3u].data(), tok[i + 3u].size(), w) &&
-                w > 0 && h > 0 && w <= 8192 && h <= 4096) {
-                height = static_cast<uint32_t>(h);
-                width = static_cast<uint32_t>(w);
-            }
-            break;
-        }
-    }
-    if (width == 0u || height == 0u) {
-        setLastError("Invalid RGBE resolution");
+    const uint32_t w = cameraSample ? std::min(image->width, 512u) : image->width;
+    const uint32_t h = cameraSample ? std::min(image->height, 256u) : image->height;
+    const size_t count = static_cast<size_t>(w) * h * 4;
+    std::vector<uint8_t> out(8 + count * sizeof(float));
+    std::memcpy(out.data(), &w, sizeof(w));
+    std::memcpy(out.data() + 4, &h, sizeof(h));
+    auto* rgba = reinterpret_cast<float*>(out.data() + 8);
+    if (!frame::io::decodeRadiance(*image, {rgba, count}, w, h, 60000.0f)) {
+        setLastError("Invalid RGBE pixels");
         return 0u;
-    }
-
-    const size_t minRowBytes = (width >= 8u && width <= 0x7FFFu)
-                                   ? (4u + 8u * ((static_cast<size_t>(width) + 126u) / 127u))
-                                   : (static_cast<size_t>(width) * 4u);
-    if (at >= byteLen || (byteLen - at) / minRowBytes < static_cast<size_t>(height)) {
-        setLastError("Truncated RGBE pixel payload");
-        return 0u;
-    }
-
-    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::vector<uint8_t> out(8u + pixelCount * 16u, 0u);
-    std::memcpy(out.data() + 0u, &width, 4u);
-    std::memcpy(out.data() + 4u, &height, 4u);
-    float* rgba = reinterpret_cast<float*>(out.data() + 8u);
-    std::vector<uint8_t> scan(static_cast<size_t>(width) * 4u, 0u);
-
-    for (uint32_t y = 0; y < height; ++y) {
-        if (at + 4u > byteLen) { setLastError("Truncated RGBE scanline"); return 0u; }
-        const uint8_t b0 = bytesPtr[at], b1 = bytesPtr[at + 1u], b2 = bytesPtr[at + 2u], b3 = bytesPtr[at + 3u];
-        if (b0 == 2u && b1 == 2u && ((static_cast<uint32_t>(b2) << 8) | b3) == width) {
-            at += 4u;
-            for (uint32_t ch = 0; ch < 4u; ++ch) {
-                uint32_t x = 0u;
-                while (x < width) {
-                    if (at >= byteLen) { setLastError("Truncated RGBE RLE scanline"); return 0u; }
-                    const uint8_t code = bytesPtr[at++];
-                    if (code > 128u) {
-                        if (at >= byteLen) { setLastError("Truncated RGBE RLE run"); return 0u; }
-                        const uint32_t run = static_cast<uint32_t>(code) - 128u;
-                        const uint8_t val = bytesPtr[at++];
-                        for (uint32_t k = 0; k < run && x < width; ++k) scan[(x++) * 4u + ch] = val;
-                    } else {
-                        const uint32_t run = static_cast<uint32_t>(code);
-                        if (run == 0u || run > width - x || run > byteLen - at) {
-                            setLastError("Malformed RGBE RLE literal run");
-                            return 0u;
-                        }
-                        for (uint32_t k = 0; k < run; ++k) scan[(x++) * 4u + ch] = bytesPtr[at++];
-                    }
-                }
-            }
-        } else {
-            const size_t rowBytes = static_cast<size_t>(width) * 4u;
-            if (rowBytes > byteLen - at) { setLastError("Truncated raw RGBE scanline"); return 0u; }
-            std::memcpy(scan.data(), bytesPtr + at, rowBytes);
-            at += rowBytes;
-        }
-        const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
-        for (uint32_t x = 0; x < width; ++x) {
-            const size_t o = static_cast<size_t>(x) * 4u;
-            const uint8_t e = scan[o + 3u];
-            if (e) {
-                const float f = std::ldexp(1.0f, static_cast<int>(e) - 136);
-                rgba[rowOff + o + 0u] = std::min(60000.0f, static_cast<float>(scan[o + 0u]) * f);
-                rgba[rowOff + o + 1u] = std::min(60000.0f, static_cast<float>(scan[o + 1u]) * f);
-                rgba[rowOff + o + 2u] = std::min(60000.0f, static_cast<float>(scan[o + 2u]) * f);
-            } else {
-                rgba[rowOff + o + 0u] = 0.0f;
-                rgba[rowOff + o + 1u] = 0.0f;
-                rgba[rowOff + o + 2u] = 0.0f;
-            }
-            rgba[rowOff + o + 3u] = 1.0f;
-        }
     }
     return storeBytesResult(std::move(out));
 }

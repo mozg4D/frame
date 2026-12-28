@@ -1,5 +1,6 @@
 #include "render/material_system.hpp"
 #include "core/utf8_path.hpp"
+#include "io/radiance.hpp"
 
 #include <objbase.h>
 #include <wincodec.h>
@@ -10,7 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstdio>
+#include <limits>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -248,90 +249,17 @@ bool MaterialSystem::decodeRadianceHdrBytes(std::span<const u8> bytes,
                                             std::vector<f32>& outRgba32f) {
     outW = outH = 0;
     outRgba32f.clear();
-    if (bytes.size() < 16) return false;
+    const auto image = io::inspectRadiance(bytes, 16384, 8192);
+    if (!image) return false;
 
-    size_t pos = 0;
-    auto readLine = [&]() -> std::string {
-        std::string line;
-        while (pos < bytes.size()) {
-            const char c = static_cast<char>(bytes[pos++]);
-            if (c == '\n') break;
-            if (c != '\r') line.push_back(c);
-        }
-        return line;
-    };
-
-    const std::string magic = readLine();
-    if (magic.rfind("#?RADIANCE", 0) != 0 && magic.rfind("#?RGBE", 0) != 0) return false;
-
-    while (pos < bytes.size()) {
-        const std::string line = readLine();
-        if (line.empty()) break;
-    }
-    const std::string resLine = readLine();
-    int h = 0, w = 0;
-    if (std::sscanf(resLine.c_str(), "-Y %d +X %d", &h, &w) != 2 &&
-        std::sscanf(resLine.c_str(), "+Y %d +X %d", &h, &w) != 2) {
+    // Keep the full range through the desktop GGX prefilter.
+    outRgba32f.resize(static_cast<size_t>(image->width) * image->height * 4);
+    if (!io::decodeRadiance(*image, outRgba32f, image->width, image->height, std::numeric_limits<f32>::max())) {
+        outRgba32f.clear();
         return false;
     }
-    if (w <= 0 || h <= 0 || w > 16384 || h > 8192) return false;
-
-    outW = static_cast<u32>(w);
-    outH = static_cast<u32>(h);
-    outRgba32f.resize(static_cast<size_t>(outW) * outH * 4u, 0.0f);
-    std::vector<u8> scanline(static_cast<size_t>(outW) * 4u);
-
-    auto rgbeToFloat = [](u8 r, u8 g, u8 b, u8 e, f32* dst) {
-        if (e == 0) {
-            dst[0] = dst[1] = dst[2] = 0.0f;
-            dst[3] = 1.0f;
-            return;
-        }
-        const f32 sc = std::ldexp(1.0f, static_cast<int>(e) - (128 + 8));
-        dst[0] = (static_cast<f32>(r) + 0.5f) * sc;
-        dst[1] = (static_cast<f32>(g) + 0.5f) * sc;
-        dst[2] = (static_cast<f32>(b) + 0.5f) * sc;
-        dst[3] = 1.0f;
-    };
-
-    for (u32 y = 0; y < outH; ++y) {
-        if (pos + 4 > bytes.size()) return false;
-        const bool newRle = (bytes[pos] == 2 && bytes[pos + 1] == 2 &&
-                             ((static_cast<u32>(bytes[pos + 2]) << 8) | bytes[pos + 3]) == outW);
-        if (newRle) {
-            pos += 4;
-            for (u32 ch = 0; ch < 4; ++ch) {
-                u32 x = 0;
-                while (x < outW) {
-                    if (pos >= bytes.size()) return false;
-                    const u8 code = bytes[pos++];
-                    if (code > 128) {
-                        const u32 run = static_cast<u32>(code - 128);
-                        if (pos >= bytes.size() || x + run > outW) return false;
-                        const u8 val = bytes[pos++];
-                        for (u32 k = 0; k < run; ++k) scanline[(x++) * 4u + ch] = val;
-                    } else {
-                        const u32 run = static_cast<u32>(code);
-                        if (run == 0 || pos + run > bytes.size() || x + run > outW) return false;
-                        for (u32 k = 0; k < run; ++k) scanline[(x++) * 4u + ch] = bytes[pos++];
-                    }
-                }
-            }
-            for (u32 x = 0; x < outW; ++x) {
-                rgbeToFloat(scanline[x * 4u + 0], scanline[x * 4u + 1],
-                            scanline[x * 4u + 2], scanline[x * 4u + 3],
-                            &outRgba32f[(static_cast<size_t>(y) * outW + x) * 4u]);
-            }
-        } else {
-            // Uncompressed RGBE scanline
-            if (pos + static_cast<size_t>(outW) * 4u > bytes.size()) return false;
-            for (u32 x = 0; x < outW; ++x) {
-                rgbeToFloat(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3],
-                            &outRgba32f[(static_cast<size_t>(y) * outW + x) * 4u]);
-                pos += 4;
-            }
-        }
-    }
+    outW = image->width;
+    outH = image->height;
     return true;
 }
 

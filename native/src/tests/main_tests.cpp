@@ -67,6 +67,7 @@
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/radiance.hpp"
 #include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 #include "io/web_io.hpp"
@@ -4496,7 +4497,43 @@ static void testCorePolygonModelingAndPrimitives() {
     CHECK(vol6Mir / 6.0 > 0.9, "connectMeshes preserved outward CCW winding on det<0 reflected source");
 }
 
+static void testRadiance() {
+    const auto make = [](std::string_view dimensions, std::initializer_list<u8> pixels) {
+        std::string head = "#?RADIANCE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n";
+        head += dimensions;
+        head += "\r\n";
+        std::vector<u8> bytes(head.begin(), head.end());
+        bytes.insert(bytes.end(), pixels);
+        return bytes;
+    };
+    auto data = make("-Y 1 +X 8", {2,2,0,8, 136,128, 8,0,16,32,48,64,80,96,112, 132,32,132,64, 136,129});
+    auto img = io::inspectRadiance(data, 8192, 4096);
+    std::array<f32, 8> pixels{};
+    CHECK(img && img->width == 8 && img->height == 1 && io::decodeRadiance(*img, pixels, 2, 1, 60000),
+          "Inspect mixed RGBE literals and repeats before decoding selected columns");
+    const std::array<f32, 8> wanted{1,.25f,.25f,1, 1,.75f,.5f,1};
+    CHECK(pixels == wanted, "RGBE camera sample uses exact texel centers");
+    CHECK(img && !io::decodeRadiance(*img, pixels, 3, 1, 60000), "Reject short output spans");
+    for (size_t n = 0; n < data.size(); ++n)
+        CHECK(!io::inspectRadiance({data.data(), n}, 8192, 4096), "Reject every truncated RGBE prefix");
+    data[data.size()-2] = 137;
+    CHECK(!io::inspectRadiance(data, 8192, 4096), "Reject a repeat past the scanline");
+    CHECK(!io::inspectRadiance(make("-Y 8192 +X 16384", {}), 16384, 8192), "Reject empty large images before allocation");
+    CHECK(!io::inspectRadiance(make("-Y 1 +X 18446744073709551617", {1,2,3,4}), 16384, 8192), "Reject width overflow");
+    data = make("+Y 2 +X 1", {255,2,3,0, 128,64,32,129});
+    img = io::inspectRadiance(data, 8192, 4096);
+    const std::array<f32,8> topDown{1,.5f,.25f,1, 0,0,0,1};
+    CHECK(img && io::decodeRadiance(*img, pixels, 1, 2, 60000) && pixels == topDown,
+          "Bottom-up raw rows and zero exponent pixels");
+    data = make("-Y 1 +X 2", {128,64,32,150, 128,64,32,129});
+    img = io::inspectRadiance(data, 8192, 4096);
+    CHECK(img && io::decodeRadiance(*img, pixels, 2, 1, 60000) && pixels[0] == 60000 &&
+          io::decodeRadiance(*img, pixels, 2, 1, std::numeric_limits<f32>::max()) && pixels[0] == 2097152,
+          "Desktop keeps bright values through filtering and the WebGPU camera uses its half-float ceiling");
+}
+
 static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
+    testRadiance();
     std::printf("[Test] Core Application: STL/OBJ/GLB IO, HASH Merge+Camera+Light, Ortho Cameras & Gizmo Q/S/Ctrl ...\n");
 
     // Build a small source scene with 2 meshes, 2 materials, 1 Light, and a Perspective Camera
@@ -6995,11 +7032,14 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         // Radiance .hdr RGBE decoder (uncompressed 2x1 HDR with value > 2.0!)
         std::string hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";
         std::vector<u8> hdrBytes(hdr.begin(), hdr.end());
-        // RGBE pixel: R=200, G=100, B=50, E=131 -> scale = 2^(131-136) = 2^-5 -> R ~= 6.26 > 1.0!
+        // RGBE pixel: R=200, G=100, B=50, E=131 -> scale = 2^(131-136) = 2^-5 -> R = 6.25.
         hdrBytes.insert(hdrBytes.end(), {200, 100, 50, 131, 128, 128, 128, 128});
         u32 hw = 0, hh = 0; std::vector<f32> hFloats;
-        CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && hw == 2 && hh == 1 && hFloats[0] > 5.0f,
-              "Radiance .hdr RGBE decoder recovers linear HDR values > 1.0");
+        CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && hw == 2 && hh == 1 && hFloats[0] == 6.25f && hFloats[4] == .5f,
+              "Desktop adapter preserves the exact linear RGBE values");
+        hdrBytes.pop_back();
+        CHECK(!render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && !hw && !hh && hFloats.empty(),
+              "No partial environment escapes the desktop decoder");
 #else
     reportUnavailable("Stage38: Windows MaterialSystem image decode and derived normal maps");
 #endif

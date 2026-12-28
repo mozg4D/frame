@@ -191,6 +191,7 @@ add_library(frame_render STATIC
 )
 target_include_directories(frame_render PUBLIC src)
 target_link_libraries(frame_render PUBLIC
+    frame_io
     frame_gpu
     frame_scene
     frame_geometry
