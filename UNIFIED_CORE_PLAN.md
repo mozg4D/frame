@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U3 in progress. Hold broad manual acceptance.** [U3bd](native/WEB_SYNC.md#u3bd-protect-complete-inverse-transactions) protects complete inverse transactions under memory pressure. Next, isolate the web cost of a two-owner history transfer in a large scene. Keep the four documented legacy field and author callers working. The first release candidate for user review must pass the [acceptance checklist](#manual-acceptance). Keep measured results in the [sync log](native/WEB_SYNC.md) and active work here.
+**U3 in progress. Hold broad manual acceptance.** [U3bd](native/WEB_SYNC.md#u3bd-protect-complete-inverse-transactions) protects complete inverse transactions under memory pressure. Next, unify the transaction journal before transferring document writers. Keep the four documented legacy field and author callers working. The first release candidate for user review must pass the [acceptance checklist](#manual-acceptance). Keep measured results in the [sync log](native/WEB_SYNC.md) and active work here.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -69,6 +69,23 @@ Compile the registry and the operations into both targets. The lower API in the 
 ## Execution order
 
 Check an item off only with the corresponding code, removed paths and recorded evidence. Keep this list current when starting or finishing a step. The tests named below are existing starting points. Missing cases are deliverables.
+
+### Completion by subsystem
+
+Freeze feature and UI development until U11. Fix data loss, incorrect behavior and compatibility defects as they surface. Tie performance work to a port or a demonstrated regression. Batch related changes in one release pair.
+
+The U3bd inventory proves shared decisions within larger operations. It still lists 36 split routes, two separate implementations and seven host boundaries. These counts cover reviewed code only. In particular, both editors use the same replay ordering and admission rules but build and consume separate journals. Closing a row below requires one live owner through every entry point.
+
+| Order | Canonical data and portable owner | Exit evidence and code to retire |
+| --- | --- | --- |
+| 1. U3 transactions | One document journal orders records, assigns identities, stages and rolls back batches, cuts branches and admits inverse resources. Hosts keep opaque leases. | Remove independent branch selection, grouping, eviction and status. Replay UI, geometry and metadata together under exact budget, one byte short, cancellation, stale work and failed publication. Test both storage backends. |
+| 2. U3 document and dispatch | One store owns identity, ordered rows, authored affines, pivots, flags, references and selection. Route all mutations through typed commands and one transaction with a revisioned effect list. | Retire parallel row writers, direct UI writes and alternative validation. Check object lifetime, stale handles, selection, properties, dependencies, busy precedence, errors and invalidation from all callers. |
+| 3. U7 foundations and U3 operations | Share FrameValue and binary record validation before transferring payload installation. Use one create, group, reparent, edit, duplicate, clipboard, merge, delete, conversion and restore path per operation family. | Remove independent codecs, defaults, remaps, command handlers and replay writers. Check live references, precision, failure, no-op, one inverse and four directed save/reopen paths per family. Keep GPU resources leased throughout. |
+| 4. U3 input | A portable session converts normalized input, sample hits and numeric edits into the same typed commands. | Remove separate gesture decisions and coordinate writers. Prove priority, selection, quantization, cancellation, release and capture loss in both hosts. Exercise real Windows and browser input. |
+| 5. U4 through U9 | Migrate dependency evaluation and each modeling family, then appearance, animation, remaining file lifecycle, views and extensions using that document and journal. | Apply the detailed checks below. Remove old producers and automatic writers with each family. Every effect must reach the same invalidation and publication path. |
+| 6. U10 and U11 | Finish external routing and audit all reachable operations, including workers and shortcuts. | Real Hub, independent linked call sites, no unassigned writers or pending exceptions, frozen delivery and all acceptance checks. |
+
+U3 closes when rows 1–4 pass the U3 checklists below. Carry later work in its owning section. For each family record the canonical owner, validation, computation, write, inverse, invalidation, response and remaining independent paths. Name deleted writers and explain each retained adapter. Include paired timing, memory and delivery deltas plus application JS, common C++ and bridge bytes. A shared helper, matching output, export count or test count alone cannot close a family.
 
 ### U0. Protect data before widening the migration
 
@@ -202,11 +219,8 @@ For the U1 inventory, store one row per behavior and input route with the follow
 - [x] **U3bb, Author reference decisions.** Resolve references in C++ with live host observations. Reuse desktop JSON writers for inspection and Duplicate. [Evidence](native/evidence/U3bb.json).
 - [x] **U3bc, Lossless Scene Doc editing.** Preserve isolated UTF-16 units on the JSON bridge. Resolve references in C++ on both hosts and inspect original text directly. [Evidence](native/evidence/U3bc.json).
 - [x] **U3bd, Inverse history admission.** Share protected branch cuts and preserve the full transaction on rejected growth. Verify cold GPU copies, notifications and both memory boundaries. [Evidence](native/evidence/U3bd.json).
-- [ ] Reduce the empty-ray p95 at high wheel rates without adding redundant draws. Measure larger asynchronous direction changes and dense surface tails. Separate event delay, level compilation, presentation and GPU execution. Exercise physical input and independent detached cameras before acceptance.
 - [ ] Bring document replay and local edit history under one transaction policy. Exercise the actual Windows input route and check the embedded editor before manual acceptance.
-- [ ] **G7-01 and G22 follow-up.** Check grants, replacement during failed file reloads, resource retirement and selective import of nested external dependencies. Track local journals and file watching separately from the shared transformations.
 - [ ] Consolidate identity storage, copy payload installation and history dispatch. Reduce full-scene installation for clipboard and placed copies and desktop API reply cost on large selections. Share the remaining conversion decisions for mixed geometry and Quad Patch.
-- [ ] Align busy admission and error precedence for collaboration. Review remaining WG8-01 generator choices, synchronous layout inside field edits and the 1,000-link desktop latency tail.
 
 Use `tools/inventory/report.py --check --desktop native/build/ReleaseStandalone --wasm native/out/wasm-speed` with matching maps and live registries. Compare reviewed stages with `python tools/inventory/architecture.py U3w U3x U3y U3z U3aa U3ab U3ac U3ad U3ae U3af U3ag U3ah U3ai U3aj U3ak U3al U3am U3an U3ao U3ap U3aq U3ar U3as U3at U3au U3av U3aw U3ax U3ay U3az U3ba U3bb U3bc U3bd` and their Git blobs with `python tools/inventory/sizes.py cddb7253 a47eb2f1 --brotli`. The first architecture snapshot is U3w. Its review covers individual algorithms, the commands that still split decisions, known independent implementations and required adapters. A script-body byte count includes inline literals and glue. Shared C++ volume counts translation units in both build lists. Neither quantity measures how much logic runs on both targets. Verify host calls and linked implementations separately.
 
@@ -234,11 +248,15 @@ Use `tools/inventory/report.py --check --desktop native/build/ReleaseStandalone 
 
 ### U7. Documents, files and players
 
+- [ ] **G7-01 and G22 follow-up.** Check grants, replacement during failed file reloads, resource retirement and selective import of nested external dependencies. Track local journals and file watching separately from the shared transformations.
+
 - [ ] Give binary HASH and FrameValue one record schema, validation, GUID remap, reference handling, chunking, compression selection and streaming reader/writer. Reuse the predictor and block codec. Consolidate `saveHash`, `loadHash` and `hash_codec.cpp` per record family. Preserve binary precision, sparse records, bounded pages, deferred disposal and failure semantics.
 - [ ] Cover New, Open, Save, Save As, Merge, partial exports, streaming transfers, Share URL, external instances, relative paths, cycle checks, watcher conflict rules, Recents and grants. Keep OS and browser handles private to the host. Check cancellation, stale jobs, denied permissions and failed writes without replacing good files.
 - [ ] Audit import and export separately for HASH, STL, OBJ, glTF, GLB, PLY, VTK, 3MF, SVG, STEP and DXF. Record supported directions. Share parsing and emission where available, source units, winding, hierarchy and fidelity decisions. Preserve superior existing capabilities. Check HTML and EXE Player resources, Doc barriers, offline launch, embedded WASM, SW integrity and update recovery. Start with `file-io-*`, `hash-*`, `html-player-*`, `documentation-cpu` and `popup-packaging`.
 
 ### U8. View, picking and rendering
+
+- [ ] Reduce the empty-ray p95 at high wheel rates without adding redundant draws. Measure larger asynchronous direction changes and dense surface tails. Separate event delay, level compilation, presentation and GPU execution. Exercise physical input and independent detached cameras before acceptance.
 
 - [ ] Share projection and navigation conventions, floating origin, clipping, view state, framing, display modes, hit priorities, occlusion rules, LOD, grid, helper and overlay decisions, camera exposure, lights, radiometry, output and timeline restoration. Preserve detached windows with one document and device. Share gizmo geometry and hit regions with U3.
 - [ ] Inventory every WGSL and Slang pass, including workers. Factor reusable math, layouts, constants and kernels once. Compare viewport, lines, depth, normals, textures, picking, path tracing, denoising and export. Separate GPU scheduling from scene semantics. Qualify specialized techniques such as mesh shaders, hardware ray queries and vendor upscaling individually.
@@ -254,6 +272,8 @@ Keep plugins separate from Frame. This includes Atomic. The shared editor owns t
 - [ ] Start with `scene-control-ai-*`, `documentation-cpu`, `plugins-core-*`, `plugin-tag-fields-browser` and focused Atomic checks. Require real operation outcomes for each advertised capability.
 
 ### U10. Public API, collaboration and Hub
+
+- [ ] Align busy admission and error precedence for collaboration. Review remaining WG8-01 generator choices, synchronous layout inside field edits and the 1,000-link desktop latency tail.
 
 - [ ] Reconcile [browser API](tools/README.md), `FrameAiBridge`, native pipe, CLI scripts, Scene Control, WebMCP and [Hub](MCP_HUB_SPEC.md) with the common registry. Remove duplicated validators, shadow registrations in `main.cpp`, hard-coded aliases, handwritten shortcuts and differing JSON envelopes. Preserve native and PWA strengths through one explicit contract.
 - [ ] Check inputs including nested shapes and limits, required fields, numeric types, annotations, units, canonical identifiers, errors, result types, batch receipts, streaming, capabilities, cancellation and busy rules. Preserve FIFO and nonblocking coordination. Verify collaborative claims, document preconditions, retries, deduplication and receipt lifetimes. A retry after lost transport must never silently repeat a mutation.
