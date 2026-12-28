@@ -171,7 +171,14 @@ $py = "native/build/inventory-env/Scripts/python.exe"
 For the live comparison, use hardware WebGPU at DPR 1 and desktop DX12.
 `--inventory-only` and `--ungroup-only` capture the two registries and require
 the U1.2 ungroup checks on both hosts in fresh documents. The same checks run
-in the release pair. The U1.1 receipt records the original desktop failure.
+in the release pair. The [U1.1 receipt](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence/U1.1.json) records the original desktop failure.
+
+Compare releases with `python tools/inventory/architecture.py U3w U3bg U3bh`.
+The checkout includes the first architecture review, previous and current
+releases, and the U2.2e performance control. Older receipts are read from
+[the archived tree](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) using local Git objects. In a shallow checkout,
+fetch the pinned commit before comparing archived stages. Live checks always
+require the current receipt in the working tree.
 
 ```powershell
 native\build-inventory.cmd
