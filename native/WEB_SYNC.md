@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ao shared replica dependencies
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/3896bb925761326e3237e192907212391975a150) · [Evidence](evidence/U3ao.json) · Source `f30aa486` · Version `2026 28 dec 09:43` · Core `2b218f6f1216bd3c94ade34290f011e932139544b652e67ee2831e2a9ea50099`
+
+A single iterative C++ check now considers parent, Instance and Object Cloner edges together. Children under an Instance still participate. The desktop adapter gathers the affected branches, ancestors and sources. WASM accepts a flat table. The solver reuses its 24 bytes per row for ordering and reachability. The final maps retain the desktop graph caller and WASM export, with no separate solver symbol in either build.
+
+Six of eight invalid source moves and adoptions on the old web build changed the scene and erased Redo. Both hosts now reject all eight with intact history. The pair also accepts valid simultaneous moves in either sibling order. Tests covered dormant bindings, nested aliases, native row drops and a 100,003-row WASM graph. Two native suites passed 2,356 assertions, WebGPU passed 206 instance checks at DPR 1, and all 33 inventory tests passed. A parser recovery for the unnamed flag enum is recorded explicitly.
+
+On 10,000 groups a valid source switch still costs 526.621 ms median in the PWA and 0.229 ms on desktop including different command transports. Six profiled web edits spent about 1.42 s in snapshots. Application JS grew by 429 bytes, common C++ by 2,498, headers by 576 and the WASM adapter by 413. Desktop C++ fell by 392. WASM, EXE and standalone HTML grew by 1,757, 2,270 and 1,120 bytes. The register has 45 shared, 34 partial, 5 separate and 7 adapter entries, with 113 retired paths.
+
 ## U3an resident spline gestures and shared patch controls
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/f2853903bff2fb4739bc17968ee10485671ab4f2) · [Evidence](evidence/U3an.json) · Source `efd13bd0` · Version `2026 28 dec 08:46` · Core `6ea8d8dd61fc0182c45b061eaf27d70cef3de9eb1d00ea6b397af740e243a4a1`

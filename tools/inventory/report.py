@@ -47,6 +47,7 @@ PRIMITIVES = {'document.createElement', 'document.createTextNode', 'document.cre
 # Keep a row for the complete expression even if the grammar recovered only a
 # subtree. New parser gaps must be reviewed before accepting a new baseline.
 RECOVERIES = {
+    ('native/src/editor/parent_edit.hpp', 'enum : u32 {'): ('U4', 'ReplicaRow dependency flags'),
     ('native/src/io/web_io_xml.cpp', 'ry = rx, true'): ('U7', 'SVG circle radius assignment'),
     ('native/src/scene/animation.cpp', 'Params::*... members'): ('U6', 'Capture parameter member pack'),
     ('native/src/scene/animation.cpp', 'params->*members'): ('U6', 'Read authoring member values'),
