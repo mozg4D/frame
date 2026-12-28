@@ -109,7 +109,7 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
-    ('U3bb', WEB, "matches.length ? 'ambiguous-owner' : 'missing-owner'", 'Browser-only author reference priority'),
+    ('U3bb', WEB, "return { status: matches.length ? 'ambiguous-owner' : 'missing-owner'", 'Browser-only author reference priority'),
     ('U3bb', 'native/src/editor/frame_ai_bridge.cpp', 'std::string jsonEscape(std::string_view s)', 'Duplicate escape loop in desktop requests'),
     ('U3bb', 'native/src/editor/frame_ai_values.cpp', 'const auto item = frameValueJson(', 'Recursive string creation per author or plugin JSON item'),
     ('U3bb', 'native/src/editor/frame_ai_collaboration.cpp', 'author::readAuthorRefs(*r, refsVal)', 'Second ordered traversal and reference decode during inspection'),

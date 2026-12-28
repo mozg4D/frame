@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bb Reference decisions and desktop replies
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/9d7de604488072b96d8c8f650b41a7484b26aa76) · [Evidence](evidence/U3bb.json) · Source `5db8e22d` · Version `2026 28 dec 16:15` · Core `43130096c763b36323e54c03eabdd74ec50fddec97acf8d86c209c4c7ea2bc66`
+
+C++ resolves detached, missing and ambiguous author references for both editors. Web caches only the finite decision table. Each host supplies live owner counts, record membership and field availability. Desktop emits scene replies into their final buffer and reuses decoded references during inspection. The field byte limit and rejection with Redo pending passed on both hosts.
+
+With 10,000 groups, median desktop `scene.inspect` including bridge transport fell from 231.23 to 86.04 ms. Duplicate of 384 branches fell from 14.73 to 9.32 ms with the same 246,565 parsed response bytes and journal charge. For 512 references to one owner, median inspection moved from 6.92 to 4.48 ms on desktop and from 1.5 to 1.6 ms on web. These measurements cover commands only.
+
+Inventory now tracks 55 shared decisions, 36 partial routes including live reference lookup, 2 separate implementations, 7 adapters and 154 removals. Application JS grew by 538 bytes, WASM by 396, EXE by 20,509 and standalone HTML by 732. A separate probe on U3ba and U3bb found that desktop `docs.get` loses isolated UTF-16 surrogate units. Direct HASH saves preserve them. Use web for these documents until the bridge fix.
+
 ## U3ba Projected navigation hits
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/0483917539c936f2313ffe514f398d710156423f) · [Evidence](evidence/U3ba.json) · Source `878d0d8a` · Version `2026 28 dec 15:46` · Core `93cba82a8697d6ce7c9df54d38206e8dd015886d7618d52baf9646a345f15cbf`
