@@ -1,6 +1,9 @@
 """Reviewed operations and source volumes. A registry entry is never implementation evidence."""
 import json
 from collections import Counter
+from pathlib import Path
+import re
+import subprocess
 
 from contracts import WEB, locate
 
@@ -485,24 +488,40 @@ def architecture(rows, links, sources, index):
                 removed=retired, sourceBytes=source_bytes(sources, index, links['units']))
 
 
+ARCHIVE = '38b61e421742d13dc57330692f6a157432fa7efe'
+
+
+def receipt_for(stage):
+    """Read current measurements from the checkout and older ones from the same Git history."""
+    if not re.fullmatch(r'U[0-9]+(?:\.[0-9]+)?[a-z]*(?:-catalogue)?', stage):
+        raise ValueError(f'Invalid stage {stage!r}')
+    path = Path('native/evidence', stage + '.json')
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        blob = f'{ARCHIVE}:{path.as_posix()}'
+        try:
+            data = subprocess.check_output(['git', 'cat-file', 'blob', blob], stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            raise FileNotFoundError(f'Missing {blob}. Check the stage name and local Git history.') from error
+    return json.loads(data)
+
+
 def trend(receipt):
     """Show only recorded measurements. Early stages may lack an architecture review."""
     review = receipt.get('architecture', {})
-    return dict(stage=receipt['stage'], revision=receipt['revision'],
+    return dict(stage=receipt['stage'], revision=receipt.get('revision'),
                 reviewed={key: len(review[key]) for key in ('singleImplementation', 'partial', 'separate',
                                                            'adapters', 'removed') if key in review},
                 ownership={k: v['status'] for k, v in review.get('ownership', {}).items()},
                 sourceBytes=review.get('sourceBytes'),
-                deliveryBytes={name: item['bytes'] for name, item in receipt['artifacts'].items()},
+                deliveryBytes={name: item['bytes'] for name, item in receipt.get('artifacts', {}).items()},
                 performance=receipt.get('measuredOperations'))
 
 
 if __name__ == '__main__':
     import argparse
-    from pathlib import Path
-
-    parser = argparse.ArgumentParser(description='Compare measured release snapshots in native/evidence.')
+    parser = argparse.ArgumentParser(description='Compare current and archived release measurements.')
     parser.add_argument('stages', nargs='+')
     args = parser.parse_args()
-    print(json.dumps([trend(json.loads(Path('native/evidence', stage + '.json').read_text(encoding='utf-8')))
-                      for stage in args.stages], indent=2))
+    print(json.dumps([trend(receipt_for(stage)) for stage in args.stages], indent=2))

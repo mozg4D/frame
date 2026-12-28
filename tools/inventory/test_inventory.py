@@ -4,8 +4,9 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from architecture import architecture, source_bytes, trend
+from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_hardware_links, require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
@@ -25,6 +26,20 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_receipt_selection(self):
+        with patch('architecture.subprocess.check_output') as git:
+            self.assertEqual(receipt_for('U2.2e')['stage'], 'U2.2e')
+            with self.assertRaises(ValueError):
+                receipt_for('../U0')
+            with patch.object(Path, 'read_bytes', return_value=b'{'):
+                with self.assertRaises(ValueError):
+                    receipt_for('U3w')
+            git.assert_not_called()
+            git.return_value = b'{"stage":"U1.4","revision":"abc"}'
+            with patch.object(Path, 'read_bytes', side_effect=FileNotFoundError):
+                self.assertEqual(trend(receipt_for('U1.4'))['deliveryBytes'], {})
+            self.assertEqual(git.call_args.args[0], ['git', 'cat-file', 'blob', f'{ARCHIVE}:native/evidence/U1.4.json'])
+
     def test_hardware_needs_both_choosers_and_bound_views(self):
         names = {'frame::parametric::chooseHardware'}
         abi = {'frame_wasm_hardware_catalog_v1', 'frame_wasm_hardware_choice_v1'}
