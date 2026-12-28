@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-0X/6c3RI6dhBENkM6TmEtiShiMiQHoVfI4xhAx56INw=">
+<meta name="frame-wasm" content="sha256-J4J6IT5Gy7k7qjkdDPttknMoJw+0NhLelvTMkpgYptw=">
 <meta name="frame-version" content="2026 28 dec 06:22">
 <title>Frame</title>
 <style>
@@ -5401,6 +5401,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       this.linearSampler = device.createSampler({magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
       this.matSampler = device.createSampler({magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat'});
       this.envKey = '';
+      this.envSourceURL = null;
       this.envWidth = 0;
       this.envHeight = 0;
       this.envTotalWeight = 0;
@@ -5759,7 +5760,10 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
     async updateEnvironment(envMode, envAssetId, envAsset, lights) {
       const lightSig = (lights || []).map(l => [...l.dir, ...l.color, l.energy, l.halfAngle].map(v => v.toFixed(4)).join(',')).join('|');
       const key = envMode + ':' + (envAssetId || '') + ':' + (lights?.length || 0) + ':' + lightSig;
-      if (this.envKey === key && this.envTex) return false;
+      // A new document may reuse the image ID with different bytes. Material
+      // installation reuses the Blob URL only for an unchanged payload.
+      const sourceURL = envMode === 'image' ? envAsset?.url : null;
+      if (this.envKey === key && this.envSourceURL === sourceURL && this.envTex) return false;
 
       let W = 256, H = 128;
       let floatData = null;
@@ -5853,6 +5857,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       this.envHeight = envMode === 'off' ? 0 : H;
       this.envTotalWeight = envMode === 'off' ? 0 : totalWeight;
       this.envKey = key;
+      this.envSourceURL = sourceURL;
       this.scenePoseRev++;
       this.invalidateSceneBindGroups();
       return true;

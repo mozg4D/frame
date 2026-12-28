@@ -420,16 +420,18 @@ export async function cameraHDRExchange(page, web, native) {
         assert.equal(colors.length,5);
         if (status.dxr) assert.ok(colors.filter(p=>p[channel]>p[1-channel]+30&&p[channel]>p[2]+30).length>=3,
           'DXR Camera lost HDR channel '+channel+' on '+pass+' '+JSON.stringify(colors));
+        console.log('HDR sample',channel,pass,status.dxr,colors[0]);
         observations.push({channel,pass,dxr:status.dxr,colors});
         const saved = await save(native);
         await image(saved,bytes);
         if (pass==='incoming') await open(native,saved);
         else {
           await web('scene.new');
-          await page.evaluate(()=>{window.hdrSeen=null;});
           await open(web,saved);
-          await check(channel);
           await image(await save(web),bytes);
+          const output = await web('render.export',{kind:'image',download:false});
+          assert.ok(output.bytes>0 && output.width===96 && output.height===64);
+          await check(channel);
         }
       }
     }
