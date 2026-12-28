@@ -474,6 +474,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_history_order_v1(', 'function historySchedule(', 'function prepareHistoryReplay(', 'async function transferHistory('),
         'Choose the current transaction and its direction once. Admit and apply the same record sequence. Hosts retain their storage.',
         'U2.2', 'shared')
+    add('edit.history', 'portable history retention',
+        locate(sources, 'editor/command_service.cpp', 'HistoryCut historyCut(') +
+        locate(sources, 'scene/scene_history.cpp', 'const auto cut = editor::historyCut(', 'if (editor::historyCut({1, 1}') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_cut_v1(', 'editor::historyCut(') +
+        locate(sources, WEB, 'ex.frame_wasm_history_cut_v1(', 'globalThis.frameWasm.historyCut(', 'FrameWasmCore.historyCut('),
+        'Protect the active inverse. Select step cuts and byte pressure retirement in branch order. Hosts charge and release their payloads.',
+        'U3', 'shared')
     add('scene.new', 'empty perspective',
         locate(sources, 'scene/viewport_camera.hpp', 'kEmptyPerspective{') +
         locate(sources, 'scene/viewport_camera.cpp', 'void ViewportCamera::resetEmptyPerspective()', 'fromHashCameraArray(kEmptyPerspective)') +

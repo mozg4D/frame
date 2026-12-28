@@ -534,7 +534,8 @@ class InventoryTests(unittest.TestCase):
             require_fields_links(pc, web, objects, set(abis[:2]), abis, set(abis))
 
     def test_transfer_paths_need_decisions_and_product_callers(self):
-        pc = {'frame::doc::search', 'frame::doc::referenceStatus', 'frame::doc::references', 'frame::doc::replacement', 'frame::doc::admission',
+        pc = {'frame::SceneStore::transferHistory', 'frame::SceneStore::enforceHistoryBudget',
+              'frame::doc::search', 'frame::doc::referenceStatus', 'frame::doc::references', 'frame::doc::replacement', 'frame::doc::admission',
               'frame::editor::ai_detail::registerViewAndDiagnostics', 'frame::hash::importHashToScene',
               'frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
               'frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
@@ -544,9 +545,9 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
               'frame::editor::duplicateRows', 'frame::SceneStore::duplicateEntities',
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
-        objects = {'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
+        objects = {'command_service.cpp', 'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
                    'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
-        abi = {'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1',
+        abi = {'frame_wasm_history_cut_v1', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1',
                'frame_wasm_move_rows_v1', 'frame_wasm_duplicate_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
@@ -554,7 +555,7 @@ class InventoryTests(unittest.TestCase):
                 require_transfer_links(pc, web - {missing}, objects, abi, abi, abi)
         proof = require_transfer_links(pc, web, objects, abi, abi, abi)
         self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop', 'duplicateRows',
-                                      'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
+                                      'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                                       'scopedRefs', 'instanceSource', 'instanceLocal', 'instanceBinding'})
         for missing in objects:
             with self.assertRaises(ValueError):
@@ -572,7 +573,7 @@ class InventoryTests(unittest.TestCase):
                    'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'}
         linked = (pc - guards) | support
         folded_docs = require_transfer_links(linked, web, objects, abi, abi, abi)
-        for key in ('docAppend', 'docEdit', 'docStatus'):
+        for key in ('historyCut', 'docAppend', 'docEdit', 'docStatus'):
             self.assertFalse(folded_docs[key]['desktopStandalone'])
             self.assertEqual(len(folded_docs[key]['supportingSymbols']), 2)
         for missing in support:

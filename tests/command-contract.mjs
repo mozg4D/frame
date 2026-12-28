@@ -5,7 +5,7 @@ import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,grou
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
   parentHistoryBytes,instanceHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
   nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,cameraHorizon,cameraDependencies,cameraTransfers,animatedHierarchy,navigationHits,targetOrigin,pointProjection,solidPlacement,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict,
-  transientPosition,positionAdmission,positionLiveReplay,historyBoundary,historyOrderConflict} from './document-hierarchy.mjs';
+  transientPosition,positionAdmission,positionLiveReplay,historyBoundary,historyInverseBoundary,historyOrderConflict} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -334,7 +334,7 @@ try {
   const ambiguous=await historyOrderConflict(page);
   assert.deepEqual(ambiguous,{blocked:8,repaired:4});
   assert.equal(livePositions.states,8);
-  const retirement=await historyBoundary(page);
+  const retirement=await historyBoundary(page), inverseLimits=await historyInverseBoundary(page);
   const creationScope=await groupCreationScope(page);
   const branchScope=await groupBranchScope(page);
   const anchorStates=await groupAnchorReplay(page);
@@ -405,7 +405,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    constraints,targetStates,targetReplyStates,dependencyStates,deletionStates,horizonStates,originStates,projectionStates,solidStates,propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,ambiguous,
+    constraints,targetStates,targetReplyStates,dependencyStates,deletionStates,horizonStates,originStates,projectionStates,solidStates,propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,inverseLimits,ambiguous,
     descriptors,cameraPaths,cameraCopies,groupTracks,curveHits,documentStates,parentStates,parentBytes,bindingBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {

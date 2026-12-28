@@ -4,6 +4,21 @@
 #include <cmath>
 
 namespace frame::editor {
+
+HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo, size_t steps,
+                      uint64_t bytes, uint64_t limit) {
+    using enum HistoryAction;
+    if (undo.keep > undo.count || redo.keep > redo.count ||
+        undo.keep > steps || redo.keep > steps) return {Blocked};
+    // Step limits belong to each branch. Byte pressure spans both.
+    if (undo.count > steps) return {RetireUndo, undo.count - steps, undo.count - steps};
+    if (redo.count > steps) return {RetireRedo, redo.count - steps, redo.count - steps};
+    if (bytes <= limit) return {Keep};
+    if (undo.count > undo.keep) return {RetireUndo, 1, undo.count - undo.keep};
+    if (redo.count > redo.keep) return {RetireRedo, 1, redo.count - redo.keep};
+    return {Blocked};
+}
+
 namespace {
 bool indexHistory(std::span<const HistoryKey> keys, size_t ui, size_t metadata,
                   bool undo, std::span<uint32_t> index) {

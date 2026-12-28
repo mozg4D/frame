@@ -1567,7 +1567,7 @@ private:
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
-    void enforceHistoryBudget(const HistoryEntry* protectedTail = nullptr);
+    void enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch = nullptr);
     void insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat);
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);

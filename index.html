@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-h5eRAohVTRvH4r3HDzlGYoEtDI8INsAuF9v6de9BnIg=">
-<meta name="frame-version" content="2026 28 dec 16:42">
+<meta name="frame-wasm" content="sha256-QgNrSwuKu2yaCRSLEUWIQOQWyD7lqXHKhriUxIXlvo4=">
+<meta name="frame-version" content="2026 28 dec 17:05">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13685,6 +13685,8 @@ const FrameAuthorData=(()=>{
        // A batch can replay private changes while cancelling. It never
        // publishes an Undo. Invalidate field observations in the same epoch.
        if (globalThis.frameAtomicPending?.()) return this.changed(runtime);
+       // A staged group can still be reversed if the last inverse does not fit.
+       if (globalThis.frameEngine?.replayingHistoryGroup) return;
        if (!runtime) ++fileRevision;
        epoch = crypto.randomUUID();
        generation = 0;
@@ -14253,7 +14255,21 @@ window.FrameUVWindow=FrameUVWindow;
 const FramePlugins=(()=>{
   const entries=new Map(),types=new Map(),tagOwners=new Map(),errors=new Map();
   const hooks=()=>[...entries.values()].map(e=>e.editor).filter(Boolean);
+  const historyEvents=new Set();
+  function flushHistoryEvents(){
+    const pending=[...historyEvents];
+    historyEvents.clear();
+    for(const method of pending){
+      try{dispatch(method);}
+      catch(error){console.error('Plugin history hook failed',method,error);}
+    }
+  }
   function dispatch(method, ...args) {
+    // Rebind to the final rows, including a cancelled replay that reconstructed them.
+    if((method==='restored'||method==='frames')&&globalThis.frameEngine?.replayingHistoryGroup){
+      historyEvents.add(method);
+      return null;
+    }
     if (method === 'navigation')
       return Promise.all(hooks().map(hook => hook.navigation?.(...args))).then(
       hits => hits.reduce((best, hit) => Number.isFinite(hit?.depth) &&
@@ -15175,6 +15191,7 @@ return entry.pending;
     operations,
     parameterPatch,
     dispatch,
+    flushHistoryEvents,
     flush,
     hooks,
     ensureTag,
@@ -16887,36 +16904,43 @@ const frameHistoryBudget = (() => {
 })();
 window.frameUIUndoBytes=()=>[...undoStack,...redoStack].reduce((sum,s)=>sum+s.byteLength,0)+FramePluginRecords.bytes();
 function frameTrimUIUndo() {
-  if(window.frameEngine?.replayingHistoryGroup)return;
+  const transfer=arguments[0];
+  if(window.frameEngine?.replayingHistoryGroup&&!transfer)return;
   const batch=window.frameAtomicPending?.();
-  const evict=(stack,sequences)=>{
-    stack.shift();
-    const sequence=sequences.shift();
-    return window.frameEngine?.retireHistoryThrough?.(sequence,stack===undoStack);
-  };
-  if(!batch)while(undoStack.length>frameHistoryBudget.steps)evict(undoStack,frameUIUndoSequence);
-  const snapshotBytes = () => [...undoStack, ...redoStack].reduce((sum, s) => sum + s.byteLength, 0);
-  let total = window.frameUIUndoBytes(), limit = window.frameEngine?.reserveUIUndo?.(total) ??
-    frameHistoryBudget.bytes;
-  if (batch) {
-    if (total + batch.redoBytes > limit || snapshotBytes() + batch.redoBytes > frameHistoryBudget.uiBytes ||
-        undoStack.length - batch.uiStart > frameHistoryBudget.steps) batch.over = true;
+  const reserve=total=>window.frameEngine?.reserveUIUndo?.(total)??frameHistoryBudget.bytes;
+  const snapshotBytes=()=>[...undoStack,...redoStack].reduce((n,row)=>n+row.byteLength,0);
+  let total=window.frameUIUndoBytes(),limit=reserve(total);
+  if(batch){
+    if(total+batch.redoBytes>limit||snapshotBytes()+batch.redoBytes>frameHistoryBudget.uiBytes||
+       undoStack.length-batch.uiStart>frameHistoryBudget.steps)batch.over=true;
     return;
   }
-  // Reserving space can release an archived member of the same transaction.
+  // A reservation can retire an archived member of the same transaction.
   if(total>limit)total=window.frameUIUndoBytes();
-  for (const [stack, sequences] of [[undoStack, frameUIUndoSequence], [redoStack, frameUIRedoSequence]]) {
-    // Protect the most-recent just-undone entry on redoStack from immediate budget eviction (PWA-BUDGET-04).
-    const minKeep = stack === redoStack ? 1 : 0;
-    while (stack.length > minKeep && (snapshotBytes() > frameHistoryBudget.uiBytes || total > limit)) {
-      const mixed=evict(stack,sequences);
-      total = window.frameUIUndoBytes();
-      if(mixed)limit=window.frameEngine.reserveUIUndo(total);
+  const {steps,uiBytes}=frameHistoryBudget;
+  while(undoStack.length>steps||redoStack.length>steps||total>Math.min(limit,uiBytes)){
+    const other=total-snapshotBytes();
+    const capacity=Math.min(limit,uiBytes+other);
+    if(total<=capacity&&undoStack.length<=steps&&redoStack.length<=steps)break;
+    const keepUndo=transfer&&!transfer.back?transfer.count:0;
+    let keepRedo=transfer?.back?transfer.count:0;
+    if(!transfer&&redoStack.length){
+      // A later reservation must keep the whole most recently undone transaction.
+      keepRedo=1;
+      const group=window.frameHistoryGroup?.(frameUIRedoSequence.at(-1));
+      if(group)while(keepRedo<redoStack.length&&window.frameHistoryGroup(frameUIRedoSequence.at(-1-keepRedo))===group)keepRedo++;
     }
-  }
-  while (total > limit && window.frameEngine?.retirePluginHistory?.()) {
-    total = window.frameUIUndoBytes();
-    limit = window.frameEngine.reserveUIUndo(total);
+    const cut=globalThis.frameWasm.historyCut(undoStack.length,redoStack.length,keepUndo,keepRedo,steps,total,capacity);
+    if(cut){
+      const [stack,seq]=cut>0?[undoStack,frameUIUndoSequence]:[redoStack,frameUIRedoSequence];
+      const n=Math.abs(cut),through=seq[n-1];
+      stack.splice(0,n);
+      seq.splice(0,n);
+      window.frameEngine?.retireHistoryThrough?.(through,cut>0);
+    }else if(total<=limit||!window.frameEngine?.retirePluginHistory?.())break;
+    total=window.frameUIUndoBytes();
+    limit=reserve(total);
+    if(total>limit)total=window.frameUIUndoBytes();
   }
   FramePluginRecords.collect();
   window.frameEngine?.collectPolygonVersions?.();
@@ -17086,12 +17110,12 @@ async function frameUndoUI(back) {
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
   const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
   if (state.parentOnly || state.groupOnly || state.instanceEdit) {
-    const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes);
+    const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes, arguments[2]);
     frameHierarchySnapshots.add(reverse);
     from.pop();
     to.push(reverse);
     b.push(a.pop() || 0);
-    frameTrimUIUndo();
+    if (!arguments[2]) frameTrimUIUndo();
     return;
   }
   FrameAuthorData.preflightHistory(state);
@@ -17114,6 +17138,7 @@ async function frameUndoUI(back) {
       reverse = FrameHash.snapshot(opposite);
     }
   }
+  if (arguments[2]) reverse = arguments[2](reverse);
   from.pop();
   to.push(reverse);
   if (state.parentEdits || state.groupEdits) frameHierarchySnapshots.add(reverse);
@@ -17135,7 +17160,7 @@ async function frameUndoUI(back) {
       back ? removal : framePruneTextureCards(opposite.materials, opposite.nodes)
     );
   }
-  frameTrimUIUndo();
+  if (!arguments[2]) frameTrimUIUndo();
 }
 function history(back){if(window.frameEngine?.scene)return (back?window.frameEngine.undoEdit():window.frameEngine.redoEdit()).catch(fileOperationError);frameUndoUI(back);}
 
@@ -38380,6 +38405,11 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return result;
       }finally{ex.frame_wasm_free(ptr);}
     },
+    historyCut(undo,redo,keepUndo,keepRedo,steps,bytes,limit){
+      requireReady();
+      const n=ex.frame_wasm_history_cut_v1(undo,redo,keepUndo,keepRedo,steps,bytes,limit);
+      return n===-2147483648?null:n;
+    },
     historyOrder(back,records,ui,metadata){
       requireReady();
       const n=records.length,bytes=20*n;
@@ -44773,7 +44803,7 @@ window.frameEngine=(()=>{
     function notifyTransformUI(scope=null,hud=false){coordinateCache=null;
       const repeated=hud&&previousTransformNotice?.epoch===poseEpoch&&previousTransformNotice.scene===scene;if(repeated)scope=previousTransformNotice.scope;
       previousTransformNotice={scope,epoch:poseEpoch,scene};FramePlugins.dispatch('frames');window.dispatchEvent(new CustomEvent('frame-engine-transform',{detail:{scope,hud,repeated}}));
-      if(!repeated&&typeof editDrag!=='undefined'&&!editDrag&&typeof gizmoSession!=='undefined'&&!gizmoSession&&globalThis.frameProgramNotifyChange){const sc=scope?.owners?[...scope.owners]:(scope&&typeof scope[Symbol.iterator]==='function'?[...scope]:null);globalThis.frameProgramNotifyChange({type:'transform',reason:hud?'hud':'transform',objects:sc});}
+      if(!repeated&&typeof editDrag!=='undefined'&&!editDrag&&typeof gizmoSession!=='undefined'&&!gizmoSession&&globalThis.frameProgramNotifyChange&&!globalThis.frameEngine?.replayingHistoryGroup){const sc=scope?.owners?[...scope.owners]:(scope&&typeof scope[Symbol.iterator]==='function'?[...scope]:null);globalThis.frameProgramNotifyChange({type:'transform',reason:hud?'hud':'transform',objects:sc});}
     }
     function transformPoseScope(before,roots){
       if(!before.hashes||scene.meshes.length<256)return null;flushReplicaPublication();
@@ -56966,7 +56996,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     function canonicalMeshIndices(){const indices=new Map();for(let i=0;i<scene.meshes.length;i++){const mesh=scene.meshes[i];if(!mesh.replicaMatrix)indices.set(mesh.hashId,i);}return indices;}
     function notifyObjects(runtime = false, primary, reuseFrom, plainGroups = false) {
-      FrameAuthorData.changed(runtime);
+      if(!globalThis.frameEngine?.replayingHistoryGroup)FrameAuthorData.changed(runtime);
       const indices = canonicalMeshIndices();
       window.dispatchEvent(new CustomEvent('frame-engine-objects',
           {
@@ -56982,7 +57012,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         appearanceSignature = '';
         syncMaterials();
       }
-      if(!runtime)globalThis.frameProgramNotifyChange?.({type:'objects',reason:'objects'});
+      if(!runtime&&!globalThis.frameEngine?.replayingHistoryGroup)globalThis.frameProgramNotifyChange?.({type:'objects',reason:'objects'});
     }
     async function restoreStructure(objects, selection, preserveCameras = false, runtime = false, primary, copiedMeshes = null) {
       FrameAuthorData.reset(runtime);
@@ -57724,8 +57754,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         discardRecord(action.geometry);
       }
     }
-    function reserveArchiveBytes(bytes,preserveRedo=false){
+    function reserveArchiveBytes(bytes,preserveRedo=false,staged=false){
       const over=()=>undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT;
+      if(staged)return !over();
       while(undoRAM.length&&evictableHistory(undoRAM[0])&&over())retireHistoryItem(undoRAM);
       while(!preserveRedo&&metaRedo.length&&evictableHistory(metaRedo[0])&&over())retireHistoryItem(metaRedo);
       return !over();
@@ -57800,10 +57831,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     // Prepare admitted CPU archives before document mutation. A null result keeps
     // the GPU-only fallback synchronous until undoObjectCopy takes ownership.
-    function prepareObjectCopyArchive(action){
+    function prepareObjectCopyArchive(action,staged){
       if(action.archive)return null;
       const gpu=renderer,epoch=gpu.historyEpoch||0,bytes=action.created.reduce((sum,m)=>sum+(m.vertexCount*3+m.count)*4,0);
-      if(!reserveArchiveBytes(bytes))return null;
+      if(!reserveArchiveBytes(bytes,false,staged))return null;
       action.historyGPU=gpu;action.historyEpoch=epoch;undoReservedBytes+=bytes;action.archiveReserved=bytes;
       return (async()=>{
         try {
@@ -57861,31 +57892,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (back && live.length !== objects.length + copies.length) parentConflict();
       return {...(back ? action.before : action.after), objects, authorData: FrameAuthorData.root()};
     }
-    async function undoObjectCopy(action, before = action.before){
+    async function undoObjectCopy(action, before = action.before, staged = false){
       FrameAuthorData.history(before.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(before.objects,poseObjects());
-      const gpu=renderer,bytes=action.created.reduce((sum,m)=>sum+(m.vertexCount*3+m.count)*4,0);
-      if(!action.archive){
-        if(!reserveArchiveBytes(bytes))action.held=[...action.created];
-        else {
-          const arrays = [];
-          for (const m of action.created)
-            arrays.push({
-              hash: m.hashId,
-              paged: !!m.paged,
-              partOptions: m.partOptions,
-              crease: inheritCreaseSettings(m),
-              vertices: await nativeReadGPU(gpu, morphStates.get(m.hashId)?.base || m.positions,
-                m.vertexCount * 3
-              ),
-              indices: await nativeReadGPU(gpu, m.indices, m.count),
-              vertexCount: m.vertexCount,
-              triangleCount: m.triangleCount
-            });
-          action.archive = arrays;
-          action.archiveBytes = bytes;
-          undoBytes += bytes;
-        }
-      }
+      // Read back once, before the first write. Keep the original buffers
+      // until all inverses fit, or as the GPU fallback when RAM is full.
+      if(staged||!action.archive)action.held=action.created;
       const set = new Set(action.created);
       if(set.size)scene.meshes = scene.meshes.filter(m => !set.has(m));
       action.removed = [...set];
@@ -57911,7 +57922,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (action.held) {
         scene.meshes.push(...action.held);
         action.created = action.held;
-        action.held = null;
+        action.held = action.removed = null;
         FrameAuthorData.restoreRoot(after.authorData || null);
         await restoreStructure(after.objects, after.selection, true, false, after.primary, after.copyLinks?action.created:null);
         restoreFrames(after.frames, true, true);
@@ -58107,20 +58118,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return (admitted?enter():enqueueHistory(enter)).finally(()=>{historyRequests--;});
     }
     async function undoEdit(){
-      if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
-        return;
-      const stepUndo = async (kind,parentPlan) => {
-        coreNumeric = null;
-        if (kind==='geometry') FrameAuthorData.reset();
-        if (kind==='ui') {
-          undoBusy = true;
-          try {
-            await frameUndoUI(true, parentPlan); } finally {
-            undoBusy = false;
-            window.frameProgramRefresh?.('history-ready');
-          }
-          return true;
-        }
+      const recovery=arguments[0];
+      const stepUndo = async (kind,parentPlan,staging) => {
         if (kind==='metadata') {
           const metadata=metaUndo.at(-1);
           const before = metadata.after?.copyLinks ? copyTarget(metadata,true,parentPlan) : metadata.before;
@@ -58131,9 +58130,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
             const gpu = renderer, epoch = gpu.historyEpoch || 0;
             undoBusy = true;
             try {
-              const pending = prepareObjectCopyArchive(metadata);
+              const staged=staging&&!metadata.archive;
+              const pending = recovery ? null : prepareObjectCopyArchive(metadata,staged);
               if (pending) await pending;
-              await undoObjectCopy(metadata, before);
+              await undoObjectCopy(metadata, before, staged);
             } catch (error) {
               if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
                 metaUndo.push(metadata);
@@ -58142,7 +58142,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
             } finally {
               appearanceRestorePin = null;
               undoBusy = false;
-              window.frameProgramRefresh?.('history-ready');
             }
           } else if(metadata.position)restorePosition(metadata.position,true);
           else restoreFrames(metadata.before,true,metadata.after);
@@ -58179,28 +58178,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if (target?.metadataBytes) releaseMetadataAction(target);
           appearanceRestorePin = null;
           undoBusy = false;
-          window.frameProgramRefresh?.('history-ready');
           reportUndo();
           touchActivity();
         }
         return true;
       };
-      return transferHistory(true,stepUndo);
+      return transferHistory(true,stepUndo,recovery);
     }
     async function redoEdit(){
-      if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
-        return;
       const stepRedo = async (kind,parentPlan) => {
-        coreNumeric = null;
-        if (kind==='ui') {
-          undoBusy = true;
-          try {
-            await frameUndoUI(false, parentPlan); } finally {
-            undoBusy = false;
-            window.frameProgramRefresh?.('history-ready');
-          }
-          return true;
-        }
         const next=metaRedo.at(-1);
         const after = next?.after?.copyLinks ? copyTarget(next,false,parentPlan) : next?.after;
         if (next?.copy) FrameAuthorData.preflightObjects(after, poseObjects());
@@ -58220,7 +58206,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
             } finally {
               appearanceRestorePin = null;
               undoBusy = false;
-              window.frameProgramRefresh?.('history-ready');
             }
           } else if(action.position)restorePosition(action.position,false);
           else restoreFrames(action.after,true,action.before);
@@ -58257,7 +58242,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
         } finally {
           appearanceRestorePin = null;
           undoBusy = false;
-          window.frameProgramRefresh?.('history-ready');
           const live = !record.gpu || record.gpu === renderer && (record.historyEpoch || 0) === (renderer.historyEpoch ||
               0);
           if (!restoring && live) metaRedo.push(action);
@@ -58272,7 +58256,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
         return true;
       };
-      return transferHistory(false,stepRedo);
+      return transferHistory(false,stepRedo,arguments[0]);
     }
     function historySchedule(back){
       const seq=back?frameUIUndoSequence:frameUIRedoSequence,meta=back?metaUndo:metaRedo,records=[];
@@ -58294,30 +58278,101 @@ fn occupied(p:vec2i,channel:u32)->bool{
         i=>(i===undoRAM.length?undoGPU:undoRAM[i]).sequence);
       return records.length?FrameWasmCore.historyOrder(back,records,ui,metadata):records;
     }
-    async function transferHistory(back,step){
+    async function transferHistory(back,step,recovery){
+      if(!recovery&&(editDrag||gizmoSession||editFinishing||undoBusy||button.disabled))return;
       const steps=historySchedule(back);
       if(!steps.length)return;
       const group=steps[0].group,plan=prepareHistoryReplay(back,steps);
-      // A reverse snapshot can be larger. Defer trimming until every
-      // admitted record has moved to the opposite branch.
-      let changed=false;
+      if(recovery&&(steps.length!==recovery.moved||group!==recovery.group))
+        throw Object.assign(Error('Stale inverse history group'),{code:'HISTORY_CONFLICT'});
+      const batch=window.frameAtomicPending?.();
+      // Only the active transaction is irreducible. Older records on either
+      // side can be retired after a successful exchange. A rejected transfer
+      // must leave both sides and their original binary snapshots intact.
+      const originals=[],pins=[];
+      let uiBytes=0,uiCount=0,external,moved=0;
+      const held=group&&!recovery&&!batch&&steps.some(row=>row.kind==='ui')
+        ?steps.filter(row=>row.kind!=='ui').map(({kind,index})=>kind==='metadata'?
+          (back?metaUndo:metaRedo)[index]:undoRAM[index]||undoGPU):[];
+      const cold=back?held.filter(item=>item.copy&&!item.archive):[];
+      const admit=reverse=>{
+        if(recovery)return recovery.originals.pop();
+        if(external===undefined)external=window.frameUIUndoBytes()-
+          [...undoStack,...redoStack].reduce((n,row)=>n+row.byteLength,0);
+        uiBytes+=reverse.byteLength;
+        uiCount++;
+        let fixed=external+undoReservedBytes;
+        if(uiBytes+fixed+undoBytes>RAM_UNDO_LIMIT){
+          for(const row of held){
+            const record=row.geometry||row;
+            fixed+=(row.metadataBytes||0)+(row.archive?row.archiveBytes:0)+
+              (row.geometry?record.metadataBytes||0:0)+(record.ram?record.bytes:0);
+          }
+        }
+        const capacity=Math.min(frameHistoryBudget.uiBytes,Math.max(0,RAM_UNDO_LIMIT-fixed));
+        if(FrameWasmCore.historyCut(uiCount,0,uiCount,0,frameHistoryBudget.steps,uiBytes,capacity)===null)
+          throw Object.assign(Error('The complete history inverse exceeds the RAM budget.'),{code:'HISTORY_BUDGET'});
+        if(group){
+          const target=(back?undoStack:redoStack).at(-1);
+          originals.push(target);
+          if(!frameHistoryPins.has(target)){frameHistoryPins.add(target);pins.push(target);}
+        }
+        return reverse;
+      };
       if(group)replayingHistoryGroup=group;
       try{
         for(const {kind,sequence} of steps){
           const top=kind==='ui'?window.frameHistorySequence(back):
             kind==='metadata'?(back?metaUndo:metaRedo).at(-1)?.sequence:(undoGPU||undoRAM.at(-1))?.sequence;
           if(top!==sequence)throw Object.assign(Error('Stale history record'),{code:'HISTORY_CONFLICT'});
-          if(!await step(kind,plan))break;
-          changed=true;
+          coreNumeric=null;
+          if(kind==='ui'){
+            undoBusy=true;
+            try{await frameUndoUI(back,plan,batch?undefined:admit);}
+            finally{undoBusy=false;}
+          }else{
+            if(back&&kind==='geometry')FrameAuthorData.reset();
+            if(!await step(kind,plan,cold.length>0))break;
+          }
+          moved++;
         }
+        if(!recovery&&(group||uiCount)){
+          for(const record of pins)frameHistoryPins.delete(record);
+          pins.length=0;
+          frameTrimUIUndo({back,count:uiCount});
+          for(const item of cold)if(item.held&&item.archive){
+            for(const mesh of item.held)disposeMesh(mesh);
+            item.held=null;
+          }
+        }
+      }catch(error){
+        if(!batch&&!recovery&&group&&moved&&error.code==='HISTORY_BUDGET'){
+          for(const item of cold)if(item.archive){
+            undoBytes-=item.archiveBytes;
+            item.archive=null;
+            item.archiveBytes=0;
+          }
+          const prefix={group,moved,originals};
+          if(!await (back?redoEdit(prefix):undoEdit(prefix))||originals.length)
+            throw Object.assign(Error('History recovery incomplete'),{code:'HISTORY_CONFLICT'});
+          await selectionQueue;
+        }
+        throw error;
       }finally{
-        if(group){
-          replayingHistoryGroup=0;
-          frameTrimUIUndo();
+        for(const record of pins)frameHistoryPins.delete(record);
+        if(!recovery){
+          if(group){
+            replayingHistoryGroup=0;
+            FramePlugins.flushHistoryEvents();
+          }
+          window.frameProgramRefresh?.('history-ready');
         }
       }
-      if(changed&&!globalThis.__frameSuppressHistoryEvent)globalThis.frameProgramNotifyHistory?.(back?'undo':'redo');
-      return changed;
+      if(moved&&!recovery&&!globalThis.__frameSuppressHistoryEvent){
+        if(group)FrameAuthorData.reset();
+        globalThis.frameProgramNotifyHistory?.(back?'undo':'redo');
+      }
+      return !!moved;
     }
 
     function historyStatus(){
@@ -65275,7 +65330,7 @@ state.pending = false; }
       if(!next)parentConflict();
       return next;
     }
-    function exchangeHierarchyEdit(state,writes){
+    function exchangeHierarchyEdit(state,writes,admit){
       let reverse;
       frameUITransaction++;
       try{
@@ -65289,6 +65344,7 @@ state.pending = false; }
         }else if(state.instanceEdit){
           reverse=hierarchySnapshot({instanceEdit:state.instanceEdit});
         }else reverse=parentSnapshot(state.parentEdits,order,state.fold?.hash);
+        if(admit)reverse=admit(reverse);
         // A refused replay must keep both the field epoch and the file revision.
         // Full UI snapshots reset them in restore() after preflight.
         FrameAuthorData.reset();
@@ -72477,7 +72533,7 @@ return splinePipelinePromise;
     }
     function setSplineError(hash,message){canvas.dataset.splineError=JSON.stringify({hash,message});}
     function reserveUIUndo(bytes) {
-      while (!window.frameAtomicPending?.() && undoRAM.length && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
+      while (undoRAM.length && evictableHistory(undoRAM[0]) && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
         if(retireHistoryItem(undoRAM))bytes=window.frameUIUndoBytes();
       }
       return Math.max(0, RAM_UNDO_LIMIT - undoBytes - undoReservedBytes);
@@ -79506,8 +79562,8 @@ return splinePipelinePromise;
         )
       ),
       retirePluginHistory: () => {
-        const stack = metaUndo.length ? metaUndo : metaRedo;
-        if (!stack.length) return false;
+        const stack = [metaUndo,metaRedo].find(rows=>rows.length&&evictableHistory(rows[0]));
+        if (!stack) return false;
         retireHistoryItem(stack);
         return true;
       }, detachInstances, pluginPivot: hash => Array.from(objectPivot(hash)),

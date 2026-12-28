@@ -400,6 +400,19 @@ export async function wasmContractMatrix() {
     equalBytes(write(rows),bytes,'valid retry after malformed suffix');
   });
 
+  await check('History step and byte pressure preserve complete transaction suffixes',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    for(const [args,cut] of [
+      [[2,3,2,3,3,1024,1024],0],[[2,3,2,3,3,1025,1024],null],
+      [[5,5,2,1,5,1025,1024],1],[[2,5,2,3,5,1025,1024],-1],
+      [[7,8,1,2,5,8,1024],2],[[5,8,2,1,5,8,1024],-3],
+      [[5,3,6,2,7,8,1024],null],[[5,8,1,7,5,8,1024],null],
+      [[0,0,0,0,500,2**40+1,2**40],null],[[1,0,0,0,500,2**40+1,2**40],1]
+    ])assert.equal(core.historyCut(...args),cut);
+    for(const n of [NaN,Infinity,-1,1.5,2**53])
+      assert.equal(api.exports.frame_wasm_history_cut_v1(1,0,0,0,1,n,1),-2147483648);
+  });
+
   await check('History order, split journals, invalid serials and exact sequence IDs above 32 bits', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     const base=2**42;

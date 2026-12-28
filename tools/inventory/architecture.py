@@ -64,6 +64,7 @@ DECISIONS = {
     'portable Scene Doc replacement guard': 'docEdit',
     'portable Scene Doc reference scanner': 'docRefs',
     'portable Scene Doc reference status': 'docStatus',
+    'portable history retention': 'historyCut',
     'portable Scene Doc append policy': 'docAppend',
 }
 COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
@@ -110,6 +111,13 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bd', WEB, 'if(!reserveArchiveBytes(bytes))action.held=[...action.created];', 'Second GPU copy readback path after archive admission'),
+    ('U3bd', 'native/src/scene/scene_history.cpp', 'item.stashedMeshTriMats = cm.triMaterialIds;', 'Unreachable second desktop mesh snapshot during transfer'),
+    ('U3bd', 'native/src/scene/scene_history.cpp', '&stack.back() == protectedTail', 'Tail pointer invalidated by stack compaction'),
+    ('U3bd', WEB, 'const minKeep = stack === redoStack ? 1 : 0;', 'Single UI slot protection for a grouped inverse'),
+    ('U3bd', WEB, 'while(undoStack.length>frameHistoryBudget.steps)evict(undoStack,frameUIUndoSequence)', 'Web-only UI history step retirement'),
+    ('U3bd', 'native/src/scene/scene_history.cpp', 'auto trimStepCap = [&](std::vector<HistoryEntry>& stack)', 'Separate desktop branch step trim'),
+    ('U3bd', 'native/src/scene/scene_history.cpp', 'if (evictableCount(undoStack_) > 0u)', 'Desktop-only branch priority'),
     ('U3bc', WEB, "status: !rows[i+3] ? 'invalid' : !count ? 'missing'", 'Separate web documentation status decision'),
     ('U3bc', 'native/src/editor/frame_ai_views.cpp', 'const auto* status = !ref.id ? "invalid"', 'Separate desktop documentation status decision'),
     ('U3bc', 'native/src/editor/frame_ai_views.cpp', 'hash::fromUtf16(doc::Text(text).subspan(', 'Per-reference transcoding in desktop inspection'),

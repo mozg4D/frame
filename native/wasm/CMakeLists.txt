@@ -202,6 +202,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_transform_v1
     _frame_wasm_author_plan_replace_v1
     _frame_wasm_history_order_v1
+    _frame_wasm_history_cut_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
     _frame_wasm_write_owner_links_v1

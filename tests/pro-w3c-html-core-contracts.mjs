@@ -906,7 +906,7 @@ function historyChecks() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    Object.assign(e, {undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+    Object.assign(e, {frameWasm, undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
       transformSequence: 0, disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;

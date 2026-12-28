@@ -214,6 +214,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owners_v1(uint8_t* data, uint32_t byt
     return ok ? bytes / 2 : 0;
 }
 
+// Positive counts retire an Undo prefix, negative counts retire Redo.
+// Zero keeps both. INT32_MIN refuses a cut through a protected transfer.
+FRAME_WASM_EXPORT int32_t frame_wasm_history_cut_v1(uint32_t undo, uint32_t redo,
+        uint32_t keepUndo, uint32_t keepRedo, uint32_t steps, double bytes, double limit) {
+    const auto size = [](double n) {
+        return n >= 0 && n <= 9007199254740991. && n == std::trunc(n);
+    };
+    if (undo > INT32_MAX || redo > INT32_MAX || !size(bytes) || !size(limit)) return INT32_MIN;
+    const auto cut = editor::historyCut({undo, keepUndo}, {redo, keepRedo}, steps,
+                                        static_cast<uint64_t>(bytes), static_cast<uint64_t>(limit));
+    using enum editor::HistoryAction;
+    if (cut.action == Blocked) return INT32_MIN;
+    const auto n = static_cast<int32_t>(cut.count);
+    return cut.action == RetireRedo ? -n : n;
+}
+
 // Three top runs of (sequence, transaction) Float64 pairs, then one
 // uint32_t of scratch per pair. Replace the input prefix with ordered
 // record indices only after the complete transaction is admitted.

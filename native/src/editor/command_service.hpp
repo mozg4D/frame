@@ -21,6 +21,17 @@ struct ReplayOrder {
 ReplayOrder replayOrder(size_t size, bool undo, std::span<const HistoryKey> keys = {},
                         std::span<uint32_t> index = {}, size_t ui = 0, size_t metadata = 0);
 
+// A host counts storage records. The protected suffix spans the complete
+// inverse of a transfer, even when one transaction occupies several slots.
+struct HistoryBranch { size_t count, keep; };
+enum class HistoryAction : uint8_t { Keep, RetireUndo, RetireRedo, Blocked };
+struct HistoryCut {
+    HistoryAction action;
+    size_t count = 0, available = 0;
+};
+HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo, size_t steps,
+                      uint64_t bytes, uint64_t limit);
+
 // Numeric values are part of the versioned WASM ABI.
 enum class Operation : uint32_t {
     Ungroup = 1, Batch = 2, Group = 3, Create = 4, Update = 5,

@@ -589,7 +589,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     """Check desktop decisions plus exported, referenced WASM adapters after LTO."""
     # Report folded wrappers with the exact surviving consumer or template.
     scanner = 'frame::doc::references' if 'frame::doc::references' in pc else 'frame::doc::referencesIn'
-    folded_doc = {
+    folded_guards = {
+        'historyCut': {'frame::SceneStore::transferHistory', 'frame::SceneStore::enforceHistoryBudget'},
         'docRefs': {'frame::doc::referencesIn'},
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
         'docStatus': {scanner, 'frame::SceneDocStore::utf16CodeUnitCount'},
@@ -602,6 +603,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
                     'frame_wasm_doc_v1', 'documentation.cpp'),
         'docRefs': ('frame::doc::references', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                     'frame_wasm_doc_v1', 'documentation.cpp'),
+        'historyCut': ('frame::editor::historyCut', 'frame::SceneStore::enforceHistoryBudget',
+                       'frame_wasm_history_cut_v1', 'command_service.cpp'),
         'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                       'frame_wasm_doc_status_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
@@ -637,13 +640,13 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
             for helper in ('remapAuthorRefsArray', 'orderAuthorRecordFields'):
                 if 'frame::editor::author::' + helper not in pc & web:
                     raise ValueError('Missing author merge component ' + helper)
-        support = folded_doc.get(key) if fn not in pc else None
+        support = folded_guards.get(key) if fn not in pc else None
         if (obj not in objects or consumer not in pc or abi not in linked or
                 (fn not in pc and not folded and not (support and support <= pc))):
             raise ValueError('Missing final transfer link for ' + key)
         proof[key] = dict(desktop=fn + ('::<usage check>' if folded else ''), caller=consumer,
                           wasmExport=abi, wasmStandalone=fn in web)
-        if key in folded_doc:
+        if key in folded_guards:
             proof[key].update(desktopStandalone=fn in pc, supportingSymbols=sorted(support or ()))
     if not proof['docRefs']['wasmStandalone']:
         raise ValueError('Missing document parser shared by Web inspection and Merge')

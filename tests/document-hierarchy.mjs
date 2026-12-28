@@ -2238,6 +2238,92 @@ export async function groupAnchorReplay(page){
   return states;
 }
 
+// Charge an unrelated reservation without allocating a GiB. The binary
+// receipts, mixed selection, inverse sizes and memory policy are production.
+export async function historyInverseBoundary(page){
+  const {rows,cold}=await page.evaluate(async()=>{
+    const call=(n,a={})=>frameAI.call(n,a),history=action=>call('edit.history',{action});
+    const rows=[];
+    let cold;
+    for(const kind of ['name','create','group','position','copy','mesh']){
+      await call('scene.new');
+      const {hash:id}=kind==='mesh'
+        ?await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]})
+        :await call('scene.create',{type:'group',name:'A'});
+      await history('clear');
+      const name={name:'scene.update',args:{id,name:'Long '+'Y'.repeat(80)}};
+      const create={name:'scene.create',args:{type:'group',name:'B'}};
+      const edit=kind==='copy'||kind==='mesh'?{name:'scene.duplicate',args:{ids:[id]}}:
+        {name:'transform.set',args:{ids:[id],channel:'position',axis:0,coordinates:'world',value:42.25}};
+      if(kind==='name'||kind==='create'){
+        const op=kind==='name'?name:create;
+        await call(op.name,op.args);
+      }else{
+        const result=await call('api.batch',{atomic:true,commands:kind==='group'?[name,create]:[name,edit,create]});
+        if(!result.ok)throw Error(JSON.stringify(result));
+      }
+      const read=async()=>{
+        const {objects,selection}=await call('scene.inspect'),status=await history('status');
+        return {objects:objects.map(n=>[n.hash,n.parent,n.name,n.worldMatrix]),selection,status,
+          sequences:[[...frameUIUndoSequence],[...frameUIRedoSequence]],pins:frameHistoryPins.size,
+          epoch:FrameAuthorData.epoch,generation:FrameAuthorData.generation,revision:FrameAuthorData.fileRevision};
+      };
+      const charge=async(action,bytes)=>{
+        const original=window.frameUIUndoBytes,notices=[];
+        const events=['frameProgramNotifyHistory','frameProgramNotifyChange'],saved=events.map(k=>window[k]);
+        events.forEach((k,i)=>window[k]=(...args)=>{notices.push(k);return saved[i]?.(...args);});
+        window.frameUIUndoBytes=()=>original()+frameHistoryBudget.bytes-bytes;
+        try{return {result:(await history(action)).changed,notices};}
+        catch(e){return {result:e.code||e.message,notices};}
+        finally{window.frameUIUndoBytes=original;events.forEach((k,i)=>window[k]=saved[i]);}
+      };
+      if(kind==='mesh'){
+        // Admit the 48-byte readback, then reject the longer name.
+        const before=await read(),buffers=new Map(frameEngine.scene.meshes.map(m=>[m,m.positions]));
+        const refused=await charge('undo',before.status.historyBytes+160);
+        const active=frameEngine.scene.meshes;
+        cold={before,after:await read(),refused,count:buffers.size,
+          original:active.length===buffers.size&&active.every(m=>buffers.has(m)&&buffers.get(m)===m.positions)};
+      }
+      await history('undo');
+      const inverse=await read();
+      await history('redo');
+      const forward=await read();
+      for(const action of ['undo','redo']){
+        const target=action==='undo'?inverse:forward,limit=target.status.historyBytes;
+        const before=await read(),sources=[...undoStack,...redoStack],attempts=[];
+        for(let i=0;i<2;i++){
+          const refused=await charge(action,limit-1),after=await read();
+          const stack=[...undoStack,...redoStack];
+          attempts.push({refused,after,same:sources.length===stack.length&&stack.every((s,i)=>sources[i]===s)});
+        }
+        const exact=await charge(action,limit),after=await read();
+        rows.push({kind,action,before,attempts,exact,after,target});
+      }
+    }
+    return {rows,cold};
+  });
+  assert.deepEqual(cold.refused,{result:'HISTORY_BUDGET',notices:[]});
+  assert.deepEqual(cold.after,cold.before);
+  assert.equal(cold.count,2);
+  assert.equal(cold.original,true);
+  for(const {kind,action,before,attempts,exact,after,target} of rows){
+    const label=kind+' '+action;
+    for(const a of attempts){
+      assert.deepEqual(a.refused,{result:'HISTORY_BUDGET',notices:[]},label);
+      assert.deepEqual(a.after,before,label);
+      assert.ok(a.same,label+' keeps both original binary stacks');
+    }
+    assert.equal(exact.result,true,label);
+    const notices=kind==='name'||kind==='create'?exact.notices.filter(k=>k==='frameProgramNotifyHistory'):exact.notices;
+    assert.deepEqual(notices,['frameProgramNotifyHistory'],label);
+    for(const field of ['objects','selection','sequences','status','pins'])assert.deepEqual(after[field],target[field],label+' '+field);
+    assert.notEqual(after.epoch,before.epoch,label+' publishes once admitted');
+  }
+  console.log('PASS PWA',rows.length*2+1,'refused inverse reservations and',rows.length,'exact exchanges with cold GPU rollback');
+  return rows.length;
+}
+
 // Drive the real oldest-entry boundary or the one-step private fixture.
 // The parent and position of one atomic edit must retire together.
 export async function historyBoundary(page){

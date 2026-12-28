@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U3bc'
+STAGE = 'U3bd'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -234,7 +234,7 @@ def run(args):
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
                          'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
-                         'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
+                         'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                          'browserCopy', 'duplicateRows', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):
                 raise ValueError('Review changed U1 inventory: links.' + link_key)

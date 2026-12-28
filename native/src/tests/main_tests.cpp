@@ -24425,6 +24425,23 @@ static void testReplayAdmission(JobSystem& jobs) {
               (single || doc.snapshotEntity(c).local.packedMm()[9] == (redo ? 16. : 0.)),
               "Repair admits the same live transaction and keeps unrelated selection");
     }
+    {
+        using enum editor::HistoryAction;
+        const auto checkCut = [](editor::HistoryBranch undo, editor::HistoryBranch redo,
+                                 size_t cap, u64 used, editor::HistoryAction action,
+                                 size_t minimum, size_t maximum) {
+            const auto cut = editor::historyCut(undo, redo, cap, used, 1024);
+            return cut.action == action && cut.count == minimum && cut.available == maximum;
+        };
+        CHECK(checkCut({2, 2}, {3, 3}, 3, 1024, Keep, 0, 0), "Exact protected capacity");
+        CHECK(checkCut({2, 2}, {3, 3}, 3, 1025, Blocked, 0, 0), "No legal inverse at one byte over");
+        CHECK(checkCut({5, 2}, {5, 1}, 5, 1025, RetireUndo, 1, 3), "Byte pressure keeps the Undo suffix");
+        CHECK(checkCut({2, 2}, {5, 3}, 5, 1025, RetireRedo, 1, 2), "Protect an entire Redo group");
+        CHECK(checkCut({7, 1}, {8, 2}, 5, 8, RetireUndo, 2, 2), "Trim the exact Undo step overflow");
+        CHECK(checkCut({5, 2}, {8, 1}, 5, 8, RetireRedo, 3, 3), "Trim the exact Redo step overflow");
+        CHECK(checkCut({5, 6}, {3, 2}, 7, 8, Blocked, 0, 0), "Reject an inconsistent protected range");
+        CHECK(checkCut({5, 1}, {8, 7}, 5, 8, Blocked, 0, 0), "A transfer cannot be split at the step limit");
+    }
     for (const bool undo : {false, true}) {
         const auto empty = editor::replayOrder(0, undo);
         CHECK(!empty.count, "An empty branch has no replay steps");
@@ -24814,6 +24831,65 @@ static void testReplayAdmission(JobSystem& jobs) {
 
 static void testAtomicHistory(JobSystem& jobs) {
     testReplayAdmission(jobs);
+    // Charge a callback without allocating 256 MiB. The payload it accompanies
+    // grows on Undo. Four newer steps force the Redo vector to move and trim.
+    for (bool mesh : {false, true}) {
+        constexpr u64 cap = 256ull << 20;
+        u64 charge = 0;
+        enum Trial { Measure, OneShort, Exact };
+        for (auto trial : {Measure, OneShort, Exact}) {
+            SceneStore doc;
+            std::vector<CanonicalMesh> meshes(1);
+            doc.setCanonicalMeshesRef(&meshes);
+            HistoryEntry entry{};
+            if (mesh) {
+                meshes[0].materialPalette = {0};
+                meshes[0].triMaterialIds.assign(65536, 1);
+                EntityCreateDesc d{};
+                d.kind = EntityKind::Mesh;
+                d.meshIndex = 0;
+                entry.ops.emplace_back(HistoryEntityCreateOp{doc.snapshotEntity(doc.createEntity(d))});
+            } else {
+                AuthorEnvelope next{};
+                auto& r = next.records["bulk"];
+                r.id = "bulk";
+                r.payload.assign(131072, 'X');
+                doc.publishAuthorChange(&entry, {}, std::move(next), 4096);
+            }
+            doc.clearHistory();
+            int ran = 0;
+            HistoryCustomOp effect{};
+            effect.approxBytes = charge + (trial == OneShort);
+            effect.undoFn = [&] { ++ran; };
+            effect.redoFn = [&] { --ran; };
+            entry.ops.emplace_back(std::move(effect));
+            doc.commitHistory(std::move(entry));
+            if (trial == Measure) {
+                CHECK(doc.undo() && ran == 1, "Measure a growing inverse without pressure");
+                charge = cap - doc.historyBytes();
+                continue;
+            }
+            for (int i = 0; i < 4; ++i) {
+                HistoryEntry later{};
+                auto& op = std::get<HistoryCustomOp>(later.ops.emplace_back(HistoryCustomOp{}));
+                op.undoFn = [] {};
+                doc.commitHistory(std::move(later));
+            }
+            for (int i = 0; i < 4; ++i) CHECK(doc.undo(), "Seed Redo pressure");
+            const auto before = doc.historyBytes(), revision = doc.historyReplayRevision();
+            CHECK(doc.undoDepth() == 1 && doc.redoDepth() == 4 && before <= cap, "Pressure stays below cap before transfer");
+            if (trial == OneShort) {
+                CHECK(!doc.undo() && ran == 0 && doc.historyReplayRevision() == revision &&
+                      doc.undoDepth() == 1 && doc.redoDepth() == 4 && doc.historyBytes() == before,
+                      "Reject a growing inverse one byte over before callbacks and retirement");
+            } else {
+                CHECK(doc.undo() && ran == 1 && doc.redoDepth() == 1 && doc.historyBytes() == cap,
+                      "Exactly fitting inverse survives prefix removal and relocation");
+                CHECK(doc.redo() && !ran && doc.undoDepth() == 1 && doc.historyBytes() <= cap,
+                      "Reapply the intact transaction within its budget");
+            }
+        }
+    }
     using editor::executeFrameAiJson;
     for (int depth : {0, 99, 100, 101}) for (bool fail : {true, false}) {
         SceneStore sc;
