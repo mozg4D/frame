@@ -551,6 +551,37 @@ f64 projectedChordParameter(f64 t, f64 wa, f64 wb) {
     return a / (b + a);
 }
 
+bool pickProjectedChord(Vec2d cursor, Vec3d a, Vec3d b, bool ortho, f64 radius,
+                        f64 limit, ProjectedChordHit& hit) {
+    const f64 dx = b.x - a.x, dy = b.y - a.y;
+    const f64 x = cursor.x - a.x, y = cursor.y - a.y;
+    const f64 length2 = dx * dx + dy * dy;
+    const f64 t = length2 == 0.0 ? 0.0 : std::clamp((x * dx + y * dy) / length2, 0.0, 1.0);
+    const f64 ex = x - t * dx, ey = y - t * dy;
+    if (!(ex * ex + ey * ey <= radius * radius) || !(radius >= 0.0) ||
+        !std::isfinite(a.z) || !std::isfinite(b.z)) return false;
+    const f64 u = ortho ? t : projectedChordParameter(t, a.z, b.z);
+    if (!(u >= 0.0)) return false;
+    // The candidate can be several pixels off the ray. Compare it with
+    // mesh and curve hits in the camera's depth coordinate.
+    const f64 depth = std::lerp(a.z, b.z, u);
+    if (!(depth > 0.0 && depth < limit)) return false;
+    hit = {u, depth, std::hypot(ex, ey)};
+    return true;
+}
+
+NavigationHit navigationWinner(f64 mesh, f64 curve, f64 plugin) {
+    const auto depth = [](f64 z) {
+        return z > 0.0 && std::isfinite(z) ? z : std::numeric_limits<f64>::infinity();
+    };
+    mesh = depth(mesh);
+    curve = depth(curve);
+    plugin = depth(plugin);
+    if (std::isfinite(curve) && curve <= mesh && curve <= plugin) return NavigationHit::Curve;
+    if (std::isfinite(plugin) && plugin <= mesh) return NavigationHit::Plugin;
+    return std::isfinite(mesh) ? NavigationHit::Mesh : NavigationHit::Miss;
+}
+
 bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
                      f64 focal, f64 depth, CursorZoom& result) {
     if (!(size.x > 0 && size.y > 0 && zoom > 0 && requested > 0) ||

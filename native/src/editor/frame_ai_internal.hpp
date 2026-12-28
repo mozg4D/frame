@@ -145,16 +145,10 @@ bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32
 f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest);
 
 struct ScreenPickResult {
-    bool     hit        = false;
-    bool     isSpline   = false;
-    EntityId ownerId    = EntityId::invalid();
-    EntityId sourceId   = EntityId::invalid();
-    u32      meshIndex  = kInvalidU32;
-    u32      triIndex   = kInvalidU32;
-    u32      splineVert = kInvalidU32;
-    u32      splineSeg  = kInvalidU32;
-    Vec3d    worldPos{};
-    Vec3d    localPos{};
+    bool hit = false;
+    EntityId ownerId = EntityId::invalid();
+    u32 triIndex = kInvalidU32;
+    Vec3d worldPos{};
 };
 
 struct FrameAiSessionState;
@@ -164,7 +158,7 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                                      const FrameAiSessionState& state,
                                      f64 xCss,
                                      f64 yCss,
-                                     bool includeSplines = true);
+                                     SplinePick purpose);
 
 struct CollabRequestRecord {
     std::string signature;

@@ -930,7 +930,7 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                                      const FrameAiSessionState& state,
                                      f64 xCss,
                                      f64 yCss,
-                                     bool includeSplines) {
+                                     SplinePick purpose) {
     ScreenPickResult out{};
     if (!std::isfinite(xCss) || !std::isfinite(yCss)) return out;
 
@@ -1000,87 +1000,24 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                 const f64 t = dot(e2, q) * invDet;
                 if (t > minT && t < bestT) {
                     bestT = t;
-                    out.hit       = true;
-                    out.isSpline  = false;
-                    out.ownerId   = occ.ownerId;
-                    out.sourceId  = occ.sourceId;
-                    out.meshIndex = occ.meshIndex;
-                    out.triIndex  = ti;
-                    out.localPos  = lo + ld * t;
-                    out.worldPos  = rayO + rayD * t;
+                    out = {true, occ.ownerId, ti, rayO + rayD * t};
                 }
             }
         }
     }
 
-    if (includeSplines && !out.hit) {
-        f64 bestDistPx = 12.0;
-        const Vec2d qPx{xCss, yCss};
-        for (u32 i = 0; i < scene.count(); ++i) {
-            if (!scene.isSlotVisibleEffective(i)) continue;
-            const EntityId eid = scene.entityIds()[i];
-            const SplineNodeData* sd = scene.splineData(eid);
-            if (!sd || sd->cage.vertices.empty()) continue;
-            const Mat4d& wm = scene.worldTransforms()[i];
-            const auto& cage = sd->cage;
-            for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
-                const Vec3d wp = wm.transformPoint(cage.vertices[vi].pos);
-                Vec2f sp{};
-                if (!cam.projectWorldToScreen(wp, vw, vh, sp)) continue;
-                const f64 d = std::hypot(sp.x - qPx.x, sp.y - qPx.y);
-                if (d < bestDistPx) {
-                    bestDistPx     = d;
-                    out.hit        = true;
-                    out.isSpline   = true;
-                    out.ownerId    = eid;
-                    out.sourceId   = eid;
-                    out.splineVert = vi;
-                    out.splineSeg  = kInvalidU32;
-                    out.localPos   = cage.vertices[vi].pos;
-                    out.worldPos   = wp;
-                }
-            }
-            for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
-                const auto& seg = cage.segments[si];
-                if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
-                const Vec3d pa = cage.vertices[seg.a].pos;
-                const Vec3d pb = cage.vertices[seg.b].pos;
-                Vec2f prevSp{};
-                Vec3d prevWp{};
-                bool hasPrev = false;
-                constexpr int kSteps = 16;
-                for (int st = 0; st <= kSteps; ++st) {
-                    const f64 t = static_cast<f64>(st) / static_cast<f64>(kSteps);
-                    const Vec3d lp = spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t);
-                    const Vec3d wp = wm.transformPoint(lp);
-                    Vec2f sp{};
-                    const bool vis = cam.projectWorldToScreen(wp, vw, vh, sp);
-                    if (vis && hasPrev) {
-                        const f64 dx = sp.x - prevSp.x, dy = sp.y - prevSp.y;
-                        const f64 l2 = dx * dx + dy * dy;
-                        const f64 frac = l2 > 1e-12 ? std::clamp(((qPx.x - prevSp.x) * dx + (qPx.y - prevSp.y) * dy) / l2, 0.0, 1.0) : 0.0;
-                        const f64 px = prevSp.x + frac * dx, py = prevSp.y + frac * dy;
-                        const f64 d = std::hypot(qPx.x - px, qPx.y - py);
-                        if (d < bestDistPx) {
-                            bestDistPx     = d;
-                            out.hit        = true;
-                            out.isSpline   = true;
-                            out.ownerId    = eid;
-                            out.sourceId   = eid;
-                            out.splineVert = kInvalidU32;
-                            out.splineSeg  = si;
-                            out.localPos   = lp;
-                            out.worldPos   = prevWp + (wp - prevWp) * frac;
-                        }
-                    }
-                    prevSp = sp;
-                    prevWp = wp;
-                    hasPrev = vis;
-                }
-            }
-        }
+    const f32 px = static_cast<f32>(xCss), py = static_cast<f32>(yCss);
+    EntityId owner = EntityId::invalid();
+    if (purpose == SplinePick::Navigation && !scene.splineSlots().empty()) {
+        bool surface = false;
+        const auto point = cam.resolveSceneAnchor(scene, px, py, vw, vh, 1.0f,
+                                                  out.hit ? &out.worldPos : nullptr, surface, &owner);
+        if (surface && owner.isValid()) out = {true, owner, kInvalidU32, point};
+    } else if (purpose == SplinePick::Object && !out.hit) {
+        Vec3d point{};
+        if (pickVisibleSplineWorldPoint(scene, cam, vw, vh, px, py, 1.0f, purpose, point, nullptr, &owner))
+            out = {true, owner, kInvalidU32, point};
     }
-
     return out;
 }
 

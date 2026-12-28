@@ -33,6 +33,17 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
 // Equal weights are orthographic. Invalid or eye-crossing chords return -1.
 f64 projectedChordParameter(f64 t, f64 wa, f64 wb);
 
+// Screen XY and positive camera depth. A strict limit retains the first
+// chord when two projected samples have equal depth.
+struct ProjectedChordHit { f64 parameter, depth, distance; };
+bool pickProjectedChord(Vec2d cursor, Vec3d a, Vec3d b, bool ortho, f64 radius,
+                        f64 limit, ProjectedChordHit& hit);
+
+// Ignore absent or non-positive hits. Equal depth favors visible curves,
+// then overlaid plugin surfaces, then ordinary meshes.
+enum class NavigationHit : u32 { Miss, Mesh, Curve, Plugin };
+NavigationHit navigationWinner(f64 mesh, f64 curve, f64 plugin);
+
 // Pixel origin is the pane top-left. Pan is the translation applied in view
 // space. The host supplies its absolute zoom scale and clipping limits.
 struct CursorZoom {

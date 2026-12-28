@@ -408,11 +408,14 @@ class InventoryTests(unittest.TestCase):
 
     def test_zoom_links(self):
         pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor',
-              'frame::pickVisibleSplineWorldPoint', 'frame::projectedChordParameter', 'frame::navigationPlaneMm'}
-        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1', 'frame_wasm_chord_parameter_v1'}
+              'frame::pickVisibleSplineWorldPoint', 'frame::projectedChordParameter', 'frame::navigationPlaneMm',
+              'frame::pickProjectedChord', 'frame::navigationWinner', 'frame::ViewportCamera::resolveSceneAnchor'}
+        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1',
+               'frame_wasm_pick_chord_v1', 'frame_wasm_navigation_winner_v1'}
         objects = {'pure_math.cpp', 'viewport_camera.cpp'}
         proof = require_zoom_links(pc, set(), objects, abi, list(abi), abi)
-        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane', 'chordParameter'})
+        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane', 'chordParameter',
+                                      'navigationChord', 'navigationWinner'})
         for missing in abi:
             with self.assertRaises(ValueError):
                 require_zoom_links(pc, set(), objects, abi, list(abi), abi - {missing})

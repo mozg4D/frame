@@ -5194,6 +5194,64 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
             CHECK(curves.splineSlots() == std::vector<u32>{curves.toDense(other)} &&
                   length(hitAt(behind) - behind) < 1e-8, "Slot compaction and hidden splines keep the underlying hit");
         }
+        ProjectedChordHit chord{};
+        CHECK(pickProjectedChord({0, 0}, {-1, 0, 1}, {1, 0, 9}, false, 8, 10, chord) &&
+              std::abs(chord.parameter - 0.1) < 1e-12 && std::abs(chord.depth - 1.8) < 1e-12,
+              "Navigation recovers a perspective hit from the projected span");
+        CHECK(!pickProjectedChord({0, 0}, {0, -1, -1}, {0, 1, 3}, false, 8, 10, chord) &&
+              !pickProjectedChord({0, 0}, {8.01, -1, 1}, {8.01, 1, 1}, true, 8, 2, chord) &&
+              pickProjectedChord({0, 0}, {8, -1, 1}, {8, 1, 3}, true, 8, 3, chord) &&
+              chord.parameter == 0.5 && chord.depth == 2 && chord.distance == 8,
+              "Eye rejection and inclusive orthographic aperture");
+        CHECK(navigationWinner(1, 1, 1) == NavigationHit::Curve &&
+              navigationWinner(1, 2, 1) == NavigationHit::Plugin &&
+              navigationWinner(1, 2, 0) == NavigationHit::Mesh &&
+              navigationWinner(0, -1, std::numeric_limits<f64>::infinity()) == NavigationHit::Miss,
+              "Navigation compares live surfaces in one depth coordinate");
+        SceneStore offsetCurves;
+        const f64 focalPixels = 360.0 / std::tan(cam.fovYRad64() * 0.5);
+        const auto makeLine = [&](f64 dx, f64 z) {
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Spline;
+            const auto center = origin + forward * z + r * ((245.0 + dx) * z / focalPixels);
+            auto& cage = desc.splineData.cage;
+            cage.vertices = {{"A", center - up * 0.05}, {"B", center + up * 0.05}};
+            cage.segments = {{"AB", 0, 1, {}, {}}};
+            return offsetCurves.createEntity(desc);
+        };
+        const auto farId = makeLine(-2, 1.0005);
+        const auto nearId = makeLine(6, 1.0);
+        offsetCurves.evaluateHierarchy(jobs);
+        const auto back = origin + (forward + r * (245.0 / focalPixels)) * 1.1;
+        const auto front = origin + (forward + r * (245.0 / focalPixels)) * 0.9;
+        bool fromHit = false;
+        EntityId owner{};
+        const auto sample = [&](const Vec3d& mesh) {
+            return cam.resolveSceneAnchor(offsetCurves, 885, 360, 1280, 720, 1.0f, &mesh, fromHit, &owner);
+        };
+        CHECK(length(sample(back) - (origin + forward + r * (251.0 / focalPixels))) < 1e-8 &&
+              fromHit && owner == nearId, "A 6 pixel curve beats a 2 pixel curve 0.5 mm farther away at 10 km");
+        CHECK(length(sample(front) - front) < 1e-10 && !owner.isValid(), "Mesh occlusion clears a prior curve owner");
+        offsetCurves.setVisible(nearId, false);
+        CHECK(std::abs(dot(sample(back) - origin, forward) - 1.0005) < 1e-8 && owner == farId,
+              "Hidden curve yields the next visible owner");
+        ViewportCamera ortho(ViewKind::Right);
+        ortho.setOrthoCenterAndHalfHeight({10000.0, -10.0, 0}, 0.5);
+        Vec3d ox{}, oy{}, oz{};
+        ortho.basisFloat64(ox, oy, oz);
+        for (const f64 offset : {-0.02, 0.0, 0.02}) {
+            SceneStore lines;
+            const auto p = ortho.targetWorld() + oz * offset;
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Spline;
+            desc.splineData.cage.vertices = {{"A", p - oy * 0.2}, {"B", p + oy * 0.2}};
+            desc.splineData.cage.segments = {{"AB", 0, 1, {}, {}}};
+            const auto id = lines.createEntity(desc);
+            lines.evaluateHierarchy(jobs);
+            const auto found = ortho.resolveSceneAnchor(lines, 640, 360, 1280, 720, 1, nullptr, fromHit, &owner);
+            CHECK(fromHit && owner == id && length(found - p) < 1e-8,
+                  "Orthographic ray depth stays positive on and around the target plane");
+        }
         cam.setTargetAndAngles({2.0, 0.3, 0}, 0.0, kPiD/4, 2.0);
         const auto outside = cam.resolveNavigationAnchor(640, 360, 1280, 720, nullptr, false);
         CHECK(length(outside - cam.targetWorld()) < 1e-5 && !cam.hasRememberedSurface(),

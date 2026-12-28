@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-gSSChw+pYcqOwPMe1o4/ng07mIfTwMgV9j1XOhTy+e8=">
-<meta name="frame-version" content="2026 28 dec 15:05">
+<meta name="frame-wasm" content="sha256-a1aVohxRB1Dzt8x3eQLqvpJKIKJVqjGG6bkgVBrawCQ=">
+<meta name="frame-version" content="2026 28 dec 15:46">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -40097,7 +40097,25 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(!ex.frame_wasm_target_orient(paWorldPtr,pivot16?paPivotPtr:0,goal3?1:0,goal3?+goal3[0]:0,goal3?+goal3[1]:0,goal3?+goal3[2]:0,isCamera?1:0,paOutMatPtr))throw Error('orientTargetWorldFrame failed');
       return new Float64Array(mem.buffer,paOutMatPtr,16).slice();
     },
-    chordParameter(t,wa,wb){return ex.frame_wasm_chord_parameter_v1(t,wa,wb);},
+    navigationWinner(mesh,curve,plugin){return ex.frame_wasm_navigation_winner_v1(mesh,curve,plugin);},
+    pickChord(points,x,y,ortho,near,limit){
+      if(points.length<6||points.length%3)return null;
+      ensurePureAnimScratch(0,0,0);
+      const start=paFramesPtr>>>3,out=paCtrlPtr>>>3,step=3*(Math.floor(paFrameCap/3)-1);
+      let result=null;
+      // A shared endpoint joins consecutive scratch windows. Only a
+      // winning chord needs world-space interpolation on the host.
+      for(let i=0;i+3<points.length;i+=step){
+        const end=Math.min(points.length,i+step+3);
+        memF64.set(i||end!==points.length?points.subarray(i,end):points,start);
+        const j=ex.frame_wasm_pick_chord_v1(paFramesPtr,(end-i)/3,x,y,ortho?1:0,near,limit,paCtrlPtr);
+        if(j){
+          limit=memF64[out+1];
+          result={end:i/3+j,t:memF64[out],depth:limit,distance:memF64[out+2]};
+        }
+      }
+      return result;
+    },
     cursorZoom(ortho,x,y,w,h,zoom,requested,focal,depth){
       requireReady();stats.pureAnimOps++;ensurePureAnimScratch(0,0,0);
       if(!ex.frame_wasm_cursor_zoom_v1(ortho?1:0,x,y,w,h,zoom,requested,focal,depth,paCtrlPtr))return null;
@@ -55317,7 +55335,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               3.2 - orbitOffset[2] - near
             ]),
           direction: inverse([0, 0, -1]),
-          clip: [0, far - near]
+          near, clip: [0, far - near]
         };
       }
       return {origin,direction:inverse([ndcX*(rect.width/rect.height)/focal,ndcY/focal,-1]),clip:clippingPlanes()};
@@ -55746,7 +55764,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const {center,scale}=space,hasMeshes=space.meshes.some(m=>m.frameVisible!==false);
       const ray=(plugin||hasMeshes)&&cameraRay(x,y);
       const world=t=>ray.origin.map((v,i)=>(v+ray.direction[i]*t)/scale+center[i]);
-      const surface=plugin&&{depth:plugin.depth,point:world(plugin.depth)};
       const plan=wheel&&hasMeshes&&navigationScene;
       let sample,read;
       if(plan?.ready&&plan.scene===space&&plan.meshes===space.meshes&&plan.count===space.meshes.length&&
@@ -55767,16 +55784,21 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if(pick)read=navigationDepth(gpu,pick);
         else if(sample)sample.prime=false;
       }
-      const spline=splineNavigationPoint(x,y,hasMeshes&&isSurfaceShading(shadingMode));
-      const curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;
-      if(read===undefined)return curve?navigationHit(curve.point):navigationMiss(x,y);
-      const t=await read;
-      checkSession(gpu);
-      if(!current())return null;
-      if(sample?.prime&&performance.now()-sample.time>16.7)sample.prime=false;
-      if(curve&&curve.depth<=t)return navigationHit(curve.point);
-      if(!(t<Math.fround(ray.clip[1])))return curve?navigationHit(curve.point):navigationMiss(x,y);
-      return navigationHit(world(t));
+      const spline=splineNavigationPoint(x,y,hasMeshes&&isSurfaceShading(shadingMode),ray);
+      let depth=0;
+      if(read!==undefined){
+        const t=await read;
+        checkSession(gpu);
+        if(!current())return null;
+        if(sample?.prime&&performance.now()-sample.time>16.7)sample.prime=false;
+        if(t<Math.fround(ray.clip[1]))depth=t;
+      }
+      switch(FrameWasmCore.navigationWinner(depth,spline?.depth??0,plugin?.depth??0)){
+        case 1:return navigationHit(world(depth));
+        case 2:return navigationHit(spline.point);
+        case 3:return navigationHit(world(plugin.depth));
+        default:return navigationMiss(x,y);
+      }
     }
     function fallbackZoomPoint(x, y) {
       const curve = !frameViewKind(viewIndex) && splineNavigationPoint(x, y, isSurfaceShading(shadingMode));
@@ -72124,7 +72146,10 @@ return splinePipelinePromise;
       if(!plan.curves)prepareNavigationCurves(plan);const c=splineProjection(plan.curves,key,plan.curves.world);
       return queryNavigationTree(plan.curves.tree,n=>splineNavigationBoxHit(null,c,x,y,8,n,true));
     }
-    function splineNavigationPoint(x,y,skipCovered=false){if(!scene||!splineDisplays.size)return null;const ray=cameraRay(x,y),projectionKey=splineProjectionKey();let best=null,surfaces=null;
+    function splineNavigationPoint(x,y,skipCovered=false,ray=null){
+      if(!scene||!splineDisplays.size)return null;
+      const projectionKey=splineProjectionKey(),near=frameViewKind(viewIndex)?((ray||cameraRay(x,y)).near??0):0;
+      let best=null,surfaces=null;
       const p=navigationScene,plan=p?.ready&&p.scene===scene&&p.epoch===poseEpoch&&p.view===viewIndex&&p.meshes===scene.meshes&&p.count===scene.meshes.length?p:null;
       for (const d of navigationDisplays(x, y, projectionKey, plan)) {
         const owner = frameNodeByHash(d.hash);
@@ -72147,28 +72172,16 @@ return splinePipelinePromise;
             if(src&&d.ranges&&src.filled.size>=d.ranges.size)continue;
           }
         }
-        const m=objectWorld(d.hash);
         const cache = splineProjection(d, projectionKey);
         if (!splineNavigationBoxHit(d, cache, x, y, 8, undefined, true))
           continue;
         for (const [segment, samples] of navigationSegmentRows(d, cache, x, y)) {
-          const p = projectedSplineSegment(cache, segment, samples);
-          for (let i = 3; i < p.length; i += 3) {
-            const ax = p[i - 3], ay = p[i - 2], dx = p[i] - ax, dy = p[i + 1] - ay,
-              t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1))),
-              distance = Math.hypot(x - ax - t * dx, y - ay - t * dy);
-            if (distance > 8) continue;
-            const u = cache.ortho ? t : FrameWasmCore.chordParameter(t, p[i - 1], p[i + 2]);
-            if (u < 0) continue;
-            const a = FM.point(m, samples[i / 3 - 1].position), b =
-              FM.point(m, samples[i / 3].position), point = a.map((v, k) => v + (b[k] - v) * u),
-              normalized = point.map((v, k) => (v - scene.center[k]) * scene.scale),
-              depth = FM.dot(FM.sub(normalized, ray.origin), ray.direction) / FM.dot(ray.direction,
-              ray.direction
-            );
-            if (depth > 0 && (!best || depth < best.depth))
-              best = { point, depth, distance, hash: d.hash, segment };
-          }
+          const p=projectedSplineSegment(cache,segment,samples);
+          const hit=FrameWasmCore.pickChord(p,x,y,cache.ortho,near,best?.depth??Infinity);
+          if(!hit)continue;
+          const {end,t,depth,distance}=hit,m=cache.matrix||objectWorld(d.hash);
+          const a=FM.point(m,samples[end-1].position),b=FM.point(m,samples[end].position);
+          best={point:a.map((v,k)=>v+(b[k]-v)*t),depth,distance,hash:d.hash,segment};
         }
       }return best;
     }

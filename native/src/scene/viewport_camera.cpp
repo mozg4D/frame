@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 
 namespace frame {
@@ -336,17 +337,29 @@ bool pickVisibleSplineWorldPoint(const SceneStore& scene,
                                  Vec3d& outWorldPos,
                                  f32* outViewDepth,
                                  EntityId* outEntity) {
+    if (purpose == SplinePick::Ignore || scene.splineSlots().empty()) return false;
+    // Ray hits measure depth from the eye even in orthographic panes.
+    // The authoring projection reports offsets from the pane target.
+    const bool ortho = cam.isOrtho();
+    Vec3d right{}, up{}, forward{};
+    cam.basisFloat64(right, up, forward);
+    const Vec3d eyeMm = cam.positionWorld() * 1000.0;
+    const f64 scale = ortho ? cam.orthoHalfHeightMm() : std::tan(cam.fovYRad64() * 0.5);
+    const auto project = [&](Vec3d p) {
+        return projectPointMm(nullptr, p * 1000.0, ortho, eyeMm, right, up, forward, scale,
+                              0, 0, std::max(viewW, 1u), std::max(viewH, 1u), true, cam.farPlane() * 1000.0);
+    };
     const bool navigation = purpose == SplinePick::Navigation;
     const f32 maxDistPx = (navigation ? 8.0f : 12.0f) * std::max(uiScale, 1.0f);
     f32 bestDistPx = maxDistPx;
-    f32 bestDepth  = 1e30f;
+    f64 bestDepth = std::numeric_limits<f64>::infinity();
     bool found     = false;
     Vec3d bestW{};
     EntityId bestEntity = EntityId::invalid();
 
     // Navigation chooses the frontmost curve within the aperture. Selection
     // keeps the existing distance preference and its larger hit radius.
-    const auto accept = [&](f32 d, f32 depth) {
+    const auto accept = [&](f64 d, f64 depth) {
         if (navigation) return d <= maxDistPx && depth > 0 && (!found || depth < bestDepth);
         return d <= bestDistPx && (!found || depth < bestDepth - 1e-4f || d < bestDistPx - 0.5f);
     };
@@ -364,11 +377,15 @@ bool pickVisibleSplineWorldPoint(const SceneStore& scene,
         }
         const Mat4d& w = ws[i];
 
-        for (const auto& v : sd->cage.vertices) {
+        // Navigation uses the closest point on each projected span. Its
+        // endpoints already participate through clamping. Object selection
+        // also admits control points and retains its wider aperture.
+        if (!navigation || sd->cage.segments.empty()) for (const auto& v : sd->cage.vertices) {
             const Vec3d wp = w.transformPoint(v.pos);
-            Vec2f px{}; f32 depth = 0.0f;
-            if (!cam.projectWorldToScreen(wp, viewW, viewH, px, &depth)) continue;
-            const f32 d = std::hypot(px.x - lx, px.y - ly);
+            const auto p = project(wp);
+            if (!p.visible) continue;
+            const f64 depth = p.depthMm * 0.001;
+            const f32 d = static_cast<f32>(std::hypot(p.screen.x - lx, p.screen.y - ly));
             if (accept(d, depth)) {
                 bestDistPx = d;
                 bestDepth  = depth;
@@ -383,52 +400,55 @@ bool pickVisibleSplineWorldPoint(const SceneStore& scene,
             const Vec3d& pa = sd->cage.vertices[seg.a].pos;
             const Vec3d& pb = sd->cage.vertices[seg.b].pos;
             Vec3d prevW = w.transformPoint(pa);
-            Vec2f prevPx{}; f32 prevD = 0.0f;
-            bool prevOk = cam.projectWorldToScreen(prevW, viewW, viewH, prevPx, &prevD);
-            for (int s = 1; s <= kSteps; ++s) {
-                const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
-                const Vec3d curW = w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t));
-                Vec2f curPx{}; f32 curD = 0.0f;
-                const bool curOk = cam.projectWorldToScreen(curW, viewW, viewH, curPx, &curD);
-                if (prevOk && curOk) {
-                    const f32 abx = curPx.x - prevPx.x;
-                    const f32 aby = curPx.y - prevPx.y;
-                    const f32 l2  = abx * abx + aby * aby;
-                    const f32 u   = l2 > 1e-6f ? std::clamp(((lx - prevPx.x) * abx + (ly - prevPx.y) * aby) / l2, 0.0f, 1.0f) : 0.0f;
-                    const f32 qx  = prevPx.x + abx * u;
-                    const f32 qy  = prevPx.y + aby * u;
-                    const f32 d   = std::hypot(lx - qx, ly - qy);
-                    if (d <= (navigation ? maxDistPx : bestDistPx)) {
-                        const f64 local = cam.isOrtho() ? u : projectedChordParameter(u, prevD, curD);
-                        const f32 depth = static_cast<f32>(std::lerp(f64(prevD), f64(curD), local));
-                        if (local >= 0.0 && accept(d, depth)) {
-                            bestDistPx = d;
-                            bestDepth  = depth;
-                            bestW      = prevW + (curW - prevW) * local;
-                            bestEntity = ids[i];
-                            found      = true;
-                        }
-                    }
+            auto prev = project(prevW);
+            const Vec3d lastW = w.transformPoint(pb);
+            const auto last = project(lastW);
+            const bool straight = dot(seg.ha, seg.ha) == 0.0 && dot(seg.hb, seg.hb) == 0.0;
+            const int steps = straight && prev.visible && last.visible ? 1 : kSteps;
+            for (int j = 1; j <= steps; ++j) {
+                const Vec3d curW = j == steps ? lastW : w.transformPoint(
+                    spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, f64(j) / steps));
+                const auto cur = j == steps ? last :
+                    project(curW);
+                ProjectedChordHit hit{};
+                if (prev.visible && cur.visible &&
+                    pickProjectedChord({lx, ly}, {prev.screen.x, prev.screen.y, prev.depthMm * 0.001},
+                        {cur.screen.x, cur.screen.y, cur.depthMm * 0.001}, ortho,
+                        navigation ? maxDistPx : bestDistPx,
+                        navigation ? bestDepth : std::numeric_limits<f64>::infinity(), hit) &&
+                    (navigation || accept(hit.distance, hit.depth))) {
+                    bestDistPx = static_cast<f32>(hit.distance);
+                    bestDepth = hit.depth;
+                    bestW = prevW + (curW - prevW) * hit.parameter;
+                    bestEntity = ids[i];
+                    found = true;
                 }
-                prevW = curW; prevPx = curPx; prevD = curD; prevOk = curOk;
+                prevW = curW;
+                prev = cur;
             }
         }
     }
     if (found) {
         outWorldPos = bestW;
-        if (outViewDepth) *outViewDepth = bestDepth;
+        if (outViewDepth) *outViewDepth = static_cast<f32>(bestDepth);
         if (outEntity) *outEntity = bestEntity;
     }
     return found;
 }
 
 Vec3d ViewportCamera::resolveSceneAnchor(const SceneStore& scene, f32 px, f32 py, u32 viewW, u32 viewH,
-                                         f32 uiScale, const Vec3d* meshHit, bool& fromSurface) const {
+                                         f32 uiScale, const Vec3d* meshHit, bool& fromSurface,
+                                         EntityId* curveOwner) const {
     Vec3d curve{};
-    f32 depth{};
-    if (pickVisibleSplineWorldPoint(scene, *this, viewW, viewH, px, py, uiScale, SplinePick::Navigation, curve, &depth)) {
-        const f64 meshDepth = meshHit ? dot(*meshHit - positionWorld_, forward_) : -1.0;
-        if (!(meshDepth > 0.0 && meshDepth < depth)) meshHit = &curve;
+    EntityId owner = EntityId::invalid();
+    if (curveOwner) *curveOwner = EntityId::invalid();
+    if (pickVisibleSplineWorldPoint(scene, *this, viewW, viewH, px, py, uiScale,
+                                    SplinePick::Navigation, curve, nullptr, &owner)) {
+        const f64 meshDepth = meshHit ? dot(*meshHit - positionWorld_, forward_) : 0.0;
+        if (navigationWinner(meshDepth, dot(curve - positionWorld_, forward_), 0.0) == NavigationHit::Curve) {
+            meshHit = &curve;
+            if (curveOwner) *curveOwner = owner;
+        }
     }
     return resolveNavigationAnchor(px, py, viewW, viewH, meshHit, scene.count() > 0u, &fromSurface);
 }

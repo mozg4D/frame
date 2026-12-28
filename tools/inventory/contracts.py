@@ -818,14 +818,27 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function navigationMiss(', 'FrameWasmCore.navigationPlane(', 'ex.frame_wasm_navigation_plane_v1('),
         'Resolve a miss against the remembered surface plane or a finite ground guide in mm.', 'U3', 'shared')
     add('Cursor zoom', 'portable projected chord parameter',
-        locate(sources, math, 'f64 projectedChordParameter(') +
-        locate(sources, camera, 'bool pickVisibleSplineWorldPoint(', 'projectedChordParameter(u, prevD, curD)',
-               'Vec3d ViewportCamera::resolveSceneAnchor(') +
-        locate(sources, APP, 'cam.resolveSceneAnchor(', 'dCam.resolveSceneAnchor(') +
+        locate(sources, math, 'f64 projectedChordParameter(', 'projectedChordParameter(t, a.z, b.z)') +
         locate(sources, 'geometry/mesh_edit.cpp', 'projectedChordParameter(u, wa, wb)') +
-        locate(sources, adapter, 'frame_wasm_chord_parameter_v1(', 'frame::projectedChordParameter(') +
-        locate(sources, WEB, 'function splineNavigationPoint(', 'FrameWasmCore.chordParameter(', 'ex.frame_wasm_chord_parameter_v1('),
-        'Recover the local parameter of a projected chord after the host screens candidates.', 'U3', 'shared')
+        locate(sources, camera, 'pickProjectedChord(') +
+        locate(sources, adapter, 'frame_wasm_pick_chord_v1(', 'frame::pickProjectedChord(') +
+        locate(sources, WEB, 'FrameWasmCore.pickChord(', 'ex.frame_wasm_pick_chord_v1('),
+        'Recover the local parameter from a perspective screen fraction.', 'U3', 'shared')
+    add('Cursor zoom', 'portable navigation chord hit',
+        locate(sources, math, 'bool pickProjectedChord(') +
+        locate(sources, camera, 'bool pickVisibleSplineWorldPoint(', 'pickProjectedChord(') +
+        locate(sources, adapter, 'frame_wasm_pick_chord_v1(', 'frame::pickProjectedChord(') +
+        locate(sources, WEB, 'function splineNavigationPoint(', 'FrameWasmCore.pickChord(', 'ex.frame_wasm_pick_chord_v1('),
+        'Test the projected aperture and keep the nearest chord by camera depth.', 'U3', 'shared')
+    add('Cursor zoom', 'portable navigation surface priority',
+        locate(sources, math, 'NavigationHit navigationWinner(') +
+        locate(sources, camera, 'Vec3d ViewportCamera::resolveSceneAnchor(', 'navigationWinner(') +
+        locate(sources, APP, 'cam.resolveSceneAnchor(', 'dCam.resolveSceneAnchor(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'SplinePick::Navigation') +
+        locate(sources, 'editor/frame_ai_values.cpp', 'cam.resolveSceneAnchor(') +
+        locate(sources, adapter, 'frame_wasm_navigation_winner_v1(', 'frame::navigationWinner(') +
+        locate(sources, WEB, 'FrameWasmCore.navigationWinner(', 'ex.frame_wasm_navigation_winner_v1('),
+        'Resolve occlusion and ties between available mesh, curve and plugin hits.', 'U3', 'shared')
     add('Cursor zoom', 'host input, depth sampling and publication',
         locate(sources, APP, 'activeCam.zoomAtCursor(', 'dCam.zoomAtCursor(') +
         locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(',

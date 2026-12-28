@@ -123,7 +123,8 @@ public:
     Vec3d rememberedSurfacePoint() const { return rememberedSurface_; }
     void  resetSurfaceMemory();
     Vec3d resolveSceneAnchor(const SceneStore& scene, f32 px, f32 py, u32 viewW, u32 viewH,
-                             f32 uiScale, const Vec3d* meshHit, bool& fromSurface) const;
+                             f32 uiScale, const Vec3d* meshHit, bool& fromSurface,
+                             EntityId* curveOwner = nullptr) const;
     Vec3d resolveNavigationAnchor(f32 px,
                                   f32 py,
                                   u32 viewW,
@@ -241,7 +242,7 @@ private:
 };
 
 bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected);
-enum class SplinePick { Navigation, Object };
+enum class SplinePick { Navigation, Object, Ignore };
 bool pickVisibleSplineWorldPoint(const SceneStore& scene,
                                  const ViewportCamera& cam,
                                  u32 viewW,

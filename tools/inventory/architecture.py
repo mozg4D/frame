@@ -18,6 +18,8 @@ DECISIONS = {
     'portable cursor zoom': 'cursorZoom',
     'portable navigation plane': 'navigationPlane',
     'portable projected chord parameter': 'chordParameter',
+    'portable navigation chord hit': 'navigationChord',
+    'portable navigation surface priority': 'navigationWinner',
     'portable patch detail': 'patchDetail',
     'portable patch incident ranges': 'patchIncidence',
     'portable patch edge sampling': 'patchSampling',
@@ -105,6 +107,10 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ba', 'native/src/editor/frame_ai_values.cpp', 'if (includeSplines && !out.hit)', 'Separate desktop command spline pass after a mesh miss'),
+    ('U3ba', 'native/src/editor/frame_ai_values.cpp', 'out.worldPos   = prevWp +', 'Desktop command screen fraction used as a world interpolation weight'),
+    ('U3ba', WEB, 'const curve=surface&&(!spline', 'Browser-only navigation priority'),
+    ('U3ba', WEB, 'FrameWasmCore.chordParameter(', 'Individual perspective conversion call per qualifying chord'),
     ('U3az', 'native/src/scene/animation.cpp', 'liveCount + remaining - 1', 'Desktop-only backward merge of live and journal tracks'),
     ('U3az', WEB, 'frameChannels.has(n.nativeHash)', 'Hierarchy eligibility keyed by a native GUID instead of the UI owner'),
     ('U3az', WEB, 'keys:new Map(t.keys.map', 'Second deep copy of every restored key'),

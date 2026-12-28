@@ -72,8 +72,38 @@ FRAME_WASM_EXPORT int32_t frame_wasm_target_orient(const double* world16,
     return 1;
 }
 
-FRAME_WASM_EXPORT double frame_wasm_chord_parameter_v1(double t, double wa, double wb) {
-    return frame::projectedChordParameter(t, wa, wb);
+// Return the second endpoint index, or zero for no hit. Projected samples
+// share one bounded browser scratch window with the previous chord endpoint.
+FRAME_WASM_EXPORT uint32_t frame_wasm_pick_chord_v1(const double* points, uint32_t count,
+        double x, double y, int32_t ortho, double nearDepth, double limit, double* out3) {
+    if (count < 2 || !readableRange(points, count, 3 * sizeof(double), alignof(double)) ||
+        !writableRange(out3, 3, sizeof(double), alignof(double)) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(nearDepth) || !(limit > 0.0)) return 0;
+    const auto point = [&](uint32_t i) {
+        const double* p = points + 3 * i;
+        return frame::Vec3d{p[0], p[1], p[2] - nearDepth};
+    };
+    auto a = point(0);
+    frame::ProjectedChordHit hit{};
+    uint32_t result = 0;
+    for (uint32_t i = 1; i < count; ++i) {
+        const auto b = point(i);
+        if (frame::pickProjectedChord({x,y}, a, b, ortho != 0, 8.0, limit, hit)) {
+            result = i;
+            limit = hit.depth;
+        }
+        a = b;
+    }
+    if (result) {
+        out3[0] = hit.parameter;
+        out3[1] = hit.depth;
+        out3[2] = hit.distance;
+    }
+    return result;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_navigation_winner_v1(double mesh, double curve, double plugin) {
+    return static_cast<uint32_t>(frame::navigationWinner(mesh, curve, plugin));
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_cursor_zoom_v1(int32_t ortho, double x, double y,

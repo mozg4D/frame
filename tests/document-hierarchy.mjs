@@ -804,6 +804,89 @@ export async function animatedHierarchy(web,hosts,page){
   return checks;
 }
 
+// At the viewport edge the projected depth and the distance along an
+// off-axis ray disagree. Recover each hit from the requested screen offsets.
+export async function navigationHits(host,call,page=null){
+  const {save,history}=await import('./document-author-checks.mjs');
+  const line=(a,b)=>({version:2,approximation:{angle:10},next:8,vertices:{a,b},
+    segments:{s:{id:'s',a:'a',b:'b',ha:[0,0,0],hb:[0,0,0],soft:false,sequence:'q'}},
+    sequences:[{id:'q',closed:false,first:'a',segments:['s']}],freeHandles:{}});
+  await call('scene.new');
+  const camera=[0,0,1,0,0,0,0,0,0,0,-1000,1000,0,0,400,0,0,400,0,0,400,0,1,2,4,4,4];
+  const view=()=>call('view.set',{index:0,single:true,mode:'object',shading:'solid-isoparms',camera});
+  await view();
+  const project=async point=>(await call('view.project',{point})).screen;
+  const [cx,cy]=await project([0,0,0]),f=(await project([500,0,0]))[0]*2-2*cx;
+  assert(f>0);
+  const x=Math.round(cx+Math.min(245,f*.28)),y=Math.round(cy);
+  const world=(dx,z,dy=0)=>[(x+dx-cx)*(1000+z)/f,(cy-y-dy)*(1000+z)/f,z];
+  const make=async(name,dx,z)=>{
+    const id=(await call('scene.create',{type:'spline',name})).hash;
+    await call('spline.replace',{id,data:line(world(dx,z,-40),world(dx,z,40))});
+    await call('transform.setLiveBatch',{coordinates:'world',items:[{id,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]});
+    const probe=await call('view.project',{id,point:world(dx,z)});
+    assert(Math.hypot(probe.screen[0]-x-dx,probe.screen[1]-y)<1e-5,host+' fixture projection');
+    return id;
+  };
+  let checks=0;
+  function close(label,actual,expected,tolerance=1e-5){
+    assert(actual&&Math.hypot(...actual.map((v,i)=>v-expected[i]))<tolerance,
+      host+' '+label+' got '+actual+' expected '+expected);
+    ++checks;
+  }
+  async function report(stage,expected,id){
+    await view();
+    const hit=await call('view.pick',{x,y});
+    // Mesh depth is a Float32 GPU result. Allow four relative roundoffs
+    // at the fixture eye distance. Curve positions stay in Float64.
+    close(stage,hit.point,expected,id?1e-5:4*2**-23*(1000+expected[2]));
+    if(host==='EXE'&&id)assert.equal(hit.id,id,stage+' owner');
+  }
+  const front=await make('Front',6,0);
+  await report('single',world(6,0),front);
+  const behind=await make('Behind',-2,0.5);
+  await report('nearer curve',world(6,0),front);
+  const triangle=z=>call('mesh.create',{vertices:[...world(-100,z,100),...world(100,z,100),...world(0,z,-100)],indices:[0,1,2]});
+  await triangle(100);
+  await report('both curves over mesh',world(6,0),front);
+  if(page){
+    const canvas=page.locator('#frame-engine-canvas');
+    await canvas.evaluate(el=>{delete el.dataset.zoomAnchor;});
+    await page.mouse.move(x,y);
+    await page.mouse.wheel(0,-120);
+    await page.waitForFunction(()=>document.querySelector('#frame-engine-canvas').dataset.zoomAnchor);
+    const [at,anchor,screen]=await canvas.evaluate(el=>['zoomAnchor','zoomWorld','zoomScreen'].map(k=>JSON.parse(el.dataset[k])));
+    assert.deepEqual(at,[x,y]);
+    close('wheel depth on ray',anchor,world(0,0));
+    close('wheel anchor stays at cursor',screen,[x,y]);
+    await view();
+  }
+  await history(call,'clear');
+  await call('scene.update',{id:front,visible:false});
+  await report('hide front',world(-2,0.5),behind);
+  assert((await history(call,'undo')).changed);
+  await report('undo hide',world(6,0),front);
+  assert((await history(call,'redo')).changed);
+  await report('redo hide',world(-2,0.5),behind);
+  await call('scene.open',await save(call));
+  await report('reopen',world(-2,0.5),behind);
+  await call('scene.update',{id:behind,visible:false});
+  await report('mesh only',world(0,100));
+  await call('scene.update',{id:front,visible:true});
+  await triangle(-50);
+  await report('mesh occludes curve',world(0,-50));
+  await call('scene.new');
+  await view();
+  const slope=await make('Slope',0,0);
+  const a=world(-45,-500),b=world(45,1000);
+  for(const [a0,b0] of [[a,b],[b,a]]){
+    await call('spline.replace',{id:slope,data:line(a0,b0)});
+    await report('sloped chord',world(0,-200),slope);
+  }
+  console.log('PASS',host,checks,'navigation hits');
+  return checks;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

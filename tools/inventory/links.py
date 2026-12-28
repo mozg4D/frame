@@ -465,7 +465,9 @@ def require_zoom_links(pc, web, objects, functions, exports, refs):
     for key, impl, caller, abi in [
         ('cursorZoom', 'solveCursorZoom', 'ViewportCamera::zoomAtCursor', 'cursor_zoom'),
         ('navigationPlane', 'navigationPlaneMm', 'ViewportCamera::resolveNavigationAnchor', 'navigation_plane'),
-        ('chordParameter', 'projectedChordParameter', 'pickVisibleSplineWorldPoint', 'chord_parameter'),
+        ('chordParameter', 'projectedChordParameter', 'pickVisibleSplineWorldPoint', 'pick_chord'),
+        ('navigationChord', 'pickProjectedChord', 'pickVisibleSplineWorldPoint', 'pick_chord'),
+        ('navigationWinner', 'navigationWinner', 'ViewportCamera::resolveSceneAnchor', 'navigation_winner'),
     ]:
         impl, caller = 'frame::' + impl, 'frame::' + caller
         abi = 'frame_wasm_' + abi + '_v1'

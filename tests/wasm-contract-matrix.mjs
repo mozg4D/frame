@@ -238,6 +238,50 @@ export async function wasmContractMatrix() {
     }finally{api.exports.frame_wasm_free(ptr);}
   });
 
+  await check('Navigation selects frontmost projected chords across windows and validates all scratch ranges',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const chord=(a,b,x=0,y=0,limit=Infinity)=>core.pickChord(Float64Array.of(...a,...b),x,y,false,0,limit);
+    const a=[-1,0,1],b=[1,0,9];
+    for(const [p,q,t] of [[a,b,.1],[b,a,.9]]){
+      const hit=chord(p,q);
+      assert.equal(hit.t,t);assert.equal(hit.distance,0);
+      assert.ok(Math.abs(hit.depth-1.8)<1e-14);
+      assert.equal(chord(p,q,0,0,hit.depth),null);
+    }
+    assert.equal(chord([-1,0,1],[3,0,1]).t,.25);
+    for(const bad of [0,-1,Infinity,NaN])assert.equal(chord([0,0,bad],b),null);
+    assert.equal(chord(a,b,0,8).distance,8);
+    assert.equal(chord(a,b,0,8.001),null);
+    assert.equal(chord(a,b,NaN,0),null);
+    assert.equal(core.pickChord(Float64Array.of(-1,0,-4,1,0,6),0,0,true,-5,10).depth,6);
+    const p=new Float64Array(3*1024);
+    for(let i=0;i<1024;i++)p.set([20*i,0,i+1],3*i);
+    for(const i of [0,83,84,85,167,168,511,1022]){
+      const pick=core.pickChord(p,20*i+10,0,true,0,Infinity);
+      assert.equal(pick.end,i+1);
+      assert.equal(pick.t,.5);
+    }
+    const choose=core.navigationWinner;
+    assert.equal(choose(3,1,2),2);
+    assert.equal(choose(2,2,2),2);
+    assert.equal(choose(1,2,1),3);
+    assert.equal(choose(1,2,3),1);
+    assert.equal(choose(Infinity,NaN,-1),0);
+    const hit=api.exports.frame_wasm_pick_chord_v1,ptr=api.exports.frame_wasm_alloc(128);
+    try{
+      const q=new Float64Array(api.memory.buffer,ptr,16),end=api.memory.buffer.byteLength;
+      q.fill(-123);q.set([...a,...b]);
+      for(const addr of [0,ptr+1,end-16]){
+        assert.equal(hit(addr,2,0,0,0,0,10,ptr+48),0);
+        assert.equal(hit(ptr,2,0,0,0,0,10,addr),0);
+      }
+      assert.equal(hit(ptr,0x40000000,0,0,0,0,10,ptr+48),0);
+      assert.ok(q.subarray(6).every(v=>v===-123));
+      assert.equal(hit(ptr,2,0,0,0,0,10,ptr+48),1);
+      assert.equal(q[6],.1);assert.equal(q[8],0);assert.equal(q[9],-123);
+    }finally{api.exports.frame_wasm_free(ptr);}
+  });
+
   await check('Cursor zoom and navigation plane keep scalar inputs finite and results within scratch',async()=>{
     const core=await loadActualBrowserFrameWasmCore(),raw=api.exports.frame_wasm_alloc(128);
     try {
@@ -257,11 +301,6 @@ export async function wasmContractMatrix() {
       }
       assert.deepEqual(core.navigationPlane([5,100,25],[0,-1,0],[0,1,0],[0,50,0],.001),[5,50,25]);
       assert.equal(core.navigationPlane([5,100,25],[1,0,0],null,null,.001),null);
-      assert.equal(core.chordParameter(.5,1,9),.1);
-      assert.equal(core.chordParameter(.5,9,1),.9);
-      assert.equal(core.chordParameter(.25,1,1),.25);
-      for(const bad of [0,-1,Infinity,NaN])assert.equal(core.chordParameter(.5,bad,1),-1);
-      for(const bad of [-.1,1.1,NaN])assert.equal(core.chordParameter(bad,1,1),-1);
       assert.equal(core.cursorZoom(false,0,0,100,100,1,2,2,-1),null);
       assert.deepEqual(core.cursorZoom(false,75,25,100,100,1,2,2,4),[-.5,-.5,.5,.5,2]);
       assert.deepEqual(core.cursorZoom(true,75,25,100,100,1,2,1,0),[-.25,-.25,0,0,0]);

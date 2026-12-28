@@ -266,7 +266,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (liveMode != "object") {
                 EntityId target = scene.selectedEntity();
                 if (!target.isValid() || !scene.isAlive(target)) {
-                    const ScreenPickResult objHit = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+                    const ScreenPickResult objHit = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Object);
                     if (objHit.hit && objHit.ownerId.isValid() && scene.isAlive(objHit.ownerId)) {
                         target = objHit.ownerId;
                         scene.selectSingle(target);
@@ -419,7 +419,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                 if (d < bestD) { bestD = d; hitE = ei; }
                             }
                         } else if (liveMode == "polygon") {
-                            const ScreenPickResult pr = pickSceneAtScreenPx(scene, meshes, *state, x, y, false);
+                            const ScreenPickResult pr = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Ignore);
                             if (pr.hit && pr.ownerId == target && pr.triIndex < nTris) {
                                 hitF = pr.triIndex;
                             } else {
@@ -525,7 +525,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
 
             // Object mode ray-picking (respects Instance owners, hidden ancestors, and visible splines)
-            const ScreenPickResult hit = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+            const ScreenPickResult hit = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Object);
             if (!hit.hit || !hit.ownerId.isValid() || !scene.isAlive(hit.ownerId)) {
                 if (opStr == "replace") scene.clearSelection();
                 return {true, "{\"hit\":false,\"id\":null}"};

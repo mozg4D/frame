@@ -41,13 +41,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     // 9. View & Render (12 canonical tools — exact Web schemas; GPU overrides in main.cpp)
     // =========================================================================
     bus.registerCommand(
-        {"view.pick", "Ray-pick viewport pixel coordinates",
+        {"view.pick", "Read the navigation surface under a viewport point",
          {{"x", ArgType::Double, true}, {"y", ArgType::Double, true}}},
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             const f64 x = readDouble(args, "x", 0.0);
             const f64 y = readDouble(args, "y", 0.0);
             if (!std::isfinite(x) || !std::isfinite(y)) return {false, "x and y must be finite"};
-            const ScreenPickResult pick = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+            const ScreenPickResult pick = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Navigation);
             if (!pick.hit || !pick.ownerId.isValid() || !scene.isAlive(pick.ownerId)) {
                 return {true, "{\"hit\":false,\"point\":null,\"entity\":null,\"id\":null}"};
             }
