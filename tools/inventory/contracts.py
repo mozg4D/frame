@@ -272,12 +272,15 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'ex.frame_wasm_instance_local_v1(', 'globalThis.frameWasm.instanceLocal(objectPivot(',
                    'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
             'Keep the placement. Cancel only the source pivot in the new local frame. Reject a singular inverse.', 'U3', 'shared')
-    for name in ('scene.create', 'scene.update'):
+    instance_reads = {
+        'scene.create': 'readInstanceSource(scene, pView, ip, true)',
+        'scene.update': 'readInstanceSource(scene, pobj, proposed)',
+    }
+    for name, instance_read in instance_reads.items():
         create = name == 'scene.create'
         add(name, 'portable Instance source patch',
             locate(sources, 'scene/scene_instances.cpp', 'u32 InstanceParams::sourceWrites(', 'const u32 write = sourceWrites(') +
-            locate(sources, 'editor/frame_ai_tools.cpp', 'return proposed.applySource(',
-                   'readInstanceSource(scene, params, ip, true)' if create else 'readInstanceSource(scene, pobj, proposed)') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'return proposed.applySource(', instance_read) +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'return InstanceParams::sourceWrites(') +
             locate(sources, WEB, 'globalThis.frameWasm.instanceSource(patch)', 'ex.frame_wasm_instance_source_v1(',
                    'return FramePlugins.parameterPatch(owner ||', 'const checked = parameters(a.type,' if create else
@@ -400,7 +403,7 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.curvesDependency(', 'ex.frame_wasm_curves_dependency(') +
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_dependency(', 'curvesDependency(axes[0]') +
         locate(sources, 'scene/curves_dependency.hpp', 'CurvePlot curvesDependency(', 'plot.normalizeAndTriangulate(') +
-        locate(sources, 'scene/curves_dependency.cpp', 'void CurvePlot::normalizeAndTriangulate(') +
+        locate(sources, 'scene/curves_dependency.cpp', 'void CurvePlot::normalizeAndTriangulate(', 'triangulate(points, triangles)') +
         locate(sources, 'ui/editor_ui_fields.cpp', 'anim::curvesDependency(*visible') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'anim::curvesDependency(trX, trY, &trZ)'),
         'Check selected-axis samples, normalized coordinates, coincident values and stable Delaunay triangles on both hosts.',
@@ -688,10 +691,10 @@ def public_rows(scan, sources, registry):
             locate(sources, BRIDGE if name == 'api.batch' else 'editor/command_bus.cpp', 'service.open(', 'service.step('),
             'Gate the active ticket and determine whether to continue, publish or roll back. Hosts still own the journals.',
             'U2.1', 'shared')
-    add('api.batch', 'portable preflight', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', 'bool reversible(') +
+    add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', 'bool reversible(') +
         locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'binding] : refs') +
         locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding&65535]') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2('),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
     add('api.batch', 'host result traversal, command execution and journal replay',
         locate(sources, WEB, 'function batchReference(', 'const plans=preflightBatch(a);', 'context.finishBatch(rolledBack)',
@@ -699,7 +702,7 @@ def public_rows(scan, sources, registry):
         locate(sources, BRIDGE, 'CommandResult bindBatchRefs(', 'commandInputSchema(toolName, legacy)',
                'scene.beginAtomicBatch(', 'scene.rollbackAtomicBatch('),
         'Test typed bindings, literal payloads, ordered partial results, attribution, no-op and failed atomic edits with pending Redo.')
-    for name in ('scene.create', 'scene.update'):
+    for name, instance_read in instance_reads.items():
         add(name, 'portable numeric parameter validation',
             locate(sources, WEB, 'core.validateFieldNumber(flags, value,', 'ex.frame_wasm_field_validate_number_v1(') +
             locate(sources, 'editor/frame_ai_values.cpp', 'validateNumericValue(flags & kFieldHasMin, spec->minVal') +
@@ -709,9 +712,7 @@ def public_rows(scan, sources, registry):
             'Use identical finite, range and safe integer decisions given the same declaration.', 'U3', 'shared')
         add(name, 'host parameter adapters and dependency guards',
             locate(sources, 'editor/frame_ai_values.cpp', 'bool validateCanonicalParams(', 'sceneParam(type, key)') +
-            locate(sources, 'editor/frame_ai_tools.cpp',
-                   'readInstanceSource(scene, pView, ip, true)' if name == 'scene.create' else
-                   'readInstanceSource(scene, pobj, proposed)') +
+            locate(sources, 'editor/frame_ai_tools.cpp', instance_read) +
             locate(sources, WEB, 'const FrameParameters=', 'FrameParameters.validate(', 'function dependencyValid('),
             'Keep explicit and implicit inputs, parameter types, dynamic choices and cycle checks consistent before publishing owners.')
     hub = re.findall(r'(?:makeToolDef\(|t\.set\("name", Json::makeString\()"(\w+)"', sources[HUB])

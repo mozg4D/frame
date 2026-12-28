@@ -2,6 +2,30 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3af batch and geometry history
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/921eb785f8f81234745b90b8afab2274fa4b5a69) · [Evidence](evidence/U3af.json) · Source `c8380b2c` · Version `2026 28 dec 02:50` · Core `84796b525658f50a48db5408c4b86549814d177e3e96a4a2d9b38e785de13e07`
+
+**Ownership.** C++ binds each batch reference once to an earlier result and preserves literal schema data. The two adapters still traverse the result, dispatch operations and replay journals. Numeric parameter validation, polygon crease cosine and Curves dependency sampling and triangulation now share C++ implementations. Host code still decides field availability, generator dependencies and plot axes. Crease history retains Float64 values and original rows. Unite smoothing retains millimetres. Camera samples round-trip through the unsigned 32-bit range.
+
+**Two regressions caught before release.** After a sibling's history expired, changing a crease angle could reorder polygon rows during an in-place edit. Preserving the original rows fixed B3-COW-01. In G25-02 a new Symmetry could record a root destination before it acquired a GUID. Undo then refused the real parent. Assigning the GUID before capturing the moves reduced 12 conflicts in 24 controls to zero. The [paired regression](../tests/f27-parameter-admission.mjs) checks both input orders, Undo and Redo. The rejected package is excluded from the release history.
+
+**Checks.** RTX 2080 Ti, hardware WebGPU at DPR 1 and offscreen DX12. The corrected pair passed 183 authoring routes, both offline Player exports, command and source identity, batch, collaboration, field, generator and Curves checks. Four-way saves covered authored numbers, batch data and Doc references. The unchanged core passed 38,530 assertions across ten native suites and 230 WASM checks. See the evidence for reused results. Physical input, detached desktop gestures, live Hub traffic and independent LAB qualification remain open.
+
+**Measurements.** ABBA, two warm-ups and ten timed requests per leg. Median / p95 wall ms include transport and decoding. Each request reads the same owner throughout. Links alternate named and ordinal references. The 1,000-link desktop median increased 2.5% and its worst sample rose from 20.61 to 25.29 ms. Keep this case for the next batch change.
+
+| Read batch | Web U3ae | Web U3af | EXE U3ae | EXE U3af |
+| --- | ---: | ---: | ---: | ---: |
+| 128 literals | 21.16 / 22.26 | 19.79 / 20.66 | 2.55 / 3.24 | 2.10 / 2.84 |
+| 128 links | 20.40 / 22.81 | 20.09 / 22.62 | 2.63 / 2.98 | 2.69 / 3.16 |
+| 1,000 links | 177.82 / 191.41 | 170.70 / 186.74 | 17.84 / 20.42 | 18.28 / 21.05 |
+
+In a 191-slot Wire scene at 1024 × 900, two orbit passes used median GPU times of 0.846 and 0.871 ms in U3ae, 0.293 and 0.299 ms in U3af. CPU medians went from 2.3 and 2.1 to 1.9 and 1.6 ms. The first orbit's event-to-submit p95 rose from 13.2 to 16.2 ms. All 64 wheel updates reached submission in each build. The two median wheel delays went from 5.5 and 5.3 to 4.4 and 5.1 ms. Final poses matched exactly with no topology revision or author change. Sampled GPU buffers reached 35,967,140 bytes in each session. These observations cover one session per release. They cannot establish display latency, a repeatable speedup or total peak memory.
+
+**Inventory.** 34 shared decisions, 23 partial operations, 6 independent implementations, 6 adapters and 62 retired paths. Both live registries expose 153 tools. Schema differences fell from 120 to 107. Four field and authoring signatures still differ. The link audit checks typed callers and triangulation code where MSVC inlined the functions. The mapped PE code section and WASM match the release.
+
+Inline JS grew 6,274 bytes, common C++ 10,410 and WASM adapter C++ 4,118. Desktop C++ fell 4,972 bytes. WASM grew 8,632 bytes (3,058 Brotli), including a 7,195-byte Curves export. The new batch planner replaced the eligibility export. EXE grew 25,453 bytes and standalone HTML 6,983 bytes. The evidence lists all raw and compressed sizes against U3ae and the original baseline.
+
 ## U3ae cursor zoom
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/fd2ff48bb25ba8b6ecdca1028147b8dcaebc018a) · [Evidence](evidence/U3ae.json) · Source `426d09e4` · Version `2026 28 dec 01:58` · Core `9dceb969bd702993c9b03bbbf16ac541485143edc3e2696e6f7b8ec7b02b354d`

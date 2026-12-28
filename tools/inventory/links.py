@@ -311,13 +311,47 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     return result
 
 
-def require_curve_links(pc, web, objects, functions, exports, refs):
+def require_command_links(pc, web, objects, functions, exports, refs, native):
+    abi = ['frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
+           'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1']
+    validator = 'frame::editor::BatchSymbols::validate'
+    step = 'frame::editor::CommandService::step'
+    # MSVC can fold validate into BatchChecks::check. Require the typed
+    # binding consumer and its preflight caller in the bridge in that case.
+    if validator not in pc:
+        bridge = [line for line in native.splitlines()
+                  if ' f ' in line and line.endswith(':frame_ai_bridge.cpp.obj')]
+        if not (any(' ?check@BatchChecks@?A0x' in line and '@editor@frame@@' in line
+                    and 'PEAUBatchBinding@' in line for line in bridge)
+                and any(' ?preflightBatchCall@?A0x' in line and 'UBatchChecks@' in line for line in bridge)):
+            raise ValueError('Missing desktop batch validator or its typed consumer')
+    if ('command_service.cpp' not in objects or step not in pc or
+            not set(abi) <= functions & set(exports) & refs or
+            {'frame_wasm_batch_check_v1', 'frame_wasm_atomic_commands'} & set(exports)):
+        raise ValueError('Missing portable command service or stale eligibility export')
+    return dict(desktop=[validator if validator in pc else 'frame::editor::BatchChecks::check', step],
+                validator=validator, validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
+                wasmExports=abi)
+
+
+def require_curve_links(pc, web, objects, functions, exports, refs, native=''):
     impl = 'frame::anim::CurvePlot::normalizeAndTriangulate'
     abi = 'frame_wasm_curves_dependency'
-    if ('curves_dependency.cpp' not in objects or impl not in pc
+    if impl not in pc:
+        # LTO can retain the AnimationTrack specialization and a triangulation
+        # body while folding the wrapper into the template.
+        code = [line for line in native.splitlines() if ' f ' in line]
+        if not (any(' ??$curvesDependency@UAnimationTrack@frame@@@anim@frame@@' in line
+                    and line.endswith((':editor_ui_fields.cpp.obj', ':editor_ui_frame.cpp.obj')) for line in code)
+                and any(' ??R<lambda_' in line and '??triangulate@?A0x' in line
+                        and 'UCurvePoint@anim@frame@@' in line and 'UCurveTriangle@anim@frame@@' in line
+                        and line.endswith(':curves_dependency.cpp.obj') for line in code)):
+            raise ValueError('Missing linked curve specialization or triangulation body')
+    if ('curves_dependency.cpp' not in objects
             or abi not in functions & set(exports) & refs):
         raise ValueError('Missing linked dependency plot or browser consumer')
-    return dict(desktop=impl, wasmExport=abi, wasmStandalone=impl in web)
+    return dict(desktop=impl if impl in pc else 'frame::anim::curvesDependency<frame::AnimationTrack>',
+                implementation=impl, desktopStandalone=impl in pc, wasmExport=abi, wasmStandalone=impl in web)
 
 
 def require_crease_links(pc, web, objects, functions, exports, refs):
@@ -634,15 +668,8 @@ def link_report(registry, sources, desktop, wasm_dir):
     if ('position.cpp' not in objects or (position[0] not in pc and not position_helper)
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
-    command_abi = ['frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
-                   'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1']
-    command_symbols = ['frame::editor::BatchSymbols::validate', 'frame::editor::CommandService::step']
-    if ('command_service.cpp' not in objects or not set(command_symbols) <= pc or
-            not set(command_abi) <= functions & set(exports) & refs or
-            {'frame_wasm_batch_check_v1', 'frame_wasm_atomic_commands'} & set(exports)):
-        raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
-                   commands=dict(desktop=command_symbols, wasmExports=command_abi),
+                   commands=require_command_links(pc, web, objects, functions, exports, refs, native),
                    parentAssignment=dict(desktop=parent, parentStandalone=parent in pc,
                                          parentHelper=parent_helper, publication=parent_symbols,
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
@@ -654,7 +681,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
-                   curvePlot=require_curve_links(pc, web, objects, functions, exports, refs),
+                   curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),

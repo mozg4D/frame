@@ -33,7 +33,7 @@ DECISIONS = {
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable admission and transaction policy': 'commands',
-    'portable preflight': 'commands',
+    'portable batch reference binding': 'commands',
     'portable polygon crease cosine': 'creaseCosine',
     'portable Curves dependency plot': 'curvePlot',
     'portable fields contract': 'fieldsContract',

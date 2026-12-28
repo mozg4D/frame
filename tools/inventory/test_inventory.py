@@ -7,7 +7,7 @@ import unittest
 
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
-from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text,
+from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_author_links, require_curve_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -269,11 +269,37 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_patch_links(*args[:i], names - {name}, *args[i+1:])
 
+    def test_batch_link_evidence(self):
+        validator = 'frame::editor::BatchSymbols::validate'
+        step = 'frame::editor::CommandService::step'
+        abi = {'frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
+               'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1'}
+        native = (' ?check@BatchChecks@?A0x1@editor@frame@@PEAUBatchBinding@34@@Z f frame_editor:frame_ai_bridge.cpp.obj\n'
+                  ' ?preflightBatchCall@?A0x1@editor@frame@@UBatchChecks@123@ f frame_editor:frame_ai_bridge.cpp.obj')
+        args = [{step}, set(), {'command_service.cpp'}, abi, abi, abi, native]
+        self.assertFalse(require_command_links(*args)['validatorStandalone'])
+        self.assertTrue(require_command_links({step, validator}, *args[1:-1], '')['validatorStandalone'])
+        for i in (0, 2, 3, 4, 5):
+            with self.assertRaises(ValueError):
+                require_command_links(*args[:i], set(), *args[i+1:])
+        with self.assertRaises(ValueError):
+            require_command_links(*args[:4], abi | {'frame_wasm_batch_check_v1'}, *args[5:])
+        for needle in ('BatchBinding', 'preflightBatchCall', ' f ', 'frame_ai_bridge.cpp.obj'):
+            with self.assertRaises(ValueError):
+                require_command_links(*args[:-1], native.replace(needle, 'x', 1))
+
     def test_curve_plot_links(self):
         impl = 'frame::anim::CurvePlot::normalizeAndTriangulate'
         abi = 'frame_wasm_curves_dependency'
         args = [{impl}, set(), {'curves_dependency.cpp'}, {abi}, [abi], {abi}]
         self.assertEqual(require_curve_links(*args)['desktop'], impl)
+        native = (' ??$curvesDependency@UAnimationTrack@frame@@@anim@frame@@ f i frame_ui:editor_ui_fields.cpp.obj\n'
+                  ' ??R<lambda_4>@?1??triangulate@?A0x1@anim@frame@@UCurvePoint@anim@frame@@'
+                  'UCurveTriangle@anim@frame@@ f frame_scene:curves_dependency.cpp.obj')
+        self.assertFalse(require_curve_links(set(), *args[1:], native)['desktopStandalone'])
+        for needle in ('AnimationTrack', 'UCurvePoint', ' f ', 'curves_dependency.cpp.obj', ' ??R<lambda_'):
+            with self.assertRaises(ValueError):
+                require_curve_links(set(), *args[1:], native.replace(needle, 'x', 1))
         for i in (0, 2, 3, 4, 5):
             with self.assertRaises(ValueError):
                 require_curve_links(*args[:i], set(), *args[i+1:])
