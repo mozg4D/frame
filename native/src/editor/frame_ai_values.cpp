@@ -7,10 +7,7 @@
 namespace frame::editor::ai_detail {
 
 std::string jsonEscapeStr(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    author::appendJsonEscaped(out, s);
-    return out;
+    return unicode::jsonEscape(s);
 }
 
 void appendJsonNumber(std::string& out, f64 value, int precision) {
@@ -45,49 +42,9 @@ bool parseMiniJsonValue(std::string_view src, MiniJson& out) {
                 case 'n': dst.push_back('\n'); break;
                 case 'r': dst.push_back('\r'); break;
                 case 't': dst.push_back('\t'); break;
-                case 'u': {
-                    if (p + 4 > src.size()) return false;
-                    u32 cp = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        const char h = src[p++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= static_cast<u32>(h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= static_cast<u32>(10 + h - 'a');
-                        else if (h >= 'A' && h <= 'F') cp |= static_cast<u32>(10 + h - 'A');
-                        else return false;
-                    }
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (p + 6 > src.size() || src[p] != '\\' || src[p + 1] != 'u') return false;
-                        p += 2;
-                        u32 lo = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            const char h = src[p++];
-                            lo <<= 4;
-                            if (h >= '0' && h <= '9') lo |= static_cast<u32>(h - '0');
-                            else if (h >= 'a' && h <= 'f') lo |= static_cast<u32>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') lo |= static_cast<u32>(10 + h - 'A');
-                            else return false;
-                        }
-                        if (lo < 0xDC00u || lo > 0xDFFFu) return false;
-                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                    }
-                    if (cp >= 0xDC00u && cp <= 0xDFFFu) return false;
-                    if (cp < 0x80u) dst.push_back(static_cast<char>(cp));
-                    else if (cp < 0x800u) {
-                        dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    } else if (cp < 0x10000u) {
-                        dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    } else {
-                        dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-                        dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-                        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    }
+                case 'u':
+                    if (!unicode::readJsonUnit(src, p, dst)) return false;
                     break;
-                }
                 default: return false;
                 }
             } else {

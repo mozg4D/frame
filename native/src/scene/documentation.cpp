@@ -41,10 +41,11 @@ Search search(Text current, Text query) {
     return result;
 }
 
-std::vector<Reference> references(Text text) {
+template<class View>
+static std::vector<Reference> referencesIn(View text) {
     std::vector<Reference> out;
     constexpr std::string_view label = "object:";
-    const auto space = [](u16 c) { return c == ' ' || c == '\t'; };
+    const auto space = [](auto c) { return c == ' ' || c == '\t'; };
     u32 line = 0;
     for (u32 pos = 0; pos < text.size();) {
         ++line;
@@ -54,7 +55,7 @@ std::vector<Reference> references(Text text) {
         if (begin < end && text[end - 1] == '\r') --end;
         while (begin < end && space(text[begin])) ++begin;
         if (end - begin < label.size() ||
-            !std::equal(label.begin(), label.end(), text.begin() + begin, [](char a, u16 b) {
+            !std::equal(label.begin(), label.end(), text.begin() + begin, [](char a, auto b) {
                 return a == (b >= 'A' && b <= 'Z' ? b + 'a' - 'A' : b);
             })) continue;
         begin += static_cast<u32>(label.size());
@@ -64,7 +65,7 @@ std::vector<Reference> references(Text text) {
         if (end - begin == 32u) {
             std::array<char, 32> hex;
             for (u32 i = 0; i < 32u; ++i) {
-                const u16 c = text[begin + i];
+                const auto c = static_cast<u16>(text[begin + i]);
                 hex[i] = c < 128u ? static_cast<char>(c) : '?';
             }
             id = Guid128::fromHex({hex.data(), hex.size()});
@@ -72,6 +73,15 @@ std::vector<Reference> references(Text text) {
         out.push_back({line, begin, end, id});
     }
     return out;
+}
+
+std::vector<Reference> references(Text text) { return referencesIn(text); }
+std::vector<Reference> references(std::string_view text) { return referencesIn(text); }
+
+const char* referenceStatus(bool valid, size_t owners) {
+    if (!valid) return "invalid";
+    if (!owners) return "missing";
+    return owners == 1 ? "present" : "ambiguous";
 }
 
 Append admission(size_t currentUnits, size_t incomingUnits) {

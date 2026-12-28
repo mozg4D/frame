@@ -1,6 +1,7 @@
 #include "editor/frame_ai_bridge.hpp"
 
 #include "core/job_system.hpp"
+#include "core/text_encoding.hpp"
 #include "editor/command_service.hpp"
 
 #include <algorithm>
@@ -29,6 +30,7 @@ struct JsonVal {
     enum class Kind : u8 { Null, Bool, Number, String, Array, Object };
     Kind        kind   = Kind::Null;
     bool        bVal   = false;
+    u32         isolated = 0;
     f64         nVal   = 0.0;
     std::string sVal;
     JsonArr     aVal;
@@ -45,6 +47,46 @@ struct JsonVal {
         return nullptr;
     }
 };
+
+// Escape sequences can represent isolated UTF-16 units in Scene Doc text.
+// Count affected string leaves during parsing. Validate only those requests,
+// after tool selection and before a batch can mutate the document.
+bool documentUnitTarget(const JsonVal& call, const JsonVal* leaf) {
+    const auto* tool = call.find("tool");
+    if (!tool) tool = call.find("name");
+    const auto* args = call.find("args");
+    if (!tool || !args || leaf->kind != JsonVal::Kind::String) return false;
+    const auto& name = tool->sVal;
+    if (name == "docs.search") return leaf == args->find("query");
+    if (name == "docs.replace" && leaf == args->find("expected")) return true;
+    return (name == "docs.replace" || name == "docs.create" || name == "docs.update") &&
+           leaf == args->find("text");
+}
+
+bool validDocumentUnits(const JsonVal& root) {
+    const auto count = [](const JsonVal& call) {
+        u32 accepted = 0;
+        if (const auto* args = call.find("args"))
+            for (const auto& entry : args->oVal)
+                if (entry.second.isolated && documentUnitTarget(call, &entry.second)) ++accepted;
+        return accepted;
+    };
+    const auto* op = root.find("op");
+    if (!op) return false;
+    const JsonVal* list = nullptr;
+    if (op->sVal == "call") {
+        const auto* tool = root.find("tool");
+        if (!tool) tool = root.find("name");
+        if (!tool || tool->sVal != "api.batch") return count(root) == root.isolated;
+        if (const auto* args = root.find("args")) list = args->find("commands");
+    } else if (op->sVal == "batch" || op->sVal == "api.batch") {
+        list = root.find("commands");
+        if (!list) list = root.find("calls");
+    }
+    u32 accepted = 0;
+    if (list) for (const auto& call : list->aVal) if (call.isolated) accepted += count(call);
+    return accepted == root.isolated;
+}
 
 class JsonParser {
 public:
@@ -74,7 +116,7 @@ private:
         const char c = src_[pos_];
         if (c == '{') return parseObject(out, depth + 1);
         if (c == '[') return parseArray(out, depth + 1);
-        if (c == '"') { out.kind = JsonVal::Kind::String; return parseString(out.sVal); }
+        if (c == '"') { out.kind = JsonVal::Kind::String; return parseString(out.sVal, &out.isolated); }
         if (c == 't' && src_.substr(pos_, 4) == "true")  { pos_ += 4; out.kind = JsonVal::Kind::Bool; out.bVal = true;  return true; }
         if (c == 'f' && src_.substr(pos_, 5) == "false") { pos_ += 5; out.kind = JsonVal::Kind::Bool; out.bVal = false; return true; }
         if (c == 'n' && src_.substr(pos_, 4) == "null")  { pos_ += 4; out.kind = JsonVal::Kind::Null; return true; }
@@ -82,7 +124,7 @@ private:
         return false;
     }
 
-    bool parseString(std::string& out) {
+    bool parseString(std::string& out, u32* isolated = nullptr) {
         if (pos_ >= src_.size() || src_[pos_] != '"') return false;
         ++pos_;
         out.clear();
@@ -101,46 +143,9 @@ private:
                 case 'n': out.push_back('\n'); break;
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
-                case 'u': {
-                    auto hexUnit = [&](u32& value) {
-                        if (src_.size() - pos_ < 4) return false;
-                        value = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = src_[pos_++];
-                            int digit = -1;
-                            if (h >= '0' && h <= '9') digit = h - '0';
-                            else if (h >= 'a' && h <= 'f') digit = h - 'a' + 10;
-                            else if (h >= 'A' && h <= 'F') digit = h - 'A' + 10;
-                            if (digit < 0) return false;
-                            value = value * 16u + static_cast<u32>(digit);
-                        }
-                        return true;
-                    };
-                    u32 cp = 0;
-                    if (!hexUnit(cp)) return false;
-                    if (cp >= 0xd800u && cp <= 0xdbffu) {
-                        if (src_.size() - pos_ < 2 || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') return false;
-                        pos_ += 2;
-                        u32 low = 0;
-                        if (!hexUnit(low) || low < 0xdc00u || low > 0xdfffu) return false;
-                        cp = 0x10000u + ((cp - 0xd800u) << 10) + low - 0xdc00u;
-                    } else if (cp >= 0xdc00u && cp <= 0xdfffu) return false;
-                    if (cp < 0x80u) out.push_back(static_cast<char>(cp));
-                    else if (cp < 0x800u) {
-                        out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
-                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-                    } else if (cp < 0x10000u) {
-                        out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
-                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
-                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-                    } else {
-                        out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
-                        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)));
-                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
-                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-                    }
+                case 'u':
+                    if (!unicode::readJsonUnit(src_, pos_, out, isolated)) return false;
                     break;
-                }
                 default: return false;
                 }
             } else {
@@ -211,6 +216,7 @@ private:
         while (pos_ < src_.size()) {
             JsonVal elem{};
             if (!parseValue(elem, depth)) return false;
+            out.isolated += elem.isolated;
             out.aVal.push_back(std::move(elem));
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
@@ -237,6 +243,7 @@ private:
             ++pos_;
             JsonVal val{};
             if (!parseValue(val, depth)) return false;
+            out.isolated += val.isolated;
             out.oVal.emplace_back(std::move(key), std::move(val));
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
@@ -1002,6 +1009,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     if (!batch.refs.empty()) {
         auto bound = bindBatchRefs(batch, scene, legacy);
         if (!bound.ok) return bound;
+        for (const auto& ref : batch.refs)
+            if (ref.value->isolated && !documentUnitTarget(callObj, ref.value))
+                return {false, "Invalid UTF-16 in batch result", {}, "INVALID_ARGUMENT"};
     }
 
     const auto* spec = commandSpec(toolName);
@@ -1219,7 +1229,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     if (local) *local = {};
     JsonParser parser(requestJson);
     JsonVal root{};
-    if (!parser.parse(root) || root.kind != JsonVal::Kind::Object) {
+    if (!parser.parse(root) || root.kind != JsonVal::Kind::Object || (root.isolated && !validDocumentUnits(root))) {
         return "{\"ok\":false,\"message\":\"Invalid JSON request object\"}";
     }
     const JsonVal* opV = root.find("op");

@@ -401,6 +401,12 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'globalThis.frameWasm.documentation(' + str(mode) + ',') +
             locate(sources, doc_abi, abi_call),
             why, 'U3', 'shared')
+    add('docs.inspect', 'portable Scene Doc reference status',
+        locate(sources, 'scene/documentation.cpp', 'const char* referenceStatus(') +
+        locate(sources, doc_api, 'doc::referenceStatus(') +
+        locate(sources, doc_abi, 'frame_wasm_doc_status_v1(', 'doc::referenceStatus(') +
+        locate(sources, WEB, 'globalThis.frameWasm.docReferenceStatus(', 'ex.frame_wasm_doc_status_v1('),
+        'Classify valid and invalid mentions with live owner counts. Only the finite mapping is cached.', 'U3', 'shared')
     add('docs.replace', 'host document versions and publication',
         locate(sources, WEB, 'return set(before.slice(0, start) + text + before.slice(end), version)') +
         locate(sources, doc_api, 'if (staleDoc(args))', 'return writeDoc(std::move(updated))'),

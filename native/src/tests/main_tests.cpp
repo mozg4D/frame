@@ -1,4 +1,5 @@
 #include "core/job_system.hpp"
+#include "mcp_hub/mcp_json.hpp"
 #include "core/math.hpp"
 #include "core/pure_math.hpp"
 #include "core/slot_map.hpp"
@@ -6420,6 +6421,43 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         ct.retopology = false;
         CHECK(ct.applyLiveRetopology(hi), "CurvatureTag disable restores canonical source");
         CHECK(hi.indices.size() / 3 == hiTris && origTris > 0, "CurvatureTag restored exact original triangle count");
+    }
+
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        const auto send = [&](std::string_view json) { return editor::executeFrameAiJson(json, bus, sc); };
+        const auto failed = [](std::string_view s) { return s.find("\"ok\":false") != std::string_view::npos; };
+        mcp::Json packet;
+        CHECK(mcp::parseJson(R"({"args":{"version":"0","text":"\ud803\u0041\udfff\ud83d\ude00\ud821\ud822"},"tool":"docs.create","op":"call"})", packet),
+              "Hub admits escaped document code units");
+        const auto wire = mcp::dumpJson(packet);
+        const auto result = send(wire);
+        const std::vector<u16> units{0xd803, 'A', 0xdfff, 0xd83d, 0xde00, 0xd821, 0xd822};
+        CHECK(!failed(result) && hash::utf16Units(sc.documentation().text()) == units &&
+              wire.find(R"(\ud803A\udfff)") != std::string::npos && result.find(R"(\\ud803A\\udfff)") != std::string::npos,
+              "A high surrogate leaves the next escape intact through the Hub and editor");
+        const auto read = send(R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"docs.get","as":"d"},
+            {"name":"docs.search","args":{"query":{"$ref":"d.text"}}},{"name":"docs.search","args":{"query":"\ud803"}}]}})");
+        CHECK(!failed(read) && read.find(R"("end":7)") != std::string::npos && read.find(R"("end":1)") != std::string::npos,
+              "Batch reference and literal search preserve UTF-16 match widths");
+        const auto badRef = send(R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"docs.get","as":"d"},
+            {"name":"scene.create","args":{"type":"group","name":{"$ref":"d.text"}}}]}})");
+        CHECK(failed(badRef) && sc.count() == 0 && badRef.find("Invalid UTF-16 in batch result") != std::string::npos,
+              "Document results cannot introduce unpaired units into strict target fields");
+        for (const auto* bad : {
+            R"({"op":"call","tool":"scene.create","args":{"type":"group","name":"\ud800"}})",
+            R"({"op":"call","tool":"docs.search","args":{"query":"\ud801","\ud800":1}})",
+            R"({"op":"call","tool":"docs.update","args":{"version":"\udfff","text":"\ud800"}})",
+            R"({"op":"call","tool":"docs.search","args":{"query":"\ud800\uNNNN"}})",
+            R"({"op":"call","tool":"docs.search","args":{"query":{"nested":"\ud801"}}})",
+            R"({"op":"batch","calls":[{"tool":"scene.create","args":{"type":"group"}},{"tool":"scene.create","args":{"name":"\ud800"}}]})",
+            "{\"op\":\"call\",\"tool\":\"docs.search\",\"args\":{\"query\":\"\xed\xa0\x80\"}}"}) {
+            CHECK(send(bad).find("Invalid JSON request object") != std::string::npos && !sc.count() &&
+                  hash::utf16Units(sc.documentation().text()) == units,
+                  "Reject invalid raw UTF-8, non-text fields, keys and malformed escapes before mutation");
+        }
     }
 
     // 4. Doc, AuthorData (CAS + Tombstones), frameAI JSON bridge & HASH round-trip!

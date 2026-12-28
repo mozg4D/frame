@@ -1,4 +1,5 @@
 #include "core/frame_value.hpp"
+#include "core/text_encoding.hpp"
 #include "core/pure_math.hpp"
 
 #include <algorithm>
@@ -37,29 +38,15 @@ std::string fvUtf16ToUtf8(const u8* bytes, size_t codeUnitCount) {
     std::string out;
     out.reserve(codeUnitCount);
     for (size_t i = 0; i < codeUnitCount; ++i) {
-        const u16 u = fvReadU16LE(bytes + i * 2);
-        if (u >= 0xD800u && u <= 0xDBFFu && i + 1 < codeUnitCount) {
+        u32 cp = fvReadU16LE(bytes + i * 2);
+        if (cp >= 0xd800u && cp <= 0xdbffu && i + 1 < codeUnitCount) {
             const u16 lo = fvReadU16LE(bytes + (i + 1) * 2);
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                const u32 cp = 0x10000u + ((static_cast<u32>(u - 0xD800u) << 10) | static_cast<u32>(lo - 0xDC00u));
-                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            if (lo >= 0xdc00u && lo <= 0xdfffu) {
+                cp = 0x10000u + ((cp - 0xd800u) << 10) + lo - 0xdc00u;
                 ++i;
-                continue;
             }
         }
-        if (u < 0x80u) {
-            out.push_back(static_cast<char>(u));
-        } else if (u < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (u >> 6)));
-            out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xE0u | (u >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((u >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (u & 0x3Fu)));
-        }
+        unicode::appendCodePoint(out, cp);
     }
     return out;
 }

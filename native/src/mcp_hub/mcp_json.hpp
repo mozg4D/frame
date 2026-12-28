@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../core/text_encoding.hpp"
+
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -82,33 +84,7 @@ struct Json {
     }
 };
 
-inline std::string jsonEscape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
+using unicode::jsonEscape;
 
 inline void dumpJsonTo(const Json& j, std::string& out, int indent = -1, int depth = 0) {
     auto nl = [&](int d) {
@@ -143,7 +119,7 @@ inline void dumpJsonTo(const Json& j, std::string& out, int indent = -1, int dep
             break;
         }
         case Json::Kind::String:
-            out += jsonEscape(j.sVal);
+            unicode::appendJsonEscaped(out, j.sVal);
             break;
         case Json::Kind::Array:
             out.push_back('[');
@@ -160,7 +136,7 @@ inline void dumpJsonTo(const Json& j, std::string& out, int indent = -1, int dep
             for (std::size_t i = 0; i < j.obj.size(); ++i) {
                 if (i > 0) out.push_back(',');
                 if (indent >= 0) nl(depth + 1);
-                out += jsonEscape(j.obj[i].first);
+                unicode::appendJsonEscaped(out, j.obj[i].first);
                 out.push_back(':');
                 if (indent >= 0) out.push_back(' ');
                 dumpJsonTo(j.obj[i].second, out, indent, depth + 1);
@@ -208,39 +184,7 @@ private:
         }
     }
 
-    static void appendUtf8(std::string& dst, std::uint32_t cp) {
-        if (cp <= 0x7Fu) {
-            dst.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FFu) {
-            dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0x10FFFFu) {
-            dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-
-    bool parseHex4(std::uint32_t& out) {
-        if (pos_ + 4 > src_.size()) return false;
-        out = 0;
-        for (int i = 0; i < 4; ++i) {
-            const char c = src_[pos_++];
-            out <<= 4;
-            if (c >= '0' && c <= '9') out |= static_cast<std::uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') out |= static_cast<std::uint32_t>(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') out |= static_cast<std::uint32_t>(10 + c - 'A');
-            else return false;
-        }
-        return true;
-    }
-
-    bool parseString(std::string& out) {
+    bool parseString(std::string& out, std::uint32_t* isolated = nullptr) {
         if (pos_ >= src_.size() || src_[pos_] != '"') return false;
         ++pos_;
         out.clear();
@@ -263,21 +207,9 @@ private:
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
-                case 'u': {
-                    std::uint32_t cp = 0;
-                    if (!parseHex4(cp)) return false;
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos_ + 2 <= src_.size() &&
-                        src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
-                        pos_ += 2;
-                        std::uint32_t low = 0;
-                        if (!parseHex4(low)) return false;
-                        if (low >= 0xDC00u && low <= 0xDFFFu) {
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
-                        }
-                    }
-                    appendUtf8(out, cp);
+                case 'u':
+                    if (!unicode::readJsonUnit(src_, pos_, out, isolated)) return false;
                     break;
-                }
                 default: return false;
             }
         }
@@ -334,7 +266,8 @@ private:
         }
         if (c == '"') {
             std::string s;
-            if (!parseString(s)) return false;
+            std::uint32_t isolated = 0;
+            if (!parseString(s, &isolated)) return false;
             out = Json::makeString(std::move(s));
             return true;
         }

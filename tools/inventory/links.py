@@ -591,6 +591,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     # supporting symbols survived, never count them as standalone guards.
     folded_doc = {
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
+        'docStatus': {'frame::doc::references', 'frame::SceneDocStore::utf16CodeUnitCount'},
         'docAppend': {'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'},
     }
     decisions = {
@@ -600,6 +601,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
                     'frame_wasm_doc_v1', 'documentation.cpp'),
         'docRefs': ('frame::doc::references', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                     'frame_wasm_doc_v1', 'documentation.cpp'),
+        'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
+                      'frame_wasm_doc_status_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
                       'frame_wasm_doc_v1', 'documentation.cpp'),
         'scopedRefs': ('frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',

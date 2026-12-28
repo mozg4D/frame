@@ -120,9 +120,36 @@ async function replay(host,call,dir){
     fixtures[host]={id,text,bytes};
   });
   await test('G19-02 keep literal tag 12 text through open and save',async()=>{
-    const text='\ud803\nObject: '+fixtures[host].id+'\r\n\udc00';
+    const id=fixtures[host].id;
+    const text='\ud803\nObject: '+id+'\r\nObject: bad\udc00\n\ud804A\udfff 😀 Ω';
     await open(call,await rewrite(fixtures[host].bytes,text));
     assert.equal(await textOf(await save(call)),text);
+    const original=await get();
+    assert.equal(original.text,text);
+    const inspected=await call('docs.inspect');
+    assert.equal(inspected.length,text.length);
+    assert.deepEqual(inspected.references,[
+      {line:2,hash:id,status:'present'},{line:3,hash:'bad\udc00',status:'invalid'}
+    ]);
+    inspected.references[0].hash='detached';
+    assert.equal((await call('docs.inspect')).references[0].hash,id);
+    const low=text.indexOf('\udc00'), matches=()=>call('docs.search',{query:'\udc00'});
+    const first=await matches();
+    assert.deepEqual(first.matches,[{start:low,end:low+1}]);
+    first.matches[0].start=-1;
+    assert.equal((await matches()).matches[0].start,low);
+    const at=text.indexOf('😀');
+    await assert.rejects(()=>call('docs.replace',{version:original.version,start:at,end:at+1,expected:'\ud83d',text:''}));
+    assert.deepEqual(await get(),original);
+    const changed=await call('docs.update',{version:original.version,text:original.text+'!'});
+    assert.equal(changed.text,text+'!');
+    await assert.rejects(()=>call('docs.update',{version:original.version,text:'\ud800'}));
+    await call('docs.replace',{version:changed.version,start:0,end:1,expected:'\ud803',text:'\ud803\ud800'});
+    const edited='\ud803\ud800'+text.slice(1)+'!';
+    await equalText(edited);
+    const bytes=await save(call);
+    assert.equal(await textOf(bytes),edited);
+    fixtures[host].units={bytes,edited};
   });
   await test('G19-02 inspect CRLF and mixed case',async()=>{
     const id=await group('References');
@@ -148,16 +175,17 @@ async function replay(host,call,dir){
       }
     });
   }
-  for(const mode of ['prose','history']){
+  const tagged=(hash,id=hash)=>'\ud800Ω'+note(hash,id)+'\ud802\ud803\nObject: bad\udc00';
+  for(const mode of ['prose','history','tag12']){
     await test('G19-02 collision '+mode,async()=>{
       const id=await group('Collision');
-      const text=mode==='prose'?note(id):'  Object: '+id+'\n ';
+      const text=mode==='tag12'?tagged(id):mode==='prose'?note(id):'  Object: '+id+'\n ';
       await set(text);
       await writeFile(path,await save(call));
       await merge(path);
       const after=await ids(), imported=after.find(other=>other!==id);
       assert.ok(after.includes(id)&&imported&&after.length===2);
-      const combined=text+divider+(mode==='prose'?note(imported,id):'  Object: '+imported+'\n ');
+      const combined=text+divider+(mode==='tag12'?tagged(imported,id):mode==='prose'?note(imported,id):'  Object: '+imported+'\n ');
       assert.equal((await get()).text,combined);
       await history('undo');
       assert.deepEqual(await ids(),[id]);
@@ -231,6 +259,13 @@ try {
     });
   }
   if (!measuring) for(const from of ['web','desktop'])for(const to of ['web','desktop']){
+    await check('G19-02 tag 12 '+from+' -> '+to,async()=>{
+      const {call}=hosts[to], {bytes,edited}=fixtures[from].units;
+      await call('scene.new');
+      await open(call,bytes);
+      assert.equal((await call('docs.get')).text,edited);
+      assert.equal(await textOf(await save(call)),edited);
+    });
     await check('G19-02 '+from+' -> '+to,async()=>{
       const {call}=hosts[to], {id,text,bytes}=fixtures[from];
       await call('scene.new');

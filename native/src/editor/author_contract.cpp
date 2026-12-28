@@ -371,32 +371,6 @@ const char* statusErrorCode(AuthorStatus status) {
     }
 }
 
-void appendJsonEscaped(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (char ch : s) {
-        const u8 c = static_cast<u8>(ch);
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (c < 0x20u) {
-                char hex[8]{};
-                std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
-                out += hex;
-            } else {
-                out.push_back(ch);
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-}
-
 bool appendFrameValueJson(const FV& value, std::string& out) {
     switch (value.kind) {
     case K::Null: out += "null"; return true;

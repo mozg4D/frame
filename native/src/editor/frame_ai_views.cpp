@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "core/text_encoding.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/stock_audit.hpp"
@@ -1753,31 +1754,30 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const auto& d = scene.documentation();
             const size_t u16Len = SceneDocStore::utf16CodeUnitCount(d.text());
             const bool exists = !SceneDocStore::isWhitespaceOnly(d.text());
-            std::ostringstream oss;
-            oss << "{\"version\":" << jsonEscapeStr(docVersionStr())
-                << ",\"revision\":" << d.revision()
-                << ",\"present\":" << (!d.text().empty() ? "true" : "false")
-                << ",\"exists\":" << (exists ? "true" : "false")
-                << ",\"length\":" << u16Len
-                << ",\"bytes\":" << d.text().size()
-                << ",\"utf16Units\":" << u16Len
-                << ",\"maxUtf16Units\":" << SceneDocStore::kMaxUtf16CodeUnits
-                << ",\"undoDepth\":" << d.undoDepth()
-                << ",\"redoDepth\":" << d.redoDepth()
-                << ",\"references\":[";
-            const auto text = hash::utf16Units(d.text());
-            bool first = true;
-            for (const auto& ref : doc::references(text)) {
-                if (!first) oss << ",";
-                first = false;
-                const auto token = hash::fromUtf16(doc::Text(text).subspan(ref.start, ref.end - ref.start));
-                const auto* status = !ref.id ? "invalid"
-                    : scene.isAlive(scene.findByGuid(*ref.id)) ? "present" : "missing";
-                oss << "{\"line\":" << ref.line << ",\"hash\":" << jsonEscapeStr(token)
-                    << ",\"status\":\"" << status << "\"}";
+            const std::string_view text = d.text();
+            const auto refs = doc::references(text);
+            std::string reply;
+            reply.reserve(180 + refs.size() * 74);
+            reply += "{\"version\":\"" + docVersionStr() + "\",\"revision\":" + std::to_string(d.revision());
+            reply += text.empty() ? ",\"present\":false" : ",\"present\":true";
+            reply += exists ? ",\"exists\":true" : ",\"exists\":false";
+            reply += ",\"length\":" + std::to_string(u16Len) + ",\"bytes\":" + std::to_string(text.size());
+            reply += ",\"utf16Units\":" + std::to_string(u16Len) +
+                     ",\"maxUtf16Units\":" + std::to_string(SceneDocStore::kMaxUtf16CodeUnits);
+            reply += ",\"undoDepth\":" + std::to_string(d.undoDepth()) +
+                     ",\"redoDepth\":" + std::to_string(d.redoDepth()) + ",\"references\":[";
+            for (const auto& ref : refs) {
+                if (&ref != refs.data()) reply.push_back(',');
+                reply += "{\"line\":";
+                reply += std::to_string(ref.line);
+                reply += ",\"hash\":";
+                unicode::appendJsonEscaped(reply, text.substr(ref.start, ref.end - ref.start));
+                reply += ",\"status\":\"";
+                reply += doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id)));
+                reply += "\"}";
             }
-            oss << "]}";
-            return {true, oss.str()};
+            reply += "]}";
+            return {true, std::move(reply)};
         });
 
     bus.registerCommand(

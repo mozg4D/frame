@@ -1,0 +1,93 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace frame::unicode {
+
+// Tag 12 retains isolated UTF-16 units as WTF-8 inside the editor. The wire
+// representation is always UTF-8 JSON, with those units escaped individually.
+inline void appendCodePoint(std::string& out, std::uint32_t cp) {
+    if (cp < 0x80u) { out.push_back(static_cast<char>(cp)); return; }
+    if (cp < 0x800u) out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+    else {
+        if (cp < 0x10000u) out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+        else {
+            out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 63u)));
+        }
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 63u)));
+    }
+    out.push_back(static_cast<char>(0x80u | (cp & 63u)));
+}
+
+// Called just after the 'u'. Strict consumers and object keys pass no flag.
+inline bool readJsonUnit(std::string_view src, std::size_t& at, std::string& out,
+                         std::uint32_t* isolated = nullptr) {
+    const auto hex = [&](std::uint32_t& value) {
+        if (src.size() - at < 4) return false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const char c = src[at++];
+            value <<= 4;
+            if (c >= '0' && c <= '9') value |= static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') value |= static_cast<unsigned>(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') value |= static_cast<unsigned>(10 + c - 'A');
+            else return false;
+        }
+        return true;
+    };
+    std::uint32_t cp = 0;
+    if (!hex(cp)) return false;
+    if (cp >= 0xd800u && cp <= 0xdbffu && src.substr(at, 2) == "\\u") {
+        const auto next = at;
+        at += 2;
+        std::uint32_t lo = 0;
+        if (!hex(lo)) return false;
+        if (lo >= 0xdc00u && lo <= 0xdfffu) cp = 0x10000u + ((cp - 0xd800u) << 10) + lo - 0xdc00u;
+        else at = next;
+    }
+    if (cp >= 0xd800u && cp <= 0xdfffu) {
+        if (!isolated) return false;
+        *isolated = 1;
+    }
+    appendCodePoint(out, cp);
+    return true;
+}
+
+inline void appendJsonEscaped(std::string& out, std::string_view s) {
+    const auto unit = [&](unsigned n) {
+        constexpr char hex[] = "0123456789abcdef";
+        out += "\\u";
+        for (int shift = 12; shift >= 0; shift -= 4) out.push_back(hex[(n >> shift) & 15u]);
+    };
+    out.push_back('"');
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) unit(c);
+            else if (c == 0xedu && i + 2 < s.size() && (s[i + 1] & 0xe0) == 0xa0 && (s[i + 2] & 0xc0) == 0x80) {
+                unit(0xd000u | ((s[i + 1] & 63u) << 6) | (s[i + 2] & 63u));
+                i += 2;
+            } else out.push_back(s[i]);
+        }
+    }
+    out.push_back('"');
+}
+
+inline std::string jsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    appendJsonEscaped(out, s);
+    return out;
+}
+
+} // namespace frame::unicode

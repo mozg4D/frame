@@ -478,6 +478,9 @@ export async function wasmContractMatrix() {
     const core=await loadActualBrowserFrameWasmCore(),id='A2'.repeat(16);
     const source='\ud800\n  OBJECT:\t'+id+'\r\nObject: '+'\u0141'.repeat(32)+'\nobject: bad\n\udfff';
     const rows=core.documentation(2,source);
+    for(const [valid,owners,status] of [[0,2,'invalid'],[1,0,'missing'],[1,1,'present'],[1,2,'ambiguous'],[1,9000,'ambiguous'],[1,1,'present']])
+      assert.equal(core.docReferenceStatus(valid,owners),status);
+    assert.equal(api.exports.frame_wasm_doc_status_v1(2,0),0);
     assert.deepEqual([...rows].filter((_,i)=>i%4===3),[1,0,0]);
     assert.equal(source.slice(rows[1],rows[2]),id);
     assert.deepEqual([...core.documentation(1,source,'\udfff')],[0,source.length-1]);

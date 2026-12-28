@@ -3,6 +3,7 @@
 #include "core/frame_value.hpp"
 #include "core/pure_math.hpp"
 #include "core/types.hpp"
+#include "core/text_encoding.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +51,7 @@ enum class AuthorStatus : u32 {
 
 const char* statusErrorCode(AuthorStatus status);
 
-void appendJsonEscaped(std::string& out, std::string_view s);
+using unicode::appendJsonEscaped;
 bool appendFrameValueJson(const hash::FrameValue& value, std::string& out);
 
 // Semantic FrameValue equality: treats Int and Double safe-integer representations

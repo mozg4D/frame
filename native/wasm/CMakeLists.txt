@@ -185,6 +185,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_duplicate_rows_v1
     _frame_wasm_instance_source_v1
     _frame_wasm_doc_v1
+    _frame_wasm_doc_status_v1
     _frame_wasm_instance_local_v1
     _frame_wasm_inspect_groups_v1
     _frame_wasm_position_v1

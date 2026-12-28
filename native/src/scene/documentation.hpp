@@ -27,7 +27,11 @@ struct Reference {
     u32 line, start, end;
     std::optional<Guid128> id;
 };
+// Reference offsets index the supplied view. The grammar is ASCII so desktop
+// can slice the original bytes and web can slice the original UTF-16 string.
 std::vector<Reference> references(Text text);
+std::vector<Reference> references(std::string_view text);
+const char* referenceStatus(bool valid, size_t owners);
 
 enum class Append : u32 { Reject, Skip, First, Join };
 Append admission(size_t currentUnits, size_t incomingUnits);

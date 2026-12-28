@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-+H/PnOHiv5KJqMO4bMZdubL4lemRVUsukTnFtFWaFeI=">
-<meta name="frame-version" content="2026 28 dec 16:15">
+<meta name="frame-wasm" content="sha256-h5eRAohVTRvH4r3HDzlGYoEtDI8INsAuF9v6de9BnIg=">
+<meta name="frame-version" content="2026 28 dec 16:42">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -14184,11 +14184,18 @@ const FrameDocumentation=(()=>{
     inspect() {
       const s = state(), refs = [], rows = globalThis.frameWasm.documentation(2, s.text);
       const counts = new Map();
-      if (rows.length) for (const {nativeHash: id} of objects()) counts.set(id, (counts.get(id) || 0) + 1);
       for (let i = 0; i < rows.length; i += 4) {
-        const hash = s.text.slice(rows[i+1], rows[i+2]), count = counts.get(hash.toLowerCase());
-        refs.push({line: rows[i], hash,
-          status: !rows[i+3] ? 'invalid' : !count ? 'missing' : count === 1 ? 'present' : 'ambiguous'});
+        const hash = s.text.slice(rows[i+1], rows[i+2]);
+        if (rows[i+3]) counts.set(hash.toLowerCase(), 0);
+        refs.push({line: rows[i], hash, status: null});
+      }
+      if (counts.size) for (const {nativeHash: id} of objects()) {
+        const count = counts.get(id);
+        if (count !== undefined) counts.set(id, count + 1);
+      }
+      for (let i = 0; i < refs.length; ++i) {
+        const valid = rows[4*i+3];
+        refs[i].status = globalThis.frameWasm.docReferenceStatus(valid, valid && counts.get(refs[i].hash.toLowerCase()));
       }
       return { version: s.version, exists: !!s.text, length: s.text.length, references: refs };
     }
@@ -37823,7 +37830,12 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
     };
   }
-  const referenceStatuses=[];
+  const referenceStatuses=[],docStatuses=[];
+  function referenceLabel(p){
+    if(!p)throw Error('Invalid reference observation');
+    const bytes=new Uint8Array(mem.buffer);
+    return td.decode(bytes.subarray(p,bytes.indexOf(0,p)));
+  }
   function lastErr(){const n=ex.frame_wasm_last_error_len();if(!n)return 'Frame WASM operation failed';return td.decode(new Uint8Array(mem.buffer,ex.frame_wasm_last_error_ptr(),n));}
   function allocCopy(arr){
     const src=arr instanceof Uint8Array?arr:new Uint8Array(arr.buffer,arr.byteOffset,arr.byteLength);
@@ -40272,6 +40284,14 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const h=ex.frame_wasm_doc_v1(op,paTextPtr,text.length,arg.length,start,end,inserted);
       return new Uint32Array(takeBytes(h).buffer);
     },
+    docReferenceStatus(valid,owners){
+      const key=valid?1+Math.min(2,owners):0;
+      if(docStatuses[key]===undefined){
+        requireReady();
+        docStatuses[key]=referenceLabel(ex.frame_wasm_doc_status_v1(valid,owners)>>>0);
+      }
+      return docStatuses[key];
+    },
     authorReferenceStatus(ref,count,present){
       const bits=(ref.unresolved?1:0)|(ref.owner==='scene'?2:0)|(count===0?4:count>1?8:0)|
         (present?16:0)|(ref.kind==='record'?32:ref.kind==='field'?64:0);
@@ -40279,9 +40299,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       // remain live through edits, Undo and document replacement.
       if(referenceStatuses[bits]===undefined){
         requireReady();
-        const p=ex.frame_wasm_author_reference_status_v1(bits)>>>0,bytes=new Uint8Array(mem.buffer);
-        if(!p)throw Error('Invalid reference observation');
-        referenceStatuses[bits]=td.decode(bytes.subarray(p,bytes.indexOf(0,p)));
+        referenceStatuses[bits]=referenceLabel(ex.frame_wasm_author_reference_status_v1(bits)>>>0);
       }
       return referenceStatuses[bits];
     },
@@ -79043,9 +79061,9 @@ return splinePipelinePromise;
               });
             handlerCompleted = true;
             if (!tool.dataOnly) await settle(allowGesture);
-            // All three author replies own a fresh envelope from get(). Fields keep their copy.
+            // These results own every row. Fields and other shared records keep their copy.
             const result = name === 'authorData.get' || name === 'authorData.inspect' ||
-              name === 'authorData.replace' ? value : copy(value ?? null);
+              name === 'authorData.replace' || name === 'docs.inspect' || name === 'docs.search' ? value : copy(value ?? null);
             window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'complete' } }));
             return result;
           } catch (error) {

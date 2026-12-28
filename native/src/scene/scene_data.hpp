@@ -84,25 +84,23 @@ public:
     template<class Resolve>
     bool mergeDocumentation(std::string_view incoming, Resolve resolve) {
         if (isWhitespaceOnly(incoming)) return true;
-        auto units = hash::utf16Units(incoming);
-        const auto policy = doc::admission(isWhitespaceOnly(text_) ? 0 : utf16CodeUnitCount(text_), units.size());
+        const auto policy = doc::admission(isWhitespaceOnly(text_) ? 0 : utf16CodeUnitCount(text_),
+                                           utf16CodeUnitCount(incoming));
         if (policy == doc::Append::Reject) return false;
-        bool changed = false;
-        for (const auto& ref : doc::references(units)) {
-            if (!ref.id) continue;
-            if (const auto target = resolve(*ref.id)) {
-                const auto hex = target->toHex();
-                std::copy(hex.begin(), hex.end(), units.begin() + ref.start);
-                changed = true;
-            }
-        }
         std::string combined;
         if (policy == doc::Append::Join) {
             combined.reserve(text_.size() + doc::divider.size() + incoming.size());
             combined.append(text_).append(doc::divider);
         }
-        if (changed) combined += hash::fromUtf16(units);
-        else combined += incoming;
+        const auto base = combined.size();
+        combined.append(incoming);
+        for (const auto& ref : doc::references(incoming)) {
+            if (!ref.id) continue;
+            if (const auto target = resolve(*ref.id)) {
+                const auto hex = target->toHex();
+                std::copy(hex.begin(), hex.end(), combined.data() + base + ref.start);
+            }
+        }
         sealUndoBarrier();
         setText(std::move(combined), true);
         return true;

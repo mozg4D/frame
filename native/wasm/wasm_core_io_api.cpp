@@ -478,6 +478,10 @@ void writeReplayLimit(hash::FrameValue& res, u32 limit) {
 
 } // namespace
 
+FRAME_WASM_EXPORT const char* frame_wasm_doc_status_v1(uint32_t valid, uint32_t owners) {
+    return valid <= 1 ? doc::referenceStatus(valid != 0, owners) : nullptr;
+}
+
 // One call per read or edit. Retain neither text nor scene IDs on this side.
 // References are offsets into the original string, including unpaired UTF-16 units.
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, uint32_t length,

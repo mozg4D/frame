@@ -63,6 +63,7 @@ DECISIONS = {
     'portable Scene Doc literal search': 'docSearch',
     'portable Scene Doc replacement guard': 'docEdit',
     'portable Scene Doc reference scanner': 'docRefs',
+    'portable Scene Doc reference status': 'docStatus',
     'portable Scene Doc append policy': 'docAppend',
 }
 COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
@@ -109,6 +110,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bc', WEB, "status: !rows[i+3] ? 'invalid' : !count ? 'missing'", 'Separate web documentation status decision'),
+    ('U3bc', 'native/src/editor/frame_ai_views.cpp', 'const auto* status = !ref.id ? "invalid"', 'Separate desktop documentation status decision'),
+    ('U3bc', 'native/src/editor/frame_ai_views.cpp', 'hash::fromUtf16(doc::Text(text).subspan(', 'Per-reference transcoding in desktop inspection'),
+    ('U3bc', 'native/src/scene/scene_data.hpp', 'auto units = hash::utf16Units(incoming)', 'Full incoming document conversion for merge'),
+    ('U3bc', 'native/src/editor/frame_ai_bridge.cpp', 'auto hexUnit = [&](u32& value)', 'Editor-only JSON escape decoder'),
+    ('U3bc', 'native/src/editor/frame_ai_values.cpp', 'if (lo < 0xDC00u || lo > 0xDFFFu)', 'Separate strict argument escape decoder'),
     ('U3bb', WEB, "return { status: matches.length ? 'ambiguous-owner' : 'missing-owner'", 'Browser-only author reference priority'),
     ('U3bb', 'native/src/editor/frame_ai_bridge.cpp', 'std::string jsonEscape(std::string_view s)', 'Duplicate escape loop in desktop requests'),
     ('U3bb', 'native/src/editor/frame_ai_values.cpp', 'const auto item = frameValueJson(', 'Recursive string creation per author or plugin JSON item'),
