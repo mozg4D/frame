@@ -66,6 +66,45 @@ async function workerProbe(core, html) {
   return state;
 }
 
+async function unavailableWorker(core, html, dense, expected) {
+  const pool = html.slice(html.indexOf('  let bvhWorkerURL = null;'), html.indexOf('  // --- WGSL Shaders ---'));
+  const workerScript = html.match(/<script id="frame-bvh-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
+  // Exercise the actual transfer and queue code. A failed WASM instantiation
+  // returns the detached buffers to the main kernel without another readback.
+  let attempts = 0, transfers = 0, retired = 0;
+  class Unavailable {
+    constructor() {
+      attempts++;
+      const target = {postMessage: (data, transfer) => {
+        const reply = structuredClone(data, {transfer});
+        transfers++;
+        queueMicrotask(() => this.onmessage({data:reply}));
+      }};
+      Function('self','createWorkerWasmRuntime',workerScript)(target, () => null);
+      this.target = target;
+    }
+    postMessage(args, transfer) {
+      const data = structuredClone(args, {transfer});
+      queueMicrotask(() => this.target.onmessage({data}));
+    }
+    terminate() { retired++; }
+  }
+  const start = Function('globalThis','navigator','Worker','bvhWorkerSource',pool +
+    '\nreturn {run:buildBLASAsync, queue:()=>[bvhActiveWorkers,bvhWaiters.length,bvhPool.length]};');
+  const scope = start({frameWasm:core},{hardwareConcurrency:2},Unavailable,workerScript);
+  const first = structuredClone(dense);
+  const second = structuredClone(dense);
+  const [a, b] = await Promise.all([scope.run(...first,4096),scope.run(...second,4096)]);
+  for (const key of Object.keys(expected)) {
+    assert.deepEqual(a[key], expected[key]);
+    assert.deepEqual(b[key], expected[key]);
+  }
+  assert.equal(first[0].byteLength,0);
+  assert.ok(second[0].byteLength>0);
+  assert.deepEqual([attempts,transfers,retired],[1,1,1]);
+  assert.deepEqual(scope.queue(), [0,0,0]);
+}
+
 export async function wasmBVHBridgeCPU() {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   const core = await loadActualBrowserFrameWasmCore(), probe = await workerProbe(core, html);
@@ -94,6 +133,9 @@ export async function wasmBVHBridgeCPU() {
   assert.equal(tree.triCount, n);
   assert.deepEqual(probe.run(dense), tree);
   check('The 4096-triangle worker boundary preserves all node, geometry and shading data');
+
+  await unavailableWorker(core,html,dense,tree);
+  check('An unavailable worker returns transferred geometry and releases queued builds to the main WASM kernel');
 
   const empty = new Uint32Array(0);
   for (const args of [[new Float32Array(0),[],[],[],[]], [parts[0],[empty],[empty],[0],[0]]]) {

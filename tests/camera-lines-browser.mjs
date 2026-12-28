@@ -1409,6 +1409,66 @@ const {cameraPathTracerChecks} = (() => {
 })();
 export {cameraPathTracerChecks};
 
+// Watch the real renderer's worker replies. A matching image alone cannot
+// distinguish an off-thread BLAS build from a main-thread retry.
+export async function cameraBVHWorkerChecks(page) {
+  const result = await page.evaluate(async () => {
+    const call = (tool,args = {}) => frameAI.call(tool,args);
+    const info = frameEngine.renderer.device.adapterInfo;
+    const Original = globalThis.Worker, workers = [], builds = [], outputs = [];
+    globalThis.Worker = class extends Original {
+      constructor(url,options) {
+        super(url,options);
+        if (options?.name !== 'Frame BVH builder') return;
+        workers.push(this);
+        this.addEventListener('message',({data}) => {
+          builds.push({ok:data.ok, wasm:data.wasmUsed, triangles:data.triCount});
+        });
+      }
+    };
+    const vertices = [], indices = [];
+    for (let y=0;y<=32;y++) for (let x=0;x<=64;x++) {
+      const i = y*65+x;
+      vertices.push(2*x-64, 2*y-32, 2*Math.sin(x/8)*Math.sin(y/8));
+      if (x && y) indices.push(i-66,i-65,i,i-66,i,i-1);
+    }
+    const points = [[.5,.5],[.49,.5],[.51,.5],[.5,.49],[.5,.51],[0,0],[1,1]];
+    try {
+      for (const storage of ['auto','texture']) {
+        await call('scene.new');
+        const mesh = await call('mesh.create',{vertices,indices,storage});
+        const mat = await call('material.create',{name:'Signal green',params:{h:120,s:100,l:50,emm:100,rough:100}});
+        await call('material.assign',{id:mesh.hash,material:mat.uid});
+        await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:mesh.hash});
+        await call('scene.create',{type:'render',params:{realtime:'off',samples:4,environment:'off','resolution x':128,'resolution y':96}});
+        await call('scene.select',{ids:[]});
+        const start = performance.now();
+        const image = await call('render.export',{kind:'image',download:false});
+        const ms = performance.now()-start;
+        const {colors} = await call('render.pixels',{points});
+        const backend = (await call('scene.inspect')).objects.find(o => o.hash === mesh.hash).mesh.storage;
+        outputs.push({storage:backend,ms,width:image.width,height:image.height,colors});
+      }
+      return {workers:workers.length,builds,outputs,dpr:devicePixelRatio,adapter:info.vendor,fallback:info.isFallbackAdapter};
+    } finally {
+      globalThis.Worker = Original;
+      await call('scene.new');
+    }
+  });
+  assert.equal(result.fallback,false);
+  assert.deepEqual(result.outputs.map(r => r.storage),['buffer','texture']);
+  assert.ok(result.workers > 0 && result.builds.length >= 2, JSON.stringify(result));
+  assert.ok(result.builds.every(b => b.ok && b.wasm && b.triangles === 4096), JSON.stringify(result.builds));
+  for (const r of result.outputs) {
+    assert.deepEqual([r.width,r.height],[128,96]);
+    assert.ok(r.colors.slice(0,5).every(c => c[1] > 140 && c[3] === 255),JSON.stringify(r));
+    assert.ok(r.colors.slice(-2).every(c => c[1] < 35 && c[3] === 255),JSON.stringify(r));
+  }
+  assert.deepEqual(result.outputs[0].colors,result.outputs[1].colors);
+  return {pass:true,checks:[{name:'WASM BVH worker and matching buffer and texture camera pixels',pass:true,...result}]};
+}
+
+
 // --- camera-hash-browser.mjs ---
 const {cameraHashBrowserChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
@@ -1726,6 +1786,7 @@ export const cameraLinesBrowserStages = [
   {id: "cameraView", run: cameraViewChecks},
   {id: "cameraAntialias", run: cameraAntialiasChecks},
   {id: "cameraPathTracer", run: cameraPathTracerChecks},
+  {id: "cameraBVHWorker", run: cameraBVHWorkerChecks, isolated: true},
   {id: "cameraHashBrowser", run: cameraHashBrowserChecks},
   {id: "recentCameraLinesBrowser", run: recentCameraLinesBrowserChecks, script: true, isolated: true},
   {id: "shaderCompileStatus", run: shaderCompileStatusChecks, isolated: true},

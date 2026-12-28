@@ -156,6 +156,38 @@ export async function wasmGeometryBridgeCPU() {
   }
   check('Morph preserves offset heap inputs and sentinel bytes across memory growth');
 
+  const count = 19;
+  const bounds = Array.from({length:6},(_,j) => Float32Array.from({length:count+1},(_,i) => j%3 + i*3 + (j>2 ? 1 : 0)));
+  const base = core.buildTLAS(...bounds, count);
+  const tlas = input => probe.core.buildTLAS(...input, count);
+  Object.assign(probe, {step:0, fail:1, grow:0});
+  assert.throws(() => tlas(bounds), /OOM/);
+  assert.equal(probe.live.size, 0);
+  Object.assign(probe, {step:0, fail:0, grow:1});
+  const span = ex.frame_wasm_alloc(6*(count+1)*4 + 16);
+  assert.ok(span);
+  try {
+    const store = new Uint8Array(ex.memory.buffer,span,6*(count+1)*4 + 16).fill(0x3c);
+    const views = bounds.map((axis,i) => {
+      const arr = new Float32Array(store.buffer, span+8+i*(count+1)*4, count+1);
+      arr.set(axis);
+      return arr;
+    });
+    const copy = store.slice();
+    assert.deepEqual(tlas(views), base);
+    assert.equal(probe.step,1);
+    assert.equal(probe.live.size,0);
+    assert.deepEqual(new Uint8Array(ex.memory.buffer,span,copy.length), copy);
+  } finally { ex.frame_wasm_free(span); }
+  assert.throws(() => tlas([...bounds.slice(0,5),bounds[5].subarray(0,count-1)]), /TLAS/);
+  assert.throws(() => probe.core.buildTLAS(...bounds,-1), /TLAS/);
+  assert.throws(() => probe.core.buildTLAS(...bounds,0x100000000), /TLAS/);
+  assert.equal(probe.core.buildTLAS(...bounds,0).nodeCount,1);
+  assert.equal(probe.step,1);
+  assert.deepEqual(tlas(bounds),base);
+  assert.equal(probe.live.size,0);
+  check('TLAS uses one allocation, preserves six offset heap views across growth and rejects short arrays before copying');
+
   const source = core.splineWorkerRuntimeSource();
   const worker = Function(source + ';return mod=>createWorkerSplineBridge(createWorkerWasmRuntime(mod));')()(core.compiledModule());
   assert.equal(worker.earcut2D([0,0, 1,0, 1,1, 0,1]).length, 6);

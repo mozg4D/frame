@@ -10,6 +10,7 @@ import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import {createCageResolverOracle} from './reference/cage_resolver.mjs';
 import {createSplineOutlineOracle} from './reference/spline_outline.mjs';
 import {createSplineGeneratorsOracle} from './reference/spline_generators.mjs';
+import * as ptHelpers from './reference/path_tracer.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
@@ -110,18 +111,7 @@ function extractBetween(startMarker, endMarker) {
 }
 
 function extractJsReferences() {
-    // 1. BVH BLAS from #frame-bvh-worker
-    const bvhScript = extractBetween('<script id="frame-bvh-worker" type="text/plain">', '</script>')
-        .replace('<script id="frame-bvh-worker" type="text/plain">', '');
-    const bvhFnSrc = bvhScript.replace(/self\.onmessage\s*=[\s\S]*$/, '');
-    const jsBuildBLAS = new Function(bvhFnSrc + '\nreturn buildChildPairBLAS;')();
-
-    // 2. TLAS, RGBE, f32ToF16 from #frame-pathtracer (with frameWasm disabled)
-    const ptScript = extractBetween('<script id="frame-pathtracer" type="text/plain">', '// --- WGSL Shaders ---');
-    const ptHelpers = new Function('globalThis', ptScript.replace(/^[\s\S]*?function createFramePathTracer\(host\)\s*\{/, '')
-        .replace(/const \{device, FM, trackAlloc, releaseGPU\} = host;/, '')
-        .replace(/const bvhWorkerSource[\s\S]*?function buildTLAS/, 'function buildTLAS') + '\nreturn {f32ToF16, decodeRGBE, buildTLAS};')({});
-
+    // BVH and HDR references live in reference/path_tracer.mjs.
     // 3. FrameSplinePhysics JS step (with frameWasm disabled)
     const physSrc = fs.readFileSync(new URL('./reference/physics.js', import.meta.url), 'utf8');
     const physSandbox = {
@@ -169,7 +159,7 @@ function extractJsReferences() {
     vm.runInNewContext(plantsSrc + '\nglobalThis.__plants = FramePlants;', plantsSandbox);
 
     return {
-        jsBuildBLAS,
+        jsBuildBLAS: ptHelpers.buildChildPairBLAS,
         jsBuildTLAS: ptHelpers.buildTLAS,
         jsDecodeRGBE: ptHelpers.decodeRGBE,
         jsF32ToF16: ptHelpers.f32ToF16,

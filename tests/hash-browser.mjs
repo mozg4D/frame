@@ -7,6 +7,63 @@ import {fileURLToPath} from "node:url";
 import {launch, ready} from "../tools/browser.mjs";
 import path from "node:path";
 
+// Cross a 4 MiB readback boundary with a partial last row. Keep the reference
+// in the isolated test realm and compare every actual GPU position and index.
+export async function measurePagedReadback(page) {
+  return page.evaluate(async () => {
+    const call = (tool,args = {}) => frameAI.call(tool,args);
+    const info = frameEngine.renderer.device.adapterInfo, n = 450, w = n+1;
+    const vertices = [], indices = [];
+    for (let y=0;y<w;y++) for (let x=0;x<w;x++) {
+      const i = y*w+x;
+      vertices.push(x,y,((x+y)%8)/8);
+      if (x && y) indices.push(i-w-1,i-w,i,i-w-1,i,i-1);
+    }
+    const verify = raw => {
+      if (raw.vertices.length !== vertices.length || raw.indices.length !== indices.length ||
+          !raw.vertices.every((v,i) => v === vertices[i]) || !raw.indices.every((v,i) => v === indices[i]))
+        throw Error('Readback differed from the authored grid');
+    };
+    await call('scene.new');
+    const {hash} = await call('mesh.create',{vertices,indices,storage:'texture'});
+    const storage = (await call('scene.inspect')).objects.find(o => o.hash === hash).mesh.storage;
+    const read = () => frameEngine.readGeometry(hash);
+    const copies = [];
+    const proto = GPUCommandEncoder.prototype, copy = proto.copyTextureToBuffer;
+    try {
+      proto.copyTextureToBuffer = function(src,dst,extent) {
+        if (dst.buffer.label.startsWith('bounded HASH')) copies.push([extent[1],dst.buffer.size]);
+        return copy.apply(this,arguments);
+      };
+      verify(await read());
+    } finally { proto.copyTextureToBuffer = copy; }
+    const samples = [];
+    for (let i=0;i<7;i++) {
+      const t = performance.now();
+      const raw = await read();
+      samples.push(performance.now()-t);
+      verify(raw);
+    }
+    const saved = await call('scene.export',{includeData:true});
+    await call('scene.open',{name:'paged-grid.hash',base64:saved.base64});
+    verify(await read());
+    const reopened = (await call('scene.inspect')).objects.find(o => o.hash === hash).mesh.storage;
+    await call('scene.new');
+    return {storage,reopened,vertices:vertices.length/3,triangles:indices.length/3,
+      bytes:4*(vertices.length+indices.length),copies,samples,adapter:info.vendor,
+      fallback:info.isFallbackAdapter,dpr:devicePixelRatio};
+  });
+}
+
+export async function hashPagedReadbackChecks(page) {
+  const r = await measurePagedReadback(page);
+  assert.equal(r.storage,'texture');
+  assert.equal(r.fallback,false);
+  assert.ok(r.copies.length >= 2 && r.copies.length <= 4, 'Expected batched page reads, got '+r.copies.length);
+  assert.ok(r.copies.some(([rows]) => rows > 1) && r.copies.every(([,size]) => size <= 4*1024*1024));
+  return {pass:true,checks:[{name:'Paged positions and indices across staging boundaries and HASH reopen',pass:true,...r}]};
+}
+
 // --- hash-native-state-browser.mjs ---
 export async function hashNativeStateBrowserChecks(pool) {
   return (async () => {
@@ -30,7 +87,23 @@ try{
  await call('edit.history',{action:'redo'});check('Redo removes the same material again',!await has(privateMaterial.uid));
  await call('scene.delete',{ids:[b.hash]});check('Deleting the last shared owner removes its material',!await has(shared.uid));
  await call('edit.history',{action:'undo'});check('Undo restores the last shared owner and material',await has(shared.uid));
- check('Every UI Undo and Redo entry is a HASH binary record',await page.evaluate(()=>[...undoStack,...redoStack].every(s=>s instanceof Uint8Array&&FrameHash.openSnapshot(s).nodes)&&frameUIUndoBytes()>=undoStack.reduce((n,s)=>n+s.byteLength,0)));
+ check('UI Undo and Redo retain valid binary HASH snapshots and compact group journals',await page.evaluate(()=>{
+   const saved = [...undoStack,...redoStack];
+   let full = 0, groups = 0, bytes = 0;
+   for (const entry of saved) {
+     if (!(entry instanceof Uint8Array)) return false;
+     bytes += entry.byteLength;
+     const value = FrameHash.openSnapshot(entry);
+     if (Array.isArray(value.nodes)) { full++; continue; }
+     const {groupOnly,groupEdits,selectionRecord} = value;
+     if (groupOnly !== true || typeof groupEdits?.create !== 'boolean' ||
+         !(groupEdits.records instanceof Uint8Array) || !groupEdits.records.length || groupEdits.records.length%32 ||
+         !(selectionRecord instanceof Uint8Array) || selectionRecord.length<16 || selectionRecord.length%16)
+       return false;
+     groups++;
+   }
+   return full > 0 && groups > 0 && frameUIUndoBytes() >= bytes;
+ }));
  const doc=await call('docs.get');await call('docs.create',{text:'Native HASH документация 😀',version:doc.version});
  const author=await call('authorData.get',{owner:'scene'}),record={id:'1'.repeat(32),revision:0,name:'Source',kind:'source',refs:[],payload:{language:'text',text:'\ufeffinert 😀'}};
  await call('authorData.replace',{owner:'scene',expected:{epoch:author.epoch,revision:author.data.revision},records:[record]});
@@ -596,6 +669,7 @@ try {
 }
 
 export const hashBrowserStages = [
+  {id: "hashPagedReadback", run: hashPagedReadbackChecks, isolated: true},
   {id: "hashNativeStateBrowser", run: hashNativeStateBrowserChecks, script: true},
   {id: "hashBestEffortBrowser", run: hashBestEffortBrowserChecks, isolated: true},
   {id: "wasmPwaBrowser", run: wasmPwaBrowserChecks, script: true, isolated: true},
