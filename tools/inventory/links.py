@@ -587,11 +587,12 @@ def author_merge_helper(line):
 
 def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_helper=False):
     """Check desktop decisions plus exported, referenced WASM adapters after LTO."""
-    # MSVC folds the two short guards into their callers. Report which
-    # supporting symbols survived, never count them as standalone guards.
+    # Report folded wrappers with the exact surviving consumer or template.
+    scanner = 'frame::doc::references' if 'frame::doc::references' in pc else 'frame::doc::referencesIn'
     folded_doc = {
+        'docRefs': {'frame::doc::referencesIn'},
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
-        'docStatus': {'frame::doc::references', 'frame::SceneDocStore::utf16CodeUnitCount'},
+        'docStatus': {scanner, 'frame::SceneDocStore::utf16CodeUnitCount'},
         'docAppend': {'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'},
     }
     decisions = {
@@ -694,6 +695,9 @@ def link_report(registry, sources, desktop, wasm_dir):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
         merge_helper = merge_helper or author_merge_helper(line)
+        if (' ??$referencesIn@V?$basic_string_view@D' in line and '@doc@frame@@YA?AV?$vector@UReference@doc@frame@@' in line
+                and ' f ' in line and line.endswith('documentation.cpp.obj')):
+            pc.add('frame::doc::referencesIn')
         if (' ?readBoundaries@?A0x' in line and '@frame@@' in line and 'BoundaryEdges@' in line and
                 ' f ' in line and line.endswith(':spline_patch.cpp.obj')):
             pc.add('frame::(anonymous namespace)::readBoundaries')

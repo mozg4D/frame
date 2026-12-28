@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bc Lossless Scene Doc editing
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/cddb72537e1e7d851c7824d769e4723bc3f5bfde) · [Evidence](evidence/U3bc.json) · Source `a18ff143` · Version `2026 28 dec 16:42` · Core `13d9684d3ae4b9d49727cec7eafb612cd79d087470db5a562c55308daf2c14e2`
+
+Desktop and the embedded Hub now quote isolated UTF-16 units individually. Previously a read-edit-write through `docs.get` and `docs.update` could replace each unit with three replacement characters. The Hub could also consume the next Unicode escape. Direct HASH saves preserved the source. Restore earlier damaged text from an original or backup. Only the text, expected and query arguments of the corresponding Doc commands accept these units. Non-text fields and malformed UTF-8 stay strict, including result bindings.
+
+Web and desktop classify reference tokens in C++ using live host counts. The scanner uses native bytes or web UTF-16 offsets. Desktop inspects and merges in the original storage, avoiding a full UTF-16 conversion and per-link transcoding. Web collects only requested owners. Both hosts passed 18 document cases each plus eight HASH exchanges, including CRLF, unusual UTF-16, remapping, cancellation by a stale writer, Undo and Redo.
+
+For 1,024 links, median inspection fell from 2.748 to 1.625 ms on desktop. Web moved from 32.14 to 31.77 ms including browser automation. With three mentions among 10,000 groups, web fell from 4.76 to 3.88 ms. These are 24 command samples per build and host. Physical input, live Hub routing and DPR 2 remain open.
+
+Inventory tracks 56 shared decisions, 36 partial routes, two separate implementations, seven adapters and 160 removals. MSVC kept the byte scanner template and folded the status check into its caller. Raw application JS grew by 603 bytes and EXE by 5,529. WASM shrank by 870 and standalone HTML by 88.
+
 ## U3bb Reference decisions and desktop replies
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/9d7de604488072b96d8c8f650b41a7484b26aa76) · [Evidence](evidence/U3bb.json) · Source `5db8e22d` · Version `2026 28 dec 16:15` · Core `43130096c763b36323e54c03eabdd74ec50fddec97acf8d86c209c4c7ea2bc66`

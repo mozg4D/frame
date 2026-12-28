@@ -578,6 +578,11 @@ class InventoryTests(unittest.TestCase):
         for missing in support:
             with self.assertRaises(ValueError):
                 require_transfer_links(linked - {missing}, web, objects, abi, abi, abi)
+        templated = (linked - {'frame::doc::references'}) | {'frame::doc::referencesIn'}
+        proof = require_transfer_links(templated, web, objects, abi, abi, abi)
+        self.assertEqual(proof['docRefs']['supportingSymbols'], ['frame::doc::referencesIn'])
+        with self.assertRaises(ValueError):
+            require_transfer_links(templated - {'frame::doc::referencesIn'}, web, objects, abi, abi, abi)
 
         line = ' 0001:00617360 ??R<lambda_1>@?1??mergeAuthorEnvelopes@author@editor@frame@@UAuthorUsage@234@ f scene:author_contract.cpp.obj'
         self.assertTrue(author_merge_helper(line))
