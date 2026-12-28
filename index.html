@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-a1aVohxRB1Dzt8x3eQLqvpJKIKJVqjGG6bkgVBrawCQ=">
-<meta name="frame-version" content="2026 28 dec 15:46">
+<meta name="frame-wasm" content="sha256-+H/PnOHiv5KJqMO4bMZdubL4lemRVUsukTnFtFWaFeI=">
+<meta name="frame-version" content="2026 28 dec 16:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13551,30 +13551,23 @@ const FrameAuthorData=(()=>{
    return get(value);
  }
  function availability(ref, context = null) {
-   if (ref.unresolved) return { status: 'unresolved-reference' };
-   if (ref.owner === 'scene') {
-     const present = context ? context.root.has(ref.id) : root()?.records.some(r => r.id === ref.id);
-     return { status: present ? 'available' : 'missing-record' };
-   }
-   const matches = context ? context.owners.get(ref.owner) || [] : nodes.filter(
-     n => n.nativeHash === ref.owner
-   );
-   if (matches.length !== 1)
-     return { status: matches.length ? 'ambiguous-owner' : 'missing-owner' };
-   const n = matches[0];
-   if (ref.kind === 'object') return { status: 'available' };
-   if (ref.kind === 'record') {
-     let ids = context?.records.get(n);
-     if (context && !ids) {
-       ids = new Set(n.authorData?.records.map(r => r.id) || []);
-       context.records.set(n, ids);
+   const scene=ref.owner==='scene',matches=scene||ref.unresolved?null:
+     context?context.owners.get(ref.owner):nodes.filter(n=>n.nativeHash===ref.owner);
+   const count=matches?.length??0,n=count===1?matches[0]:null;
+   let present=false;
+   if(ref.kind==='record'&&!ref.unresolved){
+     if(scene)present=context?context.root.has(ref.id):root()?.records.some(r=>r.id===ref.id);
+     else if(n){
+       let ids=context?.records.get(n);
+       if(context&&!ids){
+         ids=new Set(n.authorData?.records.map(r=>r.id)||[]);
+         context.records.set(n,ids);
+       }
+       present=ids?ids.has(ref.id):n.authorData?.records.some(r=>r.id===ref.id);
      }
-     return {
-       status: (ids ? ids.has(ref.id) : n.authorData?.records.some(r => r.id === ref.id)) ?
-         'available' : 'missing-record'
-     };
    }
-   return { status: FrameFields.descriptor(n, ref.field).availability };
+   const status=globalThis.frameWasm.authorReferenceStatus(ref,count,present);
+   return {status:status||FrameFields.descriptor(n,ref.field).availability};
  }
  function inspect(value) {
    const state = get(value), requested = new Set();
@@ -37830,6 +37823,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
     };
   }
+  const referenceStatuses=[];
   function lastErr(){const n=ex.frame_wasm_last_error_len();if(!n)return 'Frame WASM operation failed';return td.decode(new Uint8Array(mem.buffer,ex.frame_wasm_last_error_ptr(),n));}
   function allocCopy(arr){
     const src=arr instanceof Uint8Array?arr:new Uint8Array(arr.buffer,arr.byteOffset,arr.byteLength);
@@ -40277,6 +40271,19 @@ const {FrameWasmCore,measureClearance}=(()=>{
       for(let i=0;i<arg.length;i++)units[text.length+i]=arg.charCodeAt(i);
       const h=ex.frame_wasm_doc_v1(op,paTextPtr,text.length,arg.length,start,end,inserted);
       return new Uint32Array(takeBytes(h).buffer);
+    },
+    authorReferenceStatus(ref,count,present){
+      const bits=(ref.unresolved?1:0)|(ref.owner==='scene'?2:0)|(count===0?4:count>1?8:0)|
+        (present?16:0)|(ref.kind==='record'?32:ref.kind==='field'?64:0);
+      // Cache only the finite input table. Owner lookup and field reads
+      // remain live through edits, Undo and document replacement.
+      if(referenceStatuses[bits]===undefined){
+        requireReady();
+        const p=ex.frame_wasm_author_reference_status_v1(bits)>>>0,bytes=new Uint8Array(mem.buffer);
+        if(!p)throw Error('Invalid reference observation');
+        referenceStatuses[bits]=td.decode(bytes.subarray(p,bytes.indexOf(0,p)));
+      }
+      return referenceStatuses[bits];
     },
     authorLedger(words=null){
       requireReady();

@@ -259,31 +259,7 @@ bool withinStringLimit(std::string_view text, size_t limit) {
     return true;
 }
 
-std::string jsonEscape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
-                out += buf;
-            } else {
-                out.push_back(c);
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
+using ai_detail::jsonEscapeStr;
 
 std::string jsonSerialize(const JsonVal& v) {
     switch (v.kind) {
@@ -295,7 +271,7 @@ std::string jsonSerialize(const JsonVal& v) {
         oss << v.nVal;
         return oss.str();
     }
-    case JsonVal::Kind::String: return jsonEscape(v.sVal);
+    case JsonVal::Kind::String: return jsonEscapeStr(v.sVal);
     case JsonVal::Kind::Array: {
         std::ostringstream oss;
         oss << "[";
@@ -311,7 +287,7 @@ std::string jsonSerialize(const JsonVal& v) {
         oss << "{";
         for (size_t i = 0; i < v.oVal.size(); ++i) {
             if (i > 0) oss << ",";
-            oss << jsonEscape(v.oVal[i].first) << ":" << jsonSerialize(v.oVal[i].second);
+            oss << jsonEscapeStr(v.oVal[i].first) << ":" << jsonSerialize(v.oVal[i].second);
         }
         oss << "}";
         return oss.str();
@@ -1074,7 +1050,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
             targetJson = "[";
             for (const auto& id : targets) {
                 if (targetJson.size() > 1) targetJson.push_back(',');
-                targetJson += jsonEscape(id);
+                targetJson += jsonEscapeStr(id);
             }
             targetJson.push_back(']');
             bus.observeApiCommand(toolName, targetJson, nullptr);
@@ -1199,13 +1175,13 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
 std::string serializeResult(const CommandResult& r, const SceneStore& scene, std::string_view data = {}) {
     std::ostringstream oss;
     oss << "{\"ok\":" << (r.ok ? "true" : "false")
-        << ",\"message\":" << jsonEscape(r.message);
+        << ",\"message\":" << jsonEscapeStr(r.message);
     if (!data.empty()) oss << ",\"result\":" << data;
-    if (r.code) oss << ",\"code\":" << jsonEscape(r.code);
+    if (r.code) oss << ",\"code\":" << jsonEscapeStr(r.code);
     if (r.affectedEntity.isValid()) {
         oss << ",\"entity\":" << r.affectedEntity.raw;
         if (scene.isAlive(r.affectedEntity)) {
-            oss << ",\"guid\":" << jsonEscape(scene.guids()[scene.toDense(r.affectedEntity)].toHex());
+            oss << ",\"guid\":" << jsonEscapeStr(scene.guids()[scene.toDense(r.affectedEntity)].toHex());
         }
     }
     oss << "}";
@@ -1259,8 +1235,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) oss << ",";
             const CommandSchema* s = list[i];
-            oss << "{\"name\":" << jsonEscape(s->name)
-                << ",\"description\":" << jsonEscape(s->description)
+            oss << "{\"name\":" << jsonEscapeStr(s->name)
+                << ",\"description\":" << jsonEscapeStr(s->description)
                 << ",\"annotations\":{\"readOnlyHint\":" << (isReadOnlyToolName(s->name) ? "true" : "false") << "}"
                 << ",\"inputSchema\":";
             if (const auto* coordination = coordinationSpec(s->name)) {
@@ -1276,15 +1252,15 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 for (size_t pi = 0; pi < s->params.size(); ++pi) {
                     if (pi > 0) oss << ",";
                     const auto& p = s->params[pi];
-                    oss << jsonEscape(p.name) << ":{";
+                    oss << jsonEscapeStr(p.name) << ":{";
                     if (const char* jst = jsonSchemaTypeName(p.type)) {
-                        oss << "\"type\":" << jsonEscape(jst);
+                        oss << "\"type\":" << jsonEscapeStr(jst);
                     }
                     oss << "}";
                     if (p.required) {
                         if (!firstReq) reqOss << ",";
                         firstReq = false;
-                        reqOss << jsonEscape(p.name);
+                        reqOss << jsonEscapeStr(p.name);
                     }
                 }
                 oss << "}";
@@ -1295,8 +1271,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             for (size_t pi = 0; pi < s->params.size(); ++pi) {
                 if (pi > 0) oss << ",";
                 const auto& p = s->params[pi];
-                oss << "{\"name\":" << jsonEscape(p.name)
-                    << ",\"type\":" << jsonEscape(argTypeName(p.type))
+                oss << "{\"name\":" << jsonEscapeStr(p.name)
+                    << ",\"type\":" << jsonEscapeStr(argTypeName(p.type))
                     << ",\"required\":" << (p.required ? "true" : "false") << "}";
             }
             oss << "]}";
@@ -1311,15 +1287,15 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (const CommandSchema* s : bus.schemas()) {
             if (s->name == tV->sVal) {
                 std::ostringstream oss;
-                oss << "{\"ok\":true,\"name\":" << jsonEscape(s->name)
-                    << ",\"description\":" << jsonEscape(s->description);
+                oss << "{\"ok\":true,\"name\":" << jsonEscapeStr(s->name)
+                    << ",\"description\":" << jsonEscapeStr(s->description);
                 if (const auto* coordination = coordinationSpec(s->name)) oss << ",\"inputSchema\":" << coordination->schema;
                 else if (const auto* spec = commandSpec(s->name)) oss << ",\"inputSchema\":" << spec->schema;
                 oss << ",\"params\":[";
                 for (size_t pi = 0; pi < s->params.size(); ++pi) {
                     if (pi > 0) oss << ",";
-                    oss << "{\"name\":" << jsonEscape(s->params[pi].name)
-                        << ",\"type\":" << jsonEscape(argTypeName(s->params[pi].type))
+                    oss << "{\"name\":" << jsonEscapeStr(s->params[pi].name)
+                        << ",\"type\":" << jsonEscapeStr(argTypeName(s->params[pi].type))
                         << ",\"required\":" << (s->params[pi].required ? "true" : "false") << "}";
                 }
                 oss << "]";
@@ -1343,16 +1319,16 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             << ",\"fields\":" << scene.fields().all().size()
             << ",\"programs\":" << scene.programs().all().size()
             << ",\"docRev\":" << scene.documentation().revision()
-            << ",\"doc\":" << jsonEscape(scene.documentation().text())
+            << ",\"doc\":" << jsonEscapeStr(scene.documentation().text())
             << ",\"entities\":[";
         const u32 lim = scene.count();
         for (u32 i = 0; i < lim; ++i) {
             if (i > 0) oss << ",";
             const Vec3d wp = scene.worldFrames()[i].millimetres().translationVec();
             oss << "{\"id\":" << scene.entityIds()[i].raw
-                << ",\"guid\":" << jsonEscape(scene.guids()[i].toHex())
-                << ",\"name\":" << jsonEscape(scene.names()[i])
-                << ",\"kind\":" << jsonEscape(entityKindBadge(scene.kinds()[i]))
+                << ",\"guid\":" << jsonEscapeStr(scene.guids()[i].toHex())
+                << ",\"name\":" << jsonEscapeStr(scene.names()[i])
+                << ",\"kind\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[i]))
                 << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
                 << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false")
                 << ",\"selected\":" << ((scene.flags()[i] & kEntitySelected) ? "true" : "false")
@@ -1369,7 +1345,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         if (local) { local->errorCode = code; local->errorMessage = error; }
         std::string out = R"({"ok":false)";
         if (reservationFailed) out += R"(,"atomic":true,"rolledBack":false,"completed":0)";
-        return out + ",\"code\":" + jsonEscape(code) + ",\"message\":" + jsonEscape(error) + ",\"results\":[]}";
+        return out + ",\"code\":" + jsonEscapeStr(code) + ",\"message\":" + jsonEscapeStr(error) + ",\"results\":[]}";
     };
     auto executeValidatedBatch = [&](JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
         std::vector<BatchStep> plan(listArr.aVal.size());
@@ -1423,7 +1399,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             decision = bus.service.step(ticket, r.ok);
             step.ok = r.ok;
             if (op == "call") {
-                oss << "{\"index\":" << i << ",\"name\":" << jsonEscape(command->sVal)
+                oss << "{\"index\":" << i << ",\"name\":" << jsonEscapeStr(command->sVal)
                     << ",\"ok\":" << (r.ok ? "true" : "false");
                 if (r.ok) {
                     // Unmigrated tools can still return a plain status string.
@@ -1432,7 +1408,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                         (r.hasJsonPrefix() && JsonParser(r.message).parse(parsed));
                     // Store the same JSON value that later references see.
                     // The low-level protocol keeps its original status text.
-                    if (!data) r.message = "{\"message\":" + jsonEscape(r.message) + "}";
+                    if (!data) r.message = "{\"message\":" + jsonEscapeStr(r.message) + "}";
                     oss << ",\"result\":";
                     step.offset = oss.view().size();
                     step.bytes = r.message.size();
@@ -1440,8 +1416,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 } else {
                     const auto* code = r.code ? r.code :
                         commandSpec(command->sVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
-                    oss << ",\"error\":{\"code\":" << jsonEscape(code)
-                        << ",\"message\":" << jsonEscape(r.message) << "}";
+                    oss << ",\"error\":{\"code\":" << jsonEscapeStr(code)
+                        << ",\"message\":" << jsonEscapeStr(r.message) << "}";
                 }
                 oss << "}";
             } else {
@@ -1527,7 +1503,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             if (result.ok) {
                 JsonVal parsed;
                 if (result.hasJsonPrefix() && JsonParser(result.message).parse(parsed)) return std::move(result.message);
-                return "{\"message\":" + jsonEscape(result.message) + "}";
+                return "{\"message\":" + jsonEscapeStr(result.message) + "}";
             }
             if (result.code) local->errorCode = result.code;
             local->errorMessage = std::move(result.message);
@@ -1559,7 +1535,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         return dispatchBatch(*callsV, stopOnError, atomic);
     }
 
-    return "{\"ok\":false,\"message\":" + jsonEscape("Unsupported op: " + op) + "}";
+    return "{\"ok\":false,\"message\":" + jsonEscapeStr("Unsupported op: " + op) + "}";
 }
 
 } // namespace frame::editor

@@ -419,6 +419,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_native_options_v1() {
     return storeBytesResult(std::move(bytes));
 }
 
+// Only presence facts cross this boundary. No owner strings or document
+// addresses are retained. Each result points to a constant UTF-8 literal.
+FRAME_WASM_EXPORT const char* frame_wasm_author_reference_status_v1(uint32_t bits) {
+    if (bits >= 128u || (bits & 12u) == 12u || (bits & 96u) == 96u) return nullptr;
+    const auto owners = bits & 4u ? 0u : bits & 8u ? 2u : 1u;
+    const auto kind = bits & 32u ? "record" : bits & 64u ? "field" : "object";
+    return editor::author::classifyReferenceStatus(bits & 1u, bits & 2u, owners, kind, bits & 16u);
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
     setLastError("");
     if (fvLen > editor::author::kMaxAuthorBytes) {

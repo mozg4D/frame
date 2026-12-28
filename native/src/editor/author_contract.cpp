@@ -1323,20 +1323,17 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
     return plan;
 }
 
-std::string_view classifyReferenceStatus(bool unresolved,
-                                         bool ownerIsScene,
-                                         bool ownerMissing,
-                                         bool ownerAmbiguous,
-                                         std::string_view refKind,
-                                         bool recordPresent,
-                                         std::string_view fieldAvailability) {
+const char* classifyReferenceStatus(bool unresolved, bool ownerIsScene, size_t owners,
+                                    std::string_view kind, bool recordPresent) {
     if (unresolved) return "unresolved-reference";
-    if (ownerIsScene) return recordPresent ? "available" : "missing-record";
-    if (ownerAmbiguous) return "ambiguous-owner";
-    if (ownerMissing) return "missing-owner";
-    if (refKind == "object") return "available";
-    if (refKind == "record") return recordPresent ? "available" : "missing-record";
-    return fieldAvailability;
+    if (!ownerIsScene) {
+        if (owners > 1) return "ambiguous-owner";
+        if (owners == 0) return "missing-owner";
+    }
+    if (kind == "record") return recordPresent ? "available" : "missing-record";
+    if (ownerIsScene) return "invalid-reference";
+    if (kind == "object") return "available";
+    return kind == "field" ? "" : "invalid-reference";
 }
 
 } // namespace frame::editor::author

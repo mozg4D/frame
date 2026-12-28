@@ -14,6 +14,7 @@
 #include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/fields_contract.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
@@ -22660,6 +22661,25 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(!doc.group(std::array{a}, "Rejected", true).isValid() && doc.count() == 1 &&
               doc.selectedEntity() == a && doc.historyBytes() == bytes && doc.structureRevision() == revision &&
               doc.redo() && doc.count() == 2, "A rejected wrap preserves selection, rows and the previous Redo");
+    }
+    {
+        const auto reference = [](bool unresolved, bool scene, size_t owners, std::string_view kind, bool present) {
+            return std::string_view(author::classifyReferenceStatus(unresolved, scene, owners, kind, present));
+        };
+        CHECK(reference(true, true, 0, "record", true) == "unresolved-reference" &&
+              reference(true, false, 2, "field", false) == "unresolved-reference",
+              "An unresolved reference is detached even when an owner with the same ID exists");
+        CHECK(reference(false, true, 0, "record", false) == "missing-record" &&
+              reference(false, true, 0, "record", true) == "available" &&
+              reference(false, true, 1, "object", true) == "invalid-reference",
+              "The scene can supply records without an object");
+        CHECK(reference(false, false, 0, "record", true) == "missing-owner" &&
+              reference(false, false, 2, "field", false) == "ambiguous-owner" &&
+              reference(false, false, 1, "field", false).empty() &&
+              reference(false, false, 1, "object", false) == "available",
+              "Only one live field target asks the host for its descriptor");
+        CHECK(ai_detail::jsonEscapeStr("a\b\f\t\r\n\"\\\x01") == "\"a\\b\\f\\t\\r\\n\\\"\\\\\\u0001\"",
+              "Desktop pipe and author data share JSON escaping");
     }
     {
         using Kind = InspectionKind;

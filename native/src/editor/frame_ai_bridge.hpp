@@ -11,6 +11,10 @@
 
 namespace frame::editor {
 
+namespace ai_detail {
+std::string jsonEscapeStr(std::string_view s);
+}
+
 // PWA object type for Scene Control and frameAI. Native kind badges are separate.
 std::string canonicalObjectType(const SceneStore& scene, EntityId id);
 

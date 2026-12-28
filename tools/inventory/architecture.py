@@ -58,6 +58,7 @@ DECISIONS = {
     'portable field response budget': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
     'portable authorData contract': 'authorContract',
+    'portable author reference status': 'authorContract',
     'portable document reservation admission': 'authorLedger',
     'portable Scene Doc literal search': 'docSearch',
     'portable Scene Doc replacement guard': 'docEdit',
@@ -85,6 +86,7 @@ PARTIAL = {
     'spline.tangents': 'host tangent selection and publication',
     'spline.delete': 'separate selection mapping, topology publication and history',
     'view.set': 'host camera installation, scheduling and renderer resource publication',
+    'authorData.inspect': 'host reference availability',
     'docs.inspect': 'live reference lookup and host diagnostics',
     'docs.search': 'text access, version tokens and match result assembly',
     'docs.replace': 'host document versions and publication',
@@ -107,6 +109,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bb', WEB, "matches.length ? 'ambiguous-owner' : 'missing-owner'", 'Browser-only author reference priority'),
+    ('U3bb', 'native/src/editor/frame_ai_bridge.cpp', 'std::string jsonEscape(std::string_view s)', 'Duplicate escape loop in desktop requests'),
+    ('U3bb', 'native/src/editor/frame_ai_values.cpp', 'const auto item = frameValueJson(', 'Recursive string creation per author or plugin JSON item'),
+    ('U3bb', 'native/src/editor/frame_ai_collaboration.cpp', 'author::readAuthorRefs(*r, refsVal)', 'Second ordered traversal and reference decode during inspection'),
+    ('U3bb', 'native/src/editor/frame_ai_tools.cpp', 'result.message += describeEntity(', 'Temporary entity reply per returned root'),
     ('U3ba', 'native/src/editor/frame_ai_values.cpp', 'if (includeSplines && !out.hit)', 'Separate desktop command spline pass after a mesh miss'),
     ('U3ba', 'native/src/editor/frame_ai_values.cpp', 'out.worldPos   = prevWp +', 'Desktop command screen fraction used as a world interpolation weight'),
     ('U3ba', WEB, 'const curve=surface&&(!spline', 'Browser-only navigation priority'),

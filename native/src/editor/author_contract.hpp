@@ -169,12 +169,9 @@ AuthorReplacePlan planAuthorReplace(const hash::FrameValue& previousEnvelope,
                                     hash::FrameValue incomingRecords,
                                     u32 replayLimit = kInvalidU32);
 
-std::string_view classifyReferenceStatus(bool unresolved,
-                                         bool ownerIsScene,
-                                         bool ownerMissing,
-                                         bool ownerAmbiguous,
-                                         std::string_view refKind,
-                                         bool recordPresent,
-                                         std::string_view fieldAvailability);
+// The empty result asks the host for a live field descriptor. All other
+// results are static strings and apply equally to desktop and WASM callers.
+const char* classifyReferenceStatus(bool unresolved, bool ownerIsScene, size_t owners,
+                                    std::string_view kind, bool recordPresent);
 
 } // namespace frame::editor::author

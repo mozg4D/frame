@@ -331,15 +331,17 @@ struct SceneInspection {
     }
 };
 
-std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
-                           EntityId eid, bool includeChildren, const std::string* storageHint,
-                           const SceneInspection* inspection) {
-    if (!eid.isValid() || !scene.isAlive(eid)) return "null";
+// Append directly to the command or scene buffer. Inspection rejects binary
+// plugin data. Single-object replies omit that optional section as before.
+bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                  EntityId eid, std::string_view hashHex, bool includeChildren, const std::string* storageHint,
+                  const SceneInspection* inspection) {
+    using author::appendJsonEscaped;
+    const auto plugin = pluginAuthoring(scene, eid);
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
-    const std::string type = canonicalObjectType(scene, eid);
+    const std::string type = ai_detail::objectType(scene, eid, plugin ? &*plugin : nullptr);
     const auto* branch = inspection && describesBranch(k) ? &inspection->rows[inspection->rank(sl)] : nullptr;
-    const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
     const u32 mi = scene.meshIndices()[sl];
     const auto localM = scene.localFrames()[sl].millimetres();
@@ -348,50 +350,53 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     const Vec3d wp = worldMm.translationVec();
     const bool editable = (k == EntityKind::Mesh || k == EntityKind::Spline);
 
-    auto cleanZero = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v; };
-    // Matrix and pivot rows contain many exact zeros and ones. Skip the
-    // floating-point formatter for those values, including negative zero.
-    // All other values still use the stream's round-trip precision.
-    auto emitFrame = [](std::ostringstream& os, const Mat4d& m, int rows) {
-        os.put('[');
+    const auto frame = [&](const Mat4d& m, int rows) {
+        out += '[';
         for (int column = 0; column < 4; ++column) {
             for (int row = 0; row < rows; ++row) {
-                if (column || row) os.put(',');
-                f64 v = m.m[column * 4 + row];
-                if (v == 0.0) os.put('0');
-                else if (v == 1.0) os.put('1');
-                else os << v;
+                if (column || row) out += ',';
+                appendJsonNumber(out, m.m[column * 4 + row]);
             }
         }
-        os.put(']');
+        out += ']';
     };
-
-    std::ostringstream oss;
-    // Position and affine fields must round-trip even for a distant ancestor.
-    oss.precision(std::numeric_limits<f64>::max_digits10);
-    oss << "{\"id\":\"" << eid.raw << '"'
-        << ",\"hash\":" << jsonEscapeStr(hashHex)
-        << ",\"guid\":" << jsonEscapeStr(hashHex)
-        << ",\"name\":" << jsonEscapeStr(scene.names()[sl])
-        << ",\"kind\":" << jsonEscapeStr(entityKindBadge(k))
-        << ",\"type\":" << jsonEscapeStr(type)
-        << ",\"parent\":" << (pSlot != kInvalidU32 ? jsonEscapeStr(scene.guids()[pSlot].toHex()) : "null")
-        << ",\"visible\":" << ((scene.flags()[sl] & kEntityVisible) ? "true" : "false")
-        << ",\"enabled\":" << ((scene.flags()[sl] & kEntityEnabled) ? "true" : "false")
-        << ",\"selected\":" << ((scene.flags()[sl] & kEntitySelected) ? "true" : "false")
-        << ",\"editable\":" << (editable ? "true" : "false")
-        << ",\"pos\":[" << cleanZero(wp.x) << "," << cleanZero(wp.y) << "," << cleanZero(wp.z) << "]";
-
-    // Keep parameter numbers at max_digits10 through scene inspection and command replies.
-    // Direct generator sources (hashes of direct input children)
-    oss << ",\"sources\":[";
+    const auto point = [&](const std::array<double, 3>& p, int precision = std::numeric_limits<f64>::max_digits10) {
+        out += '[';
+        for (int k = 0; k < 3; ++k) {
+            if (k) out += ',';
+            appendJsonNumber(out, p[k], precision);
+        }
+        out += ']';
+    };
+    out += "{\"id\":\"";
+    out += std::to_string(eid.raw);
+    out += "\",\"hash\":\"";
+    out += hashHex;
+    out += "\",\"guid\":\"";
+    out += hashHex;
+    out += "\",\"name\":";
+    appendJsonEscaped(out, scene.names()[sl]);
+    out += ",\"kind\":";
+    appendJsonEscaped(out, entityKindBadge(k));
+    out += ",\"type\":";
+    appendJsonEscaped(out, type);
+    out += ",\"parent\":";
+    if (pSlot == kInvalidU32) out += "null";
+    else appendJsonEscaped(out, scene.guids()[pSlot].toHex());
+    out += (scene.flags()[sl] & kEntityVisible) ? ",\"visible\":true" : ",\"visible\":false";
+    out += (scene.flags()[sl] & kEntityEnabled) ? ",\"enabled\":true" : ",\"enabled\":false";
+    out += (scene.flags()[sl] & kEntitySelected) ? ",\"selected\":true" : ",\"selected\":false";
+    out += editable ? ",\"editable\":true" : ",\"editable\":false";
+    out += ",\"pos\":";
+    point({wp.x, wp.y, wp.z});
+    out += ",\"sources\":[";
     {
         bool firstSrc = true;
         if (branch) {
             for (u32 j = branch->firstSource; j != kInvalidU32; j = inspection->rows[j].nextSource) {
-                if (!firstSrc) oss << ",";
+                if (!firstSrc) out += ',';
                 firstSrc = false;
-                oss << jsonEscapeStr(scene.guids()[inspection->order[j]].toHex());
+                appendJsonEscaped(out, scene.guids()[inspection->order[j]].toHex());
             }
         } else if (k == EntityKind::SplinePatch || k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
             for (EntityId ch : scene.childrenOf(eid)) {
@@ -413,39 +418,39 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
                     }
                 }
                 if (!isSplineSrc) continue;
-                if (!firstSrc) oss << ",";
+                if (!firstSrc) out += ',';
                 firstSrc = false;
-                oss << jsonEscapeStr(scene.guids()[csl].toHex());
+                appendJsonEscaped(out, scene.guids()[csl].toHex());
             }
         } else if (k == EntityKind::Boolean || k == EntityKind::Unite) {
             for (EntityId ch : scene.childrenOf(eid)) {
                 if (!scene.isAlive(ch)) continue;
-                if (!firstSrc) oss << ",";
+                if (!firstSrc) out += ',';
                 firstSrc = false;
-                oss << jsonEscapeStr(scene.guids()[scene.toDense(ch)].toHex());
+                appendJsonEscaped(out, scene.guids()[scene.toDense(ch)].toHex());
             }
         }
     }
-    oss << "]";
-
-    // Canonical Web params object (mm / deg)
-    oss << ",\"params\":{";
+    out += "],\"params\":{";
     {
         bool firstP = true;
-        auto addNum = [&](std::string_view key, f64 val) {
-            if (!firstP) oss << ",";
+        const auto key = [&](std::string_view name) {
+            if (!firstP) out += ',';
             firstP = false;
-            oss << jsonEscapeStr(key) << ":" << cleanZero(val);
+            appendJsonEscaped(out, name);
+            out += ':';
         };
-        auto addBool = [&](std::string_view key, bool val) {
-            if (!firstP) oss << ",";
-            firstP = false;
-            oss << jsonEscapeStr(key) << ":" << (val ? "true" : "false");
+        const auto addNum = [&](std::string_view name, f64 val) {
+            key(name);
+            appendJsonNumber(out, val);
         };
-        auto addStr = [&](std::string_view key, std::string_view val) {
-            if (!firstP) oss << ",";
-            firstP = false;
-            oss << jsonEscapeStr(key) << ":" << jsonEscapeStr(val);
+        const auto addBool = [&](std::string_view name, bool val) {
+            key(name);
+            out += val ? "true" : "false";
+        };
+        const auto addStr = [&](std::string_view name, std::string_view val) {
+            key(name);
+            appendJsonEscaped(out, val);
         };
         if (k == EntityKind::ParamSolid) {
             if (const auto* ps = scene.paramSolidDesc(eid)) {
@@ -648,31 +653,26 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             if (meshes && mi < meshes->size()) addNum("crease angle", (*meshes)[mi].creaseAngleDeg);
         }
     }
-    oss << "}";
-
-    // Positions in these Float64 frames are expressed in millimetres.
-    oss.precision(std::numeric_limits<f64>::max_digits10);
-    oss << ",\"matrix\":"; emitFrame(oss, localM, 3);
-    oss << ",\"pivot\":";  emitFrame(oss, pivotM, 3);
-    oss << ",\"worldMatrix\":"; emitFrame(oss, worldMm, 4);
+    out += "},\"matrix\":";
+    frame(localM, 3);
+    out += ",\"pivot\":";
+    frame(pivotM, 3);
+    out += ",\"worldMatrix\":";
+    frame(worldMm, 4);
 
     // Empty helpers retain the exact world origin, even far from zero.
     if (branch) {
         const auto& lo = branch->min;
         const auto& hi = branch->max;
-        auto point = [&](const std::array<double, 3>& p) {
-            oss << '[' << cleanZero(p[0]) << ',' << cleanZero(p[1]) << ',' << cleanZero(p[2]) << ']';
-        };
-        oss << ",\"bounds\":{\"min\":";
+        out += ",\"bounds\":{\"min\":";
         point(lo);
-        oss << ",\"max\":";
+        out += ",\"max\":";
         point(hi);
-        oss << ",\"center\":";
+        out += ",\"center\":";
         if (!branch->geometry) point({wp.x, wp.y, wp.z});
         else point({lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5});
-        oss << '}';
+        out += '}';
     } else {
-        oss.precision(12);
         const auto worldM = scene.worldTransforms()[sl];
         Vec3d bmin{ 1e30,  1e30,  1e30};
         Vec3d bmax{-1e30, -1e30, -1e30};
@@ -694,57 +694,71 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             }
         }
         if (hasBounds) {
-            oss << ",\"bounds\":{\"min\":[" << cleanZero(bmin.x) << "," << cleanZero(bmin.y) << "," << cleanZero(bmin.z) << "]"
-                << ",\"max\":[" << cleanZero(bmax.x) << "," << cleanZero(bmax.y) << "," << cleanZero(bmax.z) << "]}";
+            out += ",\"bounds\":{\"min\":";
+            point({bmin.x, bmin.y, bmin.z}, 12);
+            out += ",\"max\":";
+            point({bmax.x, bmax.y, bmax.z}, 12);
+            out += '}';
         } else {
-            oss << ",\"bounds\":null";
+            out += ",\"bounds\":null";
         }
     }
 
-    oss.precision(12);
     // Tags (with canonical `mask` flag on material chips)
     const auto& mats = scene.materials();
-    oss << ",\"tags\":[";
+    out += ",\"tags\":[";
     bool firstTag = true;
     const auto matChips = scene.collectEntityMaterialChips(
         eid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
     for (const auto& mc : matChips) {
-        if (!firstTag) oss << ",";
+        if (!firstTag) out += ",";
         firstTag = false;
         const std::string mUid = (mc.materialId < mats.size()) ? mats[mc.materialId].uid.toHex() : "";
         const std::string tUid = mc.tagUid.isValid() ? mc.tagUid.toHex() : mUid;
-        oss << "{\"kind\":\"material\",\"uid\":" << jsonEscapeStr(tUid)
-            << ",\"material\":" << jsonEscapeStr(mUid)
-            << ",\"mask\":" << (!mc.isUnmasked ? "true" : "false") << "}";
+        out += "{\"kind\":\"material\",\"uid\":";
+        appendJsonEscaped(out, tUid);
+        out += ",\"material\":";
+        appendJsonEscaped(out, mUid);
+        out += ",\"mask\":";
+        out += (!mc.isUnmasked ? "true" : "false");
+        out += "}";
     }
     if (const auto* m = scene.morphTag(eid)) {
-        if (!firstTag) oss << ",";
+        if (!firstTag) out += ",";
         firstTag = false;
-        oss << "{\"kind\":\"morph\",\"enabled\":" << (m->enabled ? "true" : "false") << "}";
+        out += "{\"kind\":\"morph\",\"enabled\":";
+        out += (m->enabled ? "true" : "false");
+        out += "}";
     }
     if (const auto* ph = scene.physicsTag(eid)) {
-        if (!firstTag) oss << ",";
+        if (!firstTag) out += ",";
         firstTag = false;
-        oss << "{\"kind\":\"physics\",\"enabled\":" << (ph->enabled ? "true" : "false") << "}";
+        out += "{\"kind\":\"physics\",\"enabled\":";
+        out += (ph->enabled ? "true" : "false");
+        out += "}";
     }
     if (const auto* cts = scene.curvatureTags(eid)) {
         for (const auto& ct : *cts) {
-            if (!firstTag) oss << ",";
+            if (!firstTag) out += ",";
             firstTag = false;
-            oss << "{\"kind\":\"curvature\",\"enabled\":" << (ct.retopology ? "true" : "false") << "}";
+            out += "{\"kind\":\"curvature\",\"enabled\":";
+            out += (ct.retopology ? "true" : "false");
+            out += "}";
         }
     }
     if (meshes && mi < meshes->size() && (*meshes)[mi].hasAuthoredUv) {
-        if (!firstTag) oss << ",";
+        if (!firstTag) out += ",";
         firstTag = false;
-        oss << "{\"kind\":\"uv\"}";
+        out += "{\"kind\":\"uv\"}";
     }
-    oss << "]";
+    out += "]";
 
-    if (const auto plugin = pluginAuthoring(scene, eid)) {
-        if (const auto pluginJson = frameValueJson(*plugin)) {
-            oss << ",\"plugin\":" << *pluginJson;
-        }
+    bool valid = true;
+    if (plugin) {
+        const auto start = out.size();
+        out += ",\"plugin\":";
+        valid = author::appendFrameValueJson(*plugin, out);
+        if (!valid) out.resize(start);
     }
 
     // Mesh summary (omitted/null when empty Boolean or no triangles)
@@ -755,52 +769,75 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         const u32 vc = countCanonicalLogicalVertices(cm);
         const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
         const bool isGeneratedMesh = (k != EntityKind::Mesh) || (scene.quadPatchTag(eid) != nullptr);
-        const std::string& stName = (storageHint && !storageHint->empty()) ? *storageHint : std::string("buffer");
-        oss << ",\"vertices\":" << vc << ",\"triangles\":" << tc
-            << ",\"mesh\":{\"vertices\":" << vc << ",\"triangles\":" << tc
-            << ",\"storage\":" << jsonEscapeStr(stName)
-            << ",\"generated\":" << (isGeneratedMesh ? "true" : "false")
-            << ",\"visible\":" << ((scene.flags()[sl] & kEntityVisible) ? "true" : "false") << "}";
+        const std::string_view stName = storageHint && !storageHint->empty() ? std::string_view(*storageHint) : "buffer";
+        out += ",\"vertices\":";
+        out += std::to_string(vc);
+        out += ",\"triangles\":";
+        out += std::to_string(tc);
+        out += ",\"mesh\":{\"vertices\":";
+        out += std::to_string(vc);
+        out += ",\"triangles\":";
+        out += std::to_string(tc);
+        out += ",\"storage\":";
+        appendJsonEscaped(out, stName);
+        out += ",\"generated\":";
+        out += (isGeneratedMesh ? "true" : "false");
+        out += ",\"visible\":";
+        out += ((scene.flags()[sl] & kEntityVisible) ? "true" : "false");
+        out += "}";
     } else {
-        oss << ",\"mesh\":null";
+        out += ",\"mesh\":null";
     }
 
+    const auto spline = [&](size_t vertices, size_t segments, size_t cells) {
+        out += ",\"spline\":{\"vertices\":";
+        out += std::to_string(vertices);
+        out += ",\"segments\":";
+        out += std::to_string(segments);
+        out += ",\"cells\":";
+        out += std::to_string(cells);
+        out += '}';
+    };
     // Spline summary (never emitted on plain polygon EntityKind::Mesh)
     bool emittedSpline = false;
     if (k != EntityKind::Mesh) {
         if (const auto* rs = scene.resolvedSplineSummary(eid);
             rs && (rs->vertices > 0u || rs->segments > 0u || rs->cells > 0u)) {
-            oss << ",\"spline\":{\"vertices\":" << rs->vertices
-                << ",\"segments\":" << rs->segments
-                << ",\"cells\":" << rs->cells << "}";
+            spline(rs->vertices, rs->segments, rs->cells);
             emittedSpline = true;
         } else if (const auto* sd = scene.splineData(eid);
                    sd && (!sd->cage.vertices.empty() || !sd->cage.segments.empty())) {
-            oss << ",\"spline\":{\"vertices\":" << sd->cage.vertices.size()
-                << ",\"segments\":" << sd->cage.segments.size()
-                << ",\"cells\":" << sd->cage.sourceCells.size() << "}";
+            spline(sd->cage.vertices.size(), sd->cage.segments.size(), sd->cage.sourceCells.size());
             emittedSpline = true;
         }
     }
-    if (!emittedSpline) oss << ",\"spline\":null";
+    if (!emittedSpline) out += ",\"spline\":null";
 
     // Boolean evaluation report
     if (k == EntityKind::Boolean && br && br->evaluated) {
-        oss << ",\"evaluation\":{\"empty\":" << (br->empty ? "true" : "false")
-            << ",\"report\":{\"trusted\":" << (br->trusted ? "true" : "false")
-            << ",\"backend\":" << jsonEscapeStr(br->backend)
-            << ",\"readbackBytes\":" << br->readbackBytes
-            << ",\"materials\":[";
+        out += ",\"evaluation\":{\"empty\":";
+        out += (br->empty ? "true" : "false");
+        out += ",\"report\":{\"trusted\":";
+        out += (br->trusted ? "true" : "false");
+        out += ",\"backend\":";
+        appendJsonEscaped(out, br->backend);
+        out += ",\"readbackBytes\":";
+        out += std::to_string(br->readbackBytes);
+        out += ",\"materials\":[";
         for (size_t i = 0; i < br->materialCounts.size(); ++i) {
-            if (i > 0) oss << ",";
+            if (i > 0) out += ",";
             const u32 mid = br->materialCounts[i].first;
             const u32 tris = br->materialCounts[i].second;
             const std::string mUid = (mid < mats.size()) ? mats[mid].uid.toHex() : "";
-            oss << "{\"uid\":" << jsonEscapeStr(mUid) << ",\"triangles\":" << tris << "}";
+            out += "{\"uid\":";
+            appendJsonEscaped(out, mUid);
+            out += ",\"triangles\":";
+            out += std::to_string(tris);
+            out += "}";
         }
-        oss << "]}}";
+        out += "]}}";
     } else {
-        oss << ",\"evaluation\":null";
+        out += ",\"evaluation\":null";
     }
 
     std::string buildErr;
@@ -810,28 +847,36 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         buildErr = *err;
     }
     if (!buildErr.empty()) {
-        oss << ",\"buildError\":" << jsonEscapeStr(buildErr);
+        out += ",\"buildError\":";
+        appendJsonEscaped(out, buildErr);
     } else if (branch) {
-        oss << ",\"buildError\":null";
+        out += ",\"buildError\":null";
     }
 
     if (includeChildren && k == EntityKind::Group) {
         const auto kids = scene.childrenOf(eid);
-        oss << ",\"children\":[";
+        out += ",\"children\":[";
         for (size_t ki = 0; ki < kids.size(); ++ki) {
-            if (ki > 0) oss << ",";
+            if (ki > 0) out += ",";
             const u32 ksl = scene.toDense(kids[ki]);
             const std::string khx = scene.guids()[ksl].toHex();
-            oss << "{\"id\":\"" << kids[ki].raw << '"'
-                << ",\"hash\":" << jsonEscapeStr(khx)
-                << ",\"guid\":" << jsonEscapeStr(khx)
-                << ",\"name\":" << jsonEscapeStr(scene.names()[ksl])
-                << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, kids[ki])) << "}";
+            out += "{\"id\":\"";
+            out += std::to_string(kids[ki].raw);
+            out += '"';
+            out += ",\"hash\":";
+            appendJsonEscaped(out, khx);
+            out += ",\"guid\":";
+            appendJsonEscaped(out, khx);
+            out += ",\"name\":";
+            appendJsonEscaped(out, scene.names()[ksl]);
+            out += ",\"type\":";
+            appendJsonEscaped(out, canonicalObjectType(scene, kids[ki]));
+            out += "}";
         }
-        oss << "]";
+        out += "]";
     }
-    oss << "}";
-    return oss.str();
+    out += "}";
+    return valid;
 }
 
 // Read only the validated top-level keys. Scanning raw JSON can mistake a
@@ -929,7 +974,10 @@ bool readInstanceSource(const SceneStore& scene, const SimpleJson& params, Insta
 
 std::string formatCanonicalEntityJson(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
                                       EntityId id, bool includeChildren, const std::string* storageHint) {
-    return describeEntity(scene, meshes, id, includeChildren, storageHint, nullptr);
+    if (!id.isValid() || !scene.isAlive(id)) return "null";
+    std::string out;
+    appendEntity(out, scene, meshes, id, scene.guids()[scene.toDense(id)].toHex(), includeChildren, storageHint, nullptr);
+    return out;
 }
 
 void registerCanonicalFrameAiCommands(CommandBus& bus,
@@ -969,10 +1017,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return;
         }
         result.message = promoted ? R"({"objects":[)" : "";
+        if (ids.size() > 1) result.message.reserve(ids.size() * 512);
         for (size_t i = 0; i < ids.size(); ++i) {
             if (i) result.message += ',';
             const auto hash = scene.guids()[scene.toDense(ids[i])].toHex();
-            result.message += describeEntity(scene, meshes, ids[i], false, lookupMeshStorageHint(state.get(), hash), &inspection);
+            appendEntity(result.message, scene, meshes, ids[i], hash, false, lookupMeshStorageHint(state.get(), hash), &inspection);
         }
         if (promoted) result.message += "]}";
         result.projection = promoted ? ResultType::PromotedObjects : ResultType::BranchObject;
@@ -2516,16 +2565,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             // sibling order through ungroup, Undo and Redo.
             SceneInspection inspection;
             if (!inspection.read(scene, meshes, cam, vh)) return {false, "Invalid inspection hierarchy or bounds"};
+            auto out = std::move(oss).str();
+            out.reserve(out.size() + static_cast<size_t>(lim) * 640);
+            using author::appendJsonEscaped;
             bool firstObject = true;
             for (u32 i : inspection.order) {
-                if (!firstObject) oss << ",";
+                if (!firstObject) out += ",";
                 firstObject = false;
                 const EntityId eid = scene.entityIds()[i];
                 const u32 mi = scene.meshIndices()[i];
                 const std::string hashHex = scene.guids()[i].toHex();
-                if (const auto plugin = pluginAuthoring(scene, eid); plugin && !frameValueJson(*plugin)) {
+                if (!appendEntity(out, scene, meshes, eid, hashHex, false, lookupMeshStorageHint(state.get(), hashHex), &inspection))
                     return {false, "Plugin authoring metadata contains a non-JSON binary value"};
-                }
                 const auto* br = scene.booleanEvalReport(eid);
                 const bool isEmptyBool = (scene.kinds()[i] == EntityKind::Boolean && br && br->evaluated && br->empty);
                 if (!isEmptyBool && meshes && mi < meshes->size() && (*meshes)[mi].indices.size() >= 3u) {
@@ -2533,26 +2584,37 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     totalTris  += (*meshes)[mi].indices.size() / 3u;
                     ++totalMeshes;
                 }
-                oss << describeEntity(scene, meshes, eid, false, lookupMeshStorageHint(state.get(), hashHex), &inspection);
             }
-            oss << "],\"entities\":[";
+            out += "],\"entities\":[";
             for (u32 i = 0; i < lim; ++i) {
-                if (i > 0) oss << ",";
+                if (i > 0) out += ",";
                 const EntityId eid = scene.entityIds()[i];
                 const u32 mi = scene.meshIndices()[i];
                 const std::string hashHex = scene.guids()[i].toHex();
-                oss << "{\"id\":" << eid.raw
-                    << ",\"guid\":" << jsonEscapeStr(hashHex)
-                    << ",\"name\":" << jsonEscapeStr(scene.names()[i])
-                    << ",\"kind\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[i]));
+                out += "{\"id\":";
+                out += std::to_string(eid.raw);
+                out += ",\"guid\":";
+                appendJsonEscaped(out, hashHex);
+                out += ",\"name\":";
+                appendJsonEscaped(out, scene.names()[i]);
+                out += ",\"kind\":";
+                appendJsonEscaped(out, entityKindBadge(scene.kinds()[i]));
                 if (meshes && mi < meshes->size()) {
-                    oss << ",\"vertices\":" << (*meshes)[mi].positions.size()
-                        << ",\"triangles\":" << ((*meshes)[mi].indices.size() / 3u);
+                    out += ",\"vertices\":";
+                    out += std::to_string((*meshes)[mi].positions.size());
+                    out += ",\"triangles\":";
+                    out += std::to_string(((*meshes)[mi].indices.size() / 3u));
                 }
-                oss << "}";
+                out += "}";
             }
-            oss << "],\"stats\":{\"meshes\":" << totalMeshes << ",\"vertices\":" << totalVerts << ",\"triangles\":" << totalTris << "}}";
-            return {true, oss.str()};
+            out += "],\"stats\":{\"meshes\":";
+            out += std::to_string(totalMeshes);
+            out += ",\"vertices\":";
+            out += std::to_string(totalVerts);
+            out += ",\"triangles\":";
+            out += std::to_string(totalTris);
+            out += "}}";
+            return {true, std::move(out)};
         });
 
     const auto localize = [&scene, meshes, state](std::span<const EntityId> ids) -> CommandResult {

@@ -196,6 +196,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_field_response_v1
     _frame_wasm_field_write_preflight_v1
     _frame_wasm_field_native_options_v1
+    _frame_wasm_author_reference_status_v1
     _frame_wasm_author_validate_v1
     _frame_wasm_author_transform_v1
     _frame_wasm_author_plan_replace_v1

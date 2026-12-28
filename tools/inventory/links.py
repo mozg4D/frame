@@ -562,7 +562,8 @@ def require_author_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 AuthorData contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_author_validate_v1',
             'frame_wasm_author_transform_v1',
-            'frame_wasm_author_plan_replace_v1')
+            'frame_wasm_author_plan_replace_v1',
+            'frame_wasm_author_reference_status_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
     if ({'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'} - objects
             or consumer not in pc
@@ -573,7 +574,9 @@ def require_author_links(pc, web, objects, functions, exports, refs):
                 planStandalone='frame::editor::author::planAuthorReplace' in pc,
                 remapStandalone='frame::editor::author::remapStoredAuthorEnvelope' in pc,
                 validateStandalone='frame::editor::author::validateAuthorEnvelope' in pc,
-                wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web)
+                wasmPlanStandalone='frame::editor::author::planAuthorReplace' in web,
+                referenceStandalone='frame::editor::author::classifyReferenceStatus' in pc,
+                wasmReferenceStandalone='frame::editor::author::classifyReferenceStatus' in web)
 
 
 def author_merge_helper(line):

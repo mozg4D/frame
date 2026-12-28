@@ -47,7 +47,8 @@
 
 namespace frame::editor::ai_detail {
 
-std::string jsonEscapeStr(std::string_view s);
+void appendJsonNumber(std::string& out, f64 value, int precision = std::numeric_limits<f64>::max_digits10);
+std::string objectType(const SceneStore& scene, EntityId id, const hash::FrameValue* plugin);
 
 struct MiniJson {
     enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;

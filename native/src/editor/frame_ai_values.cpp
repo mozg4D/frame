@@ -8,28 +8,19 @@ namespace frame::editor::ai_detail {
 
 std::string jsonEscapeStr(std::string_view s) {
     std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20u) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
-                out += buf;
-            } else {
-                out.push_back(c);
-            }
-            break;
-        }
-    }
-    out.push_back('"');
+    out.reserve(s.size() + 2);
+    author::appendJsonEscaped(out, s);
     return out;
+}
+
+void appendJsonNumber(std::string& out, f64 value, int precision) {
+    if (value == 0.0) { out += '0'; return; }
+    if (value == 1.0) { out += '1'; return; }
+    // The longest 17-digit exponent form of a double fits in 25 bytes.
+    char buf[32];
+    const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general, precision);
+    if (ec == std::errc{} && std::isfinite(value)) out.append(buf, end);
+    else out += "null";
 }
 
 bool parseMiniJsonValue(std::string_view src, MiniJson& out) {
@@ -242,47 +233,9 @@ hash::FrameValue jsonFrameValue(const MiniJson& value, JsonNumbers numbers) {
 }
 
 std::optional<std::string> frameValueJson(const hash::FrameValue& value) {
-    using K = hash::FrameValue::Kind;
-    std::ostringstream out;
-    out.precision(std::numeric_limits<f64>::max_digits10);
-    switch (value.kind) {
-    case K::Null: out << "null"; break;
-    case K::Bool: out << (value.boolVal ? "true" : "false"); break;
-    case K::Int:
-        if (value.intVal < -9007199254740991ll || value.intVal > 9007199254740991ll) return std::nullopt;
-        out << value.intVal;
-        break;
-    case K::Double:
-        if (!std::isfinite(value.dblVal)) return std::nullopt;
-        out << value.dblVal;
-        break;
-    case K::String: out << jsonEscapeStr(value.strVal); break;
-    case K::Array:
-        out << '[';
-        for (size_t i = 0; i < value.arrayVal.size(); ++i) {
-            const auto item = frameValueJson(value.arrayVal[i]);
-            if (!item) return std::nullopt;
-            if (i) out << ',';
-            out << *item;
-        }
-        out << ']';
-        break;
-    case K::Object:
-        out << '{';
-        for (size_t i = 0; i < value.objectVal.size(); ++i) {
-            const auto item = frameValueJson(value.objectVal[i].second);
-            if (!item) return std::nullopt;
-            if (i) out << ',';
-            out << jsonEscapeStr(value.objectVal[i].first) << ':' << *item;
-        }
-        out << '}';
-        break;
-    default:
-        // Canonical author data is JSON, so these binary-only kinds have no
-        // valid representation at this API boundary.
-        return std::nullopt;
-    }
-    return out.str();
+    std::string out;
+    if (!author::appendFrameValueJson(value, out)) return std::nullopt;
+    return out;
 }
 
 std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id) {
@@ -290,18 +243,18 @@ std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityI
     hash::FrameValue object{};
     if (!bytes || !hash::decodeFrameValue(*bytes, object)) return std::nullopt;
     // Unwrap kOpaqueAuthoring wrapper written by HASH import when importLayout is present (C-63 / C29-05).
-    const hash::FrameValue* root = &object;
-    if (const auto* wrapped = object.findKey("__frameHashOpaqueAuthoring");
+    auto* root = &object;
+    if (auto* wrapped = object.findKeyMut("__frameHashOpaqueAuthoring");
         wrapped && wrapped->kind == hash::FrameValue::Kind::Object) {
         root = wrapped;
     }
-    const auto* plugin = root->findKey("plugin");
+    auto* plugin = root->findKeyMut("plugin");
     if (!plugin || plugin->kind != hash::FrameValue::Kind::Object) return std::nullopt;
     const auto* pid = plugin->findKey("id");
     const auto* type = plugin->findKey("type");
     if (!pid || pid->kind != hash::FrameValue::Kind::String ||
         !type || type->kind != hash::FrameValue::Kind::String) return std::nullopt;
-    return *plugin;
+    return std::move(*plugin);
 }
 
 std::optional<size_t> wellFormedUtf16Length(std::string_view text) {
@@ -1121,7 +1074,12 @@ namespace frame::editor {
 
 std::string canonicalObjectType(const SceneStore& scene, EntityId id) {
     if (!scene.isAlive(id)) return "group";
-    if (auto plugin = ai_detail::pluginAuthoring(scene, id)) {
+    const auto plugin = ai_detail::pluginAuthoring(scene, id);
+    return ai_detail::objectType(scene, id, plugin ? &*plugin : nullptr);
+}
+
+std::string ai_detail::objectType(const SceneStore& scene, EntityId id, const hash::FrameValue* plugin) {
+    if (plugin) {
         const auto& type = plugin->findKey("type")->strVal;
         if (!type.empty() && !plugin->findKey("id")->strVal.empty()) return type;
     }

@@ -15,11 +15,15 @@ function fixture(owner, revision = 0) {
     {...unresolved},
     {kind: 'field', owner, field: boundary},
     {...unresolved},
-    {kind: 'field', owner, field: escaped}
+    {kind: 'field', owner, field: escaped},
+    {kind: 'record', owner, id},
+    {kind: 'object', owner: guid(812)},
+    {kind: 'record', owner: 'scene', id: guid(813)}
   ];
   const statuses = [
     'unsupported-field', 'available', 'available', 'available', 'unresolved-reference',
-    'unsupported-field', 'unresolved-reference', 'unsupported-field'
+    'unsupported-field', 'unresolved-reference', 'unsupported-field',
+    'missing-record', 'missing-owner', 'missing-record'
   ];
   if (revision) {
     refs.push(refs.shift());
@@ -27,7 +31,10 @@ function fixture(owner, revision = 0) {
   }
   const record = {
     id, revision, name: 'Typed links', kind: 'opaque', refs,
-    payload: {format: 'frame.test', version: 1, data: {owner, field: escaped, unresolved: true}}
+    payload: {format: 'frame.test', version: 1, data: {
+      owner, field: escaped, unresolved: true,
+      nested: [{label:'Beam\b\f\t\r\n\"\\\u0001📐',values:[1.2345678901234567e-15,2**50+0.25,Number.MAX_SAFE_INTEGER]}]
+    }}
   };
   return {revision: revision + 1, records: [record], statuses};
 }

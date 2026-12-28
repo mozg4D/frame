@@ -609,10 +609,15 @@ class InventoryTests(unittest.TestCase):
         objects = {'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'}
         abis = ['frame_wasm_author_validate_v1',
                 'frame_wasm_author_transform_v1',
-                'frame_wasm_author_plan_replace_v1']
+                'frame_wasm_author_plan_replace_v1',
+                'frame_wasm_author_reference_status_v1']
         proof = require_author_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmPlanStandalone'])
+        self.assertFalse(proof['wasmReferenceStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_author_links(pc, web, objects, set(abis), abis, set(abis) - {missing})
         with self.assertRaises(ValueError):
             require_author_links(set(), web, objects, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):

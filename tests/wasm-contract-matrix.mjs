@@ -1274,6 +1274,22 @@ export async function wasmContractMatrix() {
       });
     }
   }
+  await check('Author reference facts select the same status before any field observation', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    const read=api.exports.frame_wasm_author_reference_status_v1;
+    for(const bad of [12,96,128,-1])assert.equal(read(bad),0);
+    const kinds=['object','record','field'];
+    for(const unresolved of [false,true])for(const owner of ['scene','1'.repeat(32)])
+      for(const kind of kinds)for(const count of [0,1,2,10000])for(const present of [false,true]){
+        const observed=core.authorReferenceStatus({unresolved,owner,kind},count,present);
+        const record=present?'available':'missing-record';
+        const expected=unresolved?'unresolved-reference':
+          owner==='scene'?(kind==='record'?record:'invalid-reference'):
+          !count?'missing-owner':count>1?'ambiguous-owner':
+          kind==='record'?record:kind==='object'?'available':'';
+        assert.equal(observed,expected);
+      }
+  });
   await check('Portable authorData WASM contract validates, transforms and plans CAS', () => {
     const fvEnc = v => H.values.encode(v);
     const fvDec = b => H.values.decode(b);

@@ -409,10 +409,17 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function replace(value, expected, records)', 'function checkpoint(before)', 'function frameUndoUI(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'commitAuthorEnvelope(guid,', 'auto commitAuthorEnvelope ='),
         'Verify reversible admission, one edit, no-op, error propagation, epoch changes and retained identities during replay.')
+    add('authorData.inspect', 'portable author reference status',
+        locate(sources, 'editor/author_contract.cpp', 'const char* classifyReferenceStatus(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::classifyReferenceStatus(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_reference_status_v1(',
+               'editor::author::classifyReferenceStatus(') +
+        locate(sources, WEB, 'globalThis.frameWasm.authorReferenceStatus(', 'ex.frame_wasm_author_reference_status_v1('),
+        'Resolve detached references, owner multiplicity and record presence before reading field state.', 'U3', 'shared')
     add('authorData.inspect', 'host reference availability',
-        locate(sources, WEB, 'FrameAuthorData.inspect(', 'function availability(ref,') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::classifyReferenceStatus('),
-        'Compare unresolved, missing, ambiguous and available references using the live owners and field descriptors.')
+        locate(sources, WEB, 'FrameAuthorData.inspect(', 'function availability(ref,', 'FrameFields.descriptor(n,ref.field)') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'observeField(id, field->strVal).availability'),
+        'Read live owner identities and field descriptors, then publish ordered reference observations.')
     for name in ('scene.create', 'scene.update', 'scene.group'):
         add(name, 'portable replica dependencies',
             locate(sources, 'editor/parent_edit.cpp', 'bool validReplicaLinks(') +

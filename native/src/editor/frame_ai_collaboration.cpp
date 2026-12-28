@@ -1832,64 +1832,144 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         scene.publishAuthorChange(&history, owner, std::move(after), inverseLimit);
         scene.commitHistory(std::move(history));
     };
-    auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
+    auto serializeAuthorEnvelope = [&scene, state, observeField](const std::string& ownerTok, Guid128 ownerGuid,
+                                                              bool inspect = false) -> CommandResult {
         const AuthorEnvelope* env = scene.authorData().find(ownerGuid);
         const u64 rev = env ? env->revision : 0ull;
-        std::ostringstream oss;
-        oss.precision(std::numeric_limits<f64>::max_digits10);
-        oss << "{\"owner\":" << jsonEscapeStr(ownerTok)
-            << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-            << ",\"data\":{\"records\":[";
+        using author::appendJsonEscaped;
+        using Kind = hash::FrameValue::Kind;
+        std::string out = "{\"owner\":", observations;
+        appendJsonEscaped(out, ownerTok);
+        out += ",\"epoch\":";
+        appendJsonEscaped(out, state->collabDocEpoch);
+        out += ",\"data\":{\"records\":[";
+        const auto observe = [&](const hash::FrameValue& ref) -> std::string_view {
+            const auto* unresolved = ref.findKey("unresolved");
+            const bool detached = unresolved && unresolved->kind == Kind::Bool && unresolved->boolVal;
+            const auto* kind = ref.findKey("kind");
+            const auto* owner = ref.findKey("owner");
+            if (!kind || kind->kind != Kind::String || !owner || owner->kind != Kind::String)
+                return "invalid-reference";
+            const bool root = owner->strVal == "scene";
+            Guid128 guid{};
+            EntityId id = EntityId::invalid();
+            if (!root && !detached) {
+                const auto parsed = Guid128::fromHex(owner->strVal);
+                if (!parsed) return "invalid-reference";
+                guid = *parsed;
+                id = scene.findByGuid(guid);
+            }
+            const bool found = id.isValid() && scene.isAlive(id);
+            bool present = false;
+            if (!detached && (root || found) && kind->strVal == "record") {
+                const auto* key = ref.findKey("id");
+                const auto* records = guid == ownerGuid ? env : scene.authorData().find(guid);
+                present = records && key && key->kind == Kind::String && records->records.contains(key->strVal);
+            }
+            const auto* status = author::classifyReferenceStatus(detached, root, found, kind->strVal, present);
+            if (*status) return status;
+            const auto* field = ref.findKey("field");
+            return field && field->kind == Kind::String ? observeField(id, field->strVal).availability : "invalid-reference";
+        };
         if (env) {
-            const auto ordered = author::orderedAuthorRecords(*env);
-            for (size_t i = 0; i < ordered.size(); ++i) {
-                if (i > 0) oss << ",";
-                const AuthorRecord& r = *ordered[i];
-                oss << "{\"id\":" << jsonEscapeStr(r.id)
-                    << ",\"kind\":" << jsonEscapeStr(r.kind)
-                    << ",\"name\":" << jsonEscapeStr(r.name)
-                    << ",\"payload\":";
-                hash::FrameValue data{};
-                const bool hasData = !r.rawDataValue.empty();
-                if (hasData && !hash::decodeFrameValue(r.rawDataValue, data)) {
-                    return {false, "Author payload contains an invalid binary value"};
-                }
-                const auto dataJson = hasData ? frameValueJson(data) : std::optional<std::string>{};
-                if (hasData && !dataJson) return {false, "Author payload contains a non-JSON binary value"};
+            bool first = true;
+            for (const auto* rec : author::orderedAuthorRecords(*env)) {
+                if (!first) out += ',';
+                first = false;
+                const AuthorRecord& r = *rec;
+                out += "{\"id\":";
+                appendJsonEscaped(out, r.id);
+                out += ",\"kind\":";
+                appendJsonEscaped(out, r.kind);
+                out += ",\"name\":";
+                appendJsonEscaped(out, r.name);
+                out += ",\"payload\":";
                 if (r.kind == "source") {
-                    oss << "{\"language\":" << jsonEscapeStr(r.format) << ",\"text\":" << jsonEscapeStr(r.payload) << '}';
-                } else if (r.kind == "opaque" && hasData) {
-                    oss << "{\"data\":" << *dataJson << ",\"format\":" << jsonEscapeStr(r.format)
-                        << ",\"version\":" << r.payloadVersion << '}';
-                } else if (hasData) oss << *dataJson;
-                else if (r.format == "application/json") {
+                    if (!r.rawDataValue.empty()) {
+                        // Even an unused payload must pass binary and JSON admission.
+                        hash::FrameValue data{};
+                        if (!hash::decodeFrameValue(r.rawDataValue, data))
+                            return {false, "Author payload contains an invalid binary value"};
+                        if (!frameValueJson(data)) return {false, "Author payload contains a non-JSON binary value"};
+                    }
+                    out += "{\"language\":";
+                    appendJsonEscaped(out, r.format);
+                    out += ",\"text\":";
+                    appendJsonEscaped(out, r.payload);
+                    out += '}';
+                } else if (!r.rawDataValue.empty()) {
+                    hash::FrameValue data{};
+                    if (!hash::decodeFrameValue(r.rawDataValue, data))
+                        return {false, "Author payload contains an invalid binary value"};
+                    if (r.kind == "opaque") out += "{\"data\":";
+                    if (!author::appendFrameValueJson(data, out))
+                        return {false, "Author payload contains a non-JSON binary value"};
+                    if (r.kind == "opaque") {
+                        out += ",\"format\":";
+                        appendJsonEscaped(out, r.format);
+                        out += ",\"version\":";
+                        if (!std::isfinite(r.payloadVersion)) return {false, "Invalid author payload version"};
+                        appendJsonNumber(out, r.payloadVersion);
+                        out += '}';
+                    }
+                } else if (r.format == "application/json") {
                     MiniJson legacyPayload{};
                     std::string error;
                     if (!parseMiniJsonValue(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
                     if (!validAuthorJson(legacyPayload, error)) return {false, error};
-                    oss << r.payload;
-                }
-                else oss << jsonEscapeStr(r.payload);
-                oss << ",\"refs\":";
+                    out += r.payload;
+                } else appendJsonEscaped(out, r.payload);
+                out += ",\"refs\":[";
                 hash::FrameValue refs{};
                 if (!author::readAuthorRefs(r, refs)) return {false, "Author references contain an invalid binary value"};
-                const auto refsJson = frameValueJson(refs);
-                if (!refsJson) return {false, "Author references contain a non-JSON binary value"};
-                oss << *refsJson;
-                oss << ",\"revision\":" << r.revision << '}';
+                for (size_t i = 0; i < refs.arrayVal.size(); ++i) {
+                    if (i) out += ',';
+                    const auto& ref = refs.arrayVal[i];
+                    const auto start = out.size();
+                    if (!author::appendFrameValueJson(ref, out))
+                        return {false, "Author references contain a non-JSON binary value"};
+                    if (!inspect || ref.kind != Kind::Object) continue;
+                    // The reply also carries each exact reference beside its
+                    // observed status. Reuse the bytes just written.
+                    if (!observations.empty()) observations += ',';
+                    observations += "{\"record\":";
+                    appendJsonEscaped(observations, r.id);
+                    observations += ",\"index\":";
+                    observations += std::to_string(i);
+                    observations += ",\"ref\":";
+                    observations.append(out, start, out.size() - start);
+                    observations += ",\"status\":";
+                    appendJsonEscaped(observations, observe(ref));
+                    observations += '}';
+                }
+                out += "],\"revision\":";
+                out += std::to_string(r.revision);
+                out += '}';
             }
         }
-        oss << ']';
+        out += ']';
         if (env && !env->retired.empty()) {
-            std::vector<std::string> retired(env->retired.begin(), env->retired.end());
+            std::vector<std::string_view> retired(env->retired.begin(), env->retired.end());
             std::sort(retired.begin(), retired.end());
-            oss << ",\"retired\":[";
-            for (size_t i = 0; i < retired.size(); ++i) { if (i) oss << ','; oss << jsonEscapeStr(retired[i]); }
-            oss << ']';
+            out += ",\"retired\":[";
+            for (size_t i = 0; i < retired.size(); ++i) {
+                if (i) out += ',';
+                appendJsonEscaped(out, retired[i]);
+            }
+            out += ']';
         }
-        oss << ",\"revision\":" << rev << ",\"version\":" << (env ? env->version : 1u)
-            << "},\"runtime\":\"managed\"}";
-        return {true, oss.str()};
+        out += ",\"revision\":";
+        out += std::to_string(rev);
+        out += ",\"version\":";
+        out += std::to_string(env ? env->version : 1u);
+        out += "},\"runtime\":\"managed\"";
+        if (inspect) {
+            out += ",\"references\":[";
+            out += observations;
+            out += ']';
+        }
+        out += '}';
+        return {true, std::move(out)};
     };
 
     auto resolveAuthorOwnerStrict = [resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
@@ -1918,77 +1998,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"authorData.inspect", "Inspect inert author records and typed reference availability",
          {{"owner", ArgType::String, true}}},
-        [&scene, state, syncCollab, observeField, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+        [syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
             EntityId eid{};
             Guid128 guid{};
             bool isScene = false;
             if (auto chk = resolveAuthorOwnerStrict(ow, eid, guid, isScene); !chk.ok) return chk;
-            CommandResult base = serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
-            if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
-            const AuthorEnvelope* env = scene.authorData().find(guid);
-            const AuthorEnvelope* sceneEnv = isScene ? env : scene.authorData().find(Guid128{});
-            std::string refsOut;
-            refsOut.reserve(256u);
-            refsOut += ",\"references\":[";
-            bool firstRef = true;
-            if (env) {
-                for (const AuthorRecord* r : author::orderedAuthorRecords(*env)) {
-                    hash::FrameValue refsVal{};
-                    if (!author::readAuthorRefs(*r, refsVal)) return {false, "Author references contain an invalid binary value"};
-                    for (size_t ri = 0u; ri < refsVal.arrayVal.size(); ++ri) {
-                        const auto& rv = refsVal.arrayVal[ri];
-                        if (rv.kind != hash::FrameValue::Kind::Object) continue;
-                        std::string refJson;
-                        if (!author::appendFrameValueJson(rv, refJson)) continue;
-                        const auto* unres = rv.findKey("unresolved");
-                        const auto* rk = rv.findKey("kind");
-                        const auto* row = rv.findKey("owner");
-                        const auto* rid = rv.findKey("id");
-                        const auto* rfl = rv.findKey("field");
-                        const bool isUnres = (unres && unres->kind == hash::FrameValue::Kind::Bool && unres->boolVal);
-                        std::string fieldAvail;
-                        std::string_view status = "invalid-reference";
-                        if (isUnres) {
-                            status = "unresolved-reference";
-                        } else if (rk && rk->kind == hash::FrameValue::Kind::String &&
-                                   row && row->kind == hash::FrameValue::Kind::String) {
-                            if (row->strVal == "scene") {
-                                const bool present = rk->strVal == "record" && rid && rid->kind == hash::FrameValue::Kind::String &&
-                                                     sceneEnv && sceneEnv->records.contains(rid->strVal);
-                                status = author::classifyReferenceStatus(false, true, false, false, rk->strVal, present, "");
-                            } else if (const auto og = Guid128::fromHex(row->strVal)) {
-                                const EntityId oe = scene.findByGuid(*og);
-                                const bool missing = (!oe.isValid() || !scene.isAlive(oe));
-                                bool recPresent = false;
-                                if (!missing && rk->strVal == "record" && rid && rid->kind == hash::FrameValue::Kind::String) {
-                                    const AuthorEnvelope* oEnv = scene.authorData().find(*og);
-                                    recPresent = (oEnv && oEnv->records.contains(rid->strVal));
-                                } else if (!missing && rk->strVal == "field" && rfl && rfl->kind == hash::FrameValue::Kind::String) {
-                                    fieldAvail = observeField(oe, rfl->strVal).availability;
-                                }
-                                status = author::classifyReferenceStatus(false, false, missing, false, rk->strVal, recPresent, fieldAvail);
-                            }
-                        }
-                        if (!firstRef) refsOut.push_back(',');
-                        firstRef = false;
-                        refsOut += "{\"record\":";
-                        author::appendJsonEscaped(refsOut, r->id);
-                        refsOut += ",\"index\":";
-                        refsOut += std::to_string(ri);
-                        refsOut += ",\"ref\":";
-                        refsOut += refJson;
-                        refsOut += ",\"status\":";
-                        author::appendJsonEscaped(refsOut, status);
-                        refsOut.push_back('}');
-                    }
-                }
-            }
-            refsOut += "]}";
-            base.message.pop_back();
-            base.message += refsOut;
-            return base;
+            return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid, true);
         });
 
     bus.registerCommand(
