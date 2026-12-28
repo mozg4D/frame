@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for ownership, open work and acceptance criteria. The [earlier sync log](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md) and [original receipts](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) preserve earlier builds, benchmark methods and investigations.
 
+## U3bh cleanup
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/9a49e448b9863ab160a0f92c26146f5744743aff) · [Evidence](evidence/U3bh-cleanup.json) · Version `2026 29 dec 01:23` · Core `67496b89e23fa24d9f1b508310c639395db0f21040c05d846a0cd83233483096`
+
+Native transform set and apply share measurement, validation and Undo records. Both JS hosts use the loader's spline report decoder. The loader writes static and swept clearance packets through one helper. The two live registries still expose 153 commands each with four known argument differences. The link maps match the shipped EXE code and WASM. All 280 Frame exports remain.
+
+The desktop matched U3bh across 38 transform steps including 12 history steps. Sixteen focused native suites passed 8,501 assertions. On an RTX 2080 Ti at DPR 1, hardware checks covered Fast Patch, camera rendering, file operations, animation, materials, Atomic and standalone export from both hosts. Across 55 frames in `perspectiveClippingBrowser` and `splinePaletteBrowser`, median CPU and GPU times were 0.90 and 0.021 ms. These small fixtures establish no large-scene speedup. Physical input and DPR 2 remain unverified.
+
+The four frozen zoo fixtures match U3bh byte for byte. See [scene recipes](../tests/scenes/README.md#local-inputs-and-generated-scenes) for the shared image records and separate generated outputs.
+
 ## U3bh Typed command input and document replies
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/1a997a825361f956163e033f379ed053b910ee0b) · [Evidence](evidence/U3bh.json) · Source `33676a34` · Version `2026 28 dec 21:01` · Core `a5f59db744dd092fa42d75c632e92ad42e59640ae9369b8426c2a65de5661e10`
