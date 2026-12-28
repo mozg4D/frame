@@ -73,6 +73,221 @@ HistoryCustomOp splineSelectionHistory(SceneStore& scene, const std::shared_ptr<
     return op;
 }
 
+// Both object commands measure the same occurrences. Stage the actual history
+// rows so an invalid descendant cannot publish an earlier root or selection.
+struct ObjectTransform {
+    SceneStore& scene;
+    const std::vector<CanonicalMesh>* meshes;
+    std::span<const EntityId> roots;
+    bool worldSpace;
+    u32 leadSl;
+    Mat4d ref = Mat4d::identity();
+    Mat4d relFrame;
+    Vec3d pivotW;
+    Mat4d basis;
+    Mat4d delta = Mat4d::identity();
+    std::array<f64, 3> stretch{1.0, 1.0, 1.0};
+    TransformDeltaEntry entry;
+
+    ObjectTransform(SceneStore& store, const std::vector<CanonicalMesh>* geometry,
+                    std::span<const EntityId> targets, bool world)
+        : scene(store), meshes(geometry), roots(targets), worldSpace(world), leadSl(store.toDense(targets.front())) {
+        const Mat4d frame = leadFrame();
+        const u32 parent = scene.parentSlots()[leadSl];
+        if (!worldSpace && parent != kInvalidU32 && scene.kinds()[parent] != EntityKind::Cloner) {
+            const Mat4d& pw = scene.worldTransforms()[parent];
+            ref = Mat4d::polarDecomposeBasis(pw);
+            ref.m[12] = pw.m[12]; ref.m[13] = pw.m[13]; ref.m[14] = pw.m[14];
+        }
+        relFrame = Mat4d::mulAffine(Mat4d::inverseAffine(ref), frame);
+        pivotW = frame.translationVec();
+        basis = measurementBasis(frame);
+    }
+
+    Mat4d leadFrame() const {
+        return Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
+    }
+
+    Mat4d measurementBasis(const Mat4d& frame) const {
+        Mat4d b = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(frame);
+        b.m[12] = b.m[13] = b.m[14] = 0.0;
+        return b;
+    }
+
+    Vec3d measureSizeMm(const Mat4d& measBasis) const {
+        const Mat4d bInv = Mat4d::inverseAffine(measBasis);
+        Vec3d bmin{ 1e30,  1e30,  1e30};
+        Vec3d bmax{-1e30, -1e30, -1e30};
+        bool any = false;
+        auto include = [&](const Vec3d& q) {
+            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+            any = true;
+        };
+        std::unordered_set<u32> subRaws, occOwners;
+        std::vector<EvaluatedOccurrence> freshOccs;
+        for (EntityId eid : roots) {
+            for (EntityId desc : scene.subtreeOf(eid)) {
+                if (!scene.isAlive(desc)) continue;
+                subRaws.insert(desc.raw);
+                const EntityKind dk = scene.kinds()[scene.toDense(desc)];
+                if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
+                    scene.collectGeneratorOccurrencesFor(desc, freshOccs);
+                }
+            }
+        }
+        for (const auto& occ : freshOccs) {
+            if (!subRaws.contains(occ.ownerId.raw)) continue;
+            if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
+                occOwners.insert(occ.ownerId.raw);
+                const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
+                for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
+                    include(m.transformPoint({p.x, p.y, p.z}));
+                }
+            }
+        }
+        auto consumedBySelectedGen = [&](EntityId desc) -> bool {
+            EntityId cur = scene.parentOf(desc);
+            while (cur.isValid() && scene.isAlive(cur)) {
+                if (occOwners.contains(cur.raw)) {
+                    const EntityKind pk = scene.kinds()[scene.toDense(cur)];
+                    if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
+                        pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                        return true;
+                    }
+                }
+                cur = scene.parentOf(cur);
+            }
+            return false;
+        };
+        for (EntityId eid : roots) {
+            for (EntityId desc : scene.subtreeOf(eid)) {
+                if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
+                const u32 sl = scene.toDense(desc);
+                const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
+                const u32 mi = scene.meshIndices()[sl];
+                if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                    for (const Vec3f& p : (*meshes)[mi].positions) {
+                        include(m.transformPoint({p.x, p.y, p.z}));
+                    }
+                } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
+                    for (const auto& v : sd->cage.vertices) {
+                        include(m.transformPoint(v.pos));
+                    }
+                }
+            }
+        }
+        if (any) return (bmax - bmin) * 1000.0;
+        return leadFrame().columnLengths() * 1000.0;
+    }
+
+    const char* setExtent(int axis, f64 current, f64 requested) {
+        if (current > 1e-9) {
+            if (requested <= 1e-9) return "Size is below minimum for non-flat dimension";
+            stretch[axis] = requested / current;
+        } else if (std::abs(requested) > 1e-9) {
+            return "Cannot scale a zero-thickness dimension";
+        }
+        return nullptr;
+    }
+
+    void setRotation(Vec3d degrees) {
+        const Mat4d reqR = Mat4d::trs({0, 0, 0}, degrees * (kPiD / 180.0), {1, 1, 1});
+        const Mat4d relDeltaR = Mat4d::mulAffine(reqR, Mat4d::inverseAffine(Mat4d::polarDecomposeBasis(relFrame)));
+        Mat4d refR = Mat4d::polarDecomposeBasis(ref);
+        refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
+        const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
+        const Mat4d aboutPivot = Mat4d::mulAffine(Mat4d::translation(pivotW),
+                                                Mat4d::mulAffine(worldDeltaR, Mat4d::translation(-pivotW)));
+        delta = Mat4d::mulAffine(aboutPivot, delta);
+    }
+
+    void setPosition(Vec3d requestedMm) {
+        const Vec3d dPosM = ref.transformVector((requestedMm - relFrame.translationVec() * 1000.0) * 0.001);
+        delta = Mat4d::mulAffine(Mat4d::translation(dPosM), delta);
+    }
+
+    const char* stage(bool editPivot, bool stretchOnly = false) {
+        if (std::abs(delta.determinant3x3()) < 1e-24) return "Transform is not invertible";
+        auto isIdentityMat = [](const Mat4d& m) -> bool {
+            const Mat4d idM = Mat4d::identity();
+            for (int i = 0; i < 16; ++i) {
+                if (std::abs(m.m[i] - idM.m[i]) > 1e-12) return false;
+            }
+            return true;
+        };
+        auto framesAlmostEq = [](const Mat4d& a, const Mat4d& b) -> bool {
+            for (int i = 0; i < 16; ++i) {
+                const f64 tol = 1e-12 * std::max({1.0, std::abs(a.m[i]), std::abs(b.m[i])});
+                if (std::abs(a.m[i] - b.m[i]) > tol) return false;
+            }
+            return true;
+        };
+        const bool anyStretch = std::any_of(stretch.begin(), stretch.end(),
+                                             [](f64 f) { return std::abs(f - 1.0) > 1e-12; });
+        if (!anyStretch && isIdentityMat(delta)) return nullptr;
+
+        for (EntityId id : roots) {
+            const u32 sl = scene.toDense(id);
+            const auto& before = scene.localFrames()[sl];
+            const auto& beforePiv = scene.pivotFrames()[sl];
+            const Mat4d& beforeW = scene.worldTransforms()[sl];
+            if (editPivot) {
+                const Mat4d invBeforeW = Mat4d::inverseAffine(beforeW);
+                if (!mat4dAllFinite(invBeforeW)) return "Transform overflows finite range";
+                const Mat4d pivWNew = Mat4d::mulAffine(delta, Mat4d::mulAffine(beforeW, beforePiv.metres()));
+                const Mat4d afterPiv = Mat4d::mulAffine(invBeforeW, pivWNew);
+                if (!sceneFrameMatFinite(pivWNew) || !sceneFrameMatFinite(afterPiv))
+                    return "Transform overflows finite range";
+                if (!framesAlmostEq(beforePiv.metres(), afterPiv))
+                    entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
+                continue;
+            }
+
+            const u32 parent = scene.parentSlots()[sl];
+            const Mat4d parentW = (parent != kInvalidU32 && scene.kinds()[parent] != EntityKind::Cloner)
+                                    ? scene.worldTransforms()[parent] : Mat4d::identity();
+            const Mat4d invParentW = Mat4d::inverseAffine(parentW);
+            if (!mat4dAllFinite(invParentW)) return "Transform overflows finite range";
+            Mat4d newW = beforeW;
+            if (anyStretch) {
+                for (int k = 0; k < 3; ++k) {
+                    if (std::abs(stretch[k] - 1.0) <= 1e-12) continue;
+                    const Vec3d axis{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
+                    newW = Mat4d::applyStretchAbout(newW, axis, stretch[k], pivotW);
+                }
+            }
+            if (!stretchOnly) newW = Mat4d::mulAffine(delta, newW);
+            const Mat4d after = Mat4d::mulAffine(invParentW, newW);
+            if (!sceneFrameMatFinite(newW) || !sceneFrameMatFinite(after)) return "Transform overflows finite range";
+            if (framesAlmostEq(before.metres(), after)) continue;
+            if (!descendantsWorldFinite(scene, id, newW)) return "Transform overflows finite range";
+            entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
+        }
+        return nullptr;
+    }
+
+    CommandResult commit(JobSystem& jobs) {
+        for (const auto& row : entry.items) {
+            if (row.affectsPivot) scene.setLocalPivot(row.id, row.afterPivot);
+            else scene.setLocalTransform(row.id, row.afterLocal);
+        }
+        if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
+        scene.evaluateHierarchy(jobs);
+
+        const auto afterRel = scene.objectFrameMm(leadSl, !worldSpace);
+        const auto outPos = afterRel.translationVec();
+        const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
+        const Vec3d outSz  = measureSizeMm(measurementBasis(leadFrame()));
+        std::ostringstream oss;
+        oss.precision(std::numeric_limits<f64>::max_digits10);
+        oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
+            << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
+            << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
+        return {true, oss.str(), roots[0]};
+    }
+};
+
 } // namespace
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -885,246 +1100,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            auto aboutPivot = [](const Mat4d& m, Vec3d pivot) -> Mat4d {
-                return Mat4d::mulAffine(Mat4d::translation(pivot),
-                       Mat4d::mulAffine(m, Mat4d::translation(-pivot)));
-            };
-
-            const u32 leadSl = scene.toDense(roots[0]);
-            const Mat4d leadWorld = scene.worldTransforms()[leadSl];
-            const Mat4d leadFrame = Mat4d::mulAffine(leadWorld, scene.localPivots()[leadSl]);
-            const u32 leadParentSl = scene.parentSlots()[leadSl];
-            Mat4d ref = Mat4d::identity();
-            if (!worldSpace && leadParentSl != kInvalidU32 && scene.kinds()[leadParentSl] != EntityKind::Cloner) {
-                const Mat4d& pw = scene.worldTransforms()[leadParentSl];
-                ref = Mat4d::polarDecomposeBasis(pw);
-                ref.m[12] = pw.m[12]; ref.m[13] = pw.m[13]; ref.m[14] = pw.m[14];
-            }
-            const Mat4d refInv = Mat4d::inverseAffine(ref);
-            const Mat4d relFrame = Mat4d::mulAffine(refInv, leadFrame);
-            const Vec3d pivotW = leadFrame.translationVec();
-            const Vec3d curPosMm = relFrame.translationVec() * 1000.0;
-            const Mat4d curRotR  = Mat4d::polarDecomposeBasis(relFrame);
-
-            auto makeBasis = [&]() -> Mat4d {
-                const Mat4d curF = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
-                Mat4d b = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(curF);
-                b.m[12] = b.m[13] = b.m[14] = 0.0;
-                return b;
-            };
-            const Mat4d basis = makeBasis();
-
-            auto measureSizeMm = [&](const Mat4d& measBasis) -> Vec3d {
-                const Mat4d bInv = Mat4d::inverseAffine(measBasis);
-                Vec3d bmin{ 1e30,  1e30,  1e30};
-                Vec3d bmax{-1e30, -1e30, -1e30};
-                bool any = false;
-                std::unordered_set<u32> subRaws, occOwners;
-                std::vector<EvaluatedOccurrence> freshOccs;
-                for (EntityId eid : roots) {
-                    for (EntityId desc : scene.subtreeOf(eid)) {
-                        if (!scene.isAlive(desc)) continue;
-                        subRaws.insert(desc.raw);
-                        const EntityKind dk = scene.kinds()[scene.toDense(desc)];
-                        if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
-                            scene.collectGeneratorOccurrencesFor(desc, freshOccs);
-                        }
-                    }
-                }
-                for (const auto& occ : freshOccs) {
-                    if (!subRaws.contains(occ.ownerId.raw)) continue;
-                    if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
-                        occOwners.insert(occ.ownerId.raw);
-                        const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
-                        for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
-                            const Vec3d q = m.transformPoint({p.x, p.y, p.z});
-                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                            any = true;
-                        }
-                    }
-                }
-                auto consumedBySelectedGen = [&](EntityId desc) -> bool {
-                    EntityId cur = scene.parentOf(desc);
-                    while (cur.isValid() && scene.isAlive(cur)) {
-                        if (occOwners.contains(cur.raw)) {
-                            const EntityKind pk = scene.kinds()[scene.toDense(cur)];
-                            if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
-                                pk == EntityKind::Boolean || pk == EntityKind::Unite) {
-                                return true;
-                            }
-                        }
-                        cur = scene.parentOf(cur);
-                    }
-                    return false;
-                };
-                for (EntityId eid : roots) {
-                    for (EntityId desc : scene.subtreeOf(eid)) {
-                        if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
-                        const u32 sl = scene.toDense(desc);
-                        const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
-                        const u32 mi = scene.meshIndices()[sl];
-                        if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                            for (const Vec3f& p : (*meshes)[mi].positions) {
-                                const Vec3d q = m.transformPoint({p.x, p.y, p.z});
-                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                                any = true;
-                            }
-                        } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
-                            for (const auto& v : sd->cage.vertices) {
-                                const Vec3d q = m.transformPoint(v.pos);
-                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                                any = true;
-                            }
-                        }
-                    }
-                }
-                if (any) return (bmax - bmin) * 1000.0;
-                return Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]).columnLengths() * 1000.0;
-            };
-
-            const Vec3d curSizeMm = measureSizeMm(basis);
-            bool hasStretch = false;
-            f64 stretchFactors[3] = {1.0, 1.0, 1.0};
-            Mat4d postDeltaW = Mat4d::identity();
-
+            ObjectTransform edit(scene, meshes, roots, worldSpace);
             if (reqSz) {
-                const f64 reqArr[3] = {reqSz->x, reqSz->y, reqSz->z};
-                const f64 curArr[3] = {curSizeMm.x, curSizeMm.y, curSizeMm.z};
-                for (int k = 0; k < 3; ++k) {
-                    if (curArr[k] > 1e-9) {
-                        if (reqArr[k] <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
-                        stretchFactors[k] = reqArr[k] / curArr[k];
-                        hasStretch = true;
-                    } else {
-                        if (std::abs(reqArr[k]) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
-                        stretchFactors[k] = 1.0;
-                    }
-                }
+                const Vec3d current = edit.measureSizeMm(edit.basis);
+                if (auto error = edit.setExtent(0, current.x, reqSz->x)) return {false, error};
+                if (auto error = edit.setExtent(1, current.y, reqSz->y)) return {false, error};
+                if (auto error = edit.setExtent(2, current.z, reqSz->z)) return {false, error};
             }
-            if (reqRot) {
-                const Vec3d reqRad = (*reqRot) * (kPiD / 180.0);
-                const Mat4d reqR = Mat4d::trs({0, 0, 0}, reqRad, {1, 1, 1});
-                const Mat4d relDeltaR = Mat4d::mulAffine(reqR, Mat4d::inverseAffine(curRotR));
-                Mat4d refR = Mat4d::polarDecomposeBasis(ref);
-                refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
-                const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
-                postDeltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), postDeltaW);
-            }
-            if (reqPos) {
-                const Vec3d dPosM = ref.transformVector((*reqPos - curPosMm) * 0.001);
-                postDeltaW = Mat4d::mulAffine(Mat4d::translation(dPosM), postDeltaW);
-            }
-
-            if (std::abs(postDeltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
-
-            auto isIdentityMat = [](const Mat4d& m) -> bool {
-                const Mat4d idM = Mat4d::identity();
-                for (int i = 0; i < 16; ++i) {
-                    if (std::abs(m.m[i] - idM.m[i]) > 1e-12) return false;
-                }
-                return true;
-            };
-            auto framesAlmostEq = [](const Mat4d& a, const Mat4d& b) -> bool {
-                for (int i = 0; i < 16; ++i) {
-                    const f64 tol = 1e-12 * std::max({1.0, std::abs(a.m[i]), std::abs(b.m[i])});
-                    if (std::abs(a.m[i] - b.m[i]) > tol) return false;
-                }
-                return true;
-            };
-            const bool anyStretch = hasStretch &&
-                                    (std::abs(stretchFactors[0] - 1.0) > 1e-12 ||
-                                     std::abs(stretchFactors[1] - 1.0) > 1e-12 ||
-                                     std::abs(stretchFactors[2] - 1.0) > 1e-12);
-            const bool netNoop = !anyStretch && isIdentityMat(postDeltaW);
-
-            struct StagedTransformEdit {
-                EntityId   id;
-                bool       editPivot = false;
-                SceneFrame before{};
-                Mat4d      after{};
-                SceneFrame beforePiv{};
-                Mat4d      afterPiv{};
-                Guid128    guid{};
-            };
-            std::vector<StagedTransformEdit> staged;
-            std::unordered_map<u32, Mat4d> stagedRootWorld;
-            if (!netNoop) {
-                staged.reserve(roots.size());
-                for (EntityId id : roots) {
-                    const u32 sl = scene.toDense(id);
-                    const auto before = scene.localFrames()[sl];
-                    const auto beforePiv = scene.pivotFrames()[sl];
-                    const Mat4d beforeW = scene.worldTransforms()[sl];
-                    if (editPivot) {
-                        const Mat4d invBeforeW = Mat4d::inverseAffine(beforeW);
-                        if (!mat4dAllFinite(invBeforeW)) return {false, "Transform overflows finite range"};
-                        const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
-                        const Mat4d afterPiv = Mat4d::mulAffine(invBeforeW, pivWNew);
-                        if (!sceneFrameMatFinite(pivWNew) || !sceneFrameMatFinite(afterPiv)) {
-                            return {false, "Transform overflows finite range"};
-                        }
-                        if (framesAlmostEq(beforePiv.metres(), afterPiv)) continue;
-                        staged.push_back({id, true, before, before.metres(), beforePiv, afterPiv, scene.guids()[sl]});
-                    } else {
-                        const u32 pSlot = scene.parentSlots()[sl];
-                        const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                                  ? scene.worldTransforms()[pSlot]
-                                                  : Mat4d::identity();
-                        const Mat4d invParentW = Mat4d::inverseAffine(parentW);
-                        if (!mat4dAllFinite(invParentW)) return {false, "Transform overflows finite range"};
-                        Mat4d newW = beforeW;
-                        if (anyStretch) {
-                            for (int k = 0; k < 3; ++k) {
-                                if (std::abs(stretchFactors[k] - 1.0) > 1e-12) {
-                                    const Vec3d ax{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
-                                    newW = Mat4d::applyStretchAbout(newW, ax, stretchFactors[k], pivotW);
-                                }
-                            }
-                        }
-                        newW = Mat4d::mulAffine(postDeltaW, newW);
-                        const Mat4d after = Mat4d::mulAffine(invParentW, newW);
-                        if (!sceneFrameMatFinite(newW) || !sceneFrameMatFinite(after)) {
-                            return {false, "Transform overflows finite range"};
-                        }
-                        if (framesAlmostEq(before.metres(), after)) continue;
-                        stagedRootWorld.emplace(id.raw, newW);
-                        staged.push_back({id, false, before, after, beforePiv, beforePiv.metres(), scene.guids()[sl]});
-                    }
-                }
-                // Verify all affected descendants (not crossing Cloner boundaries) stay finite in metres & packedMm.
-                for (const auto& s : staged) {
-                    if (!s.editPivot && !descendantsWorldFinite(scene, s.id, stagedRootWorld.at(s.id.raw))) {
-                        return {false, "Transform overflows finite range"};
-                    }
-                }
-            }
-
-            TransformDeltaEntry entry{};
-            for (const auto& s : staged) {
-                if (s.editPivot) {
-                    scene.setLocalPivot(s.id, s.afterPiv);
-                    entry.items.push_back({s.id, s.before, s.before, s.beforePiv, s.afterPiv, true, s.guid});
-                } else {
-                    scene.setLocalTransform(s.id, s.after);
-                    entry.items.push_back({s.id, s.before, s.after, s.beforePiv, s.beforePiv, false, s.guid});
-                }
-            }
-            if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
-            scene.evaluateHierarchy(jobs);
-
-            const auto afterRel = scene.objectFrameMm(leadSl, !worldSpace);
-            const auto outPos = afterRel.translationVec();
-            const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
-            const Vec3d outSz  = measureSizeMm(makeBasis());
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
-                << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
-                << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
-            return {true, oss.str(), roots[0]};
+            if (reqRot) edit.setRotation(*reqRot);
+            if (reqPos) edit.setPosition(*reqPos);
+            if (auto error = edit.stage(editPivot)) return {false, error};
+            return edit.commit(jobs);
         });
 
     bus.registerCommand(
@@ -1525,216 +1511,28 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
             }
 
-            auto aboutPivot = [](const Mat4d& linearW, const Vec3d& pivotW) {
-                return Mat4d::mulAffine(Mat4d::translation(pivotW),
-                                        Mat4d::mulAffine(linearW, Mat4d::translation(pivotW * -1.0)));
-            };
-
-            const EntityId lead = roots[0];
-            const u32 leadSl = scene.toDense(lead);
-            const Mat4d leadFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
-            const u32 leadParentSl = scene.parentSlots()[leadSl];
-            Mat4d ref = Mat4d::identity();
-            if (!worldSpace && leadParentSl != kInvalidU32 && scene.kinds()[leadParentSl] != EntityKind::Cloner) {
-                const Mat4d& pw = scene.worldTransforms()[leadParentSl];
-                ref = Mat4d::polarDecomposeBasis(pw);
-                ref.m[12] = pw.m[12]; ref.m[13] = pw.m[13]; ref.m[14] = pw.m[14];
-            }
-            const Mat4d refInv = Mat4d::inverseAffine(ref);
-            const Mat4d relFrame = Mat4d::mulAffine(refInv, leadFrame);
-            const Vec3d pivotW = leadFrame.translationVec();
-            const Vec3d curPosMm = relFrame.translationVec() * 1000.0;
-            const Mat4d curRotR  = Mat4d::polarDecomposeBasis(relFrame);
-
-            auto makeBasis = [&]() -> Mat4d {
-                const Mat4d curF = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
-                Mat4d b = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(curF);
-                b.m[12] = b.m[13] = b.m[14] = 0.0;
-                return b;
-            };
-            const Mat4d basis = makeBasis();
-
-            auto measureSizeMm = [&](const Mat4d& measBasis) -> Vec3d {
-                const Mat4d bInv = Mat4d::inverseAffine(measBasis);
-                Vec3d bmin{ 1e30,  1e30,  1e30};
-                Vec3d bmax{-1e30, -1e30, -1e30};
-                bool any = false;
-                std::unordered_set<u32> subRaws, occOwners;
-                std::vector<EvaluatedOccurrence> freshOccs;
-                for (EntityId eid : roots) {
-                    for (EntityId desc : scene.subtreeOf(eid)) {
-                        if (!scene.isAlive(desc)) continue;
-                        subRaws.insert(desc.raw);
-                        const EntityKind dk = scene.kinds()[scene.toDense(desc)];
-                        if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
-                            scene.collectGeneratorOccurrencesFor(desc, freshOccs);
-                        }
-                    }
-                }
-                for (const auto& occ : freshOccs) {
-                    if (!subRaws.contains(occ.ownerId.raw)) continue;
-                    if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
-                        occOwners.insert(occ.ownerId.raw);
-                        const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
-                        for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
-                            const Vec3d q = m.transformPoint({p.x, p.y, p.z});
-                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                            any = true;
-                        }
-                    }
-                }
-                auto consumedBySelectedGen = [&](EntityId desc) -> bool {
-                    EntityId cur = scene.parentOf(desc);
-                    while (cur.isValid() && scene.isAlive(cur)) {
-                        if (occOwners.contains(cur.raw)) {
-                            const EntityKind pk = scene.kinds()[scene.toDense(cur)];
-                            if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
-                                pk == EntityKind::Boolean || pk == EntityKind::Unite) {
-                                return true;
-                            }
-                        }
-                        cur = scene.parentOf(cur);
-                    }
-                    return false;
-                };
-                for (EntityId eid : roots) {
-                    for (EntityId desc : scene.subtreeOf(eid)) {
-                        if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
-                        const u32 sl = scene.toDense(desc);
-                        const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
-                        const u32 mi = scene.meshIndices()[sl];
-                        if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                            for (const Vec3f& p : (*meshes)[mi].positions) {
-                                const Vec3d q = m.transformPoint({p.x, p.y, p.z});
-                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                                any = true;
-                            }
-                        } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
-                            for (const auto& v : sd->cage.vertices) {
-                                const Vec3d q = m.transformPoint(v.pos);
-                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                                any = true;
-                            }
-                        }
-                    }
-                }
-                if (any) return (bmax - bmin) * 1000.0;
-                return Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]).columnLengths() * 1000.0;
-            };
-
-            Mat4d deltaW = Mat4d::identity();
-            bool useStretch = false;
-            Vec3d stretchAxis{1.0, 0.0, 0.0};
-            f64 stretchRatio = 1.0;
-
-            const bool position = ch == "position" && !editPivot && roots.size() == 1 &&
-                                  scene.kinds()[leadSl] != EntityKind::Camera;
-            if (position) {
+            ObjectTransform edit(scene, meshes, roots, worldSpace);
+            const EntityId lead = roots.front();
+            if (ch == "position" && !editPivot && roots.size() == 1 && scene.kinds()[edit.leadSl] != EntityKind::Camera) {
+                // Keep the single-axis millimetre write on the portable precision path.
                 if (!scene.setObjectPositionMm(lead, static_cast<u32>(axis), val, !worldSpace, true))
                     return {false, "Invalid position or parent frame", {}, "INVALID_ARGUMENT"};
-            } else if (ch == "position") {
-                Vec3d reqPos = curPosMm;
-                if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
-                const Vec3d dPosM = ref.transformVector((reqPos - curPosMm) * 0.001);
-                deltaW = Mat4d::mulAffine(Mat4d::translation(dPosM), deltaW);
-            } else if (ch == "rotation") {
-                Vec3d reqDeg = Mat4d::extractEulerXYZ(relFrame) * (180.0 / kPiD);
-                if (axis == 0) reqDeg.x = val; else if (axis == 1) reqDeg.y = val; else reqDeg.z = val;
-                const Mat4d reqR = Mat4d::trs({0, 0, 0}, reqDeg * (kPiD / 180.0), {1, 1, 1});
-                const Mat4d relDeltaR = Mat4d::mulAffine(reqR, Mat4d::inverseAffine(curRotR));
-                Mat4d refR = Mat4d::polarDecomposeBasis(ref);
-                refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
-                const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
-                deltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), deltaW);
             } else {
-                const Vec3d curSizeMm = measureSizeMm(basis);
-                const f64 curExtent = (axis == 0) ? curSizeMm.x : ((axis == 1) ? curSizeMm.y : curSizeMm.z);
-                f64 sfAxis = 1.0;
-                if (curExtent > 1e-9) {
-                    if (val <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
-                    sfAxis = val / curExtent;
+                auto withAxis = [&](Vec3d v) {
+                    if (axis == 0) v.x = val; else if (axis == 1) v.y = val; else v.z = val;
+                    return v;
+                };
+                const bool stretchOnly = ch == "size" || ch == "scale";
+                if (ch == "position") {
+                    edit.setPosition(withAxis(edit.relFrame.translationVec() * 1000.0));
+                } else if (ch == "rotation") {
+                    edit.setRotation(withAxis(Mat4d::extractEulerXYZ(edit.relFrame) * (180.0 / kPiD)));
                 } else {
-                    if (std::abs(val) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
-                    sfAxis = 1.0;
+                    const Vec3d size = edit.measureSizeMm(edit.basis);
+                    const f64 extent = axis == 0 ? size.x : (axis == 1 ? size.y : size.z);
+                    if (auto error = edit.setExtent(static_cast<int>(axis), extent, val)) return {false, error};
                 }
-                stretchAxis  = {basis.m[axis * 4], basis.m[axis * 4 + 1], basis.m[axis * 4 + 2]};
-                stretchRatio = sfAxis;
-                useStretch   = true;
-            }
-
-            if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
-
-            auto isIdentityMatS = [](const Mat4d& m) -> bool {
-                const Mat4d idM = Mat4d::identity();
-                for (int i = 0; i < 16; ++i) {
-                    if (std::abs(m.m[i] - idM.m[i]) > 1e-12) return false;
-                }
-                return true;
-            };
-            auto framesAlmostEqS = [](const Mat4d& a, const Mat4d& b) -> bool {
-                for (int i = 0; i < 16; ++i) {
-                    const f64 tol = 1e-12 * std::max({1.0, std::abs(a.m[i]), std::abs(b.m[i])});
-                    if (std::abs(a.m[i] - b.m[i]) > tol) return false;
-                }
-                return true;
-            };
-            const bool setNoop = useStretch ? (std::abs(stretchRatio - 1.0) <= 1e-12) : isIdentityMatS(deltaW);
-
-            struct StagedSetEdit {
-                EntityId   id;
-                bool       editPivot = false;
-                SceneFrame before{};
-                Mat4d      after{};
-                SceneFrame beforePiv{};
-                Mat4d      afterPiv{};
-                Guid128    guid{};
-            };
-            std::vector<StagedSetEdit> stagedSet;
-            std::unordered_map<u32, Mat4d> stagedSetWorld;
-            if (!position && !setNoop) {
-                stagedSet.reserve(roots.size());
-                for (EntityId id : roots) {
-                    const u32 sl = scene.toDense(id);
-                    const auto before = scene.localFrames()[sl];
-                    const auto beforePiv = scene.pivotFrames()[sl];
-                    const Mat4d beforeW = scene.worldTransforms()[sl];
-                    if (editPivot) {
-                        const Mat4d invBeforeW = Mat4d::inverseAffine(beforeW);
-                        if (!mat4dAllFinite(invBeforeW)) return {false, "Transform overflows finite range"};
-                        const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
-                        const Mat4d afterPiv = Mat4d::mulAffine(invBeforeW, pivWNew);
-                        if (!sceneFrameMatFinite(pivWNew) || !sceneFrameMatFinite(afterPiv)) {
-                            return {false, "Transform overflows finite range"};
-                        }
-                        if (framesAlmostEqS(beforePiv.metres(), afterPiv)) continue;
-                        stagedSet.push_back({id, true, before, before.metres(), beforePiv, afterPiv, scene.guids()[sl]});
-                    } else {
-                        const u32 pSlot = scene.parentSlots()[sl];
-                        const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                                  ? scene.worldTransforms()[pSlot]
-                                                  : Mat4d::identity();
-                        const Mat4d invParentW = Mat4d::inverseAffine(parentW);
-                        if (!mat4dAllFinite(invParentW)) return {false, "Transform overflows finite range"};
-                        const Mat4d newW = useStretch
-                                               ? Mat4d::applyStretchAbout(beforeW, stretchAxis, stretchRatio, pivotW)
-                                               : Mat4d::mulAffine(deltaW, beforeW);
-                        const Mat4d after = Mat4d::mulAffine(invParentW, newW);
-                        if (!sceneFrameMatFinite(newW) || !sceneFrameMatFinite(after)) {
-                            return {false, "Transform overflows finite range"};
-                        }
-                        if (framesAlmostEqS(before.metres(), after)) continue;
-                        stagedSetWorld.emplace(id.raw, newW);
-                        stagedSet.push_back({id, false, before, after, beforePiv, beforePiv.metres(), scene.guids()[sl]});
-                    }
-                }
-                for (const auto& s : stagedSet) {
-                    if (!s.editPivot && !descendantsWorldFinite(scene, s.id, stagedSetWorld.at(s.id.raw))) {
-                        return {false, "Transform overflows finite range"};
-                    }
-                }
+                if (auto error = edit.stage(editPivot, stretchOnly)) return {false, error};
             }
             if (explicitIds) {
                 scene.setSelectionWithPrimary(*explicitIds, explicitIds->front());
@@ -1744,30 +1542,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 state->pivotEdit = false;
                 state->coordSpace = worldSpace ? "world" : "object";
             }
-
-            TransformDeltaEntry entry{};
-            for (const auto& s : stagedSet) {
-                if (s.editPivot) {
-                    scene.setLocalPivot(s.id, s.afterPiv);
-                    entry.items.push_back({s.id, s.before, s.before, s.beforePiv, s.afterPiv, true, s.guid});
-                } else {
-                    scene.setLocalTransform(s.id, s.after);
-                    entry.items.push_back({s.id, s.before, s.after, s.beforePiv, s.beforePiv, false, s.guid});
-                }
-            }
-            if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
-            scene.evaluateHierarchy(jobs);
-
-            const auto afterRel = scene.objectFrameMm(leadSl, !worldSpace);
-            const auto outPos = afterRel.translationVec();
-            const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
-            const Vec3d outSz  = measureSizeMm(makeBasis());
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
-                << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
-                << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
-            return {true, oss.str(), roots[0]};
+            return edit.commit(jobs);
         });
 
     bus.registerCommand(
