@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-LZrn36xxXCc9J8ohj60joal6F3vk/dh7evpjLHVGWiI=">
-<meta name="frame-version" content="2026 28 dec 13:42">
+<meta name="frame-version" content="2026 28 dec 14:10">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -67133,8 +67133,15 @@ state.pending = false; }
         resetView();
         applyNativeCamera(plan.camera);
         selectionSignature = '';
-        const byId=new Map(plan.objects.map(o=>[o.hash,o])),shown=o=>(o.flags&3)===3&&(!o.parent||shown(byId.get(o.parent)));
-        setVisibility(plan.objects.filter(o=>o.index!==undefined).map(o=>({index:o.index,visible:shown(o)})));
+        if (plan.meshes) {
+          const byId = new Map();
+          for (const o of plan.objects) byId.set(o.hash, o);
+          const shown = o => {
+            for (; o; o = byId.get(o.parent)) if ((o.flags & 3) !== 3) return false;
+            return true;
+          };
+          setVisibility(plan.objects.filter(o=>o.index!==undefined).map(o=>({index:o.index,visible:shown(o)})));
+        }
         // Scene event also installs the persisted hierarchy in the Objects Browser.
         stages.installRecordsMs=performance.now()-installing;
         const emitting = performance.now();
@@ -67148,6 +67155,19 @@ state.pending = false; }
         const finalizing = performance.now();
         splineLoadBatch = false;
         splineLoadFinalizing = true;
+        // Workers append finished surfaces in arbitrary order. Publish the
+        // HASH owner order once, before assigning face IDs and line priority.
+        if (scene.meshes.length > 1 && scene.meshes.length > plan.meshes) {
+          const slots = canonicalMeshIndices(), ordered = [];
+          for (const {hash} of plan.objects) {
+            const i = slots.get(hash);
+            if (i !== undefined) ordered.push(scene.meshes[i]);
+          }
+          if (ordered.length === slots.size) {
+            let j = 0;
+            for (const i of slots.values()) scene.meshes[i] = ordered[j++];
+          }
+        }
         publishTopology(gpu, []);
         syncPoseWorld();
         frameSyncEngineVisibility();

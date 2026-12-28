@@ -144,7 +144,31 @@ async function navigationInput(page) {
   const hit = await call('view.pick', {x: canvas.x + close.sample.x, y: canvas.y + close.sample.y});
   const offset = Math.hypot(...hit.point.map((v,i) => v - close.point[i]));
   check('Ray hit stays within the floating origin precision budget', offset < .015, offset);
-  assert.deepEqual(await load(), near);
+  // Simulate the opposite worker completion order just before the first
+  // topology publication. Keep occurrence slots and GPU resources intact.
+  const order = await page.evaluate(async base64 => {
+    const flush = FrameSpline.flush;
+    let staged;
+    FrameSpline.flush = async function(...args) {
+      const result = await flush.apply(this, args);
+      if (!frameEngine.restoringSplines || staged) return result;
+      const scene = frameEngine.scene, slots = new Map();
+      for (const m of scene.meshes) if (!m.replicaMatrix) slots.set(m.hashId, m);
+      const expected = scene.records.get(FrameHash.K.all).value.filter(h => slots.has(h));
+      let end = expected.length;
+      for (let i = 0; i < scene.meshes.length; ++i)
+        if (!scene.meshes[i].replicaMatrix) scene.meshes[i] = slots.get(expected[--end]);
+      staged = expected;
+      return result;
+    };
+    try { await frameAI.call('scene.open', {name: 'Navigation.hash', base64}); }
+    finally { FrameSpline.flush = flush; }
+    return {expected: staged, actual: frameEngine.scene.meshes.filter(m => !m.replicaMatrix).map(m => m.hashId)};
+  }, fixture.base64);
+  check('HASH first frame follows document order after reversed surface completion',
+    order.expected?.length > 1 && order.actual.join() === order.expected.join(), order);
+  await call('scene.select', {ids: [nested], mode: 'object'});
+  assert.deepEqual((await call('view.set', {index: 0, single: true, shading: 'solid-isoparms', focus: src})).camera, near);
   await set(near);
   assert.deepEqual(await picture(false), close, 'Original sector pixels, IDs and world hit after wheel and reopen');
 
