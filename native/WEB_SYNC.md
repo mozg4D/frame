@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3be Scene history journal
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/f90305dce602ded4ed5faeb049457808e9e276e7) · [Evidence](evidence/U3be.json) · Source `1ea81032` · Version `2026 28 dec 18:00` · Core `e19a974b967c72e3e3e5b11f2c46927be7aa31648f048249e13a2a2ced22cefe`
+
+Both editors use `HistoryJournal` to assign transaction IDs, stage edits, order the two branches, publish a batch, select an inverse and retire prefixes. Desktop keeps the actual edits in the journal. WASM keeps the order and storage keys of leased web records. JS no longer merges three stacks, tracks a second group map or scans groups to report depth. A failed exchange visits only its applied prefix in reverse. Hosts still construct and apply payloads, charge resources and publish derived state. The browser still carries sequence tags to check the leases. Local text history stays separate.
+
+An invalid five-byte STL used to erase web Undo and Redo even though the scene survived. Both editors now retain the position, depths and byte charges on rejection. Checks include 4,374 journal layouts, mixed geometry and selection, a prior Redo, exact and one-byte-short budgets, Atomic water, both GPU storage paths and directed HASH exchange. Parser review records the anonymous enum in the compiled WASM entry point.
+
+Among 10,000 groups, median mixed Undo / Redo in ms went from 165.78 / 163.38 to 160.51 / 161.64 on web and 0.315 / 0.327 to 0.313 / 0.320 on desktop. Web p95 rose to 180.07 / 190.63. A batch of 250 status queries at depth 500 took 43.22 and 3.24 ms. Six samples per host and build show private memory maxima of 975 → 951 MiB and 463 → 462 MiB, dedicated GPU 113 and 167 MiB unchanged. No speedup or peak claim. Large web hierarchy refresh remains open.
+
+Source deltas in bytes were application JS −2,420 including bridge +918, shared C++ −3,026, headers +5,110, WASM adapter +4,901 and desktop adapter unchanged. Delivery changed by +5,590 WASM, +210 EXE and +2,655 standalone. Next, consolidate the public command catalogue and admission before moving document writers.
+
 ## U3bd Protect complete inverse transactions
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/a47eb2f153b482213492c8d499c62e6480e4cb2f) · [Evidence](evidence/U3bd.json) · Source `83bb0a5e` · Version `2026 28 dec 17:05` · Core `8f8f592bd13ea4f091f5bfda715c431c6a182fcb00151383155ee1fddd597167`
