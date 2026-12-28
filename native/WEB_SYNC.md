@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ax Camera dependencies and navigation
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/a66d7ca3e5a90bf40c8ef4eb19c03cdbd2ad1747) · [Evidence](evidence/U3ax.json) · Source `2d4bea26` · Version `2026 28 dec 14:10` · Core `30840fb2a5bb4256673fde8a6afaa791c0451641bad33ebd7a6b55ecede2fc96`
+
+The EXE allowed camera moves through an animated parent Target or nested locator and blocked moves on an overridden binding. Both hosts now follow the winning paths in the C++ evaluation graph. Verified 100,003 rows, ten shared files, manual moves and binding history.
+
+Surface completion order affected up to 43 pixels and 20 triangle IDs on a 7,144-triangle file. The PWA now restores file order before assigning IDs. Ten forced orders and five regular opens matched the reference, including raw IDs.
+
+On 12,055 rows, camera scans fell from 486 to 24 and empty overlay scans from 61 to zero. Median drag delivery to submission fell from 7.3–7.9 to 1.5–2.1 ms. For wheel input at 120 Hz before coalescing, median delivery to applied frame fell from 9.1–12.5 to 2.4–4.4 ms. Its p95 reached 15.4 ms and GPU p95 rose from 0.48–0.51 to 0.84–0.90 ms. At 55 rows, surface p95 rose from 8.9–9.3 to 9.5–15.1 ms.
+
+At 100M triangles, both poses matched U3aw and 40 wheel events reached frames without geometry revisions. Fitted medians were 0.7–0.8 ms CPU and 17.67–17.97 ms GPU. The restart after a Windows counter interruption showed 7.378 GB tracked, within 160 B of the control. DX12 preserved projection, color samples and the pick through 500 m round trips. No physical input, display latency, DPR 2 or full suite.
+
 ## U3aw Duplicate command and replay
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/a31667cfbb0fdfed8d9a9068c8d6135d9fde4697) · [Evidence](evidence/U3aw.json) · Source `635abdfc` · Version `2026 28 dec 13:22` · Core `49d65c1a5e116376537c77397de844ca977f85d9ebbfd694b8454db030acafd9`
