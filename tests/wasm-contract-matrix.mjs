@@ -652,6 +652,27 @@ export async function wasmContractMatrix() {
       assert.ok(raw.slice(4).every(n=>n===none));
     }finally{api.exports.frame_wasm_free(p);}
   });
+  await check('Transfer one active camera and rebind only channel identifiers',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const rows=()=>[0,1,7,2,3].map(flags=>({spline:{type:'render'},flags})).concat({flags:7});
+    let calls=0;
+    const empty=rows(),live=rows();
+    core.transferCameras(empty,()=>{calls++;return null;});
+    core.transferCameras(live,()=>{calls++;return {};});
+    core.transferCameras([{flags:7}],()=>{throw Error('consulted current camera for ordinary objects');});
+    assert.equal(calls,2);
+    assert.deepEqual(empty.map(o=>o.flags),[0,1,7,0,1,7]);
+    assert.deepEqual(live.map(o=>o.flags),[0,1,5,0,1,7]);
+    const ids=new Map([['abc','def'],['é','other']]);
+    for(const [path,want] of [['tag:abc:pose:abc','tag:def:pose:abc'],['pose:é','pose:other'],
+      ['mat:abc','mat:def'],['param:abc','param:abc'],['position','position'],['tag::abc','tag::abc'],
+      ['opaque:tag:abc','opaque:tag:abc'],['tag:missing:abc','tag:missing:abc']])
+      assert.equal(core.channelPath(path,ids),want);
+    assert.equal(core.channelPath('tag:abc:jaw',ids,new Map([['abc','fresh']])),'tag:fresh:jaw');
+    const ref=api.exports.frame_wasm_channel_reference_v1;
+    assert.equal(ref(0,1),0);
+    assert.equal(ref(api.memory.buffer.byteLength-1,4),0);
+  });
   await check('Group property batches preserve explicit names, live flags and optional authored frames',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const matrix=x=>new Float64Array([1,0,0,2**-42,1,0,0,0,1,x,0,0]);

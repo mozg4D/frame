@@ -208,6 +208,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_replica_links_v1
     _frame_wasm_target_links_v1
     _frame_wasm_target_order_v2
+    _frame_wasm_camera_transfer_v1
+    _frame_wasm_channel_reference_v1
     _frame_wasm_freeze_targets_v1
     _frame_wasm_write_row_order_v1
     _frame_wasm_write_selection_v1

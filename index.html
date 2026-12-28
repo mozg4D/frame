@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-LZrn36xxXCc9J8ohj60joal6F3vk/dh7evpjLHVGWiI=">
-<meta name="frame-version" content="2026 28 dec 14:10">
+<meta name="frame-wasm" content="sha256-SyiIYOCYrdVxK1yWCe2j6wh9UOPRIRfJM0yS1KEAQZ0=">
+<meta name="frame-version" content="2026 28 dec 14:42">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8657,14 +8657,26 @@ function framePackTrack(t, copy = true) {
 }
 function frameUnpackTrack(t){return {...structuredClone(t),keys:new Map(t.keys.map(([f,k])=>[f,structuredClone(k)]))};}
 function frameSerializeChannels(copy=true){return [...frameChannels].flatMap(([h,tracks])=>[...tracks].map(([path,t])=>[h,path,framePackTrack(t,copy)]));}
-function frameRestoreChannels(rows, owners = null) {
-  if (owners) for (const h of owners) frameChannels.delete(h);
-  else frameChannels.clear();
+function frameWithdrawChannels(ids) {
+  const channels = FrameMorph.sceneChannels();
+  for (const id of ids) {
+    channels.delete(id);
+    frameCurves.hiddenPSR?.delete(id);
+  }
+  frameChannelSelection = frameChannelSelection.filter(d => !ids.has(d.h));
+  frameCurves.context = frameCurves.context.filter(d => !ids.has(d.h));
+  frameCurves.editing = false;
+  frameCurves.selection = [];
+  frameAnimationRevision++;
+}
+function frameRestoreChannels(rows, owners = null, channels = frameChannels) {
+  if (owners) for (const h of owners) channels.delete(h);
+  else channels.clear();
   for (const [h, path, t] of rows) {
     if (path === 'param:denoiser' && frameTarget(h)?.type === 'render')
       continue;
-    let tracks = frameChannels.get(h);
-    if (!tracks) frameChannels.set(h, tracks = new Map());
+    let tracks = channels.get(h);
+    if (!tracks) channels.set(h, tracks = new Map());
     tracks.set(path, frameUnpackTrack(t));
   }
 }
@@ -14585,7 +14597,7 @@ let creating=Promise.resolve();
   function owner(n){return types.get(n?.type);}
   function referenceField(type,key){const spec=types.get(type)?.manifest.objects.find(o=>o.type===type);return typeof spec?.fields[key]==='string'&&!spec.textFields?.includes(key);}
   function remapAuthoring(authoring, mapping, remap = structuredClone, rootMapping = null,
-    authorMapping = mapping
+    authorMapping = mapping, tagIds = null
   ) {
     if (!authoring) return authoring;
     const {
@@ -14597,9 +14609,7 @@ let creating=Promise.resolve();
     if (animation)
       result.animation = animation.map(([path, track]) =>
         [
-        path.replace(/^(pose|tag|mat):([^:]+)(.*)$/,
-          (all, prefix, id, tail) => mapping.has(id) ? prefix + ':' + mapping.get(id) + tail : all
-        ),
+        globalThis.frameWasm.channelPath(path, mapping, tagIds),
         structuredClone(track)
       ]);
     if (instanceCloud)
@@ -14617,7 +14627,8 @@ let creating=Promise.resolve();
         ]
       ));
     if (tags)
-      result.tags = tags.map(t => Object.hasOwn(tagDefinitions, t.kind) &&
+      result.tags = tags.map(t => tagIds?.has(t.uid) ? {...structuredClone(t), uid: tagIds.get(t.uid)} :
+        Object.hasOwn(tagDefinitions, t.kind) &&
         !t.referencesUnresolved ? remap(t) : {
         ...structuredClone(t), ...t.uid ? { uid: mapping.get(t.uid) || t.uid }: {},
         ...mapping.size ? { referencesUnresolved: true }: {}
@@ -17241,11 +17252,7 @@ function remove() {
         frameShowCurves(false);
       }
       nodes = nodes.filter(n => !ids.has(n.id));
-      for (const id of ids) frameChannels.delete(id);
-      frameChannelSelection = frameChannelSelection.filter(d => !ids.has(d.h));
-      frameCurves.context = frameCurves.context.filter(d => !ids.has(d.h));
-      frameCurves.editing = false;
-      frameCurves.selection = [];
+      frameWithdrawChannels(ids);
       selected.clear();
       focusId = null;
     });
@@ -20778,7 +20785,7 @@ function frameAuthoring(n) {
       }: {})
   }: null;
 }
-function frameRestoreAuthoring(n, a) {
+function frameRestoreAuthoring(n, a, channels) {
   delete n.fileMount;
   delete n.fileSource;
   if (a?.fileMount) n.fileMount = a.fileMount;
@@ -20888,7 +20895,7 @@ function frameRestoreAuthoring(n, a) {
       ignored.animation.push(structuredClone(row));
     else animation.push([n.id, ...row]);
   }
-  if (a.animation?.length) frameRestoreChannels(animation, [n.id]);
+  if (a.animation?.length) frameRestoreChannels(animation, [n.id], channels);
   if (ignored.plugin || ignored.tags.length || ignored.animation.length)
     n.ignoredAuthoring = ignored;
 }
@@ -23949,7 +23956,7 @@ FrameViewWindows.onWindow('frame-engine-objects',
       n.nativeHash = o.hash;
       window.FrameSpline?.restore(n, o.spline);
       n.tags = frameUITags(o.tags, slots);
-      frameRestoreAuthoring(n, o.authoring);
+      frameRestoreAuthoring(n, o.authoring, FrameMorph.sceneChannels());
       if (o.light)
         n.params = {
         intensity: o.light[0], 'temperature K': o.light[1], 'angular size': o.light[2]
@@ -23963,6 +23970,11 @@ FrameViewWindows.onWindow('frame-engine-objects',
       n.engineIndex = o.index;
       next.push(n);
       byHash.set(o.hash, n);
+    }
+    if (old.size && (FrameMorph.sceneChannels().size || frameCurves.context.length || frameChannelSelection.length)) {
+      const removed = new Set();
+      for (const [hash, n] of old) if (!byHash.has(hash)) removed.add(n.id);
+      if (removed.size) frameWithdrawChannels(removed);
     }
     nodes = next;
     for (const o of e.detail.objects)
@@ -38605,6 +38617,24 @@ const {FrameWasmCore,measureClearance}=(()=>{
         }
         return ex.frame_wasm_replica_links_v1(ptr,count)===1;
       }finally{ex.frame_wasm_free(ptr);}
+    },
+    transferCameras(rows,resident){
+      let state;
+      for(const row of rows)if(row.spline?.type==='render'){
+        state=ex.frame_wasm_camera_transfer_v1(state??+!!resident(),row.flags);
+        row.flags=(row.flags&~2)|(state&2);
+      }
+    },
+    channelPath(path,mapping,tagIds){
+      const start=path.indexOf(':')+1;
+      if(!start)return path;
+      ensurePureAnimScratch(path.length*3+8,0,0);
+      const {written}=te.encodeInto(path,paTextView??=memU8.subarray(paTextPtr,paTextPtr+paTextCap));
+      const size=ex.frame_wasm_channel_reference_v1(paTextPtr,written)>>>0;
+      if(!size)return path;
+      const id=groupText.decode(memU8.subarray(paTextPtr+start,paTextPtr+start+size));
+      const next=tagIds?.get(id)??mapping.get(id);
+      return next===undefined?path:path.slice(0,start)+next+path.slice(start+id.length);
     },
     // Validate proposed edits or materialize the active dependency order.
     targetLinks(rows,order=false){
@@ -56941,7 +56971,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       function copyAuthoring(authoring) {
         if (!authoring) return null;
         const {recordValues, ...metadata} = authoring;
-        const result = FramePlugins.remapAuthoring(metadata, mapping, structuredClone, rootMapping);
+        const morph = metadata.tags?.find(t => t.kind === 'morph' && t.uid && !t.referencesUnresolved);
+        const tagIds = morph ? new Map([[morph.uid, FrameHash.newId()]]) : null;
+        const result = FramePlugins.remapAuthoring(metadata, mapping, structuredClone, rootMapping, mapping, tagIds);
         if (recordValues)
           result.recordValues = Object.fromEntries(Object.entries(recordValues).map(([key, r]) => [key, {...r}]));
         return result;
@@ -57021,6 +57053,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }
           specs.push(n);
         }
+        globalThis.frameWasm.transferCameras(specs, cameraConfig);
         if(g.pasteParent)parentClipboardRoots(specs,g.pasteParent);
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         g.rollbackAuthor = FrameAuthorData.provisionalCopies(specs);
@@ -66792,9 +66825,7 @@ state.pending = false; }
           ].filter(Boolean),
             mapping = new Map(ids.map(h => [h, FrameHash.newId()])),
             remap = x => typeof x === 'string' ?
-            mapping.get(x) || x.replace(/^(pose|tag|mat):([^:]+)(.*)$/,
-            (all, prefix, id, tail) => mapping.has(id) ? prefix + ':' + mapping.get(id) + tail : all
-          ) : Array.isArray(x) ? x.map(remap) :
+            mapping.get(x) || globalThis.frameWasm.channelPath(x, mapping) : Array.isArray(x) ? x.map(remap) :
             x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(
               ([k, v]) => [k, remap(v)]
             )) : x;
@@ -66967,8 +66998,7 @@ state.pending = false; }
         for (const [h, tracks] of newTracks)
           FrameMorph.sceneChannels().set(h, tracks);
         frameInstallMaterialState(appearanceLibrary(), preparedImages);
-        // Preserve the current active camera when an imported scene also contains cameras.
-        if(cameraConfig())for(const o of specs)if(o.spline?.type==='render')o.flags&=~2;
+        globalThis.frameWasm.transferCameras(specs, cameraConfig);
         const roots = specs.filter(o => !o.parent).map(o => o.hash);
         if (options.pasteParent) parentClipboardRoots(specs, options.pasteParent);
         await restoreStructure([...specs, ...before.objects], options.fileSource ? before.selection : roots,

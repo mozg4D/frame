@@ -631,6 +631,85 @@ export async function cameraDependencies(web,desktop){
   return cases.length;
 }
 
+// Both editors consume the same keys. Compare sampled poses in millimetres
+// across the browser vector channel and three independent desktop axes.
+export async function cameraTransfers(web,hosts){
+  const {save,history}=await import('./document-author-checks.mjs');
+  await web('scene.new');
+  const rig=(await web('scene.create',{type:'group',name:'Rig'})).hash;
+  const camera=(await web('scene.create',{type:'render',name:'Eye',parent:rig,
+    params:{renderer:'Viewport',realtime:'off'}})).hash;
+  const key=(call,id,frame,value)=>call('animation.key',{id,path:'position',frame,value,interpolation:'hard'});
+  await key(web,camera,0,[250,20,100]);
+  await key(web,camera,30,[450,100,200]);
+  const file=await save(web),middle=[350,60,150],edited=[710,-45,600];
+  let checks=0;
+  async function inspect([host,call],label,count,changed=null){
+    const {view,objects}=await call('scene.inspect');
+    const cameras=objects.filter(o=>o.type==='render');
+    const tracks=(await call('animation.inspect')).channels, axes=host==='PWA'?1:3;
+    const step=host+' '+label;
+    assert.equal(cameras.length,count,step+' camera count');
+    assert.equal(view.navigationOwnedByAnimation,!!count,step+' live ownership');
+    assert.equal(tracks.length,count*axes,step+' no orphan channels');
+    if(count){
+      const ids=cameras.map(o=>o.hash);
+      const sample=await call('animation.sampleTransforms',{ids,timeSec:.25});
+      const frames=sample.objects?.map(o=>o.world)??sample.items.map(o=>o.matrix);
+      for(const [i,{hash,enabled}] of cameras.entries()){
+        assert.equal(enabled,hash===camera||!ids.includes(camera),step+' active camera');
+        assert.equal(tracks.filter(t=>(t.target??t.id)===hash).length,axes,step+' live channels');
+        assert.deepEqual(frames[i].slice(12,15),hash===changed?edited:middle,step+' frame 15');
+      }
+    }
+    ++checks;
+    return cameras.find(o=>o.hash!==camera)?.hash;
+  }
+  for(const host of hosts){
+    const [name,call]=host;
+    const copy=async()=>{
+      await call('scene.select',{ids:[rig]});
+      await call('edit.copy');
+    };
+    for(const op of ['scene.duplicate','edit.paste','scene.delete']){
+      await call('scene.open',file);
+      await inspect(host,op+' open',1);
+      if(op==='edit.paste'){await copy();await call(op);}
+      else await call(op,{ids:[rig]});
+      const count=op==='scene.delete'?0:2;
+      const other=await inspect(host,op,count);
+      for(const action of ['undo','redo','undo','redo']){
+        assert.ok((await history(call,action)).changed,name+' '+op+' '+action);
+        const id=await inspect(host,op+' '+action,action==='undo'?1:count);
+        if(action==='redo')assert.equal(id,other,name+' restored identity');
+      }
+      if(other){
+        await key(call,other,15,edited);
+        await inspect(host,op+' independent edit',2,other);
+        assert.ok((await history(call,'undo')).changed);
+        await inspect(host,op+' undo key',2);
+        assert.ok((await history(call,'redo')).changed);
+        await inspect(host,op+' redo key',2,other);
+      }
+      const output=await save(call);
+      for(const peer of hosts){
+        await peer[1]('scene.open',output);
+        await inspect(peer,'reopen '+name+' '+op,count,other);
+      }
+    }
+    await call('scene.open',file);
+    await copy();
+    await key(call,camera,15,edited);
+    await call('edit.paste');
+    await inspect(host,'frozen keys',2,camera);
+    await call('scene.new');
+    await call('edit.paste');
+    await inspect(host,'paste into empty document',1);
+  }
+  console.log('PASS',checks,'animated camera transfer states, selection history and reciprocal HASH');
+  return checks;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

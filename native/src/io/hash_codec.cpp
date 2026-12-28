@@ -1641,14 +1641,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
     // Enforce Camera mutual-exclusivity (at most 1 active Camera across import/merge, C-68)
     // and track existing MaterialFaceTag/MorphTag UIDs on merge to prevent collisions (C-79).
-    bool hasEnabledCamera = false;
+    editor::CameraTransfer cameras;
     std::unordered_set<Guid128, Guid128Hash> usedMatTagUids;
     std::unordered_set<std::string> usedMorphTagUids;
     if (merge) {
         for (u32 s = 0; s < scene.count(); ++s) {
             const EntityId existingId = scene.entityIds()[s];
             if (scene.kinds()[s] == EntityKind::Camera && (scene.flags()[s] & kEntityEnabled) != 0u) {
-                hasEnabledCamera = true;
+                cameras.occupied = true;
             }
             if (const auto* mts = scene.materialTags(existingId)) {
                 for (const auto& t : *mts) if (t.tagUid.isValid()) usedMatTagUids.insert(t.tagUid);
@@ -2172,10 +2172,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         }
 
-        if (desc.kind == EntityKind::Camera && (desc.flags & kEntityEnabled) != 0u) {
-            if (hasEnabledCamera) desc.flags &= static_cast<u8>(~kEntityEnabled);
-            else hasEnabledCamera = true;
-        }
+        if (desc.kind == EntityKind::Camera)
+            desc.flags = cameras.admit(desc.flags, kEntityEnabled);
 
         if (const auto* native = nativeParameters(obj, desc.kind)) {
             const std::string& kind = native->findKey("kind")->strVal;
@@ -2210,6 +2208,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
 
         const EntityId eid = scene.createEntity(desc);
+        std::string previousMorphUid;
         entityByGuid[obj.id] = eid;
         // Binary appearance tags are authoring (including their identities and
         // precedence), even when their evaluated mesh will be rebuilt.
@@ -2257,6 +2256,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             mt.uid = uv->strVal;
                         }
                         if (merge && !mt.uid.empty() && usedMorphTagUids.contains(mt.uid)) {
+                            previousMorphUid = std::move(mt.uid);
                             mt.uid = scene.allocateFreshGuid().toHex();
                         }
                         if (merge && !mt.uid.empty()) usedMorphTagUids.insert(mt.uid);
@@ -3009,6 +3009,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         } else {
                             tr.channel      = AnimChannelKind::CustomProperty;
                             tr.propertyPath = path;
+                            if (!previousMorphUid.empty()) tr.rebindTag(previousMorphUid, scene.morphTag(eid)->uid);
                         }
                         auto isFiniteNum = [](const FrameValue& v) -> bool {
                             return v.kind == FrameValue::Kind::Int ||

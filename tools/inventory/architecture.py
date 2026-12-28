@@ -14,6 +14,7 @@ DECISIONS = {
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
     'portable camera dependencies': 'parentAssignment',
+    'portable transfer camera and channel references': 'parentAssignment',
     'portable cursor zoom': 'cursorZoom',
     'portable navigation plane': 'navigationPlane',
     'portable projected chord parameter': 'chordParameter',
@@ -103,6 +104,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ay', WEB, 'replace(/^(pose|tag|mat):', 'Browser channel reference pattern in copy and import'),
+    ('U3ay', WEB, "if(cameraConfig())for(const o of specs)", 'Browser camera override on Merge'),
+    ('U3ay', 'native/src/scene/scene_store.cpp', 'if (hasEnabledCam) copy.flags', 'Clipboard camera search and override'),
+    ('U3ay', 'native/src/scene/scene_hierarchy.cpp', 'if (hasEnabledCam) copy.flags', 'Duplicate and Instance bake camera searches'),
+    ('U3ay', 'native/src/io/hash_codec.cpp', 'if (hasEnabledCamera) desc.flags', 'Desktop import camera override'),
     ('U3ax', WEB, 'pending.push(transformParent(hash),poseConstraints.get(hash)', 'Independent browser navigation dependency traversal'),
     ('U3ax', 'native/src/scene/scene_store.cpp', 'auto chainHasPsrTrack =', 'Desktop direct locator and parent scan'),
     ('U3aw', WEB, 'Make an independent copy using the native object copy transaction', 'Browser-only Duplicate contract'),

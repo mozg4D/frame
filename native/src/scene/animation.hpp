@@ -90,6 +90,7 @@ struct AnimationTrack {
     std::vector<Keyframe> keys;
     std::string           propertyPath; // Populated when channel == AnimChannelKind::CustomProperty
 
+    void rebindTag(std::string_view from, std::string_view to);
     void recomputeAutoTangents();
     f64  evaluate(f64 frame) const;
     void extendValueBounds(f64& lo, f64& hi) const;

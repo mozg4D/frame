@@ -829,6 +829,9 @@ public:
             } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
                 for (const auto& key : item.keys) if (!link(key.guid)) return false;
                 return selection(undo ? item.before : item.after);
+            } else if constexpr (std::is_same_v<T, HistoryMotionOp>) {
+                for (auto owner : item.owners) if (!link(owner)) return false;
+                return true;
             } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
                 return !item.owner.isValid() || link(item.owner).has_value();
             } else {
@@ -1117,6 +1120,8 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
         } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
             ok = restoreSelection(isUndo ? item.before : item.after);
             if (ok && item.wasCustom.has_value()) writeRowKeys(item.keys, *item.wasCustom, isUndo);
+        } else if constexpr (std::is_same_v<T, HistoryMotionOp>) {
+            item.exchange(animation_, item.create != isUndo);
         } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
             // Only committed actions retire the newly allocated identities.
             if (!atomic_.active) editor::author::exchangeAuthorHistory(authorData_, item.owner, item.alternate);

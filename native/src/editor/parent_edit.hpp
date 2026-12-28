@@ -8,6 +8,17 @@
 
 namespace frame::editor {
 
+// Enabled is an authored flag. A disabled ancestor can hide the active
+// camera without surrendering its claim to an incoming camera.
+struct CameraTransfer {
+    bool occupied = false;
+    u8 admit(u8 flags, u8 enabledBit);
+};
+
+// Only the identifier belongs to the transfer map. Preserve a pose name,
+// including colons in its suffix, and never rewrite a literal parameter.
+std::string_view channelReference(std::string_view path);
+
 // Proposed replica graph. Parent -> child and owner -> source edges coexist,
 // including children of an Instance. Indices belong to this call only.
 struct ReplicaRow {

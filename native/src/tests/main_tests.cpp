@@ -22433,7 +22433,86 @@ static void testPositionPrecision(JobSystem& jobs) {
           "Native metre values that do not round trip through mm survive an edit and its inverse");
 }
 
+static void testMotionOwnership() {
+    using Ch = AnimChannelKind;
+    using editor::channelReference;
+    CHECK(channelReference("tag:face:jaw:upper") == "face" && channelReference("pose:p") == "p" &&
+          channelReference("mat:m:r") == "m" && channelReference("param:face:jaw").empty() &&
+          channelReference("tag::jaw").empty(), "Remap references without editing literal channel suffixes");
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes{primitives::makeCube(.1f, .1f, .1f)};
+    sc.setCanonicalMeshesRef(&meshes);
+    EntityCreateDesc desc{};
+    desc.kind = EntityKind::Group;
+    desc.flags = kEntityVisible;
+    const auto group = sc.createEntity(desc);
+    desc.parent = group;
+    desc.flags |= kEntityEnabled;
+    desc.kind = EntityKind::Camera;
+    const auto camera = sc.createEntity(desc);
+    desc.kind = EntityKind::Mesh;
+    desc.meshIndex = 0;
+    const auto mesh = sc.createEntity(desc);
+    const auto guid = [&](EntityId id) { return sc.guids()[sc.toDense(id)]; };
+    const auto g = guid(group), c = guid(camera), m = guid(mesh);
+    sc.ensureMorphTag(mesh).uid = "face";
+    auto& a = sc.animation();
+    a.setKey(c, Ch::PosX, 2., .125, InterpMode::Linear);
+    a.setKey(g, Ch::PosY, 3., .75, InterpMode::Linear);
+    a.setKey(m, Ch::CustomProperty, 4., 22., InterpMode::Linear, "tag:face:jaw:upper");
+    a.setKey(g, Ch::PosZ, 5., .25, InterpMode::Linear);
+    a.setKey(c, Ch::PosY, 6., .5, InterpMode::Linear);
+    a.pointTracksMut().push_back({m, false, {{3., InterpMode::Linear, {{1,2,3}, {4,5,6}}}}});
+    a.bindPointDeformAliases(m, 0u, 2u, {1,0,1}, {0,1,2}, 37u);
+    const auto original = [&] {
+        return a.tracks().size() == 5 && a.tracks()[0].targetGuid == c && a.tracks()[1].targetGuid == g &&
+               a.tracks()[2].targetGuid == m && a.tracks()[3].targetGuid == g && a.tracks()[4].targetGuid == c &&
+               a.pointTracks().size() == 1 && a.pointBindings().size() == 1 && a.findPointBinding(m);
+    };
+    sc.selectSingle(group);
+    SceneClipboard clipboard;
+    CHECK(clipboard.copySelected(sc), "Freeze hierarchy with animation before editing");
+    a.setKey(c, Ch::PosX, 2., .625, InterpMode::Linear);
+    const auto roots = std::array{group};
+    SceneStore::PendingDuplicate pending;
+    auto preview = sc.duplicateEntities(roots, false, nullptr, &pending);
+    CHECK(preview.size() == 1 && a.tracks().size() == 10 && a.pointBindings().size() == 2,
+          "Ctrl preview owns independent channels");
+    sc.finishDuplicate(pending, false);
+    CHECK(original() && sc.count() == 3 && !sc.historyBytes(), "Cancel drops copied tracks and aliases");
+    const auto verify = [&](double x) {
+        if (a.tracks().size() != 10 || a.pointTracks().size() != 2) return false;
+        const auto& ct = a.tracks()[5];
+        const auto& mt = a.tracks()[7];
+        const auto child = sc.findByGuid(mt.targetGuid), cam = sc.findByGuid(ct.targetGuid);
+        if (!sc.isAlive(child) || !sc.isAlive(cam)) return false;
+        const auto* tag = sc.morphTag(child);
+        const auto* binding = a.findPointBinding(mt.targetGuid);
+        return !(sc.flags()[sc.toDense(cam)] & kEntityEnabled) && ct.keys[0].value == x && ct.targetGuid != c &&
+               tag && tag->uid != "face" && mt.propertyPath == "tag:" + tag->uid + ":jaw:upper" &&
+               a.pointTracks()[1].targetGuid == mt.targetGuid && binding &&
+               binding->meshIndex == sc.meshIndices()[sc.toDense(child)] && binding->meshIndex != 0 &&
+               binding->restAliasToKey == a.findPointBinding(m)->restAliasToKey &&
+               binding->geometryProvenanceId == 37 && a.pointTracks()[1].keys[0].positions.data() !=
+               a.pointTracks()[0].keys[0].positions.data();
+    };
+    CHECK(sc.duplicateEntities(roots).size() == 1 && verify(.625), "Duplicate binds current keys to copied owners");
+    const u64 installed = sc.historyBytes();
+    CHECK(sc.undo() && original() && sc.historyBytes() > installed, "Undo charges stashed key and alias storage");
+    CHECK(sc.redo() && verify(.625) && sc.undo() && original(), "Redo restores the copy with one enabled camera");
+    CHECK(clipboard.paste(sc).size() == 1 && verify(.125), "Paste binds frozen keys, tags, and aliases");
+    CHECK(sc.undo() && original() && sc.redo() && verify(.125) && sc.undo(), "Cycle clipboard motion ownership");
+    CHECK(sc.deleteEntitiesWithUndo(std::array{camera, mesh}) && a.tracks().size() == 2 &&
+          a.pointTracks().empty() && a.pointBindings().empty(), "Delete withdraws interleaved channels immediately");
+    CHECK(sc.undo() && original() && sc.redo() && sc.undo() && original(), "Undo restores interleaved channel slots");
+    CHECK(sc.ungroup(roots) == 1 && a.tracks().size() == 3 && !a.findTrack(g, Ch::PosZ),
+          "Ungroup retires group animation only");
+    CHECK(sc.undo() && original() && sc.redo() && sc.undo() && original(), "Replay restores group animation");
+}
+
 static void testPortableUngroup(JobSystem& jobs) {
+    testMotionOwnership();
     testPositionPrecision(jobs);
     using namespace editor;
     {

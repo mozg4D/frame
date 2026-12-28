@@ -6,6 +6,19 @@
 
 namespace frame::editor {
 
+u8 CameraTransfer::admit(u8 flags, u8 enabledBit) {
+    if (occupied) return static_cast<u8>(flags & ~enabledBit);
+    occupied = (flags & enabledBit) != 0;
+    return flags;
+}
+
+std::string_view channelReference(std::string_view path) {
+    if (path.starts_with("tag:") || path.starts_with("mat:")) path.remove_prefix(4);
+    else if (path.starts_with("pose:")) path.remove_prefix(5);
+    else return {};
+    return path.substr(0, path.find(':'));
+}
+
 bool freezeTargetLocal(TargetFreeze& row) {
     const auto valid = [](const auto& a) {
         return std::all_of(a.begin(), a.end(), [](double v) { return std::isfinite(v); });

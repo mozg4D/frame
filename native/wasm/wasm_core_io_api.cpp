@@ -792,6 +792,17 @@ static bool validTargetRows(editor::TargetRow* rows, uint32_t count) {
            validInputBytes(rows, count * sizeof(*rows));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_camera_transfer_v1(uint32_t state, uint32_t flags) {
+    editor::CameraTransfer cameras{(state & 1u) != 0};
+    const auto accepted = cameras.admit(static_cast<u8>(flags), 2u);
+    return (accepted & 2u) | static_cast<uint32_t>(cameras.occupied);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_channel_reference_v1(const char* path, uint32_t bytes) {
+    if (!path || !bytes || !validInputBytes(path, bytes)) return 0;
+    return static_cast<uint32_t>(editor::channelReference({path, bytes}).size());
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_target_links_v1(editor::TargetRow* rows, uint32_t count) {
     return validTargetRows(rows, count) && editor::validTargetLinks({rows, count});
 }

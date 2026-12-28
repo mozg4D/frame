@@ -747,7 +747,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
     parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1',
                   'frame_wasm_write_owner_links_v1', 'frame_wasm_write_owner_payload_v1', 'frame_wasm_target_links_v1',
-                  'frame_wasm_target_order_v2', 'frame_wasm_freeze_targets_v1', 'frame_wasm_target_orient']
+                  'frame_wasm_target_order_v2', 'frame_wasm_freeze_targets_v1', 'frame_wasm_target_orient',
+                  'frame_wasm_camera_transfer_v1', 'frame_wasm_channel_reference_v1']
     parent_write = 'frame::editor::writeParent'
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
@@ -763,6 +764,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                       'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement',
                       'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy',
                       'frame::SceneStore::isCameraNavigationOwnedByAnimation',
+                      'frame::HistoryMotionOp::publish', 'frame::HistoryMotionOp::exchange',
                       'frame::SceneStore::evaluatedFrame', 'frame::SceneStore::deleteEntitiesWithUndo']
     if ({'parent_edit.cpp', 'pure_math.cpp', 'scene_evaluation.cpp'} - objects
             or not set(parent_symbols) <= pc):
@@ -800,6 +802,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          parentHelper=parent_helper, publication=parent_symbols,
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
                                          orderStandalone=scheduler in pc, wasmOrderStandalone=scheduler in web,
+                                         transferStandalone='frame::editor::CameraTransfer::admit' in pc,
+                                         referenceStandalone='frame::editor::channelReference' in pc,
                                          freezeStandalone=freezer in pc, wasmFreezeStandalone=freezer in web,
                                          orientStandalone=orient in pc, wasmOrientStandalone=orient in web,
                                          writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,

@@ -1556,7 +1556,17 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         if (recordUndo) hist.ops[cursor++] = std::move(change);
     }
     setSelectionWithPrimary(selected, selected.empty() ? EntityId::invalid() : selected.front());
-    if (!groups.empty()) destroyEntitiesBatch(groups);
+    if (!groups.empty()) {
+        if (animation_.hasTracks()) {
+            std::unordered_set<Guid128, Guid128Hash> removed;
+            for (const auto id : groups) removed.insert(guid(id));
+            HistoryMotionOp motion;
+            motion.withdraw(*this, [&](Guid128 owner) { return removed.contains(owner); });
+            if (recordUndo && !motion.owners.empty())
+                hist.ops.emplace(hist.ops.begin() + cursor, std::move(motion));
+        }
+        destroyEntitiesBatch(groups);
+    }
     if (recordUndo) {
         auto& order = std::get<HistoryRowsOp>(hist.ops[creates ? 1 : 0]);
         order.stepCount = hist.ops.size();
@@ -1660,6 +1670,11 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
         return {};
     }
 
+    HistoryMotionOp motion;
+    auto cameras = cameraTransfer();
+    HistoryMotionOp::MorphNames morphs;
+    if (animation_.hasTracks())
+        motion.copyFrom(animation_, [&](Guid128 owner) { return remap.contains(owner); });
     std::vector<EntityId> newRoots(plan.roots);
     for (size_t i = 0; i < snaps.size(); ++i) {
         auto& copy = snaps[i];
@@ -1692,7 +1707,9 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
             tg.tagUid = allocateFreshGuid();
         }
         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
-            copy.morphTag.uid = allocateFreshGuid().toHex();
+            auto fresh = allocateFreshGuid().toHex();
+            if (!motion.tracks.empty()) morphs.emplace(original, std::pair{copy.morphTag.uid, fresh});
+            copy.morphTag.uid = std::move(fresh);
         }
         // Clone canonical mesh geometry on Duplicate (Ctrl+D / Ctrl+Drag / scene.duplicate) so copies are independent!
         if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
@@ -1700,34 +1717,25 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-        // Enforce Camera mutual-exclusivity on Duplicate (C-50): at most 1 enabled Camera in scene!
-        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
-            bool hasEnabledCam = false;
-            for (u32 ci = 0; ci < count(); ++ci) {
-                if (kinds_[ci] == EntityKind::Camera && (flags_[ci] & kEntityEnabled) != 0u) {
-                    hasEnabledCam = true;
-                    break;
-                }
-            }
-            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
-        }
+        if (copy.kind == EntityKind::Camera)
+            copy.flags = cameras.admit(copy.flags, kEntityEnabled);
         const EntityId nid = restoreEntitySnapshot(copy);
         if (!nid.isValid()) {
             snaps.resize(i);
-            PendingDuplicate rollback{std::move(snaps), std::move(plan.selection)};
+            PendingDuplicate rollback{std::move(snaps), std::move(plan.selection), {}};
             finishDuplicate(rollback, false);
             return {};
         }
         const auto root = plan.members[i].root;
         if (root != kInvalidU32) newRoots[root] = nid;
     }
+    motion.publish(*this, remap, morphs);
     selectObjectRows(newRoots);
     writeRowKeys(plan.selection.keys, *plan.selection.wasCustom, false);
-    if (pending) {
-        *pending = {std::move(snaps), std::move(plan.selection)};
-    } else if (recordUndo) {
-        PendingDuplicate complete{std::move(snaps), std::move(plan.selection)};
-        finishDuplicate(complete, true, plan.locals.empty() ? "Duplicate" : "Copy & Place");
+    if (pending || recordUndo) {
+        PendingDuplicate complete{std::move(snaps), std::move(plan.selection), std::move(motion)};
+        if (pending) *pending = std::move(complete);
+        else finishDuplicate(complete, true, plan.locals.empty() ? "Duplicate" : "Copy & Place");
     }
     return newRoots;
 }
@@ -1736,6 +1744,7 @@ void SceneStore::finishDuplicate(PendingDuplicate& pending, bool commit, const c
     if (pending.created.empty()) return;
     auto& selection = pending.selection;
     if (!commit) {
+        if (!pending.motion.owners.empty()) pending.motion.exchange(animation_, false);
         std::vector<EntityId> discard;
         discard.reserve(pending.created.size());
         for (const auto& snap : pending.created) {
@@ -1749,7 +1758,7 @@ void SceneStore::finishDuplicate(PendingDuplicate& pending, bool commit, const c
     } else {
         HistoryEntry history{};
         history.label = label;
-        history.ops.reserve(pending.created.size() + 1);
+        history.ops.reserve(pending.created.size() + 1 + !pending.motion.owners.empty());
         for (auto& snap : pending.created) {
             // A Ctrl drag can change the pose between creation and release.
             const auto slot = handles_.toDense(findByGuid(snap.guid));
@@ -1759,6 +1768,7 @@ void SceneStore::finishDuplicate(PendingDuplicate& pending, bool commit, const c
             }
             history.ops.emplace_back(HistoryEntityCreateOp{std::move(snap)});
         }
+        if (!pending.motion.owners.empty()) history.ops.emplace_back(std::move(pending.motion));
         selection.after = captureSelection();
         history.ops.emplace_back(std::move(selection));
         commitHistory(std::move(history));
@@ -1914,7 +1924,12 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     }
     TransformDeltaEntry freezeDelta{};
     if (!freezeDeletedTargets(toDelete, seenSlot, freezeDelta)) return false;
+    const auto removing = [&](Guid128 owner) {
+        const auto slot = handles_.toDense(findByGuid(owner));
+        return slot < seenSlot.size() && seenSlot[slot];
+    };
     if (minEntryBytes > kMaxHistoryBytes) {
+        if (animation_.hasTracks()) HistoryMotionOp{}.withdraw(*this, removing);
         for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         destroyEntitiesBatch(toDelete);
         clearHistory();
@@ -1980,6 +1995,11 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         }
     }
 
+    if (animation_.hasTracks()) {
+        HistoryMotionOp motion;
+        motion.withdraw(*this, removing);
+        if (!motion.owners.empty()) hist.ops.emplace_back(std::move(motion));
+    }
     HistoryBatchDeleteOp compactBatch{};
     if (compactCount > 0u) compactBatch.records.reserve(static_cast<size_t>(compactCount));
     for (EntityId id : toDelete) {
@@ -3347,6 +3367,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     hist.label = "Make Editable";
                     EntityId clonedRoot = EntityId::invalid();
 
+                    auto cameras = cameraTransfer();
                     for (size_t si = 0; si < snaps.size(); ++si) {
                         auto& copy = snaps[si];
                         copy.guid = remap[copy.guid];
@@ -3398,17 +3419,8 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                             }
                         }
                         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-                        // Enforce Camera mutual-exclusivity on internal-Instance bake (C-68 / C38-01).
-                        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
-                            bool hasEnabledCam = false;
-                            for (u32 ci = 0; ci < count(); ++ci) {
-                                if (kinds_[ci] == EntityKind::Camera && (flags_[ci] & kEntityEnabled) != 0u) {
-                                    hasEnabledCam = true;
-                                    break;
-                                }
-                            }
-                            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
-                        }
+                        if (copy.kind == EntityKind::Camera)
+                            copy.flags = cameras.admit(copy.flags, kEntityEnabled);
                         const EntityId nid = restoreEntitySnapshot(copy);
                         if (nid.isValid()) {
                             if (si == 0) clonedRoot = nid;

@@ -686,6 +686,25 @@ struct CompactMeshDeleteRecord {
     bool             folded       = false;
 };
 
+// An owner transfer stores keys on the inactive side only. Record original
+// channel slots so deleting interleaved owners does not reorder the timeline.
+struct HistoryMotionOp {
+    using Remap = std::unordered_map<Guid128, Guid128, Guid128Hash>;
+    using MorphNames = std::unordered_map<Guid128, std::pair<std::string, std::string>, Guid128Hash>;
+    bool create = true;
+    std::unordered_set<Guid128, Guid128Hash> owners;
+    std::vector<AnimationTrack> tracks;
+    std::vector<PointDeformTrack> points;
+    AnimationSystem::PointBindingMap bindings;
+    std::vector<size_t> trackSlots, pointSlots;
+
+    void copyFrom(const AnimationSystem& source, const std::function<bool(Guid128)>& included);
+    void publish(SceneStore& scene, const Remap& copied, const MorphNames& morphs);
+    void withdraw(SceneStore& scene, const std::function<bool(Guid128)>& included);
+    void exchange(AnimationSystem& live, bool install);
+    u64 heapBytes() const;
+};
+
 struct HistoryBatchDeleteOp {
     std::vector<CompactMeshDeleteRecord> records;
 };
@@ -695,6 +714,7 @@ using HistoryOp = std::variant<
     HistoryEntityCreateOp,
     HistoryEntityDeleteOp,
     HistoryBatchDeleteOp,
+    HistoryMotionOp,
     HistoryReparentOp,
     HistoryRowsOp,
     HistoryPositionOp,
@@ -755,6 +775,7 @@ public:
         frozenMaterials_.clear();
         frozenTextures_.clear();
         frozenRoot_ = {};
+        frozenMotion_ = {};
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
@@ -765,6 +786,7 @@ private:
     std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
     std::vector<TextureAssetRecord>          frozenTextures_;
     AuthorEnvelope                           frozenRoot_;
+    HistoryMotionOp                          frozenMotion_;
 };
 
 class SceneStore {
@@ -1196,6 +1218,7 @@ public:
     struct PendingDuplicate {
         std::vector<EntitySnapshot> created;
         HistorySelectionOp selection;
+        HistoryMotionOp motion;
     };
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true,
                                             std::string* authorError = nullptr, PendingDuplicate* pending = nullptr);
@@ -1383,6 +1406,7 @@ public:
 
     bool                  hasCameras() const { return !cameraParams_.empty(); }
     EntityId              firstEnabledCamera() const;
+    editor::CameraTransfer cameraTransfer() const;
     bool                  hasSceneHelpers() const {
         return !lightParams_.empty() || !cameraParams_.empty() || !targetParams_.empty();
     }

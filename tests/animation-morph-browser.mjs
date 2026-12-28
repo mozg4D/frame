@@ -175,7 +175,30 @@ const {morphGestureChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function morphGestureChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
- try{for(const kind of ['spline','mesh']){await call('render.stop');const state=await call('scene.inspect');if(state.objects.length)await call('scene.delete',{ids:state.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{index:2,single:true,coordinates:'world',quantize:false,snap:false});let n,vertex;
+ try{
+  await call('scene.new');
+  const {hash:id}=await call('mesh.create',{vertices:[0,0,10,100,0,0,0,100,0],indices:[0,1,2]});
+  await call('morph.edit',{id,action:'create'});
+  const {tag}=await call('morph.edit',{id,action:'add',name:'Lift'});
+  await call('morph.edit',{id,action:'set',deltas:[['0',[0,40,0]]],values:{Lift:0}});
+  await call('morph.edit',{id,action:'mode',mode:'Solve'});
+  for(const [frame,value] of [[0,0],[30,100]])
+    await call('animation.key',{id,path:'tag:'+tag.uid+':Lift',frame,value,interpolation:'hard'});
+  await call('scene.duplicate',{ids:[id]});
+  for(const [action,count] of [['copy',2],['undo',1],['redo',2]]){
+    if(action!=='copy')await call('edit.history',{action});
+    await call('animation.seek',{frame:15});
+    const {objects}=await call('scene.inspect'),{channels}=await call('animation.inspect');
+    const tags=objects.map(o=>o.tags.find(t=>t.kind==='morph').uid);
+    check(action+' binds the channel to each live Morph tag',objects.length===count&&channels.length===count&&
+      new Set(tags).size===count&&objects.every((o,i)=>channels.some(t=>t.id===o.hash&&t.path==='tag:'+tags[i]+':Lift')));
+    for(const o of objects){
+      const {vertices}=await call('mesh.inspect',{id:o.hash,vertices:[0]});
+      check(action+' evaluates the copied point at mid-frame',vertices[0].position[1]===20,vertices);
+    }
+    await call('animation.seek',{frame:0});
+  }
+for(const kind of ['spline','mesh']){await call('render.stop');const state=await call('scene.inspect');if(state.objects.length)await call('scene.delete',{ids:state.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{index:2,single:true,coordinates:'world',quantize:false,snap:false});let n,vertex;
   if(kind==='spline'){n=await call('scene.create',{type:'spline'});const data=await page.evaluate(()=>{const K=FrameSpline.K(),d=K.createSplineData(),a=K.addSplineVertex(d,[-50,-20,0]),b=K.addSplineVertex(d,[50,-20,0]);K.addSplineSegment(d,K.addSplineSequence(d),a,b);return d;});await call('spline.replace',{id:n.hash,data});vertex=Object.keys(data.vertices)[1];}
   else{n=await call('mesh.create',{vertices:[-50,-20,0,50,-20,0,0,40,0],indices:[0,1,2]});vertex='1';}
   await call('morph.edit',{id:n.hash,action:'create'});await call('morph.edit',{id:n.hash,action:'add',name:'Lift'});await call('morph.edit',{id:n.hash,action:'set',deltas:[[kind==='spline'?'v:'+vertex:vertex,[0,40,0]]],values:{Lift:0}});await call('view.set',{index:2,single:true,mode:'vertex',focus:n.hash,shading:'wireframe'});await call('scene.select',{ids:[n.hash],mode:'vertex',components:[kind==='spline'?vertex:1]});const p=(await call('view.project',{id:n.hash,point:[50,-20,0]})).screen,target=(await call('view.project',{id:n.hash,point:[50,0,0]})).screen,start=performance.now();await page.mouse.move(...p);await page.mouse.down();await page.mouse.move(...target,{steps:5});const during=await call('scene.inspect'),weight=during.objects.find(q=>q.hash===n.hash).tags.find(t=>t.kind==='morph').params.Lift;check(kind+' Morph solves selected controls before pointer release',Math.abs(weight-50)<3,{weight});await page.mouse.up();await call('scene.inspect');const elapsed=performance.now()-start;timings.push({name:kind+' completed IK drag',ms:elapsed,budget:1500});check(kind+' IK gesture completes within 1.5s',elapsed<1500,{elapsed});await call('edit.history',{action:'undo'});const after=await call('scene.inspect'),rest=after.objects.find(q=>q.hash===n.hash).tags.find(t=>t.kind==='morph').params.Lift;check(kind+' Morph drag Undo restores weights',rest===0,{rest});

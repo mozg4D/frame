@@ -76,6 +76,8 @@ u64 HistoryEntry::approxBytes() const {
                 for (const auto& pm : item.prunedPlantMaterials) total += stringHeapBytes(pm.record.name);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
                 total += snapshotHeapBytes(item.snap) + vectorHeapBytes(item.detachedChildren) + vectorHeapBytes(item.detachedChildLocals);
+            } else if constexpr (std::is_same_v<T, HistoryMotionOp>) {
+                total += item.heapBytes();
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
                 total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
@@ -245,12 +247,16 @@ void SceneStore::TransferRows::publish(SceneStore& scene, std::span<EntityId> ro
     history.ops.emplace_back(std::move(selection));
 }
 
+editor::CameraTransfer SceneStore::cameraTransfer() const {
+    for (const auto& [raw, params] : cameraParams_) {
+        const auto slot = handles_.toDense(EntityId{raw});
+        if (slot < count() && (flags_[slot] & kEntityEnabled)) return {true};
+    }
+    return {};
+}
+
 bool SceneClipboard::copySelected(const SceneStore& scene) {
-    entries_.clear();
-    frozenMeshes_.clear();
-    frozenMaterials_.clear();
-    frozenTextures_.clear();
-    frozenRoot_ = {};
+    clear();
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false;
 
@@ -350,6 +356,10 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             entries_[flat.empty() ? i : flat[i]].siblingOrder = static_cast<i32>(i);
     }
     frozenRoot_ = AuthorTransfer::reachable(scene, entries_);
+    if (scene.animation().hasTracks())
+        frozenMotion_.copyFrom(scene.animation(), [&](Guid128 owner) {
+            return captured.contains(scene.findByGuid(owner).raw);
+        });
     std::sort(frozenTextures_.begin(), frozenTextures_.end(), [&](const auto& a, const auto& b) {
         return scene.findTextureAssetByGuid(a.uid) < scene.findTextureAssetByGuid(b.uid);
     });
@@ -573,6 +583,8 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         }
     }
 
+    auto cameras = scene.cameraTransfer();
+    HistoryMotionOp::MorphNames morphs;
     for (const auto& orig : entries_) {
         EntitySnapshot copy = orig;
         copy.guid = guidRemap[orig.guid];
@@ -628,6 +640,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         }
         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
             copy.morphTag.uid = scene.allocateFreshGuid().toHex();
+            if (!frozenMotion_.tracks.empty()) morphs.emplace(orig.guid, std::pair{orig.morphTag.uid, copy.morphTag.uid});
         }
         if (copy.hasPlantMatBinding) {
             if (auto mit = matIdRemap.find(copy.plantMatBinding.barkMatId); mit != matIdRemap.end()) {
@@ -668,17 +681,8 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
             }
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-        // Enforce Camera mutual-exclusivity on Paste (C-50): at most 1 enabled Camera in scene!
-        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
-            bool hasEnabledCam = false;
-            for (u32 ci = 0; ci < scene.count(); ++ci) {
-                if (scene.kinds()[ci] == EntityKind::Camera && (scene.flags()[ci] & kEntityEnabled) != 0u) {
-                    hasEnabledCam = true;
-                    break;
-                }
-            }
-            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
-        }
+        if (copy.kind == EntityKind::Camera)
+            copy.flags = cameras.admit(copy.flags, kEntityEnabled);
         const EntityId nid = scene.restoreEntitySnapshot(copy);
         if (nid.isValid()) {
             if (!orig.parentGuid.isValid()) newRoots.push_back(nid);
@@ -688,6 +692,11 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         }
     }
 
+    if (!frozenMotion_.tracks.empty() || !frozenMotion_.points.empty()) {
+        auto motion = frozenMotion_;
+        motion.publish(scene, guidRemap, morphs);
+        if (recordUndo && !motion.owners.empty()) hist.ops.emplace_back(std::move(motion));
+    }
     author.publishRoot(scene, recordUndo ? &hist : nullptr);
 
     if (!recordUndo && !newRoots.empty()) scene.setSelection(newRoots);

@@ -414,6 +414,107 @@ bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
 // AnimationSystem
 // =============================================================================
 
+void AnimationTrack::rebindTag(std::string_view from, std::string_view to) {
+    if (from.empty() || !propertyPath.starts_with("tag:")) return;
+    const auto ref = editor::channelReference(propertyPath);
+    if (ref == from) propertyPath.replace(ref.data() - propertyPath.data(), ref.size(), to);
+}
+
+u64 HistoryMotionOp::heapBytes() const {
+    return AnimationSystem::trackSnapshotBytes(tracks) - sizeof(tracks) +
+           pointTrackSnapshotBytes(points) - sizeof(points) +
+           pointBindingSnapshotBytes(bindings) - sizeof(bindings) +
+           (trackSlots.capacity() + pointSlots.capacity()) * sizeof(size_t) +
+           (owners.bucket_count() + bindings.bucket_count()) * sizeof(void*) +
+           owners.size() * (sizeof(Guid128) + 2 * sizeof(void*));
+}
+
+void HistoryMotionOp::copyFrom(const AnimationSystem& source, const std::function<bool(Guid128)>& included) {
+    for (const auto& tr : source.tracks())
+        if (included(tr.targetGuid)) tracks.push_back(tr);
+    for (const auto& pt : source.pointTracks()) {
+        if (!included(pt.targetGuid)) continue;
+        points.push_back(pt);
+        if (const auto* b = source.findPointBinding(pt.targetGuid)) bindings.emplace(pt.targetGuid, *b);
+    }
+}
+
+void HistoryMotionOp::publish(SceneStore& scene, const Remap& copied, const MorphNames& morphs) {
+    for (auto& tr : tracks) {
+        const auto source = tr.targetGuid;
+        if (const auto tag = morphs.find(source); tag != morphs.end()) {
+            const auto& [oldName, newName] = tag->second;
+            tr.rebindTag(oldName, newName);
+        }
+        tr.targetGuid = copied.at(source);
+        owners.insert(tr.targetGuid);
+    }
+    AnimationSystem::PointBindingMap remapped;
+    for (auto& pt : points) {
+        const auto source = pt.targetGuid;
+        pt.targetGuid = copied.at(source);
+        owners.insert(pt.targetGuid);
+        if (auto node = bindings.extract(source)) {
+            node.key() = pt.targetGuid;
+            const auto slot = scene.toDense(scene.findByGuid(pt.targetGuid));
+            if (slot < scene.count()) node.mapped().meshIndex = scene.meshIndices()[slot];
+            remapped.insert(std::move(node));
+        }
+    }
+    bindings = std::move(remapped);
+    if (!owners.empty()) exchange(scene.animation(), true);
+}
+
+void HistoryMotionOp::withdraw(SceneStore& scene, const std::function<bool(Guid128)>& included) {
+    create = false;
+    auto& live = scene.animation();
+    const auto collect = [&](const auto& rows) {
+        for (const auto& tr : rows)
+            if (included(tr.targetGuid)) owners.insert(tr.targetGuid);
+    };
+    collect(live.tracks());
+    collect(live.pointTracks());
+    if (!owners.empty()) exchange(live, false);
+}
+
+void HistoryMotionOp::exchange(AnimationSystem& live, bool install) {
+    const auto move = [&](auto& rows, auto& saved, auto& slots) {
+        if (!install) {
+            size_t kept = 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (owners.contains(rows[i].targetGuid)) {
+                    slots.push_back(i);
+                    saved.push_back(std::move(rows[i]));
+                } else {
+                    if (i != kept) rows[kept] = std::move(rows[i]);
+                    ++kept;
+                }
+            }
+            rows.resize(kept);
+        } else if (!saved.empty()) {
+            // A first copy appends its tracks. Undo and Redo restore their slots.
+            size_t liveCount = rows.size(), remaining = saved.size();
+            rows.resize(liveCount + remaining);
+            while (remaining) {
+                const auto slot = slots.empty() ? liveCount + remaining - 1 : slots[remaining - 1];
+                auto& dest = rows[liveCount + remaining - 1];
+                if (liveCount && slot < liveCount + remaining - 1)
+                    dest = std::move(rows[--liveCount]);
+                else
+                    dest = std::move(saved[--remaining]);
+            }
+            saved.clear();
+            slots.clear();
+        }
+    };
+    move(live.tracksMut(), tracks, trackSlots);
+    move(live.pointTracksMut(), points, pointSlots);
+    auto& current = live.pointBindingsMut();
+    if (install) current.merge(bindings);
+    else for (const auto& pt : points)
+        if (auto node = current.extract(pt.targetGuid)) bindings.insert(std::move(node));
+}
+
 u64 AnimationSystem::trackSnapshotBytes(const std::vector<AnimationTrack>& tracks) {
     u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(AnimationTrack);
     for (const auto& track : tracks)

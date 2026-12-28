@@ -746,10 +746,20 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_owner_links_v1(') +
         locate(sources, WEB, 'function copyTarget(', 'frameProjectOwners({create: true,records,copies}', 'ex.frame_wasm_write_owner_links_v1('),
         'Verify owner availability and parent links before replaying a copy. Ordinary and atomic Duplicate project inserted rows before dependent commands. Placement snapshots remain host-owned.', 'U3', 'shared')
+    add('scene.duplicate', 'portable transfer camera and channel references',
+        locate(sources, 'editor/parent_edit.cpp', 'CameraTransfer::admit(', 'std::string_view channelReference(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'copy.flags = cameras.admit(') +
+        locate(sources, 'scene/scene_store.cpp', 'copy.flags = cameras.admit(') +
+        locate(sources, 'scene/animation.cpp', 'editor::channelReference(propertyPath)', 'tr.rebindTag(oldName, newName)') +
+        locate(sources, 'io/hash_codec.cpp', 'desc.flags = cameras.admit(', 'tr.rebindTag(previousMorphUid') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'cameras.admit(', 'editor::channelReference(') +
+        locate(sources, WEB, 'ex.frame_wasm_camera_transfer_v1(', 'ex.frame_wasm_channel_reference_v1(',
+               'globalThis.frameWasm.channelPath(path,', 'globalThis.frameWasm.transferCameras(specs,'),
+        'Retain one authored camera and identify the referenced channel token. Track and point storage, local ID maps and replay remain with the hosts.', 'U3', 'shared')
     add('scene.duplicate', 'host copy payload installation and history',
         locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
-        'Allocate GUIDs, remap component payloads, clone geometry and publish the copy through the host journal.', 'U3')
+        'Allocate GUIDs, bind transferred animation to its owners, clone geometry and exchange the payload through the host journal.', 'U3')
     add('scene.update', 'portable Browser copy placement',
         locate(sources, 'editor/ungroup.cpp', 'uint32_t planDrop(', 'uint32_t copyRows(', 'return planDrop(rows, target, zone, true)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copyRows(', 'SceneStore::reparentOrReorderRootsWithUndo(') +
