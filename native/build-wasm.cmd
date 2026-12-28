@@ -27,11 +27,14 @@ if errorlevel 1 exit /b 1
 rem emsdk_env clears EM_CACHE. Allow concurrent worktrees to isolate compiler output.
 if defined FRAME_EM_CACHE set "EM_CACHE=%FRAME_EM_CACHE%"
 
+rem Keep the final symbol map beside the module for the release inventory.
+set "MAP_FLAG="
+if /I "%~2"=="--deploy" set "MAP_FLAG=-DCMAKE_EXE_LINKER_FLAGS_RELEASE=--emit-symbol-map"
 "%CMAKE%" -S "%ROOT%\wasm" -B "%BDIR%" -G Ninja ^
   -DCMAKE_TOOLCHAIN_FILE="%EM_TOOLCHAIN%" ^
   -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
   -DCMAKE_BUILD_TYPE=Release ^
-  -DFRAME_WASM_OPT_LEVEL=%OPT_LEVEL% || exit /b 1
+  -DFRAME_WASM_OPT_LEVEL=%OPT_LEVEL% %MAP_FLAG% || exit /b 1
 
 "%CMAKE%" --build "%BDIR%" --parallel || exit /b 1
 echo [OK] WASM build succeeded (%PROFILE% / -%OPT_LEVEL%): %BDIR%
