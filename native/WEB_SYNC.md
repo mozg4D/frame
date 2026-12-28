@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3aq Wheel depth across origin changes
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/2ae8f2c33ef7143ca2dbc6bcdbf3e6e25794410d) · [Evidence](evidence/U3aq.json) · Source `0fe7ae2a` · Version `2026 28 dec 10:51` · Core `62eb9ec001d17a4976b97bda8e7a92a59cb93474c37189e42164bef2c93ccf44`
+
+The WebGPU host now resolves picks against the origin and scale captured at submission. A deterministic 500 m origin shift during readback previously moved X from 11 to 500011 mm. Trusted wheel reversal across the rebase radius returned within 0.00242 mm. The hit differed by 0.00219 mm across sectors. Reloading the same pose and sector restored every color and triangle ID.
+
+Empty rays skip GPU allocation and readback. Repeated stationary wheel input on a retained assembly can issue one bounded pick from the newly submitted camera. Reuse requires the exact ray, clip, origin, view, gesture and geometry revisions. Busy streams keep coalescing. Plugins and splines still compete for the nearest hit. Shared cursor math and DX12 depth acquisition are unchanged.
+
+Two DPR 1 runs on RTX 2080 Ti measured trusted input to geometry submission. Surface medians fell from 7.5–7.7 to 2.4–2.5 ms and from 8.3–8.9 to 2.8–3.0 ms on 258,864 triangles. Surface p95 reached 11.5 ms. At 120 Hz injection the empty-ray median improved to 2.6–2.8 ms while p95 rose from 8.7–9.6 to 15.3–15.4 ms. Frame GPU times also increased in some runs. Display traces had sparse swap feedback.
+
+ABBA on 64 meshes and 100M triangles preserved both rasters and the 7,377,791,556 tracked buffer bytes. Candidate CPU/GPU frame medians were 0.9/18.02 ms fitted and 0.8/17.25 ms rotated. Surface wheel latency was comparable. DX12 preserved projections, sampled pixels and world hits after 500 m camera round trips. JS grew 2,424 B, EXE 805 B and standalone 1,068 B. WASM and ownership counts are unchanged. Physical input remains open.
+
 ## U3ap Instance source history
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/94387b59b0dc49134a1510c4065d5ed159c044ac) · [Evidence](evidence/U3ap.json) · Source `5f4409ef` · Version `2026 28 dec 10:08` · Core `62eb9ec001d17a4976b97bda8e7a92a59cb93474c37189e42164bef2c93ccf44`
