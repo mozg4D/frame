@@ -11,7 +11,7 @@ namespace frame::editor::argument {
 
 // Value observations match the WASM input ABI. Integer is a constraint on
 // an observed number. An absent property differs from an explicit null.
-enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object };
+enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object, Unsupported };
 enum class Type : uint8_t { Any, Null, Boolean, Number, Integer, String, Array, Object };
 constexpr std::string_view typeName(Type type) {
     constexpr std::string_view names[] = {"", "null", "boolean", "number", "integer", "string", "array", "object"};
@@ -92,6 +92,7 @@ bool validate(const Rule& rule, Value value, std::string& error, const ArgumentP
         case Kind::Array: return type == Type::Array;
         case Kind::Bool: return type == Type::Boolean;
         case Kind::Null: return type == Type::Null;
+        case Kind::Unsupported: return false;
         case Kind::String: return type == Type::String;
         case Kind::Number: {
             const double v = value.number();

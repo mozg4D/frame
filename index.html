@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Wl9+uRc5iLe6HvK0Vge9PKx3Z+d2+zFLaFFwN9NxWfg=">
-<meta name="frame-version" content="2026 28 dec 20:05">
+<meta name="frame-wasm" content="sha256-nfLfQPVCYJ8fntu2kRoMX3sOeO3LmB7gdPVCBQehPj4=">
+<meta name="frame-version" content="2026 28 dec 21:01">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -7470,7 +7470,9 @@ function createFrameHashCodec(){
     const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}),maxDepth=128;
     const textCache=new Map();
     const constructors=[Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array,Float32Array,Float64Array,Uint8ClampedArray];
-    function encode(input,replacer){
+    // The request digest uses the existing tags with ordered members and
+    // Float64 inputs, matching the external decoder. Documents retain their order.
+    function encode(input,replacer,command=false){
       let out=new Uint8Array(1024),at=0;const strings=new Map(),active=new Set();
       function reserve(n){if(at+n<=out.length)return;const next=new Uint8Array(Math.max(at+n,out.length*2));next.set(out);out=next;}
       function byte(n){reserve(1);out[at++]=n;}
@@ -7509,10 +7511,15 @@ function createFrameHashCodec(){
       }
       function visit(value,key,depth){
         if(depth>maxDepth)throw Error('HASH value structure limit');if(replacer)value=replacer(key,value);
-        if(value===null){byte(0);return;}if(value===undefined){byte(1);return;}
+        if(value===null){byte(0);return;}
+        if(value===undefined){
+          if(command && !(depth===1 && key===3)) throw Error('Undefined command input');
+          byte(1);return;
+        }
         if(value===false){byte(2);return;}if(value===true){byte(3);return;}
         if (typeof value === 'number') {
-          if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
+          if (command && !Number.isFinite(value)) throw Error('Nonfinite command input');
+          if (!command && Number.isSafeInteger(value) && !Object.is(value, -0)) {
             byte(value >= 0 ? 4 : 5);
             uint(value >= 0 ? value : -value - 1);
           } else {
@@ -7526,6 +7533,7 @@ function createFrameHashCodec(){
         if(typeof value==='string'){text(value);return;}
         if(!value||typeof value!=='object'||active.has(value))throw Error('Invalid or cyclic HASH value');
         if (ArrayBuffer.isView(value)) {
+          if (command) throw Error('Unsupported command view');
           const kind = constructors.findIndex(c => c.name === value.constructor.name);
           if (kind < 0) throw Error('Unsupported HASH typed value');
           byte(11);
@@ -7535,7 +7543,7 @@ function createFrameHashCodec(){
           return;
         }
         if (Array.isArray(value) && value.length >= 3 && value.every(v => typeof v === 'number')) {
-          const integers = value.every(v => Number.isInteger(v) && v >= -2147483648 &&
+          const integers = !command && value.every(v => Number.isInteger(v) && v >= -2147483648 &&
               v <= 2147483647 && !Object.is(v, -0));
           byte(integers ? 14 : 13);
           uint(value.length);
@@ -7544,8 +7552,11 @@ function createFrameHashCodec(){
           } else {
             reserve(value.length * 8);
             const view = new DataView(out.buffer);
-            for (let i = 0; i < value.length; i++)
-              view.setFloat64(at + i * 8, value[i], true);
+            for (let i = 0; i < value.length; i++) {
+              const n = value[i];
+              if (command && !Number.isFinite(n)) throw Error('Invalid numeric command array');
+              view.setFloat64(at + i * 8, n, true);
+            }
             at += value.length * 8;
           }
           return;
@@ -7554,10 +7565,10 @@ function createFrameHashCodec(){
         if(Array.isArray(value)){byte(9);uint(value.length);for(let i=0;i<value.length;i++)visit(value[i],i,depth+1);}
         else {
           const proto = Object.getPrototypeOf(value);
-          if (proto !== Object.prototype && proto !== null && Object.getPrototypeOf(proto) !== null)
+          if (proto !== Object.prototype && proto !== null && (command || Object.getPrototypeOf(proto) !== null))
             throw Error('HASH value requires a plain object');
-          const keys = Object.keys(value).filter(k => typeof value[k] !== 'function' &&
-              typeof value[k] !== 'symbol');
+          const keys = command ? Object.keys(value).sort(compareScalarKeys) :
+            Object.keys(value).filter(k => typeof value[k] !== 'function' && typeof value[k] !== 'symbol');
           byte(10);
           uint(keys.length);
           for (const k of keys) {
@@ -7567,7 +7578,16 @@ function createFrameHashCodec(){
         }
         active.delete(value);
       }
-      visit(input,'',0);return out.slice(0,at);
+      visit(input,'',0);return command ? out.subarray(0,at) : out.slice(0,at);
+    }
+    function compareScalarKeys(a,b){
+      // Match the UTF-8 key order for supplementary characters too.
+      for(let i=0;i<Math.min(a.length,b.length);){
+        const x=a.codePointAt(i),y=b.codePointAt(i);
+        if(x!==y)return x-y;
+        i+=x>65535?2:1;
+      }
+      return a.length-b.length;
     }
     function decode(input,reviver,stringsOnly=false){
       if(!(input instanceof Uint8Array))throw Error('Invalid HASH value bytes');let at=0;const strings=[];
@@ -15756,6 +15776,21 @@ const FrameSceneControl=(()=>{
 })();
 
 /* Scene Control runtime. Keep this factory self-contained when inlining it in index.html. */
+// Count the escaped UTF-8 string, including its quotes, at the two public
+// result budgets. No quoted string or encoded buffer is allocated.
+function frameJsonStringBytes(s) {
+  let bytes = 2;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.codePointAt(i);
+    if (c < 32) bytes += (c >= 8 && c <= 13 && c !== 11) ? 2 : 6;
+    else if (c < 128) bytes += (c === 34 || c === 92) ? 2 : 1;
+    else if (c < 2048) bytes += 2;
+    else if (c > 65535) { bytes += 4; i++; }
+    else bytes += c >= 0xd800 && c <= 0xdfff ? 6 : 3;
+  }
+  return bytes;
+}
+
 function createSceneProgramRuntime(services) {
   'use strict';
   const LIMITS = Object.freeze({ jobs:128, resultBytes:65536 });
@@ -15786,29 +15821,38 @@ function createSceneProgramRuntime(services) {
   };
   const available = plan => plan && (plan.availability === 'available' || plan.availability?.status === 'available');
   const json = (value,byteLimit=LIMITS.resultBytes) => {
-    let nodes=0,strings=0;
+    let nodes=0,strings=0,bytes=0;
     const visit=(v,depth)=>{
       if(++nodes>8192||depth>24)throw error('RESULT_LIMIT','Program result exceeds the JSON complexity limit');
-      if(typeof v==='string'){strings+=v.length;if(strings>byteLimit)throw error('RESULT_LIMIT','Program result exceeds the JSON size limit');return v;}
-      if(v===null||typeof v==='boolean')return v;
-      if(typeof v==='number'&&Number.isFinite(v))return v;
+      if(typeof v==='string'){
+        strings+=v.length;
+        if(strings>byteLimit)throw error('RESULT_LIMIT','Program result exceeds the JSON size limit');
+        bytes+=frameJsonStringBytes(v);
+        return v;
+      }
+      if(v===null||typeof v==='boolean'){bytes+=v===false?5:4;return v;}
+      if(typeof v==='number'&&Number.isFinite(v)){bytes+=String(v).length;return v;}
       if(!v||typeof v!=='object')throw error('RESULT_NOT_JSON','Program result is not JSON. Use the native structured-clone SDK for typed values.');
       const prototype=Object.getPrototypeOf(v);
       if(!Array.isArray(v)&&prototype!==Object.prototype&&prototype!==null)throw error('RESULT_NOT_JSON','Program result is not a plain JSON value. Use the native SDK.');
       if(Object.getOwnPropertySymbols(v).length)throw error('RESULT_NOT_JSON','Program result contains symbol properties');
       const descriptors=Object.getOwnPropertyDescriptors(v), out=Array.isArray(v)?[]:{};
+      bytes+=2;
+      let count=0;
       for(const [k,d] of Object.entries(descriptors)){
         if(Array.isArray(v)&&k==='length')continue;
         if(!d.enumerable||!Object.hasOwn(d,'value'))throw error('RESULT_NOT_JSON','Program result contains accessors or hidden properties');
         if(k==='__proto__'||k==='prototype'||k==='constructor')throw error('RESULT_NOT_JSON','Program result contains an unsafe JSON key');
         if(Array.isArray(v)&&(!/^(0|[1-9][0-9]*)$/.test(k)||Number(k)>=v.length))throw error('RESULT_NOT_JSON','Program result has non-index array properties');
+        if(count++)bytes++;
+        if(!Array.isArray(v))bytes+=frameJsonStringBytes(k)+1;
         out[k]=visit(d.value,depth+1);
       }
       if(Array.isArray(v)&&Object.keys(out).length!==v.length)throw error('RESULT_NOT_JSON','Program result contains array holes');
       return out;
     };
     const result=visit(value===undefined?null:value,0);
-    if(new TextEncoder().encode(JSON.stringify(result)).length>byteLimit)throw error('RESULT_LIMIT','Program result exceeds the JSON size limit');
+    if(bytes>byteLimit)throw error('RESULT_LIMIT','Program result exceeds the JSON size limit');
     return result;
   };
   const statusOf = i => ({
@@ -74022,7 +74066,7 @@ return splinePipelinePromise;
     }
 
     // Ephemeral, advisory coordination. No authoring records, timers or object locks.
-    function createFrameCollaboration({getDocument,getOwners,invoke,key,clock=Date.now}){
+    function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now}){
       const sessions=new Map(),claims=new Map(),events=[],results=[];
       const policy=Object.freeze({defaultTTLSeconds:1800,eventHistory:2048,resultHistory:128,resultBytes:4*1024*1024,singleResultBytes:256*1024,advisory:true});
       const stream=crypto.randomUUID();let cursor=0,resultBytes=0,document=getDocument();
@@ -74170,49 +74214,49 @@ return splinePipelinePromise;
       function retain(s,entry,payload){
         let bytes;
         try {
+          // Keep the existing early complexity budget. Count the public
+          // result bytes on the same walk, before cloning a retained value.
           let estimate = 0;
           const visit = v => {
             estimate += typeof v === 'string' ? v.length + 2 : 32;
             if (estimate > policy.singleResultBytes) throw 0;
-            if (v && typeof v === 'object')
-              for (const k in v) {
+            if (typeof v === 'string') return frameJsonStringBytes(v);
+            if (typeof v === 'number') return Number.isFinite(v) ? String(v).length : 4;
+            if (v == null) return 4;
+            if (typeof v === 'boolean') return v ? 4 : 5;
+            if (typeof v !== 'object' || typeof v.toJSON === 'function') throw 0;
+            let size = 2, count = 0;
+            const array = Array.isArray(v);
+            for (const k in v) {
+              if (!Object.hasOwn(v,k)) continue;
               estimate += k.length + 3;
-              visit(v[k]);
+              const item = v[k], n = visit(item);
+              if (!array && item === undefined) continue;
+              if (count++) size++;
+              size += n + (array ? 0 : frameJsonStringBytes(k) + 1);
+              if (size > policy.singleResultBytes) throw 0;
             }
+            if (array && count !== v.length) throw 0;
+            return size;
           };
-          visit(payload);
-          const value = JSON.stringify(payload);
-          bytes = new TextEncoder().encode(value).byteLength;
+          bytes = visit(payload);
         } catch {
           return; }
         if (bytes > policy.singleResultBytes) return;
         entry.payload=clone(payload);const item={session:s.id,entry,bytes};results.push(item);resultBytes+=bytes;
         while(results.length>policy.resultHistory||resultBytes>policy.resultBytes){const old=results.shift();resultBytes-=old.bytes;old.entry.payload=null;}
       }
-      function requestData(value,seen=new Set(),depth=0){
-        if(value===null||['string','boolean'].includes(typeof value)||typeof value==='number'&&Number.isFinite(value))return value;
-        if (!value || typeof value !== 'object' || seen.has(value) ||
-            depth > 128 || !Array.isArray(value) && ![Object.prototype, null].includes(
-            Object.getPrototypeOf(value)
-          ))
-          problem('INVALID_ARGUMENT', 'Attributed command arguments must be acyclic JSON');
-        seen.add(value);
-        const out = Array.isArray(value) ? value.map(v => requestData(v, seen, depth + 1)) :
-          Object.fromEntries(Object.keys(value).sort().map(k =>
-              [k, requestData(value[k], seen, depth + 1)]));
-        seen.delete(value);
-        return out;
-      }
       async function run(a,parentGuard){
         parentGuard?.();const s=session(a.session);text(a.requestId,128,false);if(a.name.startsWith('collab.'))problem('INVALID_ARGUMENT','Coordination calls do not need collab.run');const initial=sync();
-        // Keep only a digest of command arguments, including large inline files.
-        const signature = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
-              new TextEncoder().encode(key(requestData({
-                      name: a.name, args: a.args || {},
-                      ...a.document !== undefined ? { document: a.document }: {},
-                      ...a.expected !== undefined ? { expected: a.expected }: {}
-                    })))
-            )), n => n.toString(16).padStart(2, '0')).join('');
+        // Hash once before yielding. Only the digest enters the request history.
+        let signature;
+        try {
+          const bytes = FrameValue.encode([a.name,a.args||{},a.document??null,a.expected],null,true);
+          signature = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),
+            n => n.toString(16).padStart(2,'0')).join('');
+        } catch {
+          problem('INVALID_ARGUMENT','Attributed command arguments must be acyclic JSON');
+        }
         parentGuard?.();
         session(s.id);
         const prior = s.requests.get(a.requestId);
@@ -78924,8 +78968,7 @@ return splinePipelinePromise;
               revision: FrameAuthorData.generation, ready: FrameAuthorData.ready
             }),
           getOwners: () => nodes.map(n => ({ id: n.id, hash: n.nativeHash, parent: n.parent })),
-          invoke: (name, args, guard) => call(name, args, null, guard),
-          key: frameValueKey
+          invoke: (name, args, guard) => call(name, args, null, guard)
         });
       register('scene.file.wait', (a, _, context) => FrameProjectFile.wait(a.after, a.timeoutMs ?? 30000, context.signal)
       );

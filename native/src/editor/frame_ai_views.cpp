@@ -419,18 +419,20 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
                     return true;
                 }
-                if (const auto* s = std::get_if<std::string>(&it->second)) {
-                    MiniJson j{};
-                    if (!s->empty() && (*s)[0] == '[' && parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array) {
-                        for (const auto& el : j.arr) {
-                            if (el.kind != MiniJson::Kind::String) { err = std::string("'") + key + "' array elements must be entity ID strings"; return false; }
-                            const EntityId e = resolveEntityToken(el.sVal);
-                            if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + el.sVal; return false; }
+                if (const ValueArgument input{it->second}) {
+                    const auto& j = input.value();
+                    if (j.kind == FrameValue::Kind::Array) {
+                        for (const auto& el : j.arrayVal) {
+                            if (el.kind != FrameValue::Kind::String) { err = std::string("'") + key + "' array elements must be entity ID strings"; return false; }
+                            const EntityId e = resolveEntityToken(el.strVal);
+                            if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + el.strVal; return false; }
                             out.push_back(e);
                         }
                         if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
                         return true;
                     }
+                    const auto* s = input.literal();
+                    if (!s) { err = std::string("Invalid '") + key + "' argument"; return false; }
                     const EntityId e = resolveEntityToken(*s);
                     if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + *s; return false; }
                     out.push_back(e);
@@ -464,11 +466,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (const auto* vd = std::get_if<Vec3d>(&it->second)) {
                     rawDir = *vd;
                     hasDir = true;
-                } else if (const auto* s = std::get_if<std::string>(&it->second)) {
-                    MiniJson j{};
-                    if (parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array && j.arr.size() == 3u &&
-                        j.arr[0].kind == MiniJson::Kind::Number && j.arr[1].kind == MiniJson::Kind::Number && j.arr[2].kind == MiniJson::Kind::Number) {
-                        rawDir = {j.arr[0].nVal, j.arr[1].nVal, j.arr[2].nVal};
+                } else if (const ValueArgument input{it->second}) {
+                    const auto& j = input.value();
+                    if (j.kind == FrameValue::Kind::Array && j.arrayVal.size() == 3u &&
+                        j.arrayVal[0].kind == FrameValue::Kind::Double && j.arrayVal[1].kind == FrameValue::Kind::Double && j.arrayVal[2].kind == FrameValue::Kind::Double) {
+                        rawDir = {j.arrayVal[0].dblVal, j.arrayVal[1].dblVal, j.arrayVal[2].dblVal};
                         hasDir = true;
                     } else {
                         return {false, "direction must be a 3-number vector"};
@@ -487,59 +489,53 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::unordered_set<std::string> excludedIds;
             std::unordered_set<std::string> excludedPairs;
 
-            auto ingestExcludes = [&](const MiniJson* exJ, const MiniJson* epJ) {
-                if (exJ && exJ->kind == MiniJson::Kind::Array) {
-                    for (const auto& el : exJ->arr) {
-                        if (el.kind != MiniJson::Kind::String) continue;
-                        const EntityId e = resolveEntityToken(el.sVal);
-                        excludedIds.insert(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.sVal);
+            auto ingestExcludes = [&](const FrameValue* exJ, const FrameValue* epJ) {
+                if (exJ && exJ->kind == FrameValue::Kind::Array) {
+                    for (const auto& el : exJ->arrayVal) {
+                        if (el.kind != FrameValue::Kind::String) continue;
+                        const EntityId e = resolveEntityToken(el.strVal);
+                        excludedIds.insert(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.strVal);
                     }
                 }
-                if (epJ && epJ->kind == MiniJson::Kind::Array) {
-                    for (const auto& el : epJ->arr) {
-                        if (el.kind == MiniJson::Kind::Array && el.arr.size() == 2u &&
-                            el.arr[0].kind == MiniJson::Kind::String && el.arr[1].kind == MiniJson::Kind::String) {
-                            const EntityId ea = resolveEntityToken(el.arr[0].sVal);
-                            const EntityId eb = resolveEntityToken(el.arr[1].sVal);
-                            const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arr[0].sVal;
-                            const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arr[1].sVal;
+                if (epJ && epJ->kind == FrameValue::Kind::Array) {
+                    for (const auto& el : epJ->arrayVal) {
+                        if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2u &&
+                            el.arrayVal[0].kind == FrameValue::Kind::String && el.arrayVal[1].kind == FrameValue::Kind::String) {
+                            const EntityId ea = resolveEntityToken(el.arrayVal[0].strVal);
+                            const EntityId eb = resolveEntityToken(el.arrayVal[1].strVal);
+                            const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arrayVal[0].strVal;
+                            const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arrayVal[1].strVal;
                             excludedPairs.insert(sa + "|" + sb);
-                        } else if (el.kind == MiniJson::Kind::String) {
-                            excludedPairs.insert(el.sVal);
+                        } else if (el.kind == FrameValue::Kind::String) {
+                            excludedPairs.insert(el.strVal);
                         }
                     }
                 }
             };
 
-            if (const auto* s = CommandBus::getArg<std::string>(args, "exclude")) {
-                MiniJson j{};
-                if (parseMiniJsonValue(*s, j)) ingestExcludes(&j, nullptr);
-            }
-            if (const auto* s = CommandBus::getArg<std::string>(args, "excludePairs")) {
-                MiniJson j{};
-                if (parseMiniJsonValue(*s, j)) ingestExcludes(nullptr, &j);
-            }
-            if (const auto* s = CommandBus::getArg<std::string>(args, "sweep")) {
-                MiniJson j{};
-                if (!parseMiniJsonValue(*s, j) || j.kind != MiniJson::Kind::Object) {
+            if (const ValueArgument names{args, "exclude"}) ingestExcludes(&names.value(), nullptr);
+            if (const ValueArgument pairs{args, "excludePairs"}) ingestExcludes(nullptr, &pairs.value());
+            if (const ValueArgument s{args, "sweep"}) {
+                const auto& j = s.value();
+                if (j.kind != FrameValue::Kind::Object) {
                     return {false, "sweep must be an object with min and max"};
                 }
                 wantSweep = true;
-                const auto* mn = j.get("min");
-                const auto* mx = j.get("max");
-                if (!mn || mn->kind != MiniJson::Kind::Number || !mx || mx->kind != MiniJson::Kind::Number ||
-                    !std::isfinite(mn->nVal) || !std::isfinite(mx->nVal)) {
+                const auto* mn = j.findKey("min");
+                const auto* mx = j.findKey("max");
+                if (!mn || mn->kind != FrameValue::Kind::Double || !mx || mx->kind != FrameValue::Kind::Double ||
+                    !std::isfinite(mn->dblVal) || !std::isfinite(mx->dblVal)) {
                     return {false, "sweep.min and sweep.max must be finite numbers (mm)"};
                 }
-                sweepOpts.travelMin = mn->nVal;
-                sweepOpts.travelMax = mx->nVal;
-                if (const auto* cl = j.get("clearance"); cl && cl->kind == MiniJson::Kind::Number && std::isfinite(cl->nVal)) {
-                    sweepOpts.clearanceMargin = std::max(0.0, cl->nVal);
+                sweepOpts.travelMin = mn->dblVal;
+                sweepOpts.travelMax = mx->dblVal;
+                if (const auto* cl = j.findKey("clearance"); cl && cl->kind == FrameValue::Kind::Double && std::isfinite(cl->dblVal)) {
+                    sweepOpts.clearanceMargin = std::max(0.0, cl->dblVal);
                 }
-                if (const auto* tl = j.get("tolerance"); tl && tl->kind == MiniJson::Kind::Number && std::isfinite(tl->nVal)) {
-                    sweepOpts.tolerance = std::clamp(tl->nVal, 1e-6, 1.0);
+                if (const auto* tl = j.findKey("tolerance"); tl && tl->kind == FrameValue::Kind::Double && std::isfinite(tl->dblVal)) {
+                    sweepOpts.tolerance = std::clamp(tl->dblVal, 1e-6, 1.0);
                 }
-                ingestExcludes(j.get("exclude"), j.get("excludePairs"));
+                ingestExcludes(j.findKey("exclude"), j.findKey("excludePairs"));
             }
 
             if ((mode == "projection" || wantSweep) && !hasDir) {
@@ -803,10 +799,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
           {"section", ArgType::Any, false}, {"initialTwistDeg", ArgType::Double, false},
           {"approxAngleDeg", ArgType::Double, false}, {"create", ArgType::Any, false}}},
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
-            const auto* rollersJsonStr = CommandBus::getArg<std::string>(args, "rollers");
-            if (!rollersJsonStr) return {false, "Missing required array 'rollers'"};
-            MiniJson rollersJ{};
-            if (!parseMiniJsonValue(*rollersJsonStr, rollersJ) || rollersJ.kind != MiniJson::Kind::Array) {
+            const ValueArgument rollersInput{args, "rollers"};
+            if (!rollersInput) return {false, "Missing required array 'rollers'"};
+            const auto& rollersJ = rollersInput.value();
+            if (rollersJ.kind != FrameValue::Kind::Array) {
                 return {false, "'rollers' must be an array of roller objects"};
             }
 
@@ -827,12 +823,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return EntityId::invalid();
             };
 
-            auto parseVec3 = [](const MiniJson* j, Vec3d& out) -> bool {
-                if (!j || j->kind != MiniJson::Kind::Array || j->arr.size() != 3u) return false;
+            auto parseVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
+                if (!j || j->kind != FrameValue::Kind::Array || j->arrayVal.size() != 3u) return false;
                 for (int k = 0; k < 3; ++k) {
-                    if (j->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(j->arr[k].nVal)) return false;
+                    if (j->arrayVal[k].kind != FrameValue::Kind::Double || !std::isfinite(j->arrayVal[k].dblVal)) return false;
                 }
-                out = {j->arr[0].nVal, j->arr[1].nVal, j->arr[2].nVal};
+                out = {j->arrayVal[0].dblVal, j->arrayVal[1].dblVal, j->arrayVal[2].dblVal};
                 return true;
             };
 
@@ -841,33 +837,33 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (const auto* tw = CommandBus::getArg<f64>(args, "initialTwistDeg"); tw && std::isfinite(*tw)) inp.initialTwistDeg = *tw;
             if (const auto* aa = CommandBus::getArg<f64>(args, "approxAngleDeg"); aa && std::isfinite(*aa) && *aa > 0.0) inp.approxAngleDeg = *aa;
 
-            if (const auto* s = CommandBus::getArg<std::string>(args, "startAttachment")) {
-                MiniJson j{};
-                if (!parseMiniJsonValue(*s, j) || !parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)"};
+            if (const ValueArgument s{args, "startAttachment"}) {
+                const auto& j = s.value();
+                if (!parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)"};
                 inp.hasStartAttachment = true;
             }
-            if (const auto* s = CommandBus::getArg<std::string>(args, "endAttachment")) {
-                MiniJson j{};
-                if (!parseMiniJsonValue(*s, j) || !parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)"};
+            if (const ValueArgument s{args, "endAttachment"}) {
+                const auto& j = s.value();
+                if (!parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)"};
                 inp.hasEndAttachment = true;
             }
-            if (const auto* s = CommandBus::getArg<std::string>(args, "section")) {
-                MiniJson j{};
-                if (!parseMiniJsonValue(*s, j) || j.kind != MiniJson::Kind::Object) return {false, "section must be an object"};
-                if (const auto* w = j.get("width"); w && w->kind == MiniJson::Kind::Number && std::isfinite(w->nVal)) inp.section.width = w->nVal;
-                if (const auto* b = j.get("backingOffset"); b && b->kind == MiniJson::Kind::Number && std::isfinite(b->nVal)) inp.section.backingOffset = b->nVal;
-                if (const auto* t = j.get("tipOffset"); t && t->kind == MiniJson::Kind::Number && std::isfinite(t->nVal)) inp.section.tipOffset = t->nVal;
+            if (const ValueArgument s{args, "section"}) {
+                const auto& j = s.value();
+                if (j.kind != FrameValue::Kind::Object) return {false, "section must be an object"};
+                if (const auto* w = j.findKey("width"); w && w->kind == FrameValue::Kind::Double && std::isfinite(w->dblVal)) inp.section.width = w->dblVal;
+                if (const auto* b = j.findKey("backingOffset"); b && b->kind == FrameValue::Kind::Double && std::isfinite(b->dblVal)) inp.section.backingOffset = b->dblVal;
+                if (const auto* t = j.findKey("tipOffset"); t && t->kind == FrameValue::Kind::Double && std::isfinite(t->dblVal)) inp.section.tipOffset = t->dblVal;
             }
 
-            inp.rollers.reserve(rollersJ.arr.size());
-            for (size_t i = 0; i < rollersJ.arr.size(); ++i) {
-                const MiniJson& rj = rollersJ.arr[i];
-                if (rj.kind != MiniJson::Kind::Object) return {false, "Each roller must be an object"};
+            inp.rollers.reserve(rollersJ.arrayVal.size());
+            for (size_t i = 0; i < rollersJ.arrayVal.size(); ++i) {
+                const FrameValue& rj = rollersJ.arrayVal[i];
+                if (rj.kind != FrameValue::Kind::Object) return {false, "Each roller must be an object"};
                 belt_routing::BeltRollerInput rl{};
                 EntityId ent = EntityId::invalid();
-                if (const auto* idJ = rj.get("id"); idJ && idJ->kind == MiniJson::Kind::String && !idJ->sVal.empty()) {
-                    rl.id = idJ->sVal;
-                    ent = resolveEntityTok(idJ->sVal);
+                if (const auto* idJ = rj.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String && !idJ->strVal.empty()) {
+                    rl.id = idJ->strVal;
+                    ent = resolveEntityTok(idJ->strVal);
                 }
                 if (ent.isValid() && scene.isAlive(ent)) {
                     const u32 sl = scene.toDense(ent);
@@ -890,29 +886,29 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         }
                     }
                 }
-                if (const auto* cJ = rj.get("center")) {
+                if (const auto* cJ = rj.findKey("center")) {
                     if (!parseVec3(cJ, rl.center)) return {false, "roller.center must be a 3-number vector (mm)"};
                 } else if (!ent.isValid()) {
                     return {false, "Each roller requires either a valid scene 'id' or explicit 'center'"};
                 }
-                if (const auto* aJ = rj.get("axis")) {
+                if (const auto* aJ = rj.findKey("axis")) {
                     if (!parseVec3(aJ, rl.axis)) return {false, "roller.axis must be a 3-number vector"};
                 }
-                if (const auto* pr = rj.get("pitchRadius"); pr && pr->kind == MiniJson::Kind::Number && std::isfinite(pr->nVal)) {
-                    rl.pitchRadius = pr->nVal;
+                if (const auto* pr = rj.findKey("pitchRadius"); pr && pr->kind == FrameValue::Kind::Double && std::isfinite(pr->dblVal)) {
+                    rl.pitchRadius = pr->dblVal;
                 }
-                if (const auto* sd = rj.get("side"); sd && sd->kind == MiniJson::Kind::String) {
-                    if (sd->sVal == "back") rl.side = belt_routing::BeltSide::Back;
-                    else if (sd->sVal == "tooth") rl.side = belt_routing::BeltSide::Tooth;
+                if (const auto* sd = rj.findKey("side"); sd && sd->kind == FrameValue::Kind::String) {
+                    if (sd->strVal == "back") rl.side = belt_routing::BeltSide::Back;
+                    else if (sd->strVal == "tooth") rl.side = belt_routing::BeltSide::Tooth;
                     else return {false, "roller.side must be 'tooth' or 'back'"};
                 }
-                if (const auto* ws = rj.get("wrapSign"); ws && ws->kind == MiniJson::Kind::Number && std::isfinite(ws->nVal)) {
-                    rl.wrapSign = static_cast<i32>(std::llround(ws->nVal));
+                if (const auto* ws = rj.findKey("wrapSign"); ws && ws->kind == FrameValue::Kind::Double && std::isfinite(ws->dblVal)) {
+                    rl.wrapSign = static_cast<i32>(std::llround(ws->dblVal));
                 }
-                if (const auto* tw = rj.get("twistAfterDeg"); tw && tw->kind == MiniJson::Kind::Number && std::isfinite(tw->nVal)) {
-                    rl.twistAfterDeg = tw->nVal;
-                } else if (const auto* tw2 = rj.get("twistDeg"); tw2 && tw2->kind == MiniJson::Kind::Number && std::isfinite(tw2->nVal)) {
-                    rl.twistAfterDeg = tw2->nVal;
+                if (const auto* tw = rj.findKey("twistAfterDeg"); tw && tw->kind == FrameValue::Kind::Double && std::isfinite(tw->dblVal)) {
+                    rl.twistAfterDeg = tw->dblVal;
+                } else if (const auto* tw2 = rj.findKey("twistDeg"); tw2 && tw2->kind == FrameValue::Kind::Double && std::isfinite(tw2->dblVal)) {
+                    rl.twistAfterDeg = tw2->dblVal;
                 }
                 inp.rollers.push_back(std::move(rl));
             }
@@ -921,11 +917,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error};
 
             std::string createdHash, createdName, createdType;
-            if (const auto* cs = CommandBus::getArg<std::string>(args, "create")) {
-                MiniJson cj{};
-                if (!parseMiniJsonValue(*cs, cj) || cj.kind != MiniJson::Kind::Object) return {false, "create must be an object"};
+            if (const ValueArgument cs{args, "create"}) {
+                const auto& cj = cs.value();
+                if (cj.kind != FrameValue::Kind::Object) return {false, "create must be an object"};
                 std::string mode = "none";
-                if (const auto* mJ = cj.get("mode"); mJ && mJ->kind == MiniJson::Kind::String) mode = mJ->sVal;
+                if (const auto* mJ = cj.findKey("mode"); mJ && mJ->kind == FrameValue::Kind::String) mode = mJ->strVal;
                 if (mode != "none" && mode != "spline" && mode != "surface") {
                     return {false, "create.mode must be none, spline or surface"};
                 }
@@ -939,12 +935,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     rescaleSplineCage(cage, 0.001);
 
                     EntityId parentId = EntityId::invalid();
-                    if (const auto* pJ = cj.get("parent"); pJ && pJ->kind == MiniJson::Kind::String && !pJ->sVal.empty()) {
-                        parentId = resolveEntityTok(pJ->sVal);
-                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->sVal};
+                    if (const auto* pJ = cj.findKey("parent"); pJ && pJ->kind == FrameValue::Kind::String && !pJ->strVal.empty()) {
+                        parentId = resolveEntityTok(pJ->strVal);
+                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->strVal};
                     }
                     std::string objName = (mode == "spline") ? "Belt Pitch" : "Belt Surface";
-                    if (const auto* nJ = cj.get("name"); nJ && nJ->kind == MiniJson::Kind::String && !nJ->sVal.empty()) objName = nJ->sVal;
+                    if (const auto* nJ = cj.findKey("name"); nJ && nJ->kind == FrameValue::Kind::String && !nJ->strVal.empty()) objName = nJ->strVal;
 
                     EntityCreateDesc desc{};
                     desc.name = objName;
@@ -1151,16 +1147,18 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     addSheetCandidate(addSheetCandidate, *eid, 0u);
                 } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
                     for (EntityId e : *list) addSheetCandidate(addSheetCandidate, e, 0u);
-                } else if (const auto* s = std::get_if<std::string>(&it->second)) {
-                    MiniJson j{};
-                    if (!s->empty() && (*s)[0] == '[' && parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array) {
-                        for (const auto& el : j.arr) {
-                            if (el.kind != MiniJson::Kind::String) return {false, "sheets elements must be strings"};
-                            const EntityId e = resolveEntityTok(el.sVal);
-                            if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.sVal};
+                } else if (const ValueArgument input{it->second}) {
+                    const auto& j = input.value();
+                    if (j.kind == FrameValue::Kind::Array) {
+                        for (const auto& el : j.arrayVal) {
+                            if (el.kind != FrameValue::Kind::String) return {false, "sheets elements must be strings"};
+                            const EntityId e = resolveEntityTok(el.strVal);
+                            if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.strVal};
                             addSheetCandidate(addSheetCandidate, e, 0u);
                         }
                     } else {
+                        const auto* s = input.literal();
+                        if (!s) return {false, "Invalid sheets"};
                         const EntityId e = resolveEntityTok(*s);
                         if (!e.isValid()) return {false, "Unknown stock sheet entity: " + *s};
                         addSheetCandidate(addSheetCandidate, e, 0u);
@@ -1366,16 +1364,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
             bool hasRequestedCorners = false;
             std::vector<u32> requestedCorners;
-            if (const auto* cStr = CommandBus::getArg<std::string>(args, "corners"); cStr && !cStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*cStr, arr) || arr.k != SimpleJson::K::Arr) {
+            if (const ValueArgument cStr{args, "corners"}; cStr && !cStr.emptyText()) {
+                const auto& arr = cStr.value();
+                if (arr.kind != FrameValue::Kind::Array) {
                     return {false, "corners must be a JSON array of corner indices"};
                 }
                 hasRequestedCorners = true;
-                requestedCorners.reserve(arr.a.size());
-                for (const auto& el : arr.a) {
+                requestedCorners.reserve(arr.arrayVal.size());
+                for (const auto& el : arr.arrayVal) {
                     i64 ci = -1;
-                    if (!el.asExactInt(ci) || ci < 0 || static_cast<size_t>(ci) >= cm.indices.size()) {
+                    if (!exactIndex(el, ci) || ci < 0 || static_cast<size_t>(ci) >= cm.indices.size()) {
                         return {false, "Corner index out of range"};
                     }
                     requestedCorners.push_back(static_cast<u32>(ci));
@@ -1636,24 +1634,24 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
-            if (!vStr || vStr->empty()) return {false, "vertices array is required"};
-            SimpleJson arr{};
-            if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr) {
+            const ValueArgument vStr{args, "vertices"};
+            if (!vStr || vStr.emptyText()) return {false, "vertices array is required"};
+            const auto& arr = vStr.value();
+            if (arr.kind != FrameValue::Kind::Array) {
                 return {false, "vertices must be a JSON array of vertex indices"};
             }
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             std::vector<f32> outWeights;
             u32 influenced = 0u;
-            if (!arr.a.empty()) {
+            if (!arr.arrayVal.empty()) {
                 if (!meshes || mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
                 const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
                 const u32 nVerts = topo.logicalVertexCount();
                 std::vector<u32> reqVerts;
-                reqVerts.reserve(arr.a.size());
-                for (const auto& el : arr.a) {
+                reqVerts.reserve(arr.arrayVal.size());
+                for (const auto& el : arr.arrayVal) {
                     i64 vi = -1;
-                    if (!el.asExactInt(vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
+                    if (!exactIndex(el, vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
                         return {false, "Vertex index out of range"};
                     }
                     reqVerts.push_back(static_cast<u32>(vi));
@@ -1866,28 +1864,28 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (type.empty() || std::find(manifest->objects.begin(), manifest->objects.end(), type) == manifest->objects.end()) {
                 return {false, "Undeclared plugin object type: " + type};
             }
-            MiniJson parsed{};
-            if (!parseMiniJsonValue(manifest->rawJson, parsed)) return {false, "Plugin manifest metadata is unavailable"};
-            const MiniJson* definitions = parsed.get("objects");
-            const MiniJson* definition = nullptr;
-            if (definitions && definitions->kind == MiniJson::Kind::Array) {
-                for (const auto& candidate : definitions->arr) {
-                    const auto* candidateType = candidate.get("type");
-                    if (candidateType && candidateType->kind == MiniJson::Kind::String && candidateType->sVal == type) {
+            FrameValue parsed{};
+            if (!decodeArgumentText(manifest->rawJson, parsed)) return {false, "Plugin manifest metadata is unavailable"};
+            const FrameValue* definitions = parsed.findKey("objects");
+            const FrameValue* definition = nullptr;
+            if (definitions && definitions->kind == FrameValue::Kind::Array) {
+                for (const auto& candidate : definitions->arrayVal) {
+                    const auto* candidateType = candidate.findKey("type");
+                    if (candidateType && candidateType->kind == FrameValue::Kind::String && candidateType->strVal == type) {
                         definition = &candidate; break;
                     }
                 }
             }
             if (!definition) return {false, "Canonical plugin object definition is unavailable"};
             hash::FrameValue parameters{}; parameters.kind = hash::FrameValue::Kind::Object;
-            if (const auto* fields = definition->get("fields"); fields && fields->kind == MiniJson::Kind::Object) {
-                for (const auto& [key, value] : fields->obj) {
-                    const MiniJson* initial = &value;
-                    if (value.kind == MiniJson::Kind::Array) {
-                        if (value.arr.empty()) return {false, "Plugin choices must not be empty"};
-                        initial = &value.arr.front();
+            if (const auto* fields = definition->findKey("fields"); fields && fields->kind == FrameValue::Kind::Object) {
+                for (const auto& [key, value] : fields->objectVal) {
+                    const FrameValue* initial = &value;
+                    if (value.kind == FrameValue::Kind::Array) {
+                        if (value.arrayVal.empty()) return {false, "Plugin choices must not be empty"};
+                        initial = &value.arrayVal.front();
                     }
-                    parameters.objectVal.emplace_back(key, jsonFrameValue(*initial));
+                    parameters.objectVal.emplace_back(key, *initial);
                 }
             }
             auto stringValue = [](const std::string& text) {
@@ -1904,8 +1902,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::vector<Guid128> previousSelection;
             for (EntityId selected : scene.selectedEntities()) previousSelection.push_back(scene.guids()[scene.toDense(selected)]);
             EntityCreateDesc desc{};
-            const auto* name = definition->get("name");
-            desc.name = name && name->kind == MiniJson::Kind::String ? name->sVal : type;
+            const auto* name = definition->findKey("name");
+            desc.name = name && name->kind == FrameValue::Kind::String ? name->strVal : type;
             desc.kind = EntityKind::Group;
             const EntityId id = scene.createEntity(desc);
             scene.setOpaqueObjectParams(id, encoded);

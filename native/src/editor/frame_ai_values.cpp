@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/frame_ai_json.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
 #include <bit>
@@ -20,173 +21,83 @@ void appendJsonNumber(std::string& out, f64 value, int precision) {
     else out += "null";
 }
 
-bool parseMiniJsonValue(std::string_view src, MiniJson& out) {
-    size_t p = 0;
-    auto skipWs = [&]() { while (p < src.size() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n')) ++p; };
-    auto parseStr = [&](std::string& dst) -> bool {
-        if (p >= src.size() || src[p] != '"') return false;
-        ++p;
-        dst.clear();
-        while (p < src.size()) {
-            const char c = src[p++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (p >= src.size()) return false;
-                const char e = src[p++];
-                switch (e) {
-                case '"': dst.push_back('"'); break;
-                case '\\': dst.push_back('\\'); break;
-                case '/': dst.push_back('/'); break;
-                case 'b': dst.push_back('\b'); break;
-                case 'f': dst.push_back('\f'); break;
-                case 'n': dst.push_back('\n'); break;
-                case 'r': dst.push_back('\r'); break;
-                case 't': dst.push_back('\t'); break;
-                case 'u':
-                    if (!unicode::readJsonUnit(src, p, dst)) return false;
-                    break;
-                default: return false;
-                }
-            } else {
-                if (static_cast<unsigned char>(c) < 0x20u) return false;
-                dst.push_back(c);
-            }
-        }
-        return false;
-    };
-    auto parseVal = [&](auto& self, MiniJson& dst, int depth) -> bool {
-        if (depth > 64) return false;
-        skipWs();
-        if (p >= src.size()) return false;
-        const size_t start = p;
-        const char c = src[p];
-        if (c == 'n' && src.substr(p, 4) == "null") {
-            p += 4; dst.kind = MiniJson::Kind::Null; dst.raw = "null"; return true;
-        }
-        if (c == 't' && src.substr(p, 4) == "true") {
-            p += 4; dst.kind = MiniJson::Kind::Bool; dst.bVal = true; dst.raw = "true"; return true;
-        }
-        if (c == 'f' && src.substr(p, 5) == "false") {
-            p += 5; dst.kind = MiniJson::Kind::Bool; dst.bVal = false; dst.raw = "false"; return true;
-        }
-        if (c == '"') {
-            dst.kind = MiniJson::Kind::String;
-            if (!parseStr(dst.sVal)) return false;
-            dst.raw = std::string(src.substr(start, p - start));
-            return true;
-        }
-        if (c == '[') {
-            ++p; dst.kind = MiniJson::Kind::Array; dst.arr.clear();
-            skipWs();
-            if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-            while (p < src.size()) {
-                MiniJson elem;
-                if (!self(self, elem, depth + 1)) return false;
-                dst.arr.push_back(std::move(elem));
-                skipWs();
-                if (p < src.size() && src[p] == ',') { ++p; continue; }
-                if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '{') {
-            ++p; dst.kind = MiniJson::Kind::Object; dst.obj.clear();
-            skipWs();
-            if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-            while (p < src.size()) {
-                skipWs();
-                std::string k;
-                if (!parseStr(k)) return false;
-                skipWs();
-                if (p >= src.size() || src[p] != ':') return false;
-                ++p;
-                MiniJson v;
-                if (!self(self, v, depth + 1)) return false;
-                if (dst.get(k)) return false;
-                dst.obj.emplace_back(std::move(k), std::move(v));
-                skipWs();
-                if (p < src.size() && src[p] == ',') { ++p; continue; }
-                if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
-            if (src[p] == '-') ++p;
-            if (p >= src.size()) return false;
-            if (src[p] == '0') ++p;
-            else {
-                if (src[p] < '1' || src[p] > '9') return false;
-                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
-            }
-            if (p < src.size() && src[p] == '.') {
-                ++p;
-                const size_t digits = p;
-                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
-                if (p == digits) return false;
-            }
-            if (p < src.size() && (src[p] == 'e' || src[p] == 'E')) {
-                ++p;
-                if (p < src.size() && (src[p] == '+' || src[p] == '-')) ++p;
-                const size_t digits = p;
-                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
-                if (p == digits) return false;
-            }
-            const std::string sub(src.substr(start, p - start));
-            char* ep = nullptr;
-            const f64 v = std::strtod(sub.c_str(), &ep);
-            if (!ep || ep != sub.c_str() + sub.size() || !std::isfinite(v)) return false;
-            dst.kind = MiniJson::Kind::Number;
-            dst.nVal = v;
-            dst.raw = std::string(src.substr(start, p - start));
-            return true;
-        }
-        return false;
-    };
-    if (!parseVal(parseVal, out, 0)) return false;
-    skipWs();
-    return p == src.size();
+bool decodeArgumentText(std::string_view src, FrameValue& out) {
+    return ai_protocol::JsonParser(src).parse(out);
 }
 
-hash::FrameValue jsonFrameValue(const MiniJson& value, JsonNumbers numbers) {
-    if (numbers == JsonNumbers::Author && value.kind == MiniJson::Kind::Number)
-        return hash::frameJsonNumber(value.nVal);
-    hash::FrameValue out{};
-    using K = hash::FrameValue::Kind;
-    switch (value.kind) {
-    case MiniJson::Kind::Null: break;
-    case MiniJson::Kind::Bool: out.kind = K::Bool; out.boolVal = value.bVal; break;
-    case MiniJson::Kind::Number: out.kind = K::Double; out.dblVal = value.nVal; break;
-    case MiniJson::Kind::String: out.kind = K::String; out.strVal = value.sVal; break;
-    case MiniJson::Kind::Array: {
-        out.kind = K::Array;
-        out.arrayVal.reserve(value.arr.size());
-        bool numericVector = numbers == JsonNumbers::Author && value.arr.size() >= 3;
-        bool allInt32 = true;
-        for (const auto& item : value.arr) {
-            const auto& child = out.arrayVal.emplace_back(jsonFrameValue(item, numbers));
-            numericVector = numericVector && item.kind == MiniJson::Kind::Number;
-            allInt32 = allInt32 && child.kind == K::Int && std::in_range<i32>(child.intVal);
+ValueArgument::ValueArgument(const CommandArgs& args, const std::string& key) {
+    const auto it = args.find(key);
+    if (it != args.end()) *this = ValueArgument(it->second);
+}
+
+ValueArgument::ValueArgument(const CommandArg& arg) {
+    if (const auto* ref = std::get_if<CommandValue>(&arg)) {
+        borrowed_ = &ref->get();
+    } else if ((text_ = std::get_if<std::string>(&arg)) != nullptr) {
+        const auto first = text_->find_first_not_of(" \t\r\n");
+        if (first != std::string::npos && ((*text_)[first] == '[' || (*text_)[first] == '{')) {
+            decoded_ = std::make_unique<FrameValue>();
+            if (!decodeArgumentText(*text_, *decoded_)) decoded_.reset();
         }
-        // The Web packs an entire numeric vector as Float64 if any element
-        // requires it, even a single -0. Mixed arrays keep their scalar tags.
-        if (numericVector && !allInt32) {
-            for (auto& child : out.arrayVal) {
-                if (child.kind != K::Int) continue;
-                child.kind = K::Double;
-                child.dblVal = static_cast<f64>(child.intVal);
+    }
+}
+
+const FrameValue& ValueArgument::value() const & {
+    static const auto missing = [] { FrameValue v; v.kind = FrameValue::Kind::Undefined; return v; }();
+    return borrowed_ ? *borrowed_ : decoded_ ? *decoded_ : missing;
+}
+
+bool exactIndex(const FrameValue& value, i64& out) {
+    if (value.kind != FrameValue::Kind::Double || !std::isfinite(value.dblVal)) return false;
+    const f64 rounded = std::round(value.dblVal);
+    if (std::abs(value.dblVal - rounded) > 1e-9 || rounded < -9e15 || rounded > 9e15) return false;
+    out = static_cast<i64>(rounded);
+    return true;
+}
+
+bool integerList(const FrameValue& value, std::vector<i64>& out) {
+    if (value.kind != FrameValue::Kind::Array) return false;
+    out.clear();
+    out.reserve(value.arrayVal.size());
+    for (const auto& v : value.arrayVal) {
+        if (v.kind != FrameValue::Kind::Double || !std::isfinite(v.dblVal) ||
+            std::trunc(v.dblVal) != v.dblVal || v.dblVal < -0x1p63 || v.dblVal >= 0x1p63) return false;
+        out.push_back(static_cast<i64>(v.dblVal));
+    }
+    return true;
+}
+
+void normalizeAuthorNumbers(FrameValue& value) {
+    using K = FrameValue::Kind;
+    const auto normalize = [](auto& self, FrameValue& v) -> void {
+        if (v.kind == K::Double) {
+            v = hash::frameJsonNumber(v.dblVal);
+        } else if (v.kind == K::Array) {
+            bool numeric = v.arrayVal.size() >= 3;
+            bool integers = true;
+            for (auto& child : v.arrayVal) {
+                self(self, child);
+                numeric = numeric && (child.kind == K::Double || child.kind == K::Int);
+                integers = integers && child.kind == K::Int && std::in_range<i32>(child.intVal);
             }
+            // Numeric vectors with a fraction or -0 keep every component at Float64.
+            if (numeric && !integers) {
+                for (auto& child : v.arrayVal) {
+                    if (child.kind != K::Int) continue;
+                    child.kind = K::Double;
+                    child.dblVal = static_cast<f64>(child.intVal);
+                }
+            }
+        } else if (v.kind == K::Object) {
+            for (auto& member : v.objectVal) self(self, member.second);
         }
-        break;
-    }
-    case MiniJson::Kind::Object:
-        out.kind = K::Object;
-        out.objectVal.reserve(value.obj.size());
-        for (const auto& [key, item] : value.obj) out.objectVal.emplace_back(key, jsonFrameValue(item, numbers));
-        break;
-    }
-    return out;
+    };
+    normalize(normalize, value);
+}
+
+FrameValue authorValue(FrameValue value) {
+    normalizeAuthorNumbers(value);
+    return value;
 }
 
 std::optional<std::string> frameValueJson(const hash::FrameValue& value) {
@@ -224,162 +135,22 @@ bool authorId(std::string_view id) {
     });
 }
 
-bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> allowed) {
-    if (value.kind != MiniJson::Kind::Object) return false;
-    for (const auto& [key, _] : value.obj) {
+bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed) {
+    if (value.kind != FrameValue::Kind::Object) return false;
+    for (const auto& [key, _] : value.objectVal) {
         if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) return false;
     }
     return true;
 }
 
-bool validAuthorJson(const MiniJson& value, std::string& error) {
-    return author::validateAuthorJsonValue(jsonFrameValue(value, JsonNumbers::Author), error);
+bool validAuthorValue(const FrameValue& value, std::string& error) {
+    return author::validateAuthorJsonValue(authorValue(value), error);
 }
 
 std::string toLowerCopy(std::string_view s) {
     std::string out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
-}
-
-bool parseSimpleJson(std::string_view src, SimpleJson& outRoot) {
-    size_t pos = 0;
-    auto ws = [&]() { while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos; };
-    auto parseStr = [&](std::string& out) -> bool {
-        ws();
-        if (pos >= src.size() || src[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < src.size()) {
-            char c = src[pos++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos >= src.size()) return false;
-                char e = src[pos++];
-                switch (e) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    if (pos + 4 > src.size()) return false;
-                    out.push_back('\\'); out.push_back('u');
-                    out.append(src.substr(pos, 4));
-                    pos += 4;
-                    break;
-                }
-                default: return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    };
-    auto parseVal = [&](auto& self, SimpleJson& out, int depth) -> bool {
-        if (depth > 32) return false;
-        ws();
-        if (pos >= src.size()) return false;
-        const char c = src[pos];
-        if (c == '"') { out.k = SimpleJson::K::Str; return parseStr(out.s); }
-        if (c == '{') {
-            ++pos; out.k = SimpleJson::K::Obj; ws();
-            if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-            while (pos < src.size()) {
-                std::string key;
-                if (!parseStr(key)) return false;
-                ws();
-                if (pos >= src.size() || src[pos] != ':') return false;
-                ++pos;
-                SimpleJson v{};
-                if (!self(self, v, depth + 1)) return false;
-                out.o.emplace_back(std::move(key), std::move(v));
-                ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            ++pos; out.k = SimpleJson::K::Arr; ws();
-            if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-            while (pos < src.size()) {
-                SimpleJson v{};
-                if (!self(self, v, depth + 1)) return false;
-                out.a.push_back(std::move(v));
-                ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (src.substr(pos, 4) == "true")  { pos += 4; out.k = SimpleJson::K::Bool; out.b = true;  return true; }
-        if (src.substr(pos, 5) == "false") { pos += 5; out.k = SimpleJson::K::Bool; out.b = false; return true; }
-        if (src.substr(pos, 4) == "null")  { pos += 4; out.k = SimpleJson::K::Null; return true; }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
-            const size_t st = pos;
-            if (src[pos] == '-') ++pos;
-            while (pos < src.size() && (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E' || src[pos] == '+' || src[pos] == '-')) ++pos;
-            out.k = SimpleJson::K::Num;
-            const std::string tok(src.substr(st, pos - st));
-            char* ep = nullptr;
-            const f64 dv = std::strtod(tok.c_str(), &ep);
-            if (!ep || ep != tok.c_str() + tok.size() || !std::isfinite(dv)) return false;
-            out.n = dv;
-            std::ostringstream no;
-            no.precision(std::numeric_limits<f64>::max_digits10);
-            no << dv;
-            out.s = no.str();
-            return true;
-        }
-        return false;
-    };
-    outRoot = SimpleJson{};
-    ws();
-    if (src.empty() || !parseVal(parseVal, outRoot, 0)) return false;
-    ws();
-    return pos == src.size();
-}
-
-std::string canonicalizeJsonText(std::string_view src) {
-    if (src.empty()) return "";
-    SimpleJson root{};
-    if (!parseSimpleJson(src, root)) return std::string(src);
-    auto serialize = [](auto& self, const SimpleJson& v, std::ostringstream& oss) -> void {
-        switch (v.k) {
-        case SimpleJson::K::Null: oss << "null"; break;
-        case SimpleJson::K::Bool: oss << (v.b ? "true" : "false"); break;
-        case SimpleJson::K::Num:  oss << v.s; break;
-        case SimpleJson::K::Str:  oss << jsonEscapeStr(v.s); break;
-        case SimpleJson::K::Arr:
-            oss << "[";
-            for (size_t i = 0; i < v.a.size(); ++i) { if (i > 0) oss << ","; self(self, v.a[i], oss); }
-            oss << "]";
-            break;
-        case SimpleJson::K::Obj: {
-            std::vector<size_t> idx(v.o.size());
-            for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
-            std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return v.o[a].first < v.o[b].first; });
-            oss << "{";
-            for (size_t i = 0; i < idx.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(v.o[idx[i]].first) << ":";
-                self(self, v.o[idx[i]].second, oss);
-            }
-            oss << "}";
-            break;
-        }
-        }
-    };
-    std::ostringstream oss;
-    serialize(serialize, root, oss);
-    return oss.str();
 }
 
 std::string sha256Hex(const u8* data, size_t len) {
@@ -572,31 +343,31 @@ static const fields::NativeParamSpec* sceneParam(std::string_view type, std::str
     return nullptr;
 }
 
-bool validateCanonicalParams(std::string_view typeName, const SimpleJson& params, std::string& outErr) {
+bool validateCanonicalParams(std::string_view typeName, const FrameValue& params, std::string& outErr) {
     using namespace fields;
     const auto type = sceneParamType(typeName);
-    for (const auto& [key, value] : params.o) {
+    for (const auto& [key, value] : params.objectVal) {
         const auto* spec = sceneParam(type, key);
         if (!spec) {
             outErr = "Unknown " + std::string(typeName) + " parameter: " + key;
             return false;
         }
-        if (spec->kind == ValueKind::Number && value.k == SimpleJson::K::Num) {
+        if (spec->kind == ValueKind::Number && value.kind == FrameValue::Kind::Double) {
             const auto flags = spec->flags;
             if (validateNumericValue(flags & kFieldHasMin, spec->minVal, flags & kFieldHasMax,
-                                     spec->maxVal, flags & kFieldIsInteger, value.n) != FieldStatus::Ok) {
+                                     spec->maxVal, flags & kFieldIsInteger, value.dblVal) != FieldStatus::Ok) {
                 outErr = "Parameter outside declared range: " + key;
                 return false;
             }
-        } else if (spec->kind == ValueKind::Boolean && value.k == SimpleJson::K::Bool) {
+        } else if (spec->kind == ValueKind::Boolean && value.kind == FrameValue::Kind::Bool) {
             continue;
         } else if ((spec->kind == ValueKind::String || spec->kind == ValueKind::Enum) &&
-                   value.k == SimpleJson::K::Str && validateParamStringUtf8(value.s)) {
+                   value.kind == FrameValue::Kind::String && validateParamStringUtf8(value.strVal)) {
             // Hardware size depends on the final family. Its catalog also
             // checks the type and bolt length together before publication.
-            if ((!spec->staticChoices.empty() && !std::ranges::contains(spec->staticChoices, value.s)) ||
+            if ((!spec->staticChoices.empty() && !std::ranges::contains(spec->staticChoices, value.strVal)) ||
                 ((spec->flags & kFieldDynCarPreset) != 0u &&
-                 !std::ranges::contains(parametric::carPaintPresets(), value.s, &parametric::CarPaintPreset::name))) {
+                 !std::ranges::contains(parametric::carPaintPresets(), value.strVal, &parametric::CarPaintPreset::name))) {
                 outErr = "Invalid choice for " + key;
                 return false;
             }
@@ -608,34 +379,29 @@ bool validateCanonicalParams(std::string_view typeName, const SimpleJson& params
     return true;
 }
 
-std::vector<f64> parseFlatNumbers(std::string_view text) {
-    size_t l = 0, r = text.size();
-    while (l < r && std::isspace(static_cast<unsigned char>(text[l]))) ++l;
-    while (r > l && std::isspace(static_cast<unsigned char>(text[r - 1]))) --r;
-    if (l >= r) return {};
-    const std::string_view trimmed = text.substr(l, r - l);
+std::vector<f64> ValueArgument::numbers() const {
+    const auto& root = value();
     std::vector<f64> out;
-    if (trimmed[0] == '[') {
-        SimpleJson root{};
-        if (!parseSimpleJson(trimmed, root) || root.k != SimpleJson::K::Arr) return {};
-        auto flatten = [&](auto& self, const SimpleJson& node, int depth) -> bool {
+    if (root.kind == FrameValue::Kind::Array) {
+        out.reserve(root.arrayVal.size());
+        const auto flatten = [&](auto& self, const FrameValue& node, int depth) -> bool {
             if (depth > 16) return false;
-            if (node.k == SimpleJson::K::Num) {
-                if (!std::isfinite(node.n)) return false;
-                out.push_back(node.n);
+            if (node.kind == FrameValue::Kind::Double && std::isfinite(node.dblVal)) {
+                out.push_back(node.dblVal);
                 return true;
             }
-            if (node.k == SimpleJson::K::Arr) {
-                for (const auto& el : node.a) {
-                    if (!self(self, el, depth + 1)) return false;
-                }
-                return true;
-            }
-            return false;
+            if (node.kind != FrameValue::Kind::Array) return false;
+            for (const auto& el : node.arrayVal)
+                if (!self(self, el, depth + 1)) return false;
+            return true;
         };
         if (!flatten(flatten, root, 0)) return {};
         return out;
     }
+    if (!text_) return {};
+    std::string_view trimmed = *text_;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.remove_prefix(1);
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.remove_suffix(1);
     // Strict plain finite decimal list (e.g. "42" or "0.2,0.3" or "10 20 30"):
     // reject any stray characters, hex floats, NaN/Inf, or empty/trailing commas.
     size_t i = 0;
@@ -684,89 +450,6 @@ std::vector<f64> parseFlatNumbers(std::string_view text) {
         if (!sawComma && i == sepStart) return {};       // trailing garbage attached to number
     }
     return out;
-}
-
-std::vector<std::string> parseJsonStringList(std::string_view json) {
-    std::vector<std::string> out;
-    size_t i = 0;
-    while (i < json.size()) {
-        if (json[i] == '"') {
-            ++i;
-            std::string s;
-            while (i < json.size() && json[i] != '"') {
-                if (json[i] == '\\' && i + 1 < json.size()) { ++i; s.push_back(json[i++]); }
-                else s.push_back(json[i++]);
-            }
-            if (i < json.size() && json[i] == '"') ++i;
-            out.push_back(std::move(s));
-        } else {
-            ++i;
-        }
-    }
-    return out;
-}
-
-bool extractJsonNumberField(std::string_view json, std::string_view key, f64& outVal) {
-    const std::string pat = "\"" + std::string(key) + "\"";
-    size_t p = json.find(pat);
-    if (p == std::string_view::npos) return false;
-    p = json.find(':', p + pat.size());
-    if (p == std::string_view::npos) return false;
-    ++p;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    if (p >= json.size()) return false;
-    std::string tail(json.substr(p));
-    char* end = nullptr;
-    const f64 v = std::strtod(tail.c_str(), &end);
-    if (end == tail.c_str() || !std::isfinite(v)) return false;
-    outVal = v;
-    return true;
-}
-
-bool extractJsonStringField(std::string_view json, std::string_view key, std::string& outVal) {
-    const std::string pat = "\"" + std::string(key) + "\"";
-    size_t p = json.find(pat);
-    if (p == std::string_view::npos) return false;
-    p = json.find(':', p + pat.size());
-    if (p == std::string_view::npos) return false;
-    ++p;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    if (p >= json.size() || json[p] != '"') return false;
-    ++p;
-    outVal.clear();
-    while (p < json.size() && json[p] != '"') {
-        if (json[p] == '\\' && p + 1 < json.size()) {
-            ++p;
-            const char esc = json[p++];
-            switch (esc) {
-                case 'n':  outVal.push_back('\n'); break;
-                case 'r':  outVal.push_back('\r'); break;
-                case 't':  outVal.push_back('\t'); break;
-                case 'b':  outVal.push_back('\b'); break;
-                case 'f':  outVal.push_back('\f'); break;
-                case '"':  outVal.push_back('"');  break;
-                case '\\': outVal.push_back('\\'); break;
-                case '/':  outVal.push_back('/');  break;
-                default:   outVal.push_back(esc);  break;
-            }
-        } else {
-            outVal.push_back(json[p++]);
-        }
-    }
-    return true;
-}
-
-bool extractJsonBoolField(std::string_view json, std::string_view key, bool& outVal) {
-    const std::string pat = "\"" + std::string(key) + "\"";
-    size_t p = json.find(pat);
-    if (p == std::string_view::npos) return false;
-    p = json.find(':', p + pat.size());
-    if (p == std::string_view::npos) return false;
-    ++p;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    if (json.substr(p, 4) == "true")  { outVal = true;  return true; }
-    if (json.substr(p, 5) == "false") { outVal = false; return true; }
-    return false;
 }
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx) {

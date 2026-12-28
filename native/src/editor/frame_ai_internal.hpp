@@ -44,30 +44,39 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 
 namespace frame::editor::ai_detail {
 
 void appendJsonNumber(std::string& out, f64 value, int precision = std::numeric_limits<f64>::max_digits10);
 std::string objectType(const SceneStore& scene, EntityId id, const hash::FrameValue* plugin);
 
-struct MiniJson {
-    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
-    bool bVal = false;
-    f64  nVal = 0.0;
-    std::string sVal;
-    std::string raw;
-    std::vector<MiniJson> arr;
-    std::vector<std::pair<std::string, MiniJson>> obj;
-    const MiniJson* get(std::string_view k) const {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& [key, val] : obj) if (key == k) return &val;
-        return nullptr;
-    }
-};
-bool parseMiniJsonValue(std::string_view src, MiniJson& out);
+using hash::FrameValue;
 
-enum class JsonNumbers { Double, Author };
-hash::FrameValue jsonFrameValue(const MiniJson& value, JsonNumbers numbers = JsonNumbers::Double);
+// A structured parameter borrows the external decoder's tree. The old
+// direct bus also accepts a literal string, decoded once on that path.
+class ValueArgument {
+    FrameValue* borrowed_ = nullptr;
+    std::unique_ptr<FrameValue> decoded_;
+    const std::string* text_ = nullptr;
+public:
+    ValueArgument(const CommandArgs& args, const std::string& key);
+    explicit ValueArgument(const CommandArg& arg);
+    explicit operator bool() const { return borrowed_ || text_; }
+    const std::string* literal() const { return text_; }
+    bool emptyText() const { return text_ && text_->empty(); }
+    const FrameValue& value() const &;
+    // Batch binding, legacy morph and author number normalization can edit request storage.
+    FrameValue* request() const { return borrowed_ ? borrowed_ : decoded_.get(); }
+    const FrameValue& value() const && = delete;
+    std::vector<f64> numbers() const;
+};
+
+bool decodeArgumentText(std::string_view src, FrameValue& out);
+void normalizeAuthorNumbers(FrameValue& value);
+FrameValue authorValue(FrameValue value);
+bool exactIndex(const FrameValue& value, i64& out);
+bool integerList(const FrameValue& value, std::vector<i64>& out);
 
 std::optional<std::string> frameValueJson(const hash::FrameValue& value);
 
@@ -77,41 +86,12 @@ std::optional<size_t> wellFormedUtf16Length(std::string_view text);
 
 bool authorId(std::string_view id);
 
-bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> allowed);
+bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed);
 
-bool validAuthorJson(const MiniJson& value, std::string& error);
+bool validAuthorValue(const FrameValue& value, std::string& error);
 
 
 std::string toLowerCopy(std::string_view s);
-
-// Lightweight WASM-clean JSON DOM parser for strict validation & canonical signatures
-struct SimpleJson {
-    enum class K : u8 { Null, Bool, Num, Str, Arr, Obj };
-    K k = K::Null;
-    bool b = false;
-    f64  n = 0.0;
-    std::string s;
-    std::vector<SimpleJson> a;
-    std::vector<std::pair<std::string, SimpleJson>> o;
-
-    const SimpleJson* find(std::string_view key) const {
-        if (k != K::Obj) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
-    bool asExactInt(i64& out) const {
-        if (k != K::Num || !std::isfinite(n)) return false;
-        const f64 r = std::round(n);
-        if (std::abs(n - r) > 1e-9 || r < -9e15 || r > 9e15) return false;
-        out = static_cast<i64>(r);
-        return true;
-    }
-};
-
-bool parseSimpleJson(std::string_view src, SimpleJson& outRoot);
-
-// Canonical key-sorted JSON serializer for semantic idempotency signatures (P03, WASM-clean)
-std::string canonicalizeJsonText(std::string_view src);
 
 std::string sha256Hex(const u8* data, size_t len);
 
@@ -128,17 +108,7 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 bool& outAllFinite,
                                 bool& outIndicesValid);
 
-bool validateCanonicalParams(std::string_view typeName, const SimpleJson& params, std::string& outErr);
-
-std::vector<f64> parseFlatNumbers(std::string_view text);
-
-std::vector<std::string> parseJsonStringList(std::string_view json);
-
-bool extractJsonNumberField(std::string_view json, std::string_view key, f64& outVal);
-
-bool extractJsonStringField(std::string_view json, std::string_view key, std::string& outVal);
-
-bool extractJsonBoolField(std::string_view json, std::string_view key, bool& outVal);
+bool validateCanonicalParams(std::string_view typeName, const FrameValue& params, std::string& outErr);
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
 
@@ -161,6 +131,10 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                                      f64 yCss,
                                      SplinePick purpose);
 
+struct CollabFailure {
+    std::string code, message;
+};
+
 struct CollabRequestRecord {
     std::string signature;
     std::string name;
@@ -168,7 +142,7 @@ struct CollabRequestRecord {
     std::string finalDocumentId; // Empty when unchanged.
     i64         startedAtMs  = 0;
     i64         finishedAtMs = 0;
-    std::string errorJson;
+    std::shared_ptr<const CollabFailure> error;
     std::string resultJson;
     bool        resultAvailable = true;
     size_t      payloadBytes = 0;
@@ -201,7 +175,20 @@ struct CollabEvent {
     std::string documentId;
     std::string sessionId;
     std::string toSessionId;
-    std::string extraJson; // key-value pairs appended inside event object
+    struct Participant { std::string name, task; };
+    struct Departure { std::string reason; };
+    struct Replaced { size_t released; };
+    struct Observed { std::string epoch; u64 revision; };
+    struct Command {
+        std::string name, request, code;
+        std::vector<std::string> targets;
+    };
+    struct Claimed { std::string id, task; size_t count; std::vector<std::string> roots; };
+    struct Released { size_t count; std::vector<std::string> claims; };
+    struct Message { std::string text; };
+    struct Request { std::string id, name; std::shared_ptr<const CollabFailure> error; };
+    using Detail = std::variant<Participant, Departure, Replaced, Observed, Command, Claimed, Released, Message, Request>;
+    Detail detail;
 };
 
 struct FrameAiSessionState {
@@ -405,41 +392,6 @@ inline auto makeResolveEditableSpline(SceneStore& scene) {
         }
         return own ? std::pair<EntityId, const SplineNodeData*>{id, own}
                    : std::pair<EntityId, const SplineNodeData*>{EntityId::invalid(), nullptr};
-    };
-}
-
-inline auto makeParseStrictJsonIntArray() {
-    return [](std::string_view inner, std::vector<i64>& out) -> bool {
-        out.clear();
-        size_t i = 0;
-        auto skipWs = [&]() {
-            while (i < inner.size() && std::isspace(static_cast<unsigned char>(inner[i]))) ++i;
-        };
-        skipWs();
-        if (i >= inner.size()) return true;
-        while (i < inner.size()) {
-            skipWs();
-            if (i >= inner.size()) return false;
-            const size_t start = i;
-            if (inner[i] == '-') ++i;
-            const size_t digStart = i;
-            while (i < inner.size() && std::isdigit(static_cast<unsigned char>(inner[i]))) ++i;
-            if (i == digStart) return false;
-            const size_t endTok = i;
-            skipWs();
-            if (i < inner.size() && inner[i] != ',') return false;
-            const std::string tok(inner.substr(start, endTok - start));
-            char* ep = nullptr;
-            const long long v = std::strtoll(tok.c_str(), &ep, 10);
-            if (!ep || *ep != '\0') return false;
-            out.push_back(static_cast<i64>(v));
-            if (i < inner.size()) {
-                ++i;
-                skipWs();
-                if (i >= inner.size()) return false;
-            }
-        }
-        return true;
     };
 }
 

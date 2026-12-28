@@ -22873,9 +22873,11 @@ static void testPortableUngroup(JobSystem& jobs) {
                 {"whole", ArgType::Any, true}, {"again", ArgType::String, true}}},
             [&](const CommandArgs& args) {
                 const auto* value = CommandBus::getArg<std::string>(args, "text");
-                const auto* whole = CommandBus::getArg<std::string>(args, "whole");
+                const auto* whole = CommandBus::getArg<CommandValue>(args, "whole");
+                const auto* message = whole ? whole->get().findKey("message") : nullptr;
                 const auto* again = CommandBus::getArg<std::string>(args, "again");
-                bound = value && *value == "123" && whole && *whole == R"({"message":"123"})" &&
+                bound = value && *value == "123" && message && whole->get().objectVal.size() == 1 &&
+                        message->kind == frame::hash::FrameValue::Kind::String && message->strVal == *value &&
                         again && *again == *value;
                 return CommandResult{bound, "Checked"};
             });
@@ -25197,16 +25199,16 @@ static void testU3sDistantSplineGenerators(JobSystem& jobs) {
 // Records have their own revision and can precede the envelope revision.
 static std::pair<std::string, std::string> authorResponseVersion(std::string_view response) {
     using namespace editor::ai_detail;
-    MiniJson reply, body;
-    const auto* message = parseMiniJsonValue(response, reply) ? reply.get("message") : nullptr;
-    const bool parsed = message && message->kind == MiniJson::Kind::String && parseMiniJsonValue(message->sVal, body);
-    const auto* data = parsed ? body.get("data") : nullptr;
-    const auto* epoch = body.get("epoch");
-    const auto* revision = data ? data->get("revision") : nullptr;
-    const bool valid = epoch && epoch->kind == MiniJson::Kind::String && revision && revision->kind == MiniJson::Kind::Number;
+    FrameValue reply, body;
+    const auto* message = decodeArgumentText(response, reply) ? reply.findKey("message") : nullptr;
+    const bool parsed = message && message->kind == FrameValue::Kind::String && decodeArgumentText(message->strVal, body);
+    const auto* data = parsed ? body.findKey("data") : nullptr;
+    const auto* epoch = body.findKey("epoch");
+    const auto* revision = data ? data->findKey("revision") : nullptr;
+    const bool valid = epoch && epoch->kind == FrameValue::Kind::String && revision && revision->kind == FrameValue::Kind::Double;
     CHECK(valid, "Author response contains epoch and data.revision");
     if (!valid) return {};
-    return {epoch->sVal, revision->raw};
+    return {epoch->strVal, std::to_string(static_cast<u64>(revision->dblVal))};
 }
 
 #if defined(_MSC_VER)

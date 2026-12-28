@@ -41,7 +41,6 @@ let commandCore;
 function environment(){
  const hooks={time:1000,wait:null,effects:0};
  const code=`
- ${keySource}
  const nodes=[{id:'a',nativeHash:input.A,parent:null},{id:'b',nativeHash:input.B,parent:'a'},{id:'c',nativeHash:input.C,parent:null}],tools=new Map(),copy=structuredClone;
  const FrameAuthorData={documentToken:'document-1',epoch:'epoch-1',generation:0,ready:true};
  let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null;
@@ -58,12 +57,13 @@ function environment(){
  register('scene.new',()=>{FrameAuthorData.documentToken='document-'+crypto.randomUUID();FrameAuthorData.epoch=crypto.randomUUID();FrameAuthorData.generation=0;return {new:true};});
  register('scene.fail',()=>{throw Object.assign(Error('fixture failure'),{code:'FIXTURE'});});
  register('scene.large',()=>{hooks.effects++;return 'x'.repeat(300000);});
+ ${extractFunction(html,'frameJsonStringBytes')}
  ${replaceCode(extractFunction(html,'createFrameCollaboration'),'clock=Date.now','clock=()=>hooks.time')}
  ${extractFunction(aiSource,'call')}
  ${fragment('const collaboration=createFrameCollaboration(', 'const listTools=')}
  return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v,descriptor:tools.get('collab.run'),hints:collaboration.wrap('scene.hints',false,()=>{})};
  `;
- return {...new Function('input','hooks','crypto','FrameWasmCore',code)({A,B,C},hooks,webcrypto,commandCore),hooks};
+ return {...new Function('input','hooks','crypto','FrameWasmCore','FrameValue',code)({A,B,C},hooks,webcrypto,commandCore,nativeCodec.values),hooks};
 }
 
 async function collaborationChecks(){
@@ -73,6 +73,17 @@ async function collaborationChecks(){
  const join=async(e,name='Chat',ttlSeconds=1800)=>(await e.call('collab.join',{name,ttlSeconds})).participant.id;
  const run=(e,session,id,name='scene.update',args={id:A,name:id},extra={})=>e.call('collab.run',{session,requestId:id,name,args,...extra});
 
+ await check('FrameValue request bytes match the native command decoder and preserve dictionary order',async()=>{
+  const input={'\u{10000}':-0,'\ue000':'op',a:[1,1.25,Number.MIN_VALUE]};
+  const bytes=v=>nativeCodec.values.encode(['op',v,null,undefined],null,true);
+  assert.deepEqual([...bytes(input)],[9,4,7,2,111,112,10,3,7,1,97,13,3,0,0,0,0,0,0,240,63,0,0,0,0,0,0,244,63,
+   1,0,0,0,0,0,0,0,7,3,238,128,128,8,0,7,4,240,144,128,128,6,0,0,0,0,0,0,0,128,0,1]);
+  assert.deepEqual(bytes({a:input.a,'\ue000':'op','\u{10000}':-0}),bytes(input));
+  assert.notDeepEqual(bytes({...input,'\u{10000}':0}),bytes(input));
+  assert.deepEqual(Object.keys(input),['\u{10000}','\ue000','a']);
+  const cycle={};cycle.cycle=cycle;
+  for(const bad of [cycle,{x:undefined},{x:Infinity},{x:[1,2,NaN]},{f:()=>{}},new Uint8Array()])assert.throws(()=>bytes(bad));
+ });
  await check('G18 shared collab.run schema preserves coordination and strict optional preconditions',async()=>{
   const e=environment(),a=await join(e),d=e.descriptor;
   const text=maxLength=>({type:'string',maxLength});
@@ -1058,7 +1069,7 @@ export async function sceneProgramRuntimeChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const source=extractFunction(html,'createSceneProgramRuntime');
+const source=extractFunction(html,'frameJsonStringBytes')+'\n'+extractFunction(html,'createSceneProgramRuntime');
 const createSceneProgramRuntime=Function(keySource+'\n'+source+'\nreturn createSceneProgramRuntime;')();
 const elapsed=()=>performance.now();
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -1182,6 +1193,18 @@ await test('hung Worker cooperative stop stays pending, forced termination cance
 });
 await test('document replacement promptly terminates Workers and blocks old activations',async()=>{
   const p=plan('document','export function activate(ctx){return {exports:{write:()=>ctx.call("fields.write",{})}};}',{context:'worker:document'}),h=harness([p]);await completed(h.runtime,h.runtime.start(p));let release;h.hold=new Promise(resolve=>release=resolve);const pending=h.runtime.invokeDirect({...p,method:'write'});const rejection=rejects(()=>pending,'CONTEXT_TERMINATED');await delay(10);h.document={token:'next-document',ready:false};h.runtime.reconcile();release();await rejection;await delay(5);equal(h.calls.length,0);equal(h.runtime.status().contexts.length,0);equal(h.runtime.status().instances.length,0);h.runtime.dispose();
+});
+await test('program result limit counts quoted UTF-8, keys, separators and finite numbers exactly',async()=>{
+  const payload={'a\\\n🧭':[true,null,false,-0,1e-9,1e21,'"\u0000\b\t\f\r\n\u000b\ud800\u07ff\u0800']};
+  const remaining=65536-Buffer.byteLength(JSON.stringify({...payload,tail:''}));
+  const p=plan('bytes','export const sized=n=>({...'+JSON.stringify(payload)+',tail:"x".repeat(n)})'),h=harness([p]);
+  await completed(h.runtime,h.runtime.start(p));
+  const invoke=n=>h.runtime.invoke({...p,method:'sized',args:[n]});
+  const exact=await done(h.runtime,invoke(remaining));
+  equal(exact.state,'completed');
+  equal(Buffer.byteLength(JSON.stringify(exact.result)),65536);
+  equal((await done(h.runtime,invoke(remaining+1))).error.code,'RESULT_LIMIT');
+  h.runtime.dispose();
 });
 await test('bounded jobs/results and correct idle status',async()=>{
   const p=plan('bounded','export const value=()=>3; export const huge=()=>"x".repeat(70000);'),h=harness([p]);await completed(h.runtime,h.runtime.start(p));equal((await done(h.runtime,h.runtime.invoke({...p,method:'huge'}))).error.code,'RESULT_LIMIT');

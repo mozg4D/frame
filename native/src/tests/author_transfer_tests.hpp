@@ -7,12 +7,12 @@ static void setFixtureRefs(AuthorRecord& record, const std::vector<std::string>&
     hash::FrameValue values;
     values.kind = hash::FrameValue::Kind::Array;
     for (const auto& ref : refs) {
-        MiniJson item;
-        if (!parseMiniJsonValue(ref, item)) {
+        FrameValue item;
+        if (!decodeArgumentText(ref, item)) {
             CHECK(false, "Malformed reference fixture");
             return;
         }
-        values.arrayVal.push_back(jsonFrameValue(item, JsonNumbers::Author));
+        values.arrayVal.push_back(authorValue(item));
     }
     if (!hash::encodeFrameValue(values, record.rawRefsValue)) CHECK(false, "Encode reference fixture");
 }

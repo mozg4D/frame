@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {batchData,batchReplacement,batchCancellation,conflictingInputs,invalidBatchInputs,invalidDirectInputs,make} from './batch-references.mjs';
 import {authorRuntime, frameWasm, html} from './scene-data-runtime.mjs';
 import {extractBetween, extractFunction, extractStatement} from './source-extract.mjs';
-import {keySource} from './hash-codec-fixture.mjs';
+import {FrameValue} from './hash-codec-fixture.mjs';
 
 const ai = extractFunction(html, 'initializeFrameAI');
 const header=await readFile(new URL('../native/src/editor/command_service.hpp',import.meta.url),'utf8');
@@ -44,8 +44,7 @@ const reset=()=>{
   return {new:true};
 };
 const hooks={};
-const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','nodes','hooks',`
-  ${keySource}
+const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','nodes','hooks','FrameValue',`
   const {FrameAuthorData,FrameFields}=runtime, tools=new Map(), copy=structuredClone;
   const api={transforming:false}, heldPointers=new Set(), scene={}, docs={get:()=>({version:'d:0'})};
   const window={dispatchEvent(e){hooks.listener?.(e.detail);}};
@@ -60,10 +59,11 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   ${extractStatement(ai,"register('scene.create'")}
   ${extractStatement(ai,"register('scene.update'")}
   register('scene.new',reset);
+  ${extractFunction(html,'frameJsonStringBytes')}
   ${extractFunction(html,'createFrameCollaboration')}
   ${part('const collaboration=createFrameCollaboration(', 'const listTools=')}
   return {call,preflightBatch};
-`)(frameWasm,runtime,reset,nodes,hooks);
+`)(frameWasm,runtime,reset,nodes,hooks,FrameValue);
 const raw = async(name,args)=>{
   try { return await call(name,args); }
   catch({code,message}) { return {ok:false,code,message}; }

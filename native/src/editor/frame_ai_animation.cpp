@@ -120,8 +120,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             else if (const auto* iv = CommandBus::getArg<i64>(args, "value")) vals.push_back(static_cast<f64>(*iv));
             else if (const auto* v3 = CommandBus::getArg<Vec3d>(args, "value")) {
                 vals = {v3->x, v3->y, v3->z};
-            } else if (const auto* s = CommandBus::getArg<std::string>(args, "value")) {
-                vals = parseFlatNumbers(*s);
+            } else if (const ValueArgument s{args, "value"}) {
+                vals = s.numbers();
             }
             if (vals.empty()) return {false, "value is required"};
             for (f64 v : vals) {
@@ -554,16 +554,16 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 }
             }
             std::vector<u32> nextAxes = state->curvesAxes;
-            if (const auto* aStr = CommandBus::getArg<std::string>(args, "axes"); aStr && !aStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*aStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+            if (const ValueArgument aStr{args, "axes"}; aStr && !aStr.emptyText()) {
+                const auto& arr = aStr.value();
+                if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
                     return {false, "axes must be a non-empty JSON array of channel indices"};
                 }
                 std::vector<u32> parsed;
                 std::unordered_set<u32> seen;
-                for (const auto& el : arr.a) {
+                for (const auto& el : arr.arrayVal) {
                     i64 iv = -1;
-                    if (!el.asExactInt(iv) || iv < 0 || static_cast<size_t>(iv) >= trackCount) {
+                    if (!exactIndex(el, iv) || iv < 0 || static_cast<size_t>(iv) >= trackCount) {
                         return {false, "Curves axis index out of range"};
                     }
                     const u32 idx = static_cast<u32>(iv);
@@ -890,8 +890,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const bool hasRemove = (CommandBus::getArg<bool>(args, "remove") && *CommandBus::getArg<bool>(args, "remove"));
-            const auto* triStr = CommandBus::getArg<std::string>(args, "triangles");
-            const bool hasTriangles = (triStr && !triStr->empty());
+            const ValueArgument triStr{args, "triangles"};
+            const bool hasTriangles = (triStr && !triStr.emptyText());
             const bool hasCells = args.contains("cells");
             if (hasRemove && (hasTriangles || hasCells)) {
                 return {false, "remove cannot be combined with cells or triangles", {}, "INVALID_ARGUMENT"};
@@ -925,7 +925,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 return {true, "{\"hasUV\":false}", id};
             }
             if (hasTriangles) {
-                const auto nums = parseFlatNumbers(*triStr);
+                const auto nums = triStr.numbers();
                 const size_t tc = before.indices.size() / 3u;
                 if (nums.size() != tc * 6u) {
                     return {false, "triangles requires exactly 6 * triangleCount finite UV floats"};
@@ -990,8 +990,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             const size_t tc = before.indices.size() / 3u;
             f64 tx = 0.0, ty = 0.0;
-            if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
-                const auto nums = parseFlatNumbers(*tStr);
+            if (const ValueArgument tStr{args, "translate"}; tStr && !tStr.emptyText()) {
+                const auto nums = tStr.numbers();
                 if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
                     !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
                     return {false, "UV translate requires [u, v] finite numbers in Float32 range", {}, "INVALID_ARGUMENT"};
@@ -999,8 +999,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 tx = nums[0]; ty = nums[1];
             }
             f64 sx = 1.0, sy = 1.0;
-            if (const auto* sStr = CommandBus::getArg<std::string>(args, "scale"); sStr && !sStr->empty()) {
-                const auto nums = parseFlatNumbers(*sStr);
+            if (const ValueArgument sStr{args, "scale"}; sStr && !sStr.emptyText()) {
+                const auto nums = sStr.numbers();
                 if (nums.size() == 2u) {
                     if (!std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
                         !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
@@ -1029,8 +1029,8 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             bool hasPivot = false;
             f64 pu = 0.5, pv = 0.5;
-            if (const auto* pStr = CommandBus::getArg<std::string>(args, "pivot"); pStr && !pStr->empty()) {
-                const auto nums = parseFlatNumbers(*pStr);
+            if (const ValueArgument pStr{args, "pivot"}; pStr && !pStr.emptyText()) {
+                const auto nums = pStr.numbers();
                 if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1])) {
                     return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
                 }
@@ -1047,18 +1047,18 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (args.contains("faces") && args.contains("cells")) {
                 return {false, "Specify either faces or cells, not both", {}, "INVALID_ARGUMENT"};
             }
-            if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
-                MiniJson fj{};
-                if (!parseMiniJsonValue(*fStr, fj) || fj.kind != MiniJson::Kind::Array) {
+            if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
+                const auto& fj = fStr.value();
+                if (fj.kind != FrameValue::Kind::Array) {
                     return {false, "faces must be an array of integer face indices", {}, "INVALID_ARGUMENT"};
                 }
                 std::vector<u8> seenF(tc, 0u);
-                selectedFaces.reserve(fj.arr.size());
-                for (const auto& el : fj.arr) {
-                    if (el.kind != MiniJson::Kind::Number || !std::isfinite(el.nVal) || std::floor(el.nVal) != el.nVal) {
+                selectedFaces.reserve(fj.arrayVal.size());
+                for (const auto& el : fj.arrayVal) {
+                    if (el.kind != FrameValue::Kind::Double || !std::isfinite(el.dblVal) || std::floor(el.dblVal) != el.dblVal) {
                         return {false, "Invalid face index in faces array", {}, "INVALID_ARGUMENT"};
                     }
-                    const i64 fi = static_cast<i64>(el.nVal);
+                    const i64 fi = static_cast<i64>(el.dblVal);
                     if (fi < 0 || static_cast<size_t>(fi) >= tc) {
                         return {false, "Invalid face index: " + std::to_string(fi), {}, "INVALID_ARGUMENT"};
                     }
@@ -1067,20 +1067,20 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                         selectedFaces.push_back(static_cast<u32>(fi));
                     }
                 }
-            } else if (const auto* cStr = CommandBus::getArg<std::string>(args, "cells"); cStr && !cStr->empty()) {
+            } else if (const ValueArgument cStr{args, "cells"}; cStr && !cStr.emptyText()) {
                 if (scene.kinds()[scene.toDense(id)] != EntityKind::SplinePatch || before.triCellIds.size() != tc) {
                     return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
                 }
-                MiniJson cj{};
-                if (!parseMiniJsonValue(*cStr, cj) || cj.kind != MiniJson::Kind::Array) {
+                const auto& cj = cStr.value();
+                if (cj.kind != FrameValue::Kind::Array) {
                     return {false, "cells must be an array of integer cell indices", {}, "INVALID_ARGUMENT"};
                 }
                 std::unordered_set<u32> wantCells;
-                for (const auto& el : cj.arr) {
-                    if (el.kind != MiniJson::Kind::Number || !std::isfinite(el.nVal) || std::floor(el.nVal) != el.nVal || el.nVal < 0.0) {
+                for (const auto& el : cj.arrayVal) {
+                    if (el.kind != FrameValue::Kind::Double || !std::isfinite(el.dblVal) || std::floor(el.dblVal) != el.dblVal || el.dblVal < 0.0) {
                         return {false, "Invalid cell index in cells array", {}, "INVALID_ARGUMENT"};
                     }
-                    wantCells.insert(static_cast<u32>(el.nVal));
+                    wantCells.insert(static_cast<u32>(el.dblVal));
                 }
                 std::unordered_set<u32> foundCells;
                 for (size_t fi = 0; fi < tc; ++fi) {

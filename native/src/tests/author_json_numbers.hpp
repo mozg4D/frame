@@ -63,9 +63,9 @@ template<class Check>
 void authorJsonNumbers(Check check) {
     using namespace editor::ai_detail;
     auto wire = [](std::string_view json) {
-        MiniJson value;
+        FrameValue value;
         std::vector<u8> bytes;
-        if (parseMiniJsonValue(json, value)) hash::encodeFrameValue(jsonFrameValue(value, JsonNumbers::Author), bytes);
+        if (decodeArgumentText(json, value)) hash::encodeFrameValue(authorValue(value), bytes);
         return bytes;
     };
     auto tag = [&](std::string_view json) {
@@ -87,21 +87,40 @@ void authorJsonNumbers(Check check) {
     check(wire("[1,2]") == std::vector<u8>{9, 2, 4, 1, 4, 2} &&
           wire("[1,false,-3,[1,2,3]]") == std::vector<u8>{9, 4, 4, 1, 2, 5, 2, 14, 3, 2, 4, 6},
           "G11-06 short and mixed JSON arrays keep scalar tags");
-    MiniJson plugin;
+    FrameValue plugin;
     std::vector<u8> bytes;
-    check(parseMiniJsonValue(R"({"v":[1,2,3]})", plugin) && hash::encodeFrameValue(jsonFrameValue(plugin), bytes) &&
+    check(decodeArgumentText(R"({"v":[1,2,3]})", plugin) && hash::encodeFrameValue(plugin, bytes) &&
           bytes.size() == 31 && bytes[5] == 13, "Plugin defaults retain Double elements");
+
+    // Same request projection as aiCollaborationCPU. Exercise a supplementary
+    // key, repeated string, a subnormal, a negative zero and an absent stamp.
+    {
+        FrameValue op, input, empty, absent;
+        op.kind = FrameValue::Kind::String;
+        op.strVal = "op";
+        absent.kind = FrameValue::Kind::Undefined;
+        std::vector<u8> key;
+        const FrameValue* fields[]{&op, &input, &empty, &absent};
+        check(decodeArgumentText(R"({"\ud800\udc00":-0,"\ue000":"op","a":[1,1.25,5e-324]})", input) &&
+              hash::encodeFrameValueKey(fields, key) && key == std::vector<u8>{
+                  9,4,7,2,111,112,10,3,7,1,97,13,3,0,0,0,0,0,0,240,63,0,0,0,0,0,0,244,
+                  63,1,0,0,0,0,0,0,0,7,3,238,128,128,8,0,7,4,240,144,128,128,6,0,0,0,0,0,0,0,128,0,1} &&
+              input.objectVal.back().first == "a", "Request key is ordered without changing document member order");
+        FrameValue repeated;
+        check(!decodeArgumentText(R"({"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"b":-0})", repeated),
+              "Wide inputs reject repeated keys across the small dictionary threshold");
+    }
 
     // Input, an API reply and a HASH record must use the same first-seen
     // string indices. Keep the caller's opaque keys and signed zero verbatim.
-    MiniJson raw;
-    if (!parseMiniJsonValue(R"([{"refs":[],"revision":0,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
+    FrameValue raw;
+    if (!decodeArgumentText(R"([{"refs":[],"revision":0,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
                             R"("name":"Test","kind":"opaque","payload":{"format":"x","version":1,)"
                             R"("data":{"z":-0,"a":1}}}])", raw)) {
         check(false, "G11-06 parse unordered record");
         return;
     }
-    auto rows = jsonFrameValue(raw, JsonNumbers::Author);
+    auto rows = authorValue(raw);
     const auto expected = wire(R"({"records":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"opaque",)"
                                R"("name":"Test","payload":{"data":{"z":-0,"a":1},"format":"x","version":1},)"
                                R"("refs":[],"revision":0}],"revision":1,"version":1})");
@@ -128,12 +147,12 @@ void authorJsonNumbers(Check check) {
                        R"("payload":{"format":"test.fmt","version":1,"data":{"a":"","b":"","v":[0)";
     for (size_t i = 1; i < 10000; ++i) json += ",0";
     json += "]}}}]}";
-    MiniJson parsed;
-    if (!parseMiniJsonValue(json, parsed)) {
+    FrameValue parsed;
+    if (!decodeArgumentText(json, parsed)) {
         check(false, "G11-06 parse author JSON");
         return;
     }
-    auto env = jsonFrameValue(parsed, JsonNumbers::Author);
+    auto env = authorValue(parsed);
     auto& record = env.findKeyMut("records")->arrayVal.front();
     auto& data = *record.findKeyMut("payload")->findKeyMut("data");
     auto& a = data.findKeyMut("a")->strVal;

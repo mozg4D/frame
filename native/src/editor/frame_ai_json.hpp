@@ -1,12 +1,15 @@
 #pragma once
 
 #include "core/text_encoding.hpp"
+#include "core/frame_value.hpp"
 #include "editor/command_validation.hpp"
 
 #include <cctype>
 #include <cmath>
+#include <charconv>
 #include <cstdlib>
 #include <string>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -15,46 +18,26 @@
 namespace frame::editor::ai_protocol {
 using argument::Kind;
 
-struct JsonVal;
-using JsonObj = std::vector<std::pair<std::string, JsonVal>>;
-using JsonArr = std::vector<JsonVal>;
+using hash::FrameValue;
 
-struct JsonVal {
-    using Kind = argument::Kind;
-    Kind        kind   = Kind::Null;
-    bool        bVal   = false;
-    uint32_t    isolated = 0;
-    double      nVal   = 0.0;
-    std::string sVal;
-    JsonArr     aVal;
-    JsonObj     oVal;
-
-    JsonVal* find(std::string_view key) {
-        return const_cast<JsonVal*>(std::as_const(*this).find(key));
-    }
-    const JsonVal* find(std::string_view key) const {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& [k, v] : oVal) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
-};
-
+// Decode straight into the request storage. The adapter keeps protocol-only
+// trivia out of the values passed to editor commands and FrameHash.
 class JsonParser {
 public:
     explicit JsonParser(std::string_view src) : src_(src) {}
 
-    bool parse(JsonVal& out) {
+    bool parse(FrameValue& out, uint32_t* isolated = nullptr) {
         skipWs();
         if (!parseValue(out, 0)) return false;
         skipWs();
-        return pos_ == src_.size();
+        if (isolated) *isolated = isolated_;
+        return pos_ == src_.size() && (isolated || !isolated_);
     }
 
 private:
     std::string_view src_;
     size_t           pos_ = 0;
+    uint32_t         isolated_ = 0;
 
     void skipWs() {
         // JSON admits exactly these four whitespace bytes, not locale-dependent C whitespace.
@@ -62,17 +45,23 @@ private:
                (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n')) ++pos_;
     }
 
-    bool parseValue(JsonVal& out, int depth) {
+    bool parseValue(FrameValue& out, int depth) {
         if (depth > 32) return false;
         skipWs();
         if (pos_ >= src_.size()) return false;
         const char c = src_[pos_];
         if (c == '{') return parseObject(out, depth + 1);
         if (c == '[') return parseArray(out, depth + 1);
-        if (c == '"') { out.kind = JsonVal::Kind::String; return parseString(out.sVal, &out.isolated); }
-        if (c == 't' && src_.substr(pos_, 4) == "true")  { pos_ += 4; out.kind = JsonVal::Kind::Bool; out.bVal = true;  return true; }
-        if (c == 'f' && src_.substr(pos_, 5) == "false") { pos_ += 5; out.kind = JsonVal::Kind::Bool; out.bVal = false; return true; }
-        if (c == 'n' && src_.substr(pos_, 4) == "null")  { pos_ += 4; out.kind = JsonVal::Kind::Null; return true; }
+        if (c == '"') {
+            out.kind = FrameValue::Kind::String;
+            uint32_t isolated = 0;
+            if (!parseString(out.strVal, &isolated)) return false;
+            isolated_ += isolated;
+            return true;
+        }
+        if (c == 't' && src_.substr(pos_, 4) == "true")  { pos_ += 4; out.kind = FrameValue::Kind::Bool; out.boolVal = true;  return true; }
+        if (c == 'f' && src_.substr(pos_, 5) == "false") { pos_ += 5; out.kind = FrameValue::Kind::Bool; out.boolVal = false; return true; }
+        if (c == 'n' && src_.substr(pos_, 4) == "null")  { pos_ += 4; out.kind = FrameValue::Kind::Null; return true; }
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parseNumber(out);
         return false;
     }
@@ -128,7 +117,7 @@ private:
         return false;
     }
 
-    bool parseNumber(JsonVal& out) {
+    bool parseNumber(FrameValue& out) {
         const size_t start = pos_;
         if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
         auto digit = [](char c) { return c >= '0' && c <= '9'; };
@@ -151,26 +140,29 @@ private:
             if (pos_ >= src_.size() || !digit(src_[pos_])) return false;
             while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
         }
-        const std::string sub(src_.substr(start, pos_ - start));
+        const auto token = src_.substr(start, pos_ - start);
+        const auto end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, out.dblVal);
+        out.kind = FrameValue::Kind::Double;
+        if (parsed.ec == std::errc{}) return parsed.ptr == end && std::isfinite(out.dblVal);
+        // Underflow is a valid JSON number. Preserve the previous signed zero.
+        if (parsed.ec != std::errc::result_out_of_range) return false;
+        const std::string sub(token);
         char* endPtr = nullptr;
         const double v = std::strtod(sub.c_str(), &endPtr);
         if (!endPtr || endPtr != sub.c_str() + sub.size() || !std::isfinite(v)) return false;
-        out.kind = JsonVal::Kind::Number;
-        out.nVal = v;
+        out.dblVal = v;
         return true;
     }
 
-    bool parseArray(JsonVal& out, int depth) {
+    bool parseArray(FrameValue& out, int depth) {
         ++pos_; // '['
-        out.kind = JsonVal::Kind::Array;
-        out.aVal.clear();
+        out.kind = FrameValue::Kind::Array;
+        out.arrayVal.clear();
         skipWs();
         if (pos_ < src_.size() && src_[pos_] == ']') { ++pos_; return true; }
         while (pos_ < src_.size()) {
-            JsonVal elem{};
-            if (!parseValue(elem, depth)) return false;
-            out.isolated += elem.isolated;
-            out.aVal.push_back(std::move(elem));
+            if (!parseValue(out.arrayVal.emplace_back(), depth)) return false;
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
             if (pos_ < src_.size() && src_[pos_] == ']') { ++pos_; return true; }
@@ -179,25 +171,33 @@ private:
         return false;
     }
 
-    bool parseObject(JsonVal& out, int depth) {
+    bool parseObject(FrameValue& out, int depth) {
         ++pos_; // '{'
-        out.kind = JsonVal::Kind::Object;
-        out.oVal.clear();
-        std::unordered_set<std::string> keys;
+        out.kind = FrameValue::Kind::Object;
+        out.objectVal.clear();
+        std::optional<std::unordered_set<std::string>> keys;
         skipWs();
         if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
         while (pos_ < src_.size()) {
             skipWs();
             std::string key;
             if (!parseString(key)) return false;
-            if (!keys.insert(key).second) return false;
+            // Avoid allocating a hash table for small command objects.
+            constexpr size_t scanLimit = 8;
+            if (out.objectVal.size() < scanLimit) {
+                if (out.findKey(key)) return false;
+            } else {
+                if (!keys) {
+                    keys.emplace();
+                    for (const auto& field : out.objectVal) keys->insert(field.first);
+                }
+                if (!keys->insert(key).second) return false;
+            }
             skipWs();
             if (pos_ >= src_.size() || src_[pos_] != ':') return false;
             ++pos_;
-            JsonVal val{};
-            if (!parseValue(val, depth)) return false;
-            out.isolated += val.isolated;
-            out.oVal.emplace_back(std::move(key), std::move(val));
+            auto& field = out.objectVal.emplace_back(std::move(key), FrameValue{});
+            if (!parseValue(field.second, depth)) return false;
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
             if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
@@ -219,14 +219,14 @@ inline bool withinStringLimit(std::string_view text, size_t limit) {
     return true;
 }
 
-inline bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool legacy) {
-    if (legacy && v.kind == JsonVal::Kind::String && v.sVal.starts_with("$ref:")) {
-        outSpec = std::string_view(v.sVal).substr(5);
+inline bool extractRefSpec(const FrameValue& v, std::string_view& outSpec, bool legacy) {
+    if (legacy && v.kind == FrameValue::Kind::String && v.strVal.starts_with("$ref:")) {
+        outSpec = std::string_view(v.strVal).substr(5);
         return true;
     }
-    if (v.kind == JsonVal::Kind::Object && v.oVal.size() == 1u &&
-        v.oVal[0].first == "$ref" && v.oVal[0].second.kind == JsonVal::Kind::String) {
-        outSpec = v.oVal[0].second.sVal;
+    if (v.kind == FrameValue::Kind::Object && v.objectVal.size() == 1u &&
+        v.objectVal[0].first == "$ref" && v.objectVal[0].second.kind == FrameValue::Kind::String) {
+        outSpec = v.objectVal[0].second.strVal;
         if (legacy && outSpec.starts_with("$ref:")) outSpec.remove_prefix(5);
         return true;
     }
@@ -234,26 +234,38 @@ inline bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool leg
 }
 
 struct JsonInput {
-    const JsonVal& value;
+    const FrameValue& value;
     bool deferRefs, legacy;
-    Kind kind() const { return value.kind; }
+    Kind kind() const {
+        using K = FrameValue::Kind;
+        switch (value.kind) {
+        case K::Null:   return Kind::Null;
+        case K::Bool:   return Kind::Bool;
+        case K::Int:
+        case K::Double: return Kind::Number;
+        case K::String: return Kind::String;
+        case K::Array:  return Kind::Array;
+        case K::Object: return Kind::Object;
+        default:        return Kind::Unsupported;
+        }
+    }
     bool placeholder() const {
         std::string_view ref;
         return deferRefs && extractRefSpec(value, ref, legacy);
     }
-    double number() const { return value.nVal; }
-    std::string_view text() const { return value.sVal; }
-    size_t count() const { return value.aVal.size(); }
-    bool atMost(size_t n) const { return withinStringLimit(value.sVal, n); }
-    bool has(std::string_view key) const { return value.find(key); }
+    double number() const { return value.asNumber(); }
+    std::string_view text() const { return value.strVal; }
+    size_t count() const { return value.arrayVal.size(); }
+    bool atMost(size_t n) const { return withinStringLimit(value.strVal, n); }
+    bool has(std::string_view key) const { return value.findKey(key); }
     template<class F> bool members(F f) const {
-        for (const auto& [name, v] : value.oVal)
+        for (const auto& [name, v] : value.objectVal)
             if (!f(name, JsonInput{v, deferRefs, legacy})) return false;
         return true;
     }
     template<class F> bool items(F f) const {
-        for (size_t i = 0; i < value.aVal.size(); ++i)
-            if (!f(i, JsonInput{value.aVal[i], deferRefs, legacy})) return false;
+        for (size_t i = 0; i < value.arrayVal.size(); ++i)
+            if (!f(i, JsonInput{value.arrayVal[i], deferRefs, legacy})) return false;
         return true;
     }
 };

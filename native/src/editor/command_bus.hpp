@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "core/frame_value.hpp"
 #include "editor/command_service.hpp"
 #include "core/types.hpp"
 #include "scene/material.hpp"
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -53,6 +55,8 @@ struct DeclaredArguments {
     std::function<CommandResult(const std::string&)> invoke;
 };
 
+// A command handler borrows the request tree for the synchronous dispatch.
+using CommandValue = std::reference_wrapper<hash::FrameValue>;
 using CommandArg = std::variant<
     std::monostate,
     bool,
@@ -67,6 +71,7 @@ using CommandArg = std::variant<
     std::vector<f64>,
     TransformDeltaEntry,
     MaterialRecord,
+    CommandValue,
     DeclaredArguments>;
 
 using CommandArgs = std::unordered_map<std::string, CommandArg>;
@@ -117,7 +122,7 @@ public:
     std::function<void(Operation, CommandResult&)> projectReply;
     // API-only activity observer. A null result marks entry. Target hints
     // are bounded JSON from the resolved public arguments, never geometry.
-    std::function<void(std::string_view, std::string_view, const CommandResult*)> observeApiCommand;
+    std::function<void(std::string_view, std::span<const std::string_view>, const CommandResult*)> observeApiCommand;
     CommandService service;
     std::function<bool()> gestureActive;
     bool busy() const { return gestureActive && gestureActive(); }

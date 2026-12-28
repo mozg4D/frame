@@ -114,6 +114,18 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bh', WEB, 'function requestData(value,seen=new Set()', 'Sorted collaboration request clone'),
+    ('U3bh', WEB, 'new TextEncoder().encode(JSON.stringify(result)).length>byteLimit', 'Program result string and UTF-8 buffer for sizing'),
+    ('U3bh', WEB, 'const value = JSON.stringify(payload);', 'Collaboration receipt serialization for sizing'),
+    ('U3bh', 'native/src/editor/frame_ai_json.hpp', 'struct JsonVal {', 'Separate external input DOM'),
+    ('U3bh', 'native/src/editor/frame_ai_bridge.cpp', 'std::string jsonSerialize(const JsonVal& v)', 'Structured command argument text transport'),
+    ('U3bh', 'native/src/editor/frame_ai_internal.hpp', 'struct SimpleJson {', 'Second command value tree and parser'),
+    ('U3bh', 'native/src/editor/frame_ai_internal.hpp', 'struct MiniJson {', 'Third command value tree and parser'),
+    ('U3bh', 'native/src/editor/frame_ai_tools.cpp', 'const std::string response = executeFrameAiJson(', 'Internal batch protocol reentry'),
+    ('U3bh', 'native/src/editor/frame_ai_collaboration.cpp', 'executeFrameAiJson(call, bus, scene, &status)', 'Attributed protocol reentry'),
+    ('U3bh', 'native/src/editor/frame_ai_collaboration.cpp', 'canonicalizeJsonText(argsJson)', 'Text request key normalization'),
+    ('U3bh', 'native/src/editor/frame_ai_bridge.cpp', 'std::string targetJson;', 'Serialized activity target hints'),
+    ('U3bh', 'native/src/editor/frame_ai_internal.hpp', 'std::string extraJson;', 'Preformatted activity event storage'),
     ('U3bg', WEB, 'n.reduce((e,t)=>Math.abs(t-(r||20))', 'Independent bolt length selection and tie order'),
     ('U3bg', 'native/src/geometry/frame_parametric.cpp', 'std::string hardwareCatalogueJson(', 'Hardware table JSON writer'),
     ('U3bg', 'native/src/geometry/normal_map_kernel.cpp', 'std::string presetsJson(', 'Normal map preset JSON writer'),
@@ -396,7 +408,7 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
-        'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
+        'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer,command=false){',
                                         'function decode(input,reviver,stringsOnly=false){')
             + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
     }

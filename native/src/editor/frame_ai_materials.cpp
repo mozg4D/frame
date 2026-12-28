@@ -5,7 +5,6 @@ namespace frame::editor::ai_detail {
 
 void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
-    auto parseStrictJsonIntArray = makeParseStrictJsonIntArray();
     auto readDouble = makeReadDouble();
     auto resolveEntity = makeResolveEntity(scene);
     auto ensureMeshVec = makeEnsureMeshVec(meshes);
@@ -169,7 +168,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
          {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
           {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false},
           {"cells", ArgType::Any, false}, {"surface", ArgType::String, false}, {"surfaces", ArgType::Any, false}}},
-        [&scene, meshes, state, parseStrictJsonIntArray, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             u32 matId = kInvalidU32;
@@ -178,13 +177,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return {false, "Material not found"};
             }
             const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
-            const std::string* facesStr    = CommandBus::getArg<std::string>(args, "faces");
-            const std::string* cellsStr    = CommandBus::getArg<std::string>(args, "cells");
+            const ValueArgument facesStr{args, "faces"};
+            const ValueArgument cellsStr{args, "cells"};
             const std::string* surfaceStr  = CommandBus::getArg<std::string>(args, "surface");
-            const std::string* surfacesStr = CommandBus::getArg<std::string>(args, "surfaces");
-            const bool hasFaces    = (facesStr != nullptr);
-            const bool hasCells    = (cellsStr != nullptr);
-            const bool hasSurfaces = ((surfaceStr && !surfaceStr->empty()) || surfacesStr != nullptr);
+            const ValueArgument surfacesStr{args, "surfaces"};
+            const bool hasFaces    = (static_cast<bool>(facesStr));
+            const bool hasCells    = (static_cast<bool>(cellsStr));
+            const bool hasSurfaces = ((surfaceStr && !surfaceStr->empty()) || static_cast<bool>(surfacesStr));
             const int modeCount = (useSel ? 1 : 0) + (hasFaces ? 1 : 0) + (hasCells ? 1 : 0) + (hasSurfaces ? 1 : 0);
             if (modeCount > 1) return {false, "Choose at most one of selection, faces, cells, or surface/surfaces"};
             if (modeCount == 0) {
@@ -204,12 +203,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             std::vector<std::string> surfList;
 
             if (hasFaces) {
-                std::string_view sv = *facesStr;
-                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
-                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
                 std::vector<i64> rawFaces;
-                if (sv.size() < 2 || sv.front() != '[' || sv.back() != ']' ||
-                    !parseStrictJsonIntArray(sv.substr(1, sv.size() - 2), rawFaces) || rawFaces.empty()) {
+                if (!integerList(facesStr.value(), rawFaces) || rawFaces.empty()) {
                     return {false, "faces must be a non-empty array of valid triangle indices"};
                 }
                 std::unordered_set<u32> seen;
@@ -220,8 +215,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 std::sort(maskFaces.begin(), maskFaces.end());
             } else if (hasCells) {
-                MiniJson cj{};
-                if (!parseMiniJsonValue(*cellsStr, cj) || cj.kind != MiniJson::Kind::Array || cj.arr.empty()) {
+                const auto& cj = cellsStr.value();
+                if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
                     return {false, "cells must be a non-empty array of cell indices or canonical cell keys"};
                 }
                 std::unordered_map<std::string, u32> keyMap;
@@ -229,21 +224,21 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (!entityCellKeys[k].empty()) keyMap.emplace(entityCellKeys[k], k);
                 }
                 std::unordered_set<u32> seen;
-                for (const auto& el : cj.arr) {
-                    if (el.kind == MiniJson::Kind::Number && std::isfinite(el.nVal) && std::trunc(el.nVal) == el.nVal) {
-                        const i64 ci = static_cast<i64>(el.nVal);
+                for (const auto& el : cj.arrayVal) {
+                    if (el.kind == FrameValue::Kind::Double && std::isfinite(el.dblVal) && std::trunc(el.dblVal) == el.dblVal) {
+                        const i64 ci = static_cast<i64>(el.dblVal);
                         if (ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) return {false, "Patch cell index out of range"};
                         const u32 uci = static_cast<u32>(ci);
                         if (seen.insert(uci).second) {
                             maskCells.push_back(uci);
                             if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
                         }
-                    } else if (el.kind == MiniJson::Kind::String && !el.sVal.empty()) {
-                        auto kit = keyMap.find(el.sVal);
-                        if (kit == keyMap.end()) return {false, "Unknown patch cell key: " + el.sVal};
+                    } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
+                        auto kit = keyMap.find(el.strVal);
+                        if (kit == keyMap.end()) return {false, "Unknown patch cell key: " + el.strVal};
                         if (seen.insert(kit->second).second) {
                             maskCells.push_back(kit->second);
-                            maskCellKeys.push_back(el.sVal);
+                            maskCellKeys.push_back(el.strVal);
                         }
                     } else {
                         return {false, "cells elements must be integer cell indices or edge-key strings"};
@@ -262,14 +257,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     surfSingle = *surfaceStr;
                 }
                 if (surfacesStr) {
-                    MiniJson sj{};
-                    if (!parseMiniJsonValue(*surfacesStr, sj) || sj.kind != MiniJson::Kind::Array || sj.arr.empty()) {
+                    const auto& sj = surfacesStr.value();
+                    if (sj.kind != FrameValue::Kind::Array || sj.arrayVal.empty()) {
                         return {false, "surfaces must be a non-empty array of named surface strings"};
                     }
-                    for (const auto& el : sj.arr) {
-                        if (el.kind != MiniJson::Kind::String || el.sVal.empty()) return {false, "surfaces elements must be non-empty strings"};
-                        if (!hasDef(el.sVal)) return {false, "Named surface not found: " + el.sVal};
-                        if (std::find(surfList.begin(), surfList.end(), el.sVal) == surfList.end()) surfList.push_back(el.sVal);
+                    for (const auto& el : sj.arrayVal) {
+                        if (el.kind != FrameValue::Kind::String || el.strVal.empty()) return {false, "surfaces elements must be non-empty strings"};
+                        if (!hasDef(el.strVal)) return {false, "Named surface not found: " + el.strVal};
+                        if (std::find(surfList.begin(), surfList.end(), el.strVal) == surfList.end()) surfList.push_back(el.strVal);
                     }
                     if (surfList.size() == 1u && surfSingle.empty()) {
                         surfSingle = surfList[0];
@@ -536,32 +531,32 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 NamedSurfaceDef def{};
                 def.name = *nameP;
                 const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
-                const std::string* cellsStr = CommandBus::getArg<std::string>(args, "cells");
+                const ValueArgument cellsStr{args, "cells"};
                 std::unordered_map<std::string, u32> keyMap;
                 for (u32 k = 0; k < static_cast<u32>(cellKeys.size()); ++k) {
                     if (!cellKeys[k].empty()) keyMap.emplace(cellKeys[k], k);
                 }
                 std::unordered_set<u32> seen;
                 if (cellsStr) {
-                    MiniJson cj{};
-                    if (!parseMiniJsonValue(*cellsStr, cj) || cj.kind != MiniJson::Kind::Array || cj.arr.empty()) {
+                    const auto& cj = cellsStr.value();
+                    if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
                         return {false, "cells must be a non-empty array of cell indices or cell keys"};
                     }
-                    for (const auto& el : cj.arr) {
-                        if (el.kind == MiniJson::Kind::Number && std::isfinite(el.nVal) && std::trunc(el.nVal) == el.nVal) {
-                            const i64 ci = static_cast<i64>(el.nVal);
+                    for (const auto& el : cj.arrayVal) {
+                        if (el.kind == FrameValue::Kind::Double && std::isfinite(el.dblVal) && std::trunc(el.dblVal) == el.dblVal) {
+                            const i64 ci = static_cast<i64>(el.dblVal);
                             if (ci < 0 || static_cast<size_t>(ci) >= cellKeys.size()) return {false, "Cell index out of range"};
                             const u32 uci = static_cast<u32>(ci);
                             if (seen.insert(uci).second) {
                                 def.cellIndices.push_back(uci);
                                 if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
                             }
-                        } else if (el.kind == MiniJson::Kind::String && !el.sVal.empty()) {
-                            auto it = keyMap.find(el.sVal);
-                            if (it == keyMap.end()) return {false, "Unknown cell key: " + el.sVal};
+                        } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
+                            auto it = keyMap.find(el.strVal);
+                            if (it == keyMap.end()) return {false, "Unknown cell key: " + el.strVal};
                             if (seen.insert(it->second).second) {
                                 def.cellIndices.push_back(it->second);
-                                def.cellKeys.push_back(el.sVal);
+                                def.cellKeys.push_back(el.strVal);
                             }
                         } else {
                             return {false, "cells elements must be integer indices or edge-key strings"};
@@ -895,77 +890,77 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             }
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            const std::string* pStr = CommandBus::getArg<std::string>(args, "params");
-            SimpleJson pObj{};
-            const bool hasParams = (pStr && !pStr->empty());
+            const ValueArgument pStr{args, "params"};
+            const auto& pObj = pStr.value();
+            const bool hasParams = (pStr && !pStr.emptyText());
             if (hasParams) {
-                if (!parseSimpleJson(*pStr, pObj) || pObj.k != SimpleJson::K::Obj) {
+                if (pObj.kind != FrameValue::Kind::Object) {
                     return {false, "params must be a JSON object"};
                 }
                 if (k == "physics") {
-                    if (const SimpleJson* dv = pObj.find("damping")) {
-                        if (dv->k != SimpleJson::K::Num || !std::isfinite(dv->n) || dv->n < 0.0 || dv->n > 1.0) {
+                    if (const FrameValue* dv = pObj.findKey("damping")) {
+                        if (dv->kind != FrameValue::Kind::Double || !std::isfinite(dv->dblVal) || dv->dblVal < 0.0 || dv->dblVal > 1.0) {
                             return {false, "damping must be a finite number in [0, 1]"};
                         }
                     }
-                    if (const SimpleJson* sv = pObj.find("stiffness")) {
-                        if (sv->k != SimpleJson::K::Num || !std::isfinite(sv->n) || sv->n < 0.0 || sv->n > 1.0) {
+                    if (const FrameValue* sv = pObj.findKey("stiffness")) {
+                        if (sv->kind != FrameValue::Kind::Double || !std::isfinite(sv->dblVal) || sv->dblVal < 0.0 || sv->dblVal > 1.0) {
                             return {false, "stiffness must be a finite number in [0, 1]"};
                         }
                     }
-                    if (const SimpleJson* bv = pObj.find("bendStiffness")) {
-                        if (bv->k != SimpleJson::K::Num || !std::isfinite(bv->n) || bv->n < 0.0 || bv->n > 1.0) {
+                    if (const FrameValue* bv = pObj.findKey("bendStiffness")) {
+                        if (bv->kind != FrameValue::Kind::Double || !std::isfinite(bv->dblVal) || bv->dblVal < 0.0 || bv->dblVal > 1.0) {
                             return {false, "bendStiffness must be a finite number in [0, 1]"};
                         }
                     }
-                    if (const SimpleJson* fv = pObj.find("followStiffness")) {
-                        if (fv->k != SimpleJson::K::Num || !std::isfinite(fv->n) || fv->n < 0.0 || fv->n > 1.0) {
+                    if (const FrameValue* fv = pObj.findKey("followStiffness")) {
+                        if (fv->kind != FrameValue::Kind::Double || !std::isfinite(fv->dblVal) || fv->dblVal < 0.0 || fv->dblVal > 1.0) {
                             return {false, "followStiffness must be a finite number in [0, 1]"};
                         }
                     }
-                    if (const SimpleJson* dm = pObj.find("defaultMass")) {
-                        if (dm->k != SimpleJson::K::Num || !std::isfinite(dm->n) || dm->n < 0.0) {
+                    if (const FrameValue* dm = pObj.findKey("defaultMass")) {
+                        if (dm->kind != FrameValue::Kind::Double || !std::isfinite(dm->dblVal) || dm->dblVal < 0.0) {
                             return {false, "defaultMass must be >= 0"};
                         }
                     }
-                    if (const SimpleJson* iv = pObj.find("substeps")) {
-                        if (iv->k != SimpleJson::K::Num || !std::isfinite(iv->n) || iv->n < 1.0) {
+                    if (const FrameValue* iv = pObj.findKey("substeps")) {
+                        if (iv->kind != FrameValue::Kind::Double || !std::isfinite(iv->dblVal) || iv->dblVal < 1.0) {
                             return {false, "substeps must be a finite number >= 1"};
                         }
                     }
-                    if (const SimpleJson* gv = pObj.find("gravity")) {
-                        if (gv->k != SimpleJson::K::Arr || gv->a.size() != 3u) {
+                    if (const FrameValue* gv = pObj.findKey("gravity")) {
+                        if (gv->kind != FrameValue::Kind::Array || gv->arrayVal.size() != 3u) {
                             return {false, "gravity must be a 3-element numeric array"};
                         }
                         for (size_t gi = 0u; gi < 3u; ++gi) {
-                            if (gv->a[gi].k != SimpleJson::K::Num || !std::isfinite(gv->a[gi].n)) {
+                            if (gv->arrayVal[gi].kind != FrameValue::Kind::Double || !std::isfinite(gv->arrayVal[gi].dblVal)) {
                                 return {false, "gravity elements must be finite numbers"};
                             }
                         }
                     }
                 } else if (k == "curvature") {
-                    if (const SimpleJson* sv = pObj.find("smooth")) {
-                        if (sv->k != SimpleJson::K::Num || !std::isfinite(sv->n) || sv->n < 0.0) {
+                    if (const FrameValue* sv = pObj.findKey("smooth")) {
+                        if (sv->kind != FrameValue::Kind::Double || !std::isfinite(sv->dblVal) || sv->dblVal < 0.0) {
                             return {false, "smooth must be non-negative"};
                         }
                     }
-                    if (const SimpleJson* av = pObj.find("angle")) {
-                        if (av->k != SimpleJson::K::Num || !std::isfinite(av->n) || av->n <= 0.0) {
+                    if (const FrameValue* av = pObj.findKey("angle")) {
+                        if (av->kind != FrameValue::Kind::Double || !std::isfinite(av->dblVal) || av->dblVal <= 0.0) {
                             return {false, "angle must be a positive finite number"};
                         }
                     }
-                    if (const SimpleJson* dv = pObj.find("deviation")) {
-                        if (dv->k != SimpleJson::K::Num || !std::isfinite(dv->n) || dv->n < 0.0) {
+                    if (const FrameValue* dv = pObj.findKey("deviation")) {
+                        if (dv->kind != FrameValue::Kind::Double || !std::isfinite(dv->dblVal) || dv->dblVal < 0.0) {
                             return {false, "deviation must be non-negative"};
                         }
                     }
-                    if (const SimpleJson* mv = pObj.find("mode")) {
-                        if (mv->k != SimpleJson::K::Str) {
+                    if (const FrameValue* mv = pObj.findKey("mode")) {
+                        if (mv->kind != FrameValue::Kind::String) {
                             return {false, "Curvature mode must be 'bend' or 'gaussian'", {}, "INVALID_ARGUMENT"};
                         }
-                        const std::string mlo = toLowerCopy(mv->s);
+                        const std::string mlo = toLowerCopy(mv->strVal);
                         if (mlo != "bend" && mlo != "gaussian") {
-                            return {false, "Unknown curvature mode: " + mv->s, {}, "INVALID_ARGUMENT"};
+                            return {false, "Unknown curvature mode: " + mv->strVal, {}, "INVALID_ARGUMENT"};
                         }
                     }
                 }
@@ -1052,29 +1047,29 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     auto& pt = scene.ensurePhysicsTag(id);
                     pt.enabled = en;
                     if (hasParams) {
-                        if (const SimpleJson* dv = pObj.find("damping"); dv && dv->k == SimpleJson::K::Num && std::isfinite(dv->n)) {
-                            pt.damping = std::clamp(dv->n, 0.0, 1.0);
+                        if (const FrameValue* dv = pObj.findKey("damping"); dv && dv->kind == FrameValue::Kind::Double && std::isfinite(dv->dblVal)) {
+                            pt.damping = std::clamp(dv->dblVal, 0.0, 1.0);
                         }
-                        if (const SimpleJson* sv = pObj.find("stiffness"); sv && sv->k == SimpleJson::K::Num && std::isfinite(sv->n)) {
-                            pt.stretchStiff = std::clamp(sv->n, 0.0, 1.0);
+                        if (const FrameValue* sv = pObj.findKey("stiffness"); sv && sv->kind == FrameValue::Kind::Double && std::isfinite(sv->dblVal)) {
+                            pt.stretchStiff = std::clamp(sv->dblVal, 0.0, 1.0);
                         }
-                        if (const SimpleJson* bv = pObj.find("bendStiffness"); bv && bv->k == SimpleJson::K::Num && std::isfinite(bv->n)) {
-                            pt.bendStiff = std::clamp(bv->n, 0.0, 1.0);
+                        if (const FrameValue* bv = pObj.findKey("bendStiffness"); bv && bv->kind == FrameValue::Kind::Double && std::isfinite(bv->dblVal)) {
+                            pt.bendStiff = std::clamp(bv->dblVal, 0.0, 1.0);
                         }
-                        if (const SimpleJson* fv = pObj.find("followStiffness"); fv && fv->k == SimpleJson::K::Num && std::isfinite(fv->n)) {
-                            pt.followStiff = std::clamp(fv->n, 0.0, 1.0);
+                        if (const FrameValue* fv = pObj.findKey("followStiffness"); fv && fv->kind == FrameValue::Kind::Double && std::isfinite(fv->dblVal)) {
+                            pt.followStiff = std::clamp(fv->dblVal, 0.0, 1.0);
                         }
-                        if (const SimpleJson* mv = pObj.find("defaultMass"); mv && mv->k == SimpleJson::K::Num && std::isfinite(mv->n)) {
-                            pt.vertexMass = mv->n;
+                        if (const FrameValue* mv = pObj.findKey("defaultMass"); mv && mv->kind == FrameValue::Kind::Double && std::isfinite(mv->dblVal)) {
+                            pt.vertexMass = mv->dblVal;
                             if (const auto* data = scene.splineData(scene.resolveSplineSource(id))) pt.syncNamedMasses(data->cage);
                         }
-                        if (const SimpleJson* iv = pObj.find("substeps"); iv && iv->k == SimpleJson::K::Num && std::isfinite(iv->n)) {
-                            pt.iterations = static_cast<u32>(std::clamp(std::round(iv->n), 1.0, 32.0));
+                        if (const FrameValue* iv = pObj.findKey("substeps"); iv && iv->kind == FrameValue::Kind::Double && std::isfinite(iv->dblVal)) {
+                            pt.iterations = static_cast<u32>(std::clamp(std::round(iv->dblVal), 1.0, 32.0));
                         }
-                        if (const SimpleJson* gv = pObj.find("gravity"); gv && gv->k == SimpleJson::K::Arr && gv->a.size() == 3u &&
-                            gv->a[0].k == SimpleJson::K::Num && gv->a[1].k == SimpleJson::K::Num && gv->a[2].k == SimpleJson::K::Num &&
-                            std::isfinite(gv->a[0].n) && std::isfinite(gv->a[1].n) && std::isfinite(gv->a[2].n)) {
-                            pt.gravity = Vec3d{gv->a[0].n, gv->a[1].n, gv->a[2].n} * 0.001;
+                        if (const FrameValue* gv = pObj.findKey("gravity"); gv && gv->kind == FrameValue::Kind::Array && gv->arrayVal.size() == 3u &&
+                            gv->arrayVal[0].kind == FrameValue::Kind::Double && gv->arrayVal[1].kind == FrameValue::Kind::Double && gv->arrayVal[2].kind == FrameValue::Kind::Double &&
+                            std::isfinite(gv->arrayVal[0].dblVal) && std::isfinite(gv->arrayVal[1].dblVal) && std::isfinite(gv->arrayVal[2].dblVal)) {
+                            pt.gravity = Vec3d{gv->arrayVal[0].dblVal, gv->arrayVal[1].dblVal, gv->arrayVal[2].dblVal} * 0.001;
                         }
                     }
                     if (!existed || pt.enabled != prevCopy.enabled || pt.damping != prevCopy.damping ||
@@ -1091,17 +1086,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     auto& ct = scene.ensureCurvatureTag(id);
                     ct.retopology = en;
                     if (hasParams) {
-                        if (const SimpleJson* av = pObj.find("angle"); av && av->k == SimpleJson::K::Num) {
-                            ct.angleDeg = std::clamp(av->n, 1.0, 60.0);
+                        if (const FrameValue* av = pObj.findKey("angle"); av && av->kind == FrameValue::Kind::Double) {
+                            ct.angleDeg = std::clamp(av->dblVal, 1.0, 60.0);
                         }
-                        if (const SimpleJson* sv = pObj.find("smooth"); sv && sv->k == SimpleJson::K::Num) {
-                            ct.smooth = std::max(0.0, sv->n * 0.001);
+                        if (const FrameValue* sv = pObj.findKey("smooth"); sv && sv->kind == FrameValue::Kind::Double) {
+                            ct.smooth = std::max(0.0, sv->dblVal * 0.001);
                         }
-                        if (const SimpleJson* dv = pObj.find("deviation"); dv && dv->k == SimpleJson::K::Num) {
-                            ct.deviation = std::max(0.0, dv->n * 0.001);
+                        if (const FrameValue* dv = pObj.findKey("deviation"); dv && dv->kind == FrameValue::Kind::Double) {
+                            ct.deviation = std::max(0.0, dv->dblVal * 0.001);
                         }
-                        if (const SimpleJson* mv = pObj.find("mode"); mv && mv->k == SimpleJson::K::Str) {
-                            ct.mode = (toLowerCopy(mv->s) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
+                        if (const FrameValue* mv = pObj.findKey("mode"); mv && mv->kind == FrameValue::Kind::String) {
+                            ct.mode = (toLowerCopy(mv->strVal) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
                         }
                     }
                     if (!existed || ct.retopology != prevCopy.retopology || ct.angleDeg != prevCopy.angleDeg ||
@@ -1625,9 +1620,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     working.activePoseId = working.poses[idx].id;
                 }
 
-                if (const auto* dStr = CommandBus::getArg<std::string>(args, "deltas"); dStr && !dStr->empty()) {
-                    SimpleJson arr{};
-                    if (!parseSimpleJson(*dStr, arr) || arr.k != SimpleJson::K::Arr) {
+                if (const ValueArgument dStr{args, "deltas"}; dStr && !dStr.emptyText()) {
+                    const auto& arr = dStr.value();
+                    if (arr.kind != FrameValue::Kind::Array) {
                         return {false, "Invalid sparse delta array"};
                     }
                     auto& p = working.poses[idx];
@@ -1648,16 +1643,16 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     std::unordered_map<std::string, u32> vIdxMap;
                     for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
-                    for (const auto& row : arr.a) {
-                        if (row.k != SimpleJson::K::Arr || row.a.size() != 2u || row.a[0].k != SimpleJson::K::Str ||
-                            row.a[1].k != SimpleJson::K::Arr || row.a[1].a.size() != 3u ||
-                            row.a[1].a[0].k != SimpleJson::K::Num || row.a[1].a[1].k != SimpleJson::K::Num ||
-                            row.a[1].a[2].k != SimpleJson::K::Num) {
+                    for (const auto& row : arr.arrayVal) {
+                        if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() != 2u || row.arrayVal[0].kind != FrameValue::Kind::String ||
+                            row.arrayVal[1].kind != FrameValue::Kind::Array || row.arrayVal[1].arrayVal.size() != 3u ||
+                            row.arrayVal[1].arrayVal[0].kind != FrameValue::Kind::Double || row.arrayVal[1].arrayVal[1].kind != FrameValue::Kind::Double ||
+                            row.arrayVal[1].arrayVal[2].kind != FrameValue::Kind::Double) {
                             return {false, "Invalid sparse delta"};
                         }
-                        const f64 dx = row.a[1].a[0].n;
-                        const f64 dy = row.a[1].a[1].n;
-                        const f64 dz = row.a[1].a[2].n;
+                        const f64 dx = row.arrayVal[1].arrayVal[0].dblVal;
+                        const f64 dy = row.arrayVal[1].arrayVal[1].dblVal;
+                        const f64 dz = row.arrayVal[1].arrayVal[2].dblVal;
                         const Vec3f dv{
                             static_cast<f32>(dx * 0.001),
                             static_cast<f32>(dy * 0.001),
@@ -1668,7 +1663,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             std::abs(dv.x) >= 1e30f || std::abs(dv.y) >= 1e30f || std::abs(dv.z) >= 1e30f) {
                             return {false, "Morph delta coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                         }
-                        const std::string& keyStr = row.a[0].s;
+                        const std::string& keyStr = row.arrayVal[0].strVal;
                         if (keyStr.rfind("ha:", 0) == 0 || keyStr.rfind("hb:", 0) == 0 ||
                             keyStr.rfind("fi:", 0) == 0 || keyStr.rfind("fo:", 0) == 0) {
                             p.handleDeltas.emplace_back(keyStr, dv);
@@ -1696,9 +1691,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
 
-                if (const auto* rStr = CommandBus::getArg<std::string>(args, "regions"); rStr && !rStr->empty()) {
-                    SimpleJson arr{};
-                    if (!parseSimpleJson(*rStr, arr) || arr.k != SimpleJson::K::Arr) {
+                if (const ValueArgument rStr{args, "regions"}; rStr && !rStr.emptyText()) {
+                    const auto& arr = rStr.value();
+                    if (arr.kind != FrameValue::Kind::Array) {
                         return {false, "Invalid Morph regions"};
                     }
                     auto& p = working.poses[idx];
@@ -1708,64 +1703,64 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const f64 q = p.minWeight + (framePct / 100.0) * (p.maxWeight - p.minWeight);
                     MorphKeyFrame kf{};
                     kf.q = q;
-                    for (const auto& rj : arr.a) {
-                        if (rj.k != SimpleJson::K::Obj) return {false, "Invalid Morph region"};
-                        const auto* ctrls = rj.find("controls");
-                        const auto* cen = rj.find("center");
-                        const auto* ax = rj.find("axis");
-                        const auto* ang = rj.find("angle");
-                        if (!ctrls || ctrls->k != SimpleJson::K::Arr || ctrls->a.empty() ||
-                            !cen || cen->k != SimpleJson::K::Arr || cen->a.size() != 3u ||
-                            cen->a[0].k != SimpleJson::K::Num || cen->a[1].k != SimpleJson::K::Num || cen->a[2].k != SimpleJson::K::Num ||
-                            !ax || ax->k != SimpleJson::K::Arr || ax->a.size() != 3u ||
-                            ax->a[0].k != SimpleJson::K::Num || ax->a[1].k != SimpleJson::K::Num || ax->a[2].k != SimpleJson::K::Num ||
-                            !ang || ang->k != SimpleJson::K::Num || !std::isfinite(ang->n) || std::abs(ang->n) > 180.0) {
+                    for (const auto& rj : arr.arrayVal) {
+                        if (rj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph region"};
+                        const auto* ctrls = rj.findKey("controls");
+                        const auto* cen = rj.findKey("center");
+                        const auto* ax = rj.findKey("axis");
+                        const auto* ang = rj.findKey("angle");
+                        if (!ctrls || ctrls->kind != FrameValue::Kind::Array || ctrls->arrayVal.empty() ||
+                            !cen || cen->kind != FrameValue::Kind::Array || cen->arrayVal.size() != 3u ||
+                            cen->arrayVal[0].kind != FrameValue::Kind::Double || cen->arrayVal[1].kind != FrameValue::Kind::Double || cen->arrayVal[2].kind != FrameValue::Kind::Double ||
+                            !ax || ax->kind != FrameValue::Kind::Array || ax->arrayVal.size() != 3u ||
+                            ax->arrayVal[0].kind != FrameValue::Kind::Double || ax->arrayVal[1].kind != FrameValue::Kind::Double || ax->arrayVal[2].kind != FrameValue::Kind::Double ||
+                            !ang || ang->kind != FrameValue::Kind::Double || !std::isfinite(ang->dblVal) || std::abs(ang->dblVal) > 180.0) {
                             return {false, "Invalid Morph region"};
                         }
-                        if (!std::isfinite(cen->a[0].n) || !std::isfinite(cen->a[1].n) || !std::isfinite(cen->a[2].n) ||
-                            !std::isfinite(static_cast<f32>(cen->a[0].n * 0.001)) ||
-                            !std::isfinite(static_cast<f32>(cen->a[1].n * 0.001)) ||
-                            !std::isfinite(static_cast<f32>(cen->a[2].n * 0.001)) ||
-                            !std::isfinite(ax->a[0].n) || !std::isfinite(ax->a[1].n) || !std::isfinite(ax->a[2].n)) {
+                        if (!std::isfinite(cen->arrayVal[0].dblVal) || !std::isfinite(cen->arrayVal[1].dblVal) || !std::isfinite(cen->arrayVal[2].dblVal) ||
+                            !std::isfinite(static_cast<f32>(cen->arrayVal[0].dblVal * 0.001)) ||
+                            !std::isfinite(static_cast<f32>(cen->arrayVal[1].dblVal * 0.001)) ||
+                            !std::isfinite(static_cast<f32>(cen->arrayVal[2].dblVal * 0.001)) ||
+                            !std::isfinite(ax->arrayVal[0].dblVal) || !std::isfinite(ax->arrayVal[1].dblVal) || !std::isfinite(ax->arrayVal[2].dblVal)) {
                             return {false, "Morph region coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                         }
-                        const Vec3d axisV{ax->a[0].n, ax->a[1].n, ax->a[2].n};
+                        const Vec3d axisV{ax->arrayVal[0].dblVal, ax->arrayVal[1].dblVal, ax->arrayVal[2].dblVal};
                         if (length(axisV) < 1e-12) return {false, "Invalid Morph region"};
                         std::vector<std::string> ids;
-                        ids.reserve(ctrls->a.size());
+                        ids.reserve(ctrls->arrayVal.size());
                         std::unordered_set<std::string> seen;
-                        for (const auto& cv : ctrls->a) {
-                            if (cv.k != SimpleJson::K::Str) return {false, "Invalid Morph region"};
-                            const std::string mk = morph_math::mathKeyFromRaw(cv.s);
+                        for (const auto& cv : ctrls->arrayVal) {
+                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph region"};
+                            const std::string mk = morph_math::mathKeyFromRaw(cv.strVal);
                             if (!pts.contains(mk) || !seen.insert(mk).second) return {false, "Unknown or duplicate Morph region control"};
                             ids.push_back(mk);
                         }
                         morph_math::RegionTransformInput tr{};
                         tr.hasCenter = true;
-                        tr.center = {cen->a[0].n * 0.001, cen->a[1].n * 0.001, cen->a[2].n * 0.001};
+                        tr.center = {cen->arrayVal[0].dblVal * 0.001, cen->arrayVal[1].dblVal * 0.001, cen->arrayVal[2].dblVal * 0.001};
                         tr.axis = axisV;
-                        tr.angleDeg = ang->n;
-                        if (const auto* pos = rj.find("position"); pos && pos->k == SimpleJson::K::Arr && pos->a.size() == 3u) {
-                            if (pos->a[0].k != SimpleJson::K::Num || pos->a[1].k != SimpleJson::K::Num || pos->a[2].k != SimpleJson::K::Num ||
-                                !std::isfinite(pos->a[0].n) || !std::isfinite(pos->a[1].n) || !std::isfinite(pos->a[2].n) ||
-                                !std::isfinite(static_cast<f32>(pos->a[0].n * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(pos->a[1].n * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(pos->a[2].n * 0.001))) {
+                        tr.angleDeg = ang->dblVal;
+                        if (const auto* pos = rj.findKey("position"); pos && pos->kind == FrameValue::Kind::Array && pos->arrayVal.size() == 3u) {
+                            if (pos->arrayVal[0].kind != FrameValue::Kind::Double || pos->arrayVal[1].kind != FrameValue::Kind::Double || pos->arrayVal[2].kind != FrameValue::Kind::Double ||
+                                !std::isfinite(pos->arrayVal[0].dblVal) || !std::isfinite(pos->arrayVal[1].dblVal) || !std::isfinite(pos->arrayVal[2].dblVal) ||
+                                !std::isfinite(static_cast<f32>(pos->arrayVal[0].dblVal * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(pos->arrayVal[1].dblVal * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(pos->arrayVal[2].dblVal * 0.001))) {
                                 return {false, "Morph region position must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                             }
-                            tr.position = {pos->a[0].n * 0.001, pos->a[1].n * 0.001, pos->a[2].n * 0.001};
+                            tr.position = {pos->arrayVal[0].dblVal * 0.001, pos->arrayVal[1].dblVal * 0.001, pos->arrayVal[2].dblVal * 0.001};
                         }
-                        if (const auto* scl = rj.find("scale"); scl && scl->k == SimpleJson::K::Arr && scl->a.size() == 3u) {
-                            if (scl->a[0].k != SimpleJson::K::Num || scl->a[1].k != SimpleJson::K::Num || scl->a[2].k != SimpleJson::K::Num ||
-                                !std::isfinite(scl->a[0].n) || !std::isfinite(scl->a[1].n) || !std::isfinite(scl->a[2].n) ||
-                                scl->a[0].n <= 0.0 || scl->a[1].n <= 0.0 || scl->a[2].n <= 0.0 ||
-                                !std::isfinite(static_cast<f32>(scl->a[0].n)) ||
-                                !std::isfinite(static_cast<f32>(scl->a[1].n)) ||
-                                !std::isfinite(static_cast<f32>(scl->a[2].n))) return {false, "Invalid Morph region"};
-                            tr.scale = {scl->a[0].n, scl->a[1].n, scl->a[2].n};
+                        if (const auto* scl = rj.findKey("scale"); scl && scl->kind == FrameValue::Kind::Array && scl->arrayVal.size() == 3u) {
+                            if (scl->arrayVal[0].kind != FrameValue::Kind::Double || scl->arrayVal[1].kind != FrameValue::Kind::Double || scl->arrayVal[2].kind != FrameValue::Kind::Double ||
+                                !std::isfinite(scl->arrayVal[0].dblVal) || !std::isfinite(scl->arrayVal[1].dblVal) || !std::isfinite(scl->arrayVal[2].dblVal) ||
+                                scl->arrayVal[0].dblVal <= 0.0 || scl->arrayVal[1].dblVal <= 0.0 || scl->arrayVal[2].dblVal <= 0.0 ||
+                                !std::isfinite(static_cast<f32>(scl->arrayVal[0].dblVal)) ||
+                                !std::isfinite(static_cast<f32>(scl->arrayVal[1].dblVal)) ||
+                                !std::isfinite(static_cast<f32>(scl->arrayVal[2].dblVal))) return {false, "Invalid Morph region"};
+                            tr.scale = {scl->arrayVal[0].dblVal, scl->arrayVal[1].dblVal, scl->arrayVal[2].dblVal};
                         }
-                        if (const auto* rf = rj.find("referenceFrame"); rf && rf->k == SimpleJson::K::Bool) {
-                            tr.referenceFrame = rf->b;
+                        if (const auto* rf = rj.findKey("referenceFrame"); rf && rf->kind == FrameValue::Kind::Bool) {
+                            tr.referenceFrame = rf->boolVal;
                         }
                         MorphRegionOp reg{};
                         std::string err;
@@ -1785,34 +1780,34 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     p.handleDeltas.clear();
                 }
 
-                if (const auto* gStr = CommandBus::getArg<std::string>(args, "groups"); gStr && !gStr->empty()) {
-                    SimpleJson arr{};
-                    if (!parseSimpleJson(*gStr, arr) || arr.k != SimpleJson::K::Arr) {
+                if (const ValueArgument gStr{args, "groups"}; gStr && !gStr.emptyText()) {
+                    const auto& arr = gStr.value();
+                    if (arr.kind != FrameValue::Kind::Array) {
                         return {false, "Invalid Morph transform groups"};
                     }
                     auto& p = working.poses[idx];
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
                     std::vector<MorphTransformGroup> builtGroups;
-                    for (const auto& gj : arr.a) {
-                        if (gj.k != SimpleJson::K::Obj) return {false, "Invalid Morph transform group"};
-                        const auto* ctrls = gj.find("controls");
-                        const auto* axes = gj.find("axes");
-                        if (!ctrls || ctrls->k != SimpleJson::K::Arr || ctrls->a.empty() ||
-                            !axes || axes->k != SimpleJson::K::Arr || axes->a.size() != 3u) {
+                    for (const auto& gj : arr.arrayVal) {
+                        if (gj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph transform group"};
+                        const auto* ctrls = gj.findKey("controls");
+                        const auto* axes = gj.findKey("axes");
+                        if (!ctrls || ctrls->kind != FrameValue::Kind::Array || ctrls->arrayVal.empty() ||
+                            !axes || axes->kind != FrameValue::Kind::Array || axes->arrayVal.size() != 3u) {
                             return {false, "Invalid Morph transform group"};
                         }
                         MorphTransformGroup grp{};
-                        for (const auto& cv : ctrls->a) {
-                            if (cv.k != SimpleJson::K::Str) return {false, "Invalid Morph transform group"};
-                            const std::string mk = morph_math::mathKeyFromRaw(cv.s);
+                        for (const auto& cv : ctrls->arrayVal) {
+                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group"};
+                            const std::string mk = morph_math::mathKeyFromRaw(cv.strVal);
                             if (!pts.contains(mk)) return {false, "Invalid Morph transform group"};
                             grp.ids.push_back(mk);
                         }
                         Vec3d axPts[3]{};
                         for (size_t a = 0; a < 3u; ++a) {
-                            if (axes->a[a].k != SimpleJson::K::Str) return {false, "Invalid Morph transform group"};
-                            const std::string mk = morph_math::mathKeyFromRaw(axes->a[a].s);
+                            if (axes->arrayVal[a].kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group"};
+                            const std::string mk = morph_math::mathKeyFromRaw(axes->arrayVal[a].strVal);
                             const Vec3d* ap = pts.find(mk);
                             if (!ap) return {false, "Invalid Morph transform group"};
                             grp.frame.axes[a] = mk;
@@ -1822,15 +1817,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             return {false, "Morph transform axes must not be collinear"};
                         }
                         Vec3d cen = axPts[0];
-                        if (const auto* cv = gj.find("center"); cv && cv->k == SimpleJson::K::Arr && cv->a.size() == 3u) {
-                            if (cv->a[0].k != SimpleJson::K::Num || cv->a[1].k != SimpleJson::K::Num || cv->a[2].k != SimpleJson::K::Num ||
-                                !std::isfinite(cv->a[0].n) || !std::isfinite(cv->a[1].n) || !std::isfinite(cv->a[2].n) ||
-                                !std::isfinite(static_cast<f32>(cv->a[0].n * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(cv->a[1].n * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(cv->a[2].n * 0.001))) {
+                        if (const auto* cv = gj.findKey("center"); cv && cv->kind == FrameValue::Kind::Array && cv->arrayVal.size() == 3u) {
+                            if (cv->arrayVal[0].kind != FrameValue::Kind::Double || cv->arrayVal[1].kind != FrameValue::Kind::Double || cv->arrayVal[2].kind != FrameValue::Kind::Double ||
+                                !std::isfinite(cv->arrayVal[0].dblVal) || !std::isfinite(cv->arrayVal[1].dblVal) || !std::isfinite(cv->arrayVal[2].dblVal) ||
+                                !std::isfinite(static_cast<f32>(cv->arrayVal[0].dblVal * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(cv->arrayVal[1].dblVal * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(cv->arrayVal[2].dblVal * 0.001))) {
                                 return {false, "Morph transform group center must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                             }
-                            cen = {cv->a[0].n * 0.001, cv->a[1].n * 0.001, cv->a[2].n * 0.001};
+                            cen = {cv->arrayVal[0].dblVal * 0.001, cv->arrayVal[1].dblVal * 0.001, cv->arrayVal[2].dblVal * 0.001};
                         }
                         std::string err;
                         if (!morph_math::computeAnchor(pts, cen, {}, grp.frame.anchor, &err)) {
@@ -1859,15 +1854,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
 
-                if (const auto* vals = CommandBus::getArg<std::string>(args, "values"); vals && !vals->empty()) {
-                    SimpleJson obj{};
-                    if (!parseSimpleJson(*vals, obj) || obj.k != SimpleJson::K::Obj) {
+                if (const ValueArgument vals{args, "values"}; vals && !vals.emptyText()) {
+                    const auto& obj = vals.value();
+                    if (obj.kind != FrameValue::Kind::Object) {
                         return {false, "values must be a JSON object mapping pose names to finite numbers"};
                     }
                     std::vector<std::pair<u32, f64>> updates;
-                    updates.reserve(obj.o.size());
-                    for (const auto& [pk, pv] : obj.o) {
-                        if (pv.k != SimpleJson::K::Num || !std::isfinite(pv.n)) {
+                    updates.reserve(obj.objectVal.size());
+                    for (const auto& [pk, pv] : obj.objectVal) {
+                        if (pv.kind != FrameValue::Kind::Double || !std::isfinite(pv.dblVal)) {
                             return {false, "Morph weight for '" + pk + "' must be a finite number"};
                         }
                         u32 foundIdx = kInvalidU32;
@@ -1875,7 +1870,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             if (working.poses[i].name == pk || working.poses[i].id == pk) { foundIdx = i; break; }
                         }
                         if (foundIdx == kInvalidU32) return {false, "Unknown morph pose: " + pk};
-                        updates.emplace_back(foundIdx, pv.n);
+                        updates.emplace_back(foundIdx, pv.dblVal);
                     }
                     for (const auto& [pi, w] : updates) working.setPoseWeight(pi, w);
                 } else if ((act == "setweight" || act == "weights" || act == "values") && idx < working.poses.size()) {
@@ -2231,17 +2226,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 newDefaultMass = dm;
             }
             std::vector<std::pair<std::string, f64>> parsedMasses;
-            if (const auto* mStr = CommandBus::getArg<std::string>(args, "masses"); mStr && !mStr->empty()) {
-                SimpleJson obj{};
-                if (!parseSimpleJson(*mStr, obj) || obj.k != SimpleJson::K::Obj) {
+            if (const ValueArgument mStr{args, "masses"}; mStr && !mStr.emptyText()) {
+                const auto& obj = mStr.value();
+                if (obj.kind != FrameValue::Kind::Object) {
                     return {false, "masses must be a JSON object mapping vertex IDs to non-negative numbers"};
                 }
-                parsedMasses.reserve(obj.o.size());
-                for (const auto& [mk, mv] : obj.o) {
-                    if (mv.k != SimpleJson::K::Num || !std::isfinite(mv.n) || mv.n < 0.0) {
+                parsedMasses.reserve(obj.objectVal.size());
+                for (const auto& [mk, mv] : obj.objectVal) {
+                    if (mv.kind != FrameValue::Kind::Double || !std::isfinite(mv.dblVal) || mv.dblVal < 0.0) {
                         return {false, "Per-vertex mass for '" + mk + "' must be finite and non-negative"};
                     }
-                    parsedMasses.emplace_back(mk, mv.n);
+                    parsedMasses.emplace_back(mk, mv.dblVal);
                 }
             }
             const EntityId splineSrc = scene.resolveSplineSource(id);

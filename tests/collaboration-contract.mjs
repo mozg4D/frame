@@ -30,6 +30,14 @@ async function exercise(host,call) {
   };
   await checkCollaborationClaims(call,a);
   await checkUnknownCommand(call,a);
+  // The command itself deliberately fails. An identical retry replays the
+  // admitted error, even when the nested dictionary is ordered differently.
+  const once=args=>run({session:a,requestId:'typed-key',name:'unregistered.owner',args});
+  const value=await once({x:[1,2,3],options:{p:'🧭',q:false}});
+  assert.equal(value.state,'failed');
+  assert.deepEqual(await once({options:{q:false,p:'🧭'},x:[1,2,3]}),value);
+  await refused(once({x:[1,3,2],options:{p:'🧭',q:false}}),'REQUEST_ID_REUSED');
+  await refused(once({x:[1,2,3],options:{p:'🧭'}}),'REQUEST_ID_REUSED');
   const missingOwner='f'.repeat(32),beforeOwner=await state();
   await refused(call('scene.ungroup',{ids:[missingOwner]}),'NOT_FOUND');
   const rejectedOwner=await events(beforeOwner,['command.started','command.failed']);

@@ -78,7 +78,6 @@ HistoryCustomOp splineSelectionHistory(SceneStore& scene, const std::shared_ptr<
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
     auto resolveEditableSpline = makeResolveEditableSpline(scene);
-    auto parseStrictJsonIntArray = makeParseStrictJsonIntArray();
     auto readDouble = makeReadDouble();
     auto captureCompSel = makeCaptureCompSel(scene, state);
     auto commitMeshUndo = makeCommitMeshUndo(scene, meshes, state);
@@ -546,9 +545,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         {"selection.rectangle", "Select entities within a viewport rectangle [x0, y0, x1, y1]",
          {{"rect", ArgType::Any, true}, {"operation", ArgType::String, false}}},
         [&scene, meshes, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
-            const auto* rs = CommandBus::getArg<std::string>(args, "rect");
+            const ValueArgument rs{args, "rect"};
             if (!rs) return {false, "rect must be [x0,y0,x1,y1]", {}, "INVALID_ARGUMENT"};
-            const auto nums = parseFlatNumbers(*rs);
+            const auto nums = rs.numbers();
             if (nums.size() != 4u) return {false, "rect must be [x0,y0,x1,y1]", {}, "INVALID_ARGUMENT"};
             for (f64 v : nums) {
                 if (!std::isfinite(v)) return {false, "rect coordinates must be finite", {}, "INVALID_ARGUMENT"};
@@ -1776,8 +1775,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
          "High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees).",
          {{"items", ArgType::Any, true}, {"coordinates", ArgType::String, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            const auto* itemsStr = CommandBus::getArg<std::string>(args, "items");
-            if (!itemsStr || itemsStr->empty()) return {false, "items must be a non-empty JSON array"};
+            const ValueArgument itemsStr{args, "items"};
+            if (!itemsStr || itemsStr.emptyText()) return {false, "items must be a non-empty JSON array"};
             std::string coords = "local";
             if (const auto* cArg = CommandBus::getArg<std::string>(args, "coordinates"); cArg && !cArg->empty()) {
                 coords = toLowerCopy(*cArg);
@@ -1785,18 +1784,18 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             const bool worldSpace = (coords == "world");
 
-            MiniJson itemsJ{};
-            if (!parseMiniJsonValue(*itemsStr, itemsJ) || itemsJ.kind != MiniJson::Kind::Array ||
-                itemsJ.arr.empty() || itemsJ.arr.size() > 4096u) {
+            const auto& itemsJ = itemsStr.value();
+            if (itemsJ.kind != FrameValue::Kind::Array ||
+                itemsJ.arrayVal.empty() || itemsJ.arrayVal.size() > 4096u) {
                 return {false, "items must be an array of 1..4096 transform items"};
             }
 
-            auto readVec3 = [](const MiniJson* j, Vec3d& out) -> bool {
-                if (!j || j->kind != MiniJson::Kind::Array || j->arr.size() != 3u) return false;
+            auto readVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
+                if (!j || j->kind != FrameValue::Kind::Array || j->arrayVal.size() != 3u) return false;
                 for (size_t k = 0; k < 3u; ++k) {
-                    if (j->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(j->arr[k].nVal)) return false;
+                    if (j->arrayVal[k].kind != FrameValue::Kind::Double || !std::isfinite(j->arrayVal[k].dblVal)) return false;
                 }
-                out = {j->arr[0].nVal, j->arr[1].nVal, j->arr[2].nVal};
+                out = {j->arrayVal[0].dblVal, j->arrayVal[1].dblVal, j->arrayVal[2].dblVal};
                 return true;
             };
 
@@ -1819,36 +1818,36 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 Mat4d    target;
             };
             std::vector<PlannedLiveItem> planned;
-            planned.reserve(itemsJ.arr.size());
+            planned.reserve(itemsJ.arrayVal.size());
 
-            for (const MiniJson& item : itemsJ.arr) {
-                if (item.kind != MiniJson::Kind::Object) return {false, "Each item must be an object"};
-                const MiniJson* idJ = item.get("id");
-                if (!idJ || idJ->kind != MiniJson::Kind::String || idJ->sVal.empty()) {
+            for (const FrameValue& item : itemsJ.arrayVal) {
+                if (item.kind != FrameValue::Kind::Object) return {false, "Each item must be an object"};
+                const FrameValue* idJ = item.findKey("id");
+                if (!idJ || idJ->kind != FrameValue::Kind::String || idJ->strVal.empty()) {
                     return {false, "Each item requires a valid string id"};
                 }
-                const EntityId eid = resolveIdToken(idJ->sVal);
+                const EntityId eid = resolveIdToken(idJ->strVal);
                 if (!eid.isValid() || !scene.isAlive(eid)) {
-                    return {false, "Unknown entity id: " + idJ->sVal};
+                    return {false, "Unknown entity id: " + idJ->strVal};
                 }
-                const MiniJson* matJ = item.get("matrix");
-                const MiniJson* posJ = item.get("position");
-                const MiniJson* rotJ = item.get("rotation");
-                const MiniJson* sclJ = item.get("scale");
+                const FrameValue* matJ = item.findKey("matrix");
+                const FrameValue* posJ = item.findKey("position");
+                const FrameValue* rotJ = item.findKey("rotation");
+                const FrameValue* sclJ = item.findKey("scale");
                 if (!matJ && !posJ && !rotJ && !sclJ) {
                     return {false, "Each item requires matrix, position, rotation, or scale"};
                 }
 
                 Mat4d target = Mat4d::identity();
                 if (matJ) {
-                    if (matJ->kind != MiniJson::Kind::Array || matJ->arr.size() != 16u) {
+                    if (matJ->kind != FrameValue::Kind::Array || matJ->arrayVal.size() != 16u) {
                         return {false, "matrix must be a 16-element numeric array"};
                     }
                     for (size_t k = 0; k < 16u; ++k) {
-                        if (matJ->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(matJ->arr[k].nVal)) {
+                        if (matJ->arrayVal[k].kind != FrameValue::Kind::Double || !std::isfinite(matJ->arrayVal[k].dblVal)) {
                             return {false, "matrix elements must be finite numbers"};
                         }
-                        target.m[k] = matJ->arr[k].nVal;
+                        target.m[k] = matJ->arrayVal[k].dblVal;
                     }
                     if (std::abs(target.m[3]) > 1e-9 || std::abs(target.m[7]) > 1e-9 ||
                         std::abs(target.m[11]) > 1e-9 || std::abs(target.m[15] - 1.0) > 1e-9) {
@@ -2012,22 +2011,22 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 std::vector<u32> verts, edges;
                 bool hasExplicitVerts = false;
                 bool hasExplicitEdges = false;
-                if (const auto* vs = CommandBus::getArg<std::string>(args, "vertices"); vs && !vs->empty()) {
+                if (const ValueArgument vs{args, "vertices"}; vs && !vs.emptyText()) {
                     hasExplicitVerts = true;
-                    SimpleJson arr{};
-                    if (parseSimpleJson(*vs, arr) && arr.k == SimpleJson::K::Arr) {
-                        for (const auto& el : arr.a) {
+                    const auto& arr = vs.value();
+                    if (arr.kind == FrameValue::Kind::Array) {
+                        for (const auto& el : arr.arrayVal) {
                             i64 iv = -1;
-                            if (el.asExactInt(iv)) {
+                            if (exactIndex(el, iv)) {
                                 if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) {
                                     return {false, "Unknown spline vertex ID"};
                                 }
                                 verts.push_back(static_cast<u32>(iv));
-                            } else if (el.k == SimpleJson::K::Str) {
+                            } else if (el.kind == FrameValue::Kind::String) {
                                 bool foundV = false;
                                 for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
                                     const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
-                                    if (vk == el.s || next.cage.vertices[i].id == el.s) { verts.push_back(i); foundV = true; break; }
+                                    if (vk == el.strVal || next.cage.vertices[i].id == el.strVal) { verts.push_back(i); foundV = true; break; }
                                 }
                                 if (!foundV) return {false, "Unknown spline vertex ID"};
                             } else {
@@ -2035,7 +2034,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                         }
                     } else {
-                        const auto nums = parseFlatNumbers(*vs);
+                        const auto nums = vs.numbers();
                         if (nums.empty()) return {false, "Unknown spline vertex ID"};
                         for (f64 n : nums) {
                             if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 ||
@@ -2046,22 +2045,22 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         }
                     }
                 }
-                if (const auto* es = CommandBus::getArg<std::string>(args, "edges"); es && !es->empty()) {
+                if (const ValueArgument es{args, "edges"}; es && !es.emptyText()) {
                     hasExplicitEdges = true;
-                    SimpleJson arr{};
-                    if (parseSimpleJson(*es, arr) && arr.k == SimpleJson::K::Arr) {
-                        for (const auto& el : arr.a) {
+                    const auto& arr = es.value();
+                    if (arr.kind == FrameValue::Kind::Array) {
+                        for (const auto& el : arr.arrayVal) {
                             i64 iv = -1;
-                            if (el.asExactInt(iv)) {
+                            if (exactIndex(el, iv)) {
                                 if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
                                     return {false, "Unknown spline edge ID"};
                                 }
                                 edges.push_back(static_cast<u32>(iv));
-                            } else if (el.k == SimpleJson::K::Str) {
+                            } else if (el.kind == FrameValue::Kind::String) {
                                 bool foundE = false;
                                 for (u32 i = 0; i < next.cage.segments.size(); ++i) {
                                     const std::string ek = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                                    if (ek == el.s || next.cage.segments[i].id == el.s) { edges.push_back(i); foundE = true; break; }
+                                    if (ek == el.strVal || next.cage.segments[i].id == el.strVal) { edges.push_back(i); foundE = true; break; }
                                 }
                                 if (!foundE) return {false, "Unknown spline edge ID"};
                             } else {
@@ -2069,7 +2068,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                         }
                     } else {
-                        const auto nums = parseFlatNumbers(*es);
+                        const auto nums = es.numbers();
                         if (nums.empty()) return {false, "Unknown spline edge ID"};
                         for (f64 n : nums) {
                             if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 ||
@@ -2118,11 +2117,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     return {false, "creaseAngle must be within [0, 180]"};
                 }
             }
-            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
-            const auto* iStr = CommandBus::getArg<std::string>(args, "indices");
+            const ValueArgument vStr{args, "vertices"};
+            const ValueArgument iStr{args, "indices"};
             if (!vStr || !iStr) return {false, "vertices and indices arrays are required"};
-            const auto pNums = parseFlatNumbers(*vStr);
-            const auto iNums = parseFlatNumbers(*iStr);
+            const auto pNums = vStr.numbers();
+            const auto iNums = iStr.numbers();
             if (pNums.size() < 9u || (pNums.size() % 3u) != 0u) return {false, "vertices requires 3*N finite numbers (N>=3)"};
             if (iNums.size() < 3u || (iNums.size() % 3u) != 0u) return {false, "indices requires 3*M valid triangle indices"};
             CanonicalMesh cm{};
@@ -2187,24 +2186,24 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
 
             std::vector<u32> wantVerts, wantFaces;
-            const auto* vFilter = CommandBus::getArg<std::string>(args, "vertices");
-            const auto* fFilter = CommandBus::getArg<std::string>(args, "faces");
-            if (vFilter && !vFilter->empty()) {
-                for (f64 n : parseFlatNumbers(*vFilter)) {
+            const ValueArgument vFilter{args, "vertices"};
+            const ValueArgument fFilter{args, "faces"};
+            if (vFilter && !vFilter.emptyText()) {
+                for (f64 n : vFilter.numbers()) {
                     if (std::trunc(n) != n || n < 0.0 || n >= static_cast<f64>(vc)) return {false, "Vertex ID out of range"};
                     wantVerts.push_back(static_cast<u32>(n));
                 }
-            } else if (!fFilter || fFilter->empty()) {
+            } else if (!fFilter || fFilter.emptyText()) {
                 const u32 lim = std::min<u32>(vc, 10000u);
                 wantVerts.resize(lim);
                 for (u32 i = 0; i < lim; ++i) wantVerts[i] = i;
             }
-            if (fFilter && !fFilter->empty()) {
-                for (f64 n : parseFlatNumbers(*fFilter)) {
+            if (fFilter && !fFilter.emptyText()) {
+                for (f64 n : fFilter.numbers()) {
                     if (std::trunc(n) != n || n < 0.0 || n >= static_cast<f64>(tc)) return {false, "Face ID out of range"};
                     wantFaces.push_back(static_cast<u32>(n));
                 }
-            } else if (!vFilter || vFilter->empty()) {
+            } else if (!vFilter || vFilter.emptyText()) {
                 const u32 lim = std::min<u32>(tc, 10000u);
                 wantFaces.resize(lim);
                 for (u32 i = 0; i < lim; ++i) wantFaces[i] = i;
@@ -2303,11 +2302,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (scene.kinds()[entSlot] != EntityKind::Mesh || scene.morphTag(id) != nullptr) {
                 return {false, "Choose editable polygons without Morph"};
             }
-            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
-            const auto* iStr = CommandBus::getArg<std::string>(args, "indices");
+            const ValueArgument vStr{args, "vertices"};
+            const ValueArgument iStr{args, "indices"};
             if (!vStr || !iStr) return {false, "vertices and indices are required"};
-            const auto pNums = parseFlatNumbers(*vStr);
-            const auto iNums = parseFlatNumbers(*iStr);
+            const auto pNums = vStr.numbers();
+            const auto iNums = iStr.numbers();
             if (pNums.size() < 9u || (pNums.size() % 3u) != 0u || iNums.size() < 3u || (iNums.size() % 3u) != 0u) {
                 return {false, "Invalid vertices or indices"};
             }
@@ -2319,15 +2318,15 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
             std::vector<i32> sourceFaces;
             bool hasSourceFaces = false;
-            if (const auto* sfStr = CommandBus::getArg<std::string>(args, "sourceFaces"); sfStr && !sfStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*sfStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.size() != newTriCount) {
+            if (const ValueArgument sfStr{args, "sourceFaces"}; sfStr && !sfStr.emptyText()) {
+                const auto& arr = sfStr.value();
+                if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.size() != newTriCount) {
                     return {false, "sourceFaces must map every triangle to an old face or -1"};
                 }
                 sourceFaces.reserve(newTriCount);
-                for (const auto& el : arr.a) {
+                for (const auto& el : arr.arrayVal) {
                     i64 sf = -2;
-                    if (!el.asExactInt(sf) || sf < -1 || sf >= static_cast<i64>(oldTriCount)) {
+                    if (!exactIndex(el, sf) || sf < -1 || sf >= static_cast<i64>(oldTriCount)) {
                         return {false, "sourceFaces must map every triangle to an old face or -1"};
                     }
                     sourceFaces.push_back(static_cast<i32>(sf));
@@ -2355,8 +2354,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 cm.indices.push_back(static_cast<u32>(v));
             }
             std::vector<f32> cornerUvs;
-            if (const auto* uvStr = CommandBus::getArg<std::string>(args, "uv"); uvStr && !uvStr->empty()) {
-                const auto uNums = parseFlatNumbers(*uvStr);
+            if (const ValueArgument uvStr{args, "uv"}; uvStr && !uvStr.emptyText()) {
+                const auto uNums = uvStr.numbers();
                 if (uNums.size() == static_cast<size_t>(newTriCount) * 6u) {
                     cornerUvs.reserve(uNums.size());
                     for (f64 value : uNums) {
@@ -2468,17 +2467,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 outEk = mesh_edit::EdgeKey::make(static_cast<u32>(a), static_cast<u32>(b));
                 return true;
             };
-            auto parseStrictIntList = [&](const std::string& jsonText, u32 limit, std::vector<u32>& out, std::string& err) -> bool {
-                SimpleJson arr{};
-                if (!parseSimpleJson(jsonText, arr) || arr.k != SimpleJson::K::Arr) {
+            auto parseStrictIntList = [&](const FrameValue& arr, u32 limit, std::vector<u32>& out, std::string& err) -> bool {
+                if (arr.kind != FrameValue::Kind::Array) {
                     err = "Expected JSON array of integers";
                     return false;
                 }
                 out.clear();
-                out.reserve(arr.a.size());
-                for (const auto& el : arr.a) {
+                out.reserve(arr.arrayVal.size());
+                for (const auto& el : arr.arrayVal) {
                     i64 iv = -1;
-                    if (!el.asExactInt(iv) || iv < 0 || static_cast<u32>(iv) >= limit) {
+                    if (!exactIndex(el, iv) || iv < 0 || static_cast<u32>(iv) >= limit) {
                         err = "Component index must be a valid integer in range";
                         return false;
                     }
@@ -2551,23 +2549,23 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     captureSelHistory = true;
                 }
             } else if (op == "slice" || op == "linecut" || op == "line_cut") {
-                const auto* lineStr = CommandBus::getArg<std::string>(args, "line");
-                if (lineStr && !lineStr->empty()) {
+                const ValueArgument lineStr{args, "line"};
+                if (lineStr && !lineStr.emptyText()) {
                     std::vector<Vec2d> linePts;
-                    SimpleJson lArr{};
-                    if (parseSimpleJson(*lineStr, lArr) && lArr.k == SimpleJson::K::Arr && lArr.a.size() >= 2u &&
-                        lArr.a[0].k == SimpleJson::K::Arr) {
-                        linePts.reserve(lArr.a.size());
-                        for (const auto& pt : lArr.a) {
-                            if (pt.k != SimpleJson::K::Arr || pt.a.size() != 2u ||
-                                pt.a[0].k != SimpleJson::K::Num || pt.a[1].k != SimpleJson::K::Num ||
-                                !std::isfinite(pt.a[0].n) || !std::isfinite(pt.a[1].n)) {
+                    const auto& lArr = lineStr.value();
+                    if (lArr.kind == FrameValue::Kind::Array && lArr.arrayVal.size() >= 2u &&
+                        lArr.arrayVal[0].kind == FrameValue::Kind::Array) {
+                        linePts.reserve(lArr.arrayVal.size());
+                        for (const auto& pt : lArr.arrayVal) {
+                            if (pt.kind != FrameValue::Kind::Array || pt.arrayVal.size() != 2u ||
+                                pt.arrayVal[0].kind != FrameValue::Kind::Double || pt.arrayVal[1].kind != FrameValue::Kind::Double ||
+                                !std::isfinite(pt.arrayVal[0].dblVal) || !std::isfinite(pt.arrayVal[1].dblVal)) {
                                 return {false, "lineCut requires finite [x, y] screen points"};
                             }
-                            linePts.push_back({pt.a[0].n, pt.a[1].n});
+                            linePts.push_back({pt.arrayVal[0].dblVal, pt.arrayVal[1].dblVal});
                         }
                     } else {
-                        const auto nums = parseFlatNumbers(*lineStr);
+                        const auto nums = lineStr.numbers();
                         if (nums.size() < 4u || (nums.size() % 2u) != 0u) return {false, "lineCut requires at least 2 screen points"};
                         linePts.reserve(nums.size() / 2u);
                         for (size_t pi = 0; pi < nums.size(); pi += 2u) linePts.push_back({nums[pi], nums[pi + 1u]});
@@ -2579,16 +2577,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     const bool useSel  = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : true;
                     std::vector<u32> allowedFaces;
                     std::vector<mesh_edit::EdgeKey> allowedEdges;
-                    if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
+                    if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
                         std::string err;
-                        if (!parseStrictIntList(*fStr, nTris, allowedFaces, err)) return {false, err};
+                        if (!parseStrictIntList(fStr.value(), nTris, allowedFaces, err)) return {false, err};
                     }
-                    if (const auto* eStr = CommandBus::getArg<std::string>(args, "edges"); eStr && !eStr->empty()) {
-                        SimpleJson arr{};
-                        if (!parseSimpleJson(*eStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "Invalid Line Cut selection"};
-                        for (const auto& el : arr.a) {
+                    if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                        const auto& arr = eStr.value();
+                        if (arr.kind != FrameValue::Kind::Array) return {false, "Invalid Line Cut selection"};
+                        for (const auto& el : arr.arrayVal) {
                             mesh_edit::EdgeKey ek{};
-                            if (el.k != SimpleJson::K::Str || !parseEdgeToken(el.s, nVerts, ek)) {
+                            if (el.kind != FrameValue::Kind::String || !parseEdgeToken(el.strVal, nVerts, ek)) {
                                 return {false, "Invalid Line Cut selection"};
                             }
                             allowedEdges.push_back(ek);
@@ -2645,16 +2643,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 const bool useSel = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : true;
                 std::vector<mesh_edit::EdgeKey> edgePair;
                 bool hasExplicitEdges = false;
-                if (const auto* eStr = CommandBus::getArg<std::string>(args, "edges"); eStr && !eStr->empty()) {
-                    SimpleJson arr{};
-                    if (!parseSimpleJson(*eStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "edges must be a JSON array"};
-                    for (const auto& el : arr.a) {
+                if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                    const auto& arr = eStr.value();
+                    if (arr.kind != FrameValue::Kind::Array) return {false, "edges must be a JSON array"};
+                    for (const auto& el : arr.arrayVal) {
                         mesh_edit::EdgeKey ek{};
-                        if (el.k == SimpleJson::K::Str) {
-                            if (!parseEdgeToken(el.s, nVerts, ek)) return {false, "Invalid bridge edge token"};
-                        } else if (el.k == SimpleJson::K::Arr && el.a.size() == 2) {
+                        if (el.kind == FrameValue::Kind::String) {
+                            if (!parseEdgeToken(el.strVal, nVerts, ek)) return {false, "Invalid bridge edge token"};
+                        } else if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2) {
                             i64 va = -1, vb = -1;
-                            if (!el.a[0].asExactInt(va) || !el.a[1].asExactInt(vb) || va < 0 || vb < 0 || va == vb ||
+                            if (!exactIndex(el.arrayVal[0], va) || !exactIndex(el.arrayVal[1], vb) || va < 0 || vb < 0 || va == vb ||
                                 static_cast<u32>(va) >= nVerts || static_cast<u32>(vb) >= nVerts) {
                                 return {false, "Invalid bridge edge pair"};
                             }
@@ -2685,9 +2683,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 mesh_edit::ComponentSelection sel{};
                 sel.meshIndex = origMi;
                 const bool useSel = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : true;
-                if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
+                if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
                     std::string err;
-                    if (!parseStrictIntList(*fStr, static_cast<u32>(cm.indices.size() / 3u), sel.faces, err)) return {false, err};
+                    if (!parseStrictIntList(fStr.value(), static_cast<u32>(cm.indices.size() / 3u), sel.faces, err)) return {false, err};
                     if (sel.faces.empty()) return {false, "faces must be a non-empty array"};
                 } else if (useSel && state->selectionMode == "polygon" && scene.selectedEntity() == id) {
                     const u32 nTris = static_cast<u32>(cm.indices.size() / 3u);
@@ -2763,24 +2761,24 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
                 mesh_edit::ComponentSelection sel{};
                 sel.meshIndex = origMi;
-                if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
+                if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
                     std::string err;
-                    if (!parseStrictIntList(*fStr, nTris, sel.faces, err)) return {false, err};
+                    if (!parseStrictIntList(fStr.value(), nTris, sel.faces, err)) return {false, err};
                 }
-                if (const auto* vStr = CommandBus::getArg<std::string>(args, "vertices"); vStr && !vStr->empty()) {
+                if (const ValueArgument vStr{args, "vertices"}; vStr && !vStr.emptyText()) {
                     std::string err;
-                    if (!parseStrictIntList(*vStr, nVerts, sel.vertices, err)) return {false, err};
+                    if (!parseStrictIntList(vStr.value(), nVerts, sel.vertices, err)) return {false, err};
                 }
-                if (const auto* eStr = CommandBus::getArg<std::string>(args, "edges"); eStr && !eStr->empty()) {
-                    SimpleJson arr{};
-                    if (!parseSimpleJson(*eStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "edges must be a JSON array"};
-                    for (const auto& el : arr.a) {
+                if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                    const auto& arr = eStr.value();
+                    if (arr.kind != FrameValue::Kind::Array) return {false, "edges must be a JSON array"};
+                    for (const auto& el : arr.arrayVal) {
                         mesh_edit::EdgeKey ek{};
-                        if (el.k == SimpleJson::K::Str) {
-                            if (!parseEdgeToken(el.s, nVerts, ek)) return {false, "Invalid edge token"};
-                        } else if (el.k == SimpleJson::K::Arr && el.a.size() == 2) {
+                        if (el.kind == FrameValue::Kind::String) {
+                            if (!parseEdgeToken(el.strVal, nVerts, ek)) return {false, "Invalid edge token"};
+                        } else if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2) {
                             i64 va = -1, vb = -1;
-                            if (!el.a[0].asExactInt(va) || !el.a[1].asExactInt(vb) || va < 0 || vb < 0 || va == vb ||
+                            if (!exactIndex(el.arrayVal[0], va) || !exactIndex(el.arrayVal[1], vb) || va < 0 || vb < 0 || va == vb ||
                                 static_cast<u32>(va) >= nVerts || static_cast<u32>(vb) >= nVerts) {
                                 return {false, "Invalid edge pair"};
                             }
@@ -3048,30 +3046,30 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
             SplineNodeData next = *sd;
             std::vector<u32> segs;
-            const auto* sStr = CommandBus::getArg<std::string>(args, "segments");
-            if (!sStr || sStr->empty()) return {false, "segments array is required"};
-            SimpleJson arr{};
-            if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+            const ValueArgument sStr{args, "segments"};
+            if (!sStr || sStr.emptyText()) return {false, "segments array is required"};
+            const auto& arr = sStr.value();
+            if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
                 return {false, "segments must be a non-empty JSON array"};
             }
-            for (const auto& el : arr.a) {
+            for (const auto& el : arr.arrayVal) {
                 i64 iv = -1;
-                if (el.asExactInt(iv)) {
+                if (exactIndex(el, iv)) {
                     if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
                         return {false, "Spline segment index out of range"};
                     }
                     segs.push_back(static_cast<u32>(iv));
-                } else if (el.k == SimpleJson::K::Str) {
+                } else if (el.kind == FrameValue::Kind::String) {
                     bool matched = false;
                     for (u32 i = 0; i < next.cage.segments.size(); ++i) {
                         const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                        if (sk == el.s || next.cage.segments[i].id == el.s) {
+                        if (sk == el.strVal || next.cage.segments[i].id == el.strVal) {
                             segs.push_back(i);
                             matched = true;
                             break;
                         }
                     }
-                    if (!matched) return {false, "Unknown spline segment: " + el.s};
+                    if (!matched) return {false, "Unknown spline segment: " + el.strVal};
                 } else {
                     return {false, "Invalid spline segment reference"};
                 }
@@ -3102,17 +3100,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             // command bus also accepts indices for its in-process callers.
             auto resolve = [&](const char* field, const auto& items, char prefix, std::vector<u32>& indices) {
                 if (!args.contains(field)) return true;
-                const auto* text = CommandBus::getArg<std::string>(args, field);
-                SimpleJson list{};
-                if (!text || !parseSimpleJson(*text, list) || list.k != SimpleJson::K::Arr) return false;
+                const ValueArgument values(args, field);
+                const auto& list = values.value();
+                if (list.kind != FrameValue::Kind::Array) return false;
                 std::unordered_set<std::string_view> names;
-                for (const auto& entry : list.a) {
+                for (const auto& entry : list.arrayVal) {
                     i64 index = -1;
-                    if (entry.asExactInt(index)) {
+                    if (exactIndex(entry, index)) {
                         if (index < 0 || static_cast<size_t>(index) >= items.size()) return false;
                         indices.push_back(static_cast<u32>(index));
-                    } else if (entry.k == SimpleJson::K::Str && !entry.s.empty()) {
-                        names.insert(entry.s);
+                    } else if (entry.kind == FrameValue::Kind::String && !entry.strVal.empty()) {
+                        names.insert(entry.strVal);
                     } else return false;
                 }
                 for (u32 i = 0; i < items.size() && !names.empty(); ++i) {
@@ -3160,35 +3158,35 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
-            const auto* line = CommandBus::getArg<std::string>(args, "line");
-            SimpleJson list{};
-            if (!line || !parseSimpleJson(*line, list) || list.k != SimpleJson::K::Arr ||
-                list.a.size() < 2 || list.a.size() > 1000) {
+            const ValueArgument line{args, "line"};
+            const auto& list = line.value();
+            if (!line || list.kind != FrameValue::Kind::Array ||
+                list.arrayVal.size() < 2 || list.arrayVal.size() > 1000) {
                 return {false, "Line Cut requires 2 to 1000 screen points", {}, "INVALID_ARGUMENT"};
             }
             spline_line_cut::Options options{};
-            options.line.reserve(list.a.size());
-            for (const auto& pt : list.a) {
-                if (pt.k != SimpleJson::K::Arr || pt.a.size() != 2 ||
-                    pt.a[0].k != SimpleJson::K::Num || pt.a[1].k != SimpleJson::K::Num ||
-                    !std::isfinite(pt.a[0].n) || !std::isfinite(pt.a[1].n)) {
+            options.line.reserve(list.arrayVal.size());
+            for (const auto& pt : list.arrayVal) {
+                if (pt.kind != FrameValue::Kind::Array || pt.arrayVal.size() != 2 ||
+                    pt.arrayVal[0].kind != FrameValue::Kind::Double || pt.arrayVal[1].kind != FrameValue::Kind::Double ||
+                    !std::isfinite(pt.arrayVal[0].dblVal) || !std::isfinite(pt.arrayVal[1].dblVal)) {
                     return {false, "Expected finite [x,y] screen points", {}, "INVALID_ARGUMENT"};
                 }
-                options.line.push_back({pt.a[0].n, pt.a[1].n});
+                options.line.push_back({pt.arrayVal[0].dblVal, pt.arrayVal[1].dblVal});
             }
             const auto* useSel = CommandBus::getArg<bool>(args, "useSelection");
             const auto mode = getLiveSelectionMode(state);
             const bool selected = scene.selectedEntity() == id || scene.selectedEntity() == reqId;
             if (args.contains("segments")) {
-                const auto* segs = CommandBus::getArg<std::string>(args, "segments");
-                SimpleJson array{};
-                if (!segs || !parseSimpleJson(*segs, array) || array.k != SimpleJson::K::Arr || array.a.size() > 200000)
+                const ValueArgument segs{args, "segments"};
+                const auto& array = segs.value();
+                if (!segs || array.kind != FrameValue::Kind::Array || array.arrayVal.size() > 200000)
                     return {false, "Expected spline segment IDs", {}, "INVALID_ARGUMENT"};
                 options.hasSegmentsFilter = true;
-                options.segments.reserve(array.a.size());
-                for (auto& v : array.a) {
-                    if (v.k != SimpleJson::K::Str) return {false, "Expected a spline segment ID", {}, "INVALID_ARGUMENT"};
-                    options.segments.push_back(std::move(v.s));
+                options.segments.reserve(array.arrayVal.size());
+                for (auto& v : array.arrayVal) {
+                    if (v.kind != FrameValue::Kind::String) return {false, "Expected a spline segment ID", {}, "INVALID_ARGUMENT"};
+                    options.segments.push_back(std::move(v.strVal));
                 }
             } else if ((!useSel || *useSel) && selected && !state->selectedComponents.empty()) {
                 if (mode == "edge") {
@@ -3257,29 +3255,29 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const f64 distMm = readDouble(args, "distance", 200.0);
             if (!std::isfinite(distMm)) return {false, "distance must be finite"};
             std::vector<u32> segs;
-            if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments"); sStr && !sStr->empty()) {
-                SimpleJson arr{};
-                if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr) {
+            if (const ValueArgument sStr{args, "segments"}; sStr && !sStr.emptyText()) {
+                const auto& arr = sStr.value();
+                if (arr.kind != FrameValue::Kind::Array) {
                     return {false, "segments must be a JSON array"};
                 }
-                for (const auto& el : arr.a) {
+                for (const auto& el : arr.arrayVal) {
                     i64 iv = -1;
-                    if (el.asExactInt(iv)) {
+                    if (exactIndex(el, iv)) {
                         if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
                             return {false, "Spline segment index out of range"};
                         }
                         segs.push_back(static_cast<u32>(iv));
-                    } else if (el.k == SimpleJson::K::Str) {
+                    } else if (el.kind == FrameValue::Kind::String) {
                         bool matched = false;
                         for (u32 i = 0; i < next.cage.segments.size(); ++i) {
                             const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                            if (sk == el.s || next.cage.segments[i].id == el.s) {
+                            if (sk == el.strVal || next.cage.segments[i].id == el.strVal) {
                                 segs.push_back(i);
                                 matched = true;
                                 break;
                             }
                         }
-                        if (!matched) return {false, "Unknown spline segment: " + el.s};
+                        if (!matched) return {false, "Unknown spline segment: " + el.strVal};
                     } else {
                         return {false, "Invalid spline segment reference"};
                     }
@@ -3350,17 +3348,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (scene.kinds()[scene.toDense(id)] != EntityKind::Spline) {
                 return {false, "Parametric spline is not editable; make it editable first"};
             }
-            const auto* dStr = CommandBus::getArg<std::string>(args, "data");
-            if (!dStr || dStr->empty()) return {false, "data is required"};
-            SimpleJson root{};
-            if (!parseSimpleJson(*dStr, root)) return {false, "data must be valid JSON"};
+            const ValueArgument dStr{args, "data"};
+            if (!dStr || dStr.emptyText()) return {false, "data is required"};
+            const auto& root = dStr.value();
+            if (root.kind == FrameValue::Kind::Undefined) return {false, "data must be valid JSON"};
 
-            auto parseVec3Mm = [](const SimpleJson& j, Vec3d& out) -> bool {
-                if (j.k != SimpleJson::K::Arr || j.a.size() != 3u) return false;
+            auto parseVec3Mm = [](const FrameValue& j, Vec3d& out) -> bool {
+                if (j.kind != FrameValue::Kind::Array || j.arrayVal.size() != 3u) return false;
                 for (size_t i = 0; i < 3u; ++i) {
-                    if (j.a[i].k != SimpleJson::K::Num || !std::isfinite(j.a[i].n)) return false;
+                    if (j.arrayVal[i].kind != FrameValue::Kind::Double || !std::isfinite(j.arrayVal[i].dblVal)) return false;
                 }
-                out = {j.a[0].n, j.a[1].n, j.a[2].n};
+                out = {j.arrayVal[0].dblVal, j.arrayVal[1].dblVal, j.arrayVal[2].dblVal};
                 return true;
             };
 
@@ -3368,11 +3366,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (curSd) next = *curSd;
             next.cage = SplineCageData{};
 
-            if (root.k == SimpleJson::K::Arr) {
-                if (root.a.size() < 2u) return {false, "data must include at least 2 control points"};
+            if (root.kind == FrameValue::Kind::Array) {
+                if (root.arrayVal.size() < 2u) return {false, "data must include at least 2 control points"};
                 std::vector<Vec3d> pts;
-                pts.reserve(root.a.size());
-                for (const auto& el : root.a) {
+                pts.reserve(root.arrayVal.size());
+                for (const auto& el : root.arrayVal) {
                     Vec3d p{};
                     if (!parseVec3Mm(el, p)) return {false, "Each spline point must be a finite [x,y,z] triple"};
                     pts.push_back(p * 0.001);
@@ -3385,32 +3383,32 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return {true, "Replaced spline cage (" + std::to_string(pts.size()) + " pts)", reqId};
             }
 
-            if (root.k == SimpleJson::K::Obj) {
-                const SimpleJson* vertsJ = root.find("vertices");
-                const SimpleJson* segsJ  = root.find("segments");
-                if (!vertsJ || vertsJ->k != SimpleJson::K::Obj || vertsJ->o.empty()) {
+            if (root.kind == FrameValue::Kind::Object) {
+                const FrameValue* vertsJ = root.findKey("vertices");
+                const FrameValue* segsJ  = root.findKey("segments");
+                if (!vertsJ || vertsJ->kind != FrameValue::Kind::Object || vertsJ->objectVal.empty()) {
                     return {false, "Structured spline data requires non-empty 'vertices' object"};
                 }
-                if (!segsJ || segsJ->k != SimpleJson::K::Obj) {
+                if (!segsJ || segsJ->kind != FrameValue::Kind::Object) {
                     return {false, "Structured spline data requires 'segments' object"};
                 }
                 std::unordered_map<std::string, u32> vertIdxById;
                 std::unordered_map<std::string, u32> segIdxById;
-                auto readAngle = [](const SimpleJson& approx, f64& value) {
-                    const auto* angle = approx.find("angle");
-                    if (!angle || angle->k != SimpleJson::K::Num || !std::isfinite(angle->n) || angle->n <= 0) return false;
-                    value = angle->n;
+                auto readAngle = [](const FrameValue& approx, f64& value) {
+                    const auto* angle = approx.findKey("angle");
+                    if (!angle || angle->kind != FrameValue::Kind::Double || !std::isfinite(angle->dblVal) || angle->dblVal <= 0) return false;
+                    value = angle->dblVal;
                     return true;
                 };
-                if (const auto* version = root.find("version")) {
+                if (const auto* version = root.findKey("version")) {
                     i64 n;
-                    if (!version->asExactInt(n) || n < 1 || n > std::numeric_limits<u16>::max())
+                    if (!exactIndex(*version, n) || n < 1 || n > std::numeric_limits<u16>::max())
                         return {false, "Invalid spline version"};
                     next.cage.version = static_cast<u16>(n);
                 }
-                if (const auto* approx = root.find("approximation"); approx && !readAngle(*approx, next.cage.approxAngle))
+                if (const auto* approx = root.findKey("approximation"); approx && !readAngle(*approx, next.cage.approxAngle))
                     return {false, "Invalid spline approximation"};
-                for (const auto& [vk, vv] : vertsJ->o) {
+                for (const auto& [vk, vv] : vertsJ->objectVal) {
                     Vec3d p{};
                     if (!parseVec3Mm(vv, p)) return {false, "Structured vertex '" + vk + "' must be a finite [x,y,z] triple"};
                     const u32 idx = static_cast<u32>(next.cage.vertices.size());
@@ -3419,30 +3417,30 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                     next.cage.vertices.push_back({vk, p});
                 }
-                if (const auto* free = root.find("freeHandles")) {
-                    if (free->k != SimpleJson::K::Obj) return {false, "freeHandles must be an object"};
+                if (const auto* free = root.findKey("freeHandles")) {
+                    if (free->kind != FrameValue::Kind::Object) return {false, "freeHandles must be an object"};
                     std::unordered_set<u32> seen;
-                    for (const auto& [v, pair] : free->o) {
+                    for (const auto& [v, pair] : free->objectVal) {
                         const auto it = vertIdxById.find(v);
                         if (it == vertIdxById.end() || !seen.insert(it->second).second)
                             return {false, "Invalid free handle vertex: " + v};
-                        const auto* in = pair.find("in");
-                        const auto* out = pair.find("out");
+                        const auto* in = pair.findKey("in");
+                        const auto* out = pair.findKey("out");
                         SplineFreeHandle h{it->second};
                         if (!in || !out || !parseVec3Mm(*in, h.in) || !parseVec3Mm(*out, h.out))
                             return {false, "Invalid free handles at vertex: " + v};
                         next.cage.freeHandles.push_back(h);
                     }
                 }
-                for (const auto& [sk, sv] : segsJ->o) {
-                    if (sv.k != SimpleJson::K::Obj) return {false, "Segment '" + sk + "' must be a JSON object"};
-                    const SimpleJson* aJ = sv.find("a");
-                    const SimpleJson* bJ = sv.find("b");
-                    if (!aJ || aJ->k != SimpleJson::K::Str || !bJ || bJ->k != SimpleJson::K::Str) {
+                for (const auto& [sk, sv] : segsJ->objectVal) {
+                    if (sv.kind != FrameValue::Kind::Object) return {false, "Segment '" + sk + "' must be a JSON object"};
+                    const FrameValue* aJ = sv.findKey("a");
+                    const FrameValue* bJ = sv.findKey("b");
+                    if (!aJ || aJ->kind != FrameValue::Kind::String || !bJ || bJ->kind != FrameValue::Kind::String) {
                         return {false, "Segment '" + sk + "' requires string endpoints 'a' and 'b'"};
                     }
-                    auto itA = vertIdxById.find(aJ->s);
-                    auto itB = vertIdxById.find(bJ->s);
+                    auto itA = vertIdxById.find(aJ->strVal);
+                    auto itB = vertIdxById.find(bJ->strVal);
                     if (itA == vertIdxById.end() || itB == vertIdxById.end()) {
                         return {false, "Segment '" + sk + "' references unknown vertex"};
                     }
@@ -3453,30 +3451,30 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     seg.id = sk;
                     seg.a  = itA->second;
                     seg.b  = itB->second;
-                    if (const SimpleJson* haJ = sv.find("ha")) {
+                    if (const FrameValue* haJ = sv.findKey("ha")) {
                         if (!parseVec3Mm(*haJ, seg.ha)) return {false, "Segment '" + sk + "' has invalid 'ha'"};
                     }
-                    if (const SimpleJson* hbJ = sv.find("hb")) {
+                    if (const FrameValue* hbJ = sv.findKey("hb")) {
                         if (!parseVec3Mm(*hbJ, seg.hb)) return {false, "Segment '" + sk + "' has invalid 'hb'"};
                     }
-                    if (const auto* sequence = sv.find("sequence")) {
-                        if (sequence->k != SimpleJson::K::Str) return {false, "Invalid spline segment sequence"};
-                        seg.sequence = sequence->s;
+                    if (const auto* sequence = sv.findKey("sequence")) {
+                        if (sequence->kind != FrameValue::Kind::String) return {false, "Invalid spline segment sequence"};
+                        seg.sequence = sequence->strVal;
                     }
-                    if (const auto* soft = sv.find("soft")) {
-                        if (soft->k != SimpleJson::K::Bool) return {false, "Invalid spline segment softness"};
+                    if (const auto* soft = sv.findKey("soft")) {
+                        if (soft->kind != FrameValue::Kind::Bool) return {false, "Invalid spline segment softness"};
                         seg.hasSoft = true;
-                        seg.soft = soft->b;
+                        seg.soft = soft->boolVal;
                     }
-                    if (const auto* approx = sv.find("approximation")) {
+                    if (const auto* approx = sv.findKey("approximation")) {
                         f64 angle;
                         if (!readAngle(*approx, angle)) return {false, "Invalid spline segment approximation"};
                         seg.approxAngle = angle;
                     }
-                    if (const SimpleJson* bdJ = sv.find("boundary")) {
-                        if (bdJ->k != SimpleJson::K::Bool) return {false, "Segment '" + sk + "' has invalid 'boundary'"};
+                    if (const FrameValue* bdJ = sv.findKey("boundary")) {
+                        if (bdJ->kind != FrameValue::Kind::Bool) return {false, "Segment '" + sk + "' has invalid 'boundary'"};
                         seg.hasBoundary = true;
-                        seg.boundary    = bdJ->b;
+                        seg.boundary    = bdJ->boolVal;
                     }
                     const u32 idx = static_cast<u32>(next.cage.segments.size());
                     if (sk.empty() || !segIdxById.emplace(sk, idx).second) {
@@ -3484,26 +3482,26 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                     next.cage.segments.push_back(std::move(seg));
                 }
-                if (const SimpleJson* seqsJ = root.find("sequences")) {
-                    if (seqsJ->k != SimpleJson::K::Arr) return {false, "sequences must be a JSON array"};
+                if (const FrameValue* seqsJ = root.findKey("sequences")) {
+                    if (seqsJ->kind != FrameValue::Kind::Array) return {false, "sequences must be a JSON array"};
                     std::vector<bool> owned(next.cage.segments.size());
-                    for (size_t i = 0; i < seqsJ->a.size(); ++i) {
-                        const auto& sqJ = seqsJ->a[i];
-                        if (sqJ.k != SimpleJson::K::Obj) return {false, "Each sequence must be a JSON object"};
+                    for (size_t i = 0; i < seqsJ->arrayVal.size(); ++i) {
+                        const auto& sqJ = seqsJ->arrayVal[i];
+                        if (sqJ.kind != FrameValue::Kind::Object) return {false, "Each sequence must be a JSON object"};
                         SplineSequence seq{};
-                        if (const SimpleJson* idJ = sqJ.find("id"); idJ && idJ->k == SimpleJson::K::Str) seq.id = idJ->s;
+                        if (const FrameValue* idJ = sqJ.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String) seq.id = idJ->strVal;
                         else seq.id = "s" + std::to_string(i);
-                        if (const SimpleJson* clJ = sqJ.find("closed"); clJ && clJ->k == SimpleJson::K::Bool) seq.closed = clJ->b;
-                        if (const SimpleJson* fiJ = sqJ.find("first"); fiJ && fiJ->k == SimpleJson::K::Str) {
-                            auto itF = vertIdxById.find(fiJ->s);
+                        if (const FrameValue* clJ = sqJ.findKey("closed"); clJ && clJ->kind == FrameValue::Kind::Bool) seq.closed = clJ->boolVal;
+                        if (const FrameValue* fiJ = sqJ.findKey("first"); fiJ && fiJ->kind == FrameValue::Kind::String) {
+                            auto itF = vertIdxById.find(fiJ->strVal);
                             if (itF == vertIdxById.end()) return {false, "Sequence first vertex not found"};
                             seq.first = itF->second;
                         }
-                        if (const SimpleJson* ssJ = sqJ.find("segments")) {
-                            if (ssJ->k != SimpleJson::K::Arr) return {false, "Sequence segments must be an array"};
-                            for (const auto& sIdJ : ssJ->a) {
-                                if (sIdJ.k != SimpleJson::K::Str) return {false, "Sequence segment ID must be a string"};
-                                auto itS = segIdxById.find(sIdJ.s);
+                        if (const FrameValue* ssJ = sqJ.findKey("segments")) {
+                            if (ssJ->kind != FrameValue::Kind::Array) return {false, "Sequence segments must be an array"};
+                            for (const auto& sIdJ : ssJ->arrayVal) {
+                                if (sIdJ.kind != FrameValue::Kind::String) return {false, "Sequence segment ID must be a string"};
+                                auto itS = segIdxById.find(sIdJ.strVal);
                                 if (itS == segIdxById.end()) return {false, "Sequence references unknown segment"};
                                 auto& edge = next.cage.segments[itS->second];
                                 if (owned[itS->second] || (!edge.sequence.empty() && edge.sequence != seq.id))
@@ -3516,35 +3514,35 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         next.cage.sequences.push_back(std::move(seq));
                     }
                 }
-                if (const auto* cells = root.find("sourceCells")) {
-                    if (cells->k != SimpleJson::K::Arr) return {false, "Invalid spline source cells"};
+                if (const auto* cells = root.findKey("sourceCells")) {
+                    if (cells->kind != FrameValue::Kind::Array) return {false, "Invalid spline source cells"};
                     next.cage.version = 4;
-                    for (const auto& cell : cells->a) {
-                        const auto* loops = cell.find("loops");
-                        if (!loops || loops->k != SimpleJson::K::Arr)
+                    for (const auto& cell : cells->arrayVal) {
+                        const auto* loops = cell.findKey("loops");
+                        if (!loops || loops->kind != FrameValue::Kind::Array)
                             return {false, "Invalid authored surface cell"};
                         auto& out = next.cage.sourceCells.emplace_back();
-                        for (const auto& refs : loops->a) {
-                            if (refs.k != SimpleJson::K::Arr)
+                        for (const auto& refs : loops->arrayVal) {
+                            if (refs.kind != FrameValue::Kind::Array)
                                 return {false, "Invalid authored surface boundary"};
                             auto& loop = out.loops.emplace_back();
-                            loop.reserve(refs.a.size());
-                            for (const auto& ref : refs.a) {
-                                const auto* edge = ref.find("edge");
-                                const auto* reverse = ref.find("reversed");
-                                if (!edge || edge->k != SimpleJson::K::Str || (reverse && reverse->k != SimpleJson::K::Bool))
+                            loop.reserve(refs.arrayVal.size());
+                            for (const auto& ref : refs.arrayVal) {
+                                const auto* edge = ref.findKey("edge");
+                                const auto* reverse = ref.findKey("reversed");
+                                if (!edge || edge->kind != FrameValue::Kind::String || (reverse && reverse->kind != FrameValue::Kind::Bool))
                                     return {false, "Invalid authored surface edge"};
-                                const auto it = segIdxById.find(edge->s);
+                                const auto it = segIdxById.find(edge->strVal);
                                 if (it == segIdxById.end()) return {false, "Unknown authored surface edge"};
-                                loop.push_back({it->second, reverse && reverse->b});
+                                loop.push_back({it->second, reverse && reverse->boolVal});
                             }
                         }
                     }
                     if (!validSplineBoundaries(next.cage)) return {false, "Invalid authored surface boundary"};
                 }
-                if (const auto* counter = root.find("next")) {
+                if (const auto* counter = root.findKey("next")) {
                     i64 n;
-                    if (!counter->asExactInt(n) || n < 0 || n > std::numeric_limits<u32>::max())
+                    if (!exactIndex(*counter, n) || n < 0 || n > std::numeric_limits<u32>::max())
                         return {false, "Invalid spline ID counter"};
                     next.cage.nextId = static_cast<u32>(n);
                 } else next.cage.nextId = syncSplineNextId(next.cage);
@@ -3572,21 +3570,21 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             SplineNodeData next = *sd;
             std::vector<u32> verts;
-            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
-            if (!vStr || vStr->empty()) return {false, "vertices array is required"};
-            SimpleJson arr{};
-            if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+            const ValueArgument vStr{args, "vertices"};
+            if (!vStr || vStr.emptyText()) return {false, "vertices array is required"};
+            const auto& arr = vStr.value();
+            if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
                 return {false, "vertices must be a non-empty JSON array"};
             }
             std::unordered_map<std::string, u32> byId;
-            for (const auto& el : arr.a) {
+            for (const auto& el : arr.arrayVal) {
                 i64 iv = -1;
-                if (el.asExactInt(iv)) {
+                if (exactIndex(el, iv)) {
                     if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) {
                         return {false, "Spline vertex index out of range"};
                     }
                     verts.push_back(static_cast<u32>(iv));
-                } else if (el.k == SimpleJson::K::Str) {
+                } else if (el.kind == FrameValue::Kind::String) {
                     if (byId.empty()) {
                         byId.reserve(next.cage.vertices.size());
                         for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
@@ -3595,8 +3593,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             if (key.empty()) byId.try_emplace("v" + std::to_string(i), i);
                         }
                     }
-                    const auto it = byId.find(el.s);
-                    if (it == byId.end()) return {false, "Unknown spline vertex: " + el.s};
+                    const auto it = byId.find(el.strVal);
+                    if (it == byId.end()) return {false, "Unknown spline vertex: " + el.strVal};
                     verts.push_back(it->second);
                 } else {
                     return {false, "Invalid spline vertex reference"};

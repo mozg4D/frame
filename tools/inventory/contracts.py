@@ -181,7 +181,7 @@ def public_rows(scan, sources, registry):
             if host == 'native' and name in TARGETS:
                 entries += locate(sources, *TARGETS[name])
             if host == 'native' and name == 'api.batch':
-                entries += locate(sources, BRIDGE, 'callTool->sVal == "api.batch"', 'scene.beginAtomicBatch(')
+                entries += locate(sources, BRIDGE, 'if (tool == "api.batch")', 'dispatchBatch(*cmdsV,', 'scene.beginAtomicBatch(')
             paths = list(routes[host])
             if host == 'web' and name.split('.')[0] in families and name != 'collab.run':
                 paths.append(('WebMCP', locate(sources, WEB, 'modelContext.registerTool(definition)')))
@@ -949,9 +949,9 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name, consumer in (('scene.catalogue', 'validateHardwareParamsJson(shape, {}, {}, pView'),
-                           ('scene.create', 'validateHardwareParamsJson(shape, "", "", pView'),
-                           ('scene.update', 'validateHardwareParamsJson(cur->shape, cur->hardwareType')):
+    for name, consumer in (('scene.catalogue', 'validateHardwareParams(shape, {}, {}, pView'),
+                           ('scene.create', 'validateHardwareParams(shape, "", "", pView'),
+                           ('scene.update', 'validateHardwareParams(cur->shape, cur->hardwareType')):
         add(name, 'portable hardware selection',
             locate(sources, 'geometry/frame_parametric.cpp', 'HardwareChoice chooseHardware(',
                    'const auto selected = chooseHardware(shape,', 'std::ranges::min(lengths,') +

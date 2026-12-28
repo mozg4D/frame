@@ -5,6 +5,59 @@
 
 namespace frame::editor::ai_detail {
 
+namespace {
+
+std::ostream& operator<<(std::ostream& out, const CollabFailure& error) {
+    return out << "{\"code\":" << jsonEscapeStr(error.code) << ",\"message\":" << jsonEscapeStr(error.message) << "}";
+}
+
+// Only an authorized poll projects event details onto the wire.
+void writeEvent(std::ostream& out, const CollabEvent& ev) {
+    using Event = CollabEvent;
+    const auto list = [&](const std::vector<std::string>& items) {
+        out << '[';
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) out << ',';
+            out << jsonEscapeStr(items[i]);
+        }
+        out << ']';
+    };
+    std::visit([&](const auto& data) {
+        using T = std::remove_cvref_t<decltype(data)>;
+        if constexpr (std::is_same_v<T, Event::Command>) {
+            out << ",\"name\":" << jsonEscapeStr(data.name) << ",\"requestId\":"
+                << (ev.sessionId.empty() ? "null" : jsonEscapeStr(data.request)) << ",\"targets\":";
+            list(data.targets);
+            if (ev.sessionId.empty()) out << ",\"session\":null";
+            if (!data.code.empty()) out << ",\"code\":" << jsonEscapeStr(data.code);
+        } else if constexpr (std::is_same_v<T, Event::Participant>) {
+            out << ",\"name\":" << jsonEscapeStr(data.name) << ",\"task\":" << jsonEscapeStr(data.task);
+        } else if constexpr (std::is_same_v<T, Event::Departure>) {
+            out << ",\"reason\":" << jsonEscapeStr(data.reason);
+        } else if constexpr (std::is_same_v<T, Event::Replaced>) {
+            out << ",\"releasedClaims\":" << data.released;
+        } else if constexpr (std::is_same_v<T, Event::Observed>) {
+            out << ",\"epoch\":" << jsonEscapeStr(data.epoch) << ",\"revision\":" << data.revision;
+        } else if constexpr (std::is_same_v<T, Event::Claimed>) {
+            out << ",\"claim\":" << jsonEscapeStr(data.id) << ",\"rootCount\":" << data.count << ",\"roots\":";
+            list(data.roots);
+            out << ",\"task\":" << jsonEscapeStr(data.task);
+        } else if constexpr (std::is_same_v<T, Event::Released>) {
+            out << ",\"count\":" << data.count << ",\"claims\":";
+            list(data.claims);
+        } else if constexpr (std::is_same_v<T, Event::Message>) {
+            out << ",\"to\":" << (ev.toSessionId.empty() ? "null" : jsonEscapeStr(ev.toSessionId))
+                << ",\"text\":" << jsonEscapeStr(data.text);
+        } else {
+            static_assert(std::is_same_v<T, Event::Request>);
+            out << ",\"requestId\":" << jsonEscapeStr(data.id) << ",\"name\":" << jsonEscapeStr(data.name);
+            if (data.error) out << ",\"error\":" << *data.error;
+            else if (ev.type == "request.complete") out << ",\"error\":null";
+        }
+    }, ev.detail);
+}
+} // namespace
+
 void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
     auto readDouble = makeReadDouble();
@@ -23,7 +76,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                    std::chrono::system_clock::now().time_since_epoch()).count();
     };
     auto emitCollabEvent = [state, nowMs](const std::string& type, const std::string& sess,
-                                          const std::string& toSess, const std::string& extraJson) {
+                                          const std::string& toSess, CollabEvent::Detail detail) {
         CollabEvent ev{};
         ev.cursor      = ++state->collabEventCursor;
         ev.timeMs      = nowMs();
@@ -31,7 +84,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         ev.documentId  = state->collabDocId;
         ev.sessionId   = sess;
         ev.toSessionId = toSess;
-        ev.extraJson   = extraJson;
+        ev.detail      = std::move(detail);
         state->collabEvents.push_back(std::move(ev));
         if (state->collabEvents.size() > 2048u) state->collabEvents.pop_front();
     };
@@ -56,7 +109,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 ++it;
             }
         }
-        emitCollabEvent("participant.left", sid, "", "\"reason\":" + jsonEscapeStr(reason));
+        emitCollabEvent("participant.left", sid, "", CollabEvent::Departure{reason});
     };
     // A single observation token backs both fields and collaboration. Multiple
     // dirty counters can change in one edit. A successful no-op changes none.
@@ -96,11 +149,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const auto released = state->collabClaims.size();
             state->collabClaims.clear();
             state->collabClaimOrder.clear();
-            emitCollabEvent("document.changed", "", "",
-                            "\"releasedClaims\":" + std::to_string(released));
+            emitCollabEvent("document.changed", "", "", CollabEvent::Replaced{released});
         } else if (rev != state->collabObservedRev || state->collabObservedEpoch != state->collabDocEpoch) {
-            emitCollabEvent("scene.observed", "", "",
-                            "\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) + ",\"revision\":" + std::to_string(rev));
+            emitCollabEvent("scene.observed", "", "", CollabEvent::Observed{state->collabDocEpoch, rev});
         }
         state->collabObservedRev = rev;
         state->collabObservedEpoch = state->collabDocEpoch;
@@ -112,17 +163,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         for (const auto& sid : expired) dropCollabSession(sid, "expired");
     };
     bus.observeApiCommand = [state, syncCollab, emitCollabEvent](std::string_view name,
-            std::string_view targets, const CommandResult* result) {
+            std::span<const std::string_view> targets, const CommandResult* result) {
         syncCollab();
         const auto* actor = state->collabActor;
-        std::string detail = "\"name\":" + jsonEscapeStr(name) + ",\"requestId\":" +
-            (actor ? jsonEscapeStr(actor->requestId) : "null") + ",\"targets\":";
-        detail.append(targets);
-        if (!actor) detail += ",\"session\":null";
-        if (result && !result->ok)
-            detail += ",\"code\":" + jsonEscapeStr(result->code ? result->code : "COMMAND_FAILED");
+        CollabEvent::Command event{std::string(name), actor ? actor->requestId : "", {}, {}};
+        event.targets.assign(targets.begin(), targets.end());
+        if (result && !result->ok) event.code = result->code ? result->code : "COMMAND_FAILED";
         emitCollabEvent(!result ? "command.started" : result->ok ? "command.completed" : "command.failed",
-                        actor ? actor->sessionId : "", "", detail);
+                        actor ? actor->sessionId : "", "", std::move(event));
     };
     auto collabStatePrefix = [state]() -> std::string {
         std::ostringstream o;
@@ -211,19 +259,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         o << "]}";
         return o.str();
     };
-    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool includeResult) -> std::string {
+    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool includeResult, size_t* payloadBytes = nullptr) -> std::string {
         std::ostringstream o;
         o << "{\"session\":" << jsonEscapeStr(sid)
           << ",\"requestId\":" << jsonEscapeStr(reqId)
           << ",\"name\":" << jsonEscapeStr(r.name)
           << ",\"document\":" << jsonEscapeStr(r.documentId)
           << ",\"finalDocument\":" << jsonEscapeStr(r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId)
-          << ",\"state\":" << (r.errorJson.empty() ? "\"complete\"" : "\"failed\"")
+          << ",\"state\":" << (!r.error ? "\"complete\"" : "\"failed\"")
           << ",\"startedAt\":" << r.startedAtMs
           << ",\"finishedAt\":" << r.finishedAtMs
           << ",\"resultAvailable\":" << (r.resultAvailable ? "true" : "false");
-        if (!r.errorJson.empty()) {
-            o << ",\"error\":" << r.errorJson;
+        if (r.error) {
+            const auto start = o.tellp();
+            o << ",\"error\":" << *r.error;
+            if (payloadBytes) *payloadBytes = static_cast<size_t>(o.tellp() - start) + 1;
         } else if (includeResult && r.resultAvailable) {
             o << ",\"result\":" << (r.resultJson.empty() ? "null" : std::string_view(r.resultJson));
         }
@@ -255,30 +305,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     // Neither a malformed filter nor a non-string item may widen a claim.
     const auto readRoots = [ownerHashExists, normalizeOwnerToken](const CommandArgs& args, CollabClaim& out,
                                                                    bool distinct) -> CommandResult {
-        const auto* raw = CommandBus::getArg<std::string>(args, "ids");
-        SimpleJson list;
-        if (!raw || !parseSimpleJson(*raw, list) || list.k != SimpleJson::K::Arr ||
-            list.a.empty() || list.a.size() > 1000u)
+        const ValueArgument raw{args, "ids"};
+        const auto& list = raw.value();
+        if (!raw || list.kind != FrameValue::Kind::Array ||
+            list.arrayVal.empty() || list.arrayVal.size() > 1000u)
             return {false, "Provide 1..1000 native hashes or scene", {}, "INVALID_ARGUMENT"};
         std::unordered_set<std::string> seen;
-        out.roots.reserve(list.a.size());
-        for (const auto& token : list.a) {
-            if (token.k != SimpleJson::K::Str)
+        out.roots.reserve(list.arrayVal.size());
+        for (const auto& token : list.arrayVal) {
+            if (token.kind != FrameValue::Kind::String)
                 return {false, "Claim IDs must be strings", {}, "INVALID_ARGUMENT"};
-            if (!ownerHashExists(token.s)) return {false, "Claim object not found: " + token.s, {}, "NOT_FOUND"};
-            auto root = normalizeOwnerToken(token.s);
+            if (!ownerHashExists(token.strVal)) return {false, "Claim object not found: " + token.strVal, {}, "NOT_FOUND"};
+            auto root = normalizeOwnerToken(token.strVal);
             if (distinct && !seen.insert(root).second) return {false, "Duplicate claim id", {}, "INVALID_ARGUMENT"};
             out.roots.push_back(std::move(root));
         }
         return {true, ""};
     };
     const auto claimHint = [](const std::vector<std::string>& values) {
-        std::string json = "[";
-        for (size_t i = 0; i < std::min<size_t>(16, values.size()); ++i) {
-            if (i) json += ',';
-            json += jsonEscapeStr(values[i]);
-        }
-        return json + ']';
+        return std::vector<std::string>(values.begin(), values.begin() + std::min<size_t>(16, values.size()));
     };
 
     bus.registerCommand(
@@ -302,8 +347,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string sid = s.id;
             state->collabSessions[sid] = s;
             state->collabSessionOrder.push_back(sid);
-            emitCollabEvent("participant.joined", sid, "",
-                            "\"name\":" + jsonEscapeStr(name) + ",\"task\":" + jsonEscapeStr(task));
+            emitCollabEvent("participant.joined", sid, "", CollabEvent::Participant{s.name, s.task});
             return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
         });
 
@@ -334,8 +378,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (args.contains("ttlSeconds")) s.ttlSeconds = static_cast<u32>(newTtl);
             s.lastSeenMs  = nowMs();
             s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
-            emitCollabEvent("participant.updated", sid, "",
-                            "\"name\":" + jsonEscapeStr(s.name) + ",\"task\":" + jsonEscapeStr(s.task));
+            emitCollabEvent("participant.updated", sid, "", CollabEvent::Participant{s.name, s.task});
             return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
         });
 
@@ -444,9 +487,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string cid = c.id;
             state->collabClaims[cid] = c;
             state->collabClaimOrder.push_back(cid);
-            emitCollabEvent("claim.created", sid, "",
-                            "\"claim\":" + jsonEscapeStr(cid) + ",\"rootCount\":" + std::to_string(c.roots.size()) +
-                            ",\"roots\":" + claimHint(c.roots) + ",\"task\":" + jsonEscapeStr(c.task));
+            emitCollabEvent("claim.created", sid, "", CollabEvent::Claimed{cid, c.task, c.roots.size(), claimHint(c.roots)});
             std::ostringstream oss;
             oss << "{\"claim\":" << formatClaim(c) << ",\"advisory\":true,\"overlaps\":[";
             const size_t ovLim = std::min<size_t>(overlaps.size(), 100u);
@@ -489,8 +530,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
             }
             if (!released.empty()) {
-                emitCollabEvent("claim.released", sid, "", "\"count\":" + std::to_string(released.size()) +
-                                ",\"claims\":" + claimHint(released));
+                emitCollabEvent("claim.released", sid, "", CollabEvent::Released{released.size(), claimHint(released)});
             }
             std::ostringstream oss;
             oss << "{\"released\":[";
@@ -516,8 +556,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!validText(text, 4096u)) return {false, "text must be 1..4096 chars", {}, "INVALID_ARGUMENT"};
             const std::string to = CommandBus::getArg<std::string>(args, "to") ? *CommandBus::getArg<std::string>(args, "to") : "";
             if (!to.empty() && !state->collabSessions.contains(to)) return {false, "Recipient session not found", {}, "SESSION_EXPIRED"};
-            emitCollabEvent("message", sid, to,
-                            "\"to\":" + (to.empty() ? "null" : jsonEscapeStr(to)) + ",\"text\":" + jsonEscapeStr(text));
+            emitCollabEvent("message", sid, to, CollabEvent::Message{text});
             return {true, "{\"cursor\":" + std::to_string(state->collabEventCursor) + ",\"delivered\":true}"};
         });
 
@@ -565,7 +604,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     << ",\"type\":" << jsonEscapeStr(ev->type)
                     << ",\"document\":" << jsonEscapeStr(ev->documentId);
                 if (!ev->sessionId.empty()) oss << ",\"session\":" << jsonEscapeStr(ev->sessionId);
-                if (!ev->extraJson.empty()) oss << "," << ev->extraJson;
+                writeEvent(oss, *ev);
                 oss << "}";
             }
             oss << "],\"nextCursor\":" << nextCursor
@@ -597,32 +636,39 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (name.starts_with("collab."))
                 return {false, "Coordination calls do not need collab.run", {}, "INVALID_ARGUMENT"};
 
-            const auto* payload = CommandBus::getArg<std::string>(args, "args");
+            const ValueArgument payload{args, "args"};
             const auto* pin = CommandBus::getArg<std::string>(args, "document");
-            const auto* expected = CommandBus::getArg<std::string>(args, "expected");
-            if (args.contains("args") && (!payload || payload->empty() || payload->front() != '{'))
+            const ValueArgument expected{args, "expected"};
+            if (args.contains("args") && payload.value().kind != FrameValue::Kind::Object)
                 return {false, "arguments.args must be object", {}, "INVALID_ARGUMENT"};
             bool stale = false;
             if (args.contains("expected")) {
-                SimpleJson obj{};
-                if (!expected || !parseSimpleJson(*expected, obj) || obj.o.size() != 2u)
+                const auto& obj = expected.value();
+                if (!expected || obj.objectVal.size() != 2u)
                     return {false, "expected requires only epoch and revision", {}, "INVALID_ARGUMENT"};
-                const auto* epoch = obj.find("epoch");
-                const auto* rev = obj.find("revision");
-                if (!epoch || epoch->k != SimpleJson::K::Str || !rev || rev->k != SimpleJson::K::Num ||
-                    !std::isfinite(rev->n) || rev->n < 0 || rev->n > 9007199254740991. || std::trunc(rev->n) != rev->n)
+                const auto* epoch = obj.findKey("epoch");
+                const auto* rev = obj.findKey("revision");
+                if (!epoch || epoch->kind != FrameValue::Kind::String || !rev || rev->kind != FrameValue::Kind::Double ||
+                    !std::isfinite(rev->dblVal) || rev->dblVal < 0 || rev->dblVal > 9007199254740991. || std::trunc(rev->dblVal) != rev->dblVal)
                     return {false, "expected requires string epoch and non-negative safe integer revision", {}, "INVALID_ARGUMENT"};
-                stale = epoch->s != state->collabDocEpoch || static_cast<u64>(rev->n) != state->fieldCasGeneration;
+                stale = epoch->strVal != state->collabDocEpoch || static_cast<u64>(rev->dblVal) != state->fieldCasGeneration;
             }
-            // Use a framed, key-sorted identity. Neither large inline documents
-            // nor serialized commands belong in the participant's lifetime ledger.
-            const std::string_view argsJson = payload ? std::string_view(*payload) : "{}";
+            // A request identity ignores object member order but preserves array
+            // order, signed zero and absent vs empty pins. Hash the existing
+            // FrameValue array encoding without cloning the command tree.
+            FrameValue selector, document, defaults{};
+            selector.kind = FrameValue::Kind::String;
+            selector.strVal = name;
+            defaults.kind = FrameValue::Kind::Object;
+            if (pin) { document.kind = FrameValue::Kind::String; document.strVal = *pin; }
+            auto* input = payload.request() ? payload.request() : &defaults;
             auto sig = [&] {
-                const std::string key = "[" + jsonEscapeStr(name) + "," + canonicalizeJsonText(argsJson) +
-                    "," + (pin ? jsonEscapeStr(*pin) : "null") + "," +
-                    (expected ? canonicalizeJsonText(*expected) : "null") + "]";
-                return sha256Hex(reinterpret_cast<const u8*>(key.data()), key.size());
+                const FrameValue* fields[]{&selector, input, &document, &expected.value()};
+                std::vector<u8> bytes;
+                if (!hash::encodeFrameValueKey(fields, bytes)) return std::string{};
+                return sha256Hex(bytes.data(), bytes.size());
             }();
+            if (sig.empty()) return {false, "Invalid attributed arguments", {}, "INVALID_ARGUMENT"};
             const auto rit = sit->second.requests.find(reqId);
             if (rit != sit->second.requests.end()) {
                 if (rit->second.signature != sig)
@@ -637,8 +683,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             rec.name       = name;
             rec.documentId = state->collabDocId;
             rec.startedAtMs = nowMs();
-            emitCollabEvent("request.queued", sid, "",
-                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
+            emitCollabEvent("request.queued", sid, "", CollabEvent::Request{reqId, name, {}});
 
             // A stale scene stamp is a failed *admitted* request, unlike a
             // malformed stamp or a pin pointing at the wrong document.
@@ -648,8 +693,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 status.errorCode = "CONFLICT";
                 status.errorMessage = "Scene changed since observation; reread before editing";
             } else {
-                std::string call = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) + ",\"args\":";
-                call.append(argsJson).push_back('}');
                 const FrameAiSessionState::Actor actor{sid, reqId};
                 struct RestoreActor {
                     FrameAiSessionState& owner;
@@ -657,7 +700,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     ~RestoreActor() { owner.collabActor = previous; }
                 } restore{*state, state->collabActor};
                 state->collabActor = &actor;
-                rec.resultJson = executeFrameAiJson(call, bus, scene, &status);
+                rec.resultJson = executeCommand(name, input, bus, scene, &status);
             }
             syncCollab();
             rec.finishedAtMs = nowMs();
@@ -665,16 +708,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (status.completed) {
                 rec.payloadBytes = sizeof("{\"result\":}") - 1 + rec.resultJson.size();
             } else {
-                rec.errorJson = "{\"code\":" + jsonEscapeStr(status.errorCode) +
-                                ",\"message\":" + jsonEscapeStr(status.errorMessage) + "}";
-                rec.payloadBytes = sizeof("{\"error\":}") - 1 + rec.errorJson.size();
+                rec.error = std::make_shared<CollabFailure>(std::move(status.errorCode), std::move(status.errorMessage));
                 std::string{}.swap(rec.resultJson);
             }
             // The original caller gets the payload even when too large to cache.
-            auto response = formatReceipt(rec, sid, reqId, true);
+            auto response = formatReceipt(rec, sid, reqId, true, &rec.payloadBytes);
             emitCollabEvent(status.completed ? "request.complete" : "request.failed", sid, "",
-                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name) +
-                            ",\"error\":" + (status.completed ? "null" : rec.errorJson));
+                            CollabEvent::Request{reqId, name, rec.error});
             if (auto found = state->collabSessions.find(sid); found != state->collabSessions.end()) {
                 auto& session = found->second;
                 --session.pending;
@@ -707,7 +747,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     // 14. Canonical Web FrameFields (`fields.read/readBatch/write/list`) & AuthorData (`authorData.get/inspect/replace`)
     //     Preserves legacy native parameter forms while conforming to canonical Web CAS + Undo contracts.
     // =========================================================================
-    const auto parseMiniJson = parseMiniJsonValue;
 
     auto typedFieldRevision = [state, fieldGeneration]() -> std::optional<u64> {
         fieldGeneration();
@@ -766,26 +805,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     };
 
     auto readTypedParamValue = [&scene, meshes](EntityId eid, std::string_view typeName, const fields::NativeParamSpec& spec,
-                                                MiniJson& outVal, std::string& outHwType) -> bool {
+                                                FrameValue& outVal, std::string& outHwType) -> bool {
         const std::string_view key = spec.key;
-        outVal = MiniJson{};
+        outVal = FrameValue{};
         outHwType.clear();
         // A stored but invalid scalar is distinct from a missing parameter.
         // The descriptor checks finiteness and kind before serializing any value.
         auto setNum = [&](f64 v) -> bool {
-            outVal.kind = MiniJson::Kind::Number;
-            outVal.nVal = (v == 0.0) ? 0.0 : v;
+            outVal.kind = FrameValue::Kind::Double;
+            outVal.dblVal = (v == 0.0) ? 0.0 : v;
             return true;
         };
         auto setBool = [&](bool b) -> bool {
-            outVal.kind = MiniJson::Kind::Bool;
-            outVal.bVal = b;
+            outVal.kind = FrameValue::Kind::Bool;
+            outVal.boolVal = b;
             return true;
         };
         auto setStr = [&](std::string_view s) -> bool {
             if (!fields::validateParamStringUtf8(s)) return true; // Present, leave the invalid scalar null.
-            outVal.kind = MiniJson::Kind::String;
-            outVal.sVal.assign(s);
+            outVal.kind = FrameValue::Kind::String;
+            outVal.strVal.assign(s);
             return true;
         };
 
@@ -974,17 +1013,17 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         if (len > 0) out.append(buf, static_cast<size_t>(len));
         else out.push_back('0');
     };
-    auto appendMiniJsonValue = [appendF64](const MiniJson& v, std::string& out) {
-        if (v.kind == MiniJson::Kind::String) { author::appendJsonEscaped(out, v.sVal); return; }
-        if (v.kind == MiniJson::Kind::Bool) { out += v.bVal ? "true" : "false"; return; }
-        if (v.kind == MiniJson::Kind::Number) { appendF64(out, v.nVal); return; }
+    auto appendFieldValue = [appendF64](const FrameValue& v, std::string& out) {
+        if (v.kind == FrameValue::Kind::String) { author::appendJsonEscaped(out, v.strVal); return; }
+        if (v.kind == FrameValue::Kind::Bool) { out += v.boolVal ? "true" : "false"; return; }
+        if (v.kind == FrameValue::Kind::Double) { appendF64(out, v.dblVal); return; }
         out += "null";
     };
 
-    auto valueMatchesEnum = [](const MiniJson& v, const std::vector<std::string>& choices) -> bool {
-        if (v.kind != MiniJson::Kind::String) return false;
+    auto valueMatchesEnum = [](const FrameValue& v, const std::vector<std::string>& choices) -> bool {
+        if (v.kind != FrameValue::Kind::String) return false;
         for (const auto& c : choices) {
-            if (c == v.sVal) return true;
+            if (c == v.strVal) return true;
         }
         return false;
     };
@@ -999,7 +1038,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     struct FieldObservation {
         fields::FieldClassification cls{};
         std::string_view availability;
-        MiniJson rawValue{};
+        FrameValue rawValue{};
         std::vector<std::string> choices;
     };
     // Preflight and reference inspection only need the observed state.
@@ -1023,15 +1062,15 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const bool gotVal = readTypedParamValue(eid, typeName, spec, out.rawValue, hwType);
         const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, out.choices);
         const bool validType = hasChoices ? valueMatchesEnum(out.rawValue, out.choices) :
-                               (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == MiniJson::Kind::Bool :
-                                spec.kind == fields::ValueKind::Number  ? (out.rawValue.kind == MiniJson::Kind::Number && std::isfinite(out.rawValue.nVal)) :
-                                out.rawValue.kind == MiniJson::Kind::String);
+                               (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == FrameValue::Kind::Bool :
+                                spec.kind == fields::ValueKind::Number  ? (out.rawValue.kind == FrameValue::Kind::Double && std::isfinite(out.rawValue.dblVal)) :
+                                out.rawValue.kind == FrameValue::Kind::String);
         out.availability = !gotVal ? "missing-value" : validType ? "available" : "invalid-value";
         return out;
     };
 
     // Write directly into the final response. Count the descriptor and its emitted values.
-    auto appendFieldDescriptor = [&scene, state, appendMiniJsonValue, appendF64, appendU64](
+    auto appendFieldDescriptor = [&scene, state, appendFieldValue, appendF64, appendU64](
                                     std::string& oss, const FieldObservation& obs, const std::string& ownerTok,
                                     EntityId eid, std::string_view fieldId, u64 curRev, f64 observedFrame) -> size_t {
         const auto& cls = obs.cls;
@@ -1116,7 +1155,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         if (obs.availability == "available") {
             ++values;
             oss += ",\"value\":";
-            appendMiniJsonValue(obs.rawValue, oss);
+            appendFieldValue(obs.rawValue, oss);
         }
         oss += ",\"availability\":\"";
         oss += obs.availability;
@@ -1253,23 +1292,23 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"fields.readBatch", "Read up to 128 ordered native fields in one synchronous epoch observation",
          {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
-        [&scene, state, syncCollab, parseMiniJson, fieldGeneration, observeField, appendFieldDescriptor, finishFieldRead, appendF64](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, finishFieldRead, appendF64](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            const auto* readsStr = CommandBus::getArg<std::string>(args, "reads");
-            if (!readsStr) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
-            MiniJson arr{};
-            if (!parseMiniJson(*readsStr, arr) || arr.kind != MiniJson::Kind::Array ||
-                arr.arr.empty() || arr.arr.size() > fields::kMaxBatchRequests) {
+            const ValueArgument readsInput{args, "reads"};
+            if (!readsInput) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
+            const auto& arr = readsInput.value();
+            if (arr.kind != FrameValue::Kind::Array ||
+                arr.arrayVal.empty() || arr.arrayVal.size() > fields::kMaxBatchRequests) {
                 return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
             }
-            for (const auto& item : arr.arr) {
-                if (!jsonKeys(item, {"owner", "field"})) {
+            for (const auto& item : arr.arrayVal) {
+                if (!commandKeys(item, {"owner", "field"})) {
                     return {false, "Invalid field batch item", {}, "INVALID_ARGUMENT"};
                 }
-                const MiniJson* o = item.get("owner");
-                const MiniJson* f = item.get("field");
-                if (!o || o->kind != MiniJson::Kind::String || !author_rules::isValidHex32(o->sVal) ||
-                    !f || f->kind != MiniJson::Kind::String || !fields::validateFieldIdUtf8(f->sVal)) {
+                const FrameValue* o = item.findKey("owner");
+                const FrameValue* f = item.findKey("field");
+                if (!o || o->kind != FrameValue::Kind::String || !author_rules::isValidHex32(o->strVal) ||
+                    !f || f->kind != FrameValue::Kind::String || !fields::validateFieldIdUtf8(f->strVal)) {
                     return {false, "Invalid field batch item", {}, "INVALID_ARGUMENT"};
                 }
             }
@@ -1279,16 +1318,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
             std::string body;
-            body.reserve(arr.arr.size() * 256u + 128u);
+            body.reserve(arr.arrayVal.size() * 256u + 128u);
             body += "{\"epoch\":";
             author::appendJsonEscaped(body, state->collabDocEpoch);
             body += ",\"observedFrame\":";
             appendF64(body, obsFrame);
             body += ",\"items\":[";
             size_t values = 4u; // envelope, epoch, frame and items array
-            for (size_t i = 0; i < arr.arr.size(); ++i) {
-                const std::string& ow = arr.arr[i].get("owner")->sVal;
-                const std::string& fl = arr.arr[i].get("field")->sVal;
+            for (size_t i = 0; i < arr.arrayVal.size(); ++i) {
+                const std::string& ow = arr.arrayVal[i].findKey("owner")->strVal;
+                const std::string& fl = arr.arrayVal[i].findKey("field")->strVal;
                 if (i > 0) body.push_back(',');
                 const auto guid = Guid128::fromHex(ow);
                 const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
@@ -1317,14 +1356,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
           {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
           {"expectedRevision", ArgType::Int, false}}},
-        [&scene, meshes, state, readDouble, syncCollab, parseMiniJson, observeField, appendFieldDescriptor, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, syncCollab, observeField, appendFieldDescriptor, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
             syncCollab();
             if (args.contains("writes")) {
-                const auto* writesStr = CommandBus::getArg<std::string>(args, "writes");
-                if (!writesStr) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
-                MiniJson arr{};
-                if (!parseMiniJson(*writesStr, arr) || arr.kind != MiniJson::Kind::Array ||
-                    arr.arr.empty() || arr.arr.size() > fields::kMaxBatchRequests) {
+                const ValueArgument writesInput{args, "writes"};
+                if (!writesInput) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
+                const auto& arr = writesInput.value();
+                if (arr.kind != FrameValue::Kind::Array ||
+                    arr.arrayVal.empty() || arr.arrayVal.size() > fields::kMaxBatchRequests) {
                     return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
                 }
                 struct OwnerBag {
@@ -1358,15 +1397,15 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 // Borrow the parsed request for the duration of this synchronous command.
                 struct WriteRef {
                     EntityId eid;
-                    const MiniJson* owner;
-                    const MiniJson* field;
-                    const MiniJson* value;
+                    const FrameValue* owner;
+                    const FrameValue* field;
+                    const FrameValue* value;
                 };
                 const u64 curRev = fieldGeneration();
                 std::vector<fields::FieldWriteCheckRow> checkRows;
-                checkRows.reserve(arr.arr.size());
+                checkRows.reserve(arr.arrayVal.size());
                 std::vector<WriteRef> refs;
-                refs.reserve(arr.arr.size());
+                refs.reserve(arr.arrayVal.size());
                 std::unordered_set<std::string> uniqueTargets;
                 std::unordered_map<Guid128, OwnerBag, Guid128Hash> bags;
                 std::vector<Guid128> bagOrder;
@@ -1382,7 +1421,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         bagOrder.push_back(guid);
                     }
                     // Metadata alone must not snapshot an owner's patch UVs or library slots.
-                    const auto& field = ref.field->sVal;
+                    const auto& field = ref.field->strVal;
                     if (field == "name") b.beforeName = scene.names()[sl];
                     else if (field == "visible") b.beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
                     else if (!b.capturedParams) {
@@ -1397,86 +1436,86 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     return b;
                 };
 
-                for (const auto& item : arr.arr) {
+                for (const auto& item : arr.arrayVal) {
                     fields::FieldWriteCheckRow row{};
-                    if (!jsonKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
+                    if (!commandKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
                         row.flags = fields::kWriteFlagOwnerInvalid;
                         checkRows.push_back(row);
                         continue;
                     }
-                    const MiniJson* ow = item.get("owner");
-                    const MiniJson* fl = item.get("field");
-                    const MiniJson* vl = item.get("value");
-                    const MiniJson* ep = item.get("epoch");
-                    const MiniJson* rv = item.get("revision");
-                    const bool ownerOk = ow && ow->kind == MiniJson::Kind::String && author_rules::isValidHex32(ow->sVal);
-                    const bool fieldOk = fl && fl->kind == MiniJson::Kind::String && fields::validateFieldIdUtf8(fl->sVal);
+                    const FrameValue* ow = item.findKey("owner");
+                    const FrameValue* fl = item.findKey("field");
+                    const FrameValue* vl = item.findKey("value");
+                    const FrameValue* ep = item.findKey("epoch");
+                    const FrameValue* rv = item.findKey("revision");
+                    const bool ownerOk = ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal);
+                    const bool fieldOk = fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal);
                     if (!ownerOk) row.flags |= fields::kWriteFlagOwnerInvalid;
                     if (!fieldOk) row.flags |= fields::kWriteFlagFieldInvalid;
-                    if (!vl || !ep || ep->kind != MiniJson::Kind::String || !rv || rv->kind != MiniJson::Kind::Number ||
-                        std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
+                    if (!vl || !ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
+                        std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
                         row.flags |= fields::kWriteFlagOwnerInvalid;
                         checkRows.push_back(row);
                         continue;
                     }
                     if (ownerOk && fieldOk) {
-                        const std::string tkey = ow->sVal + ":" + fl->sVal;
+                        const std::string tkey = ow->strVal + ":" + fl->strVal;
                         if (!uniqueTargets.insert(tkey).second) row.flags |= fields::kWriteFlagDuplicate;
                     }
                     EntityId eid{};
                     if (ownerOk) {
-                        if (auto g = Guid128::fromHex(ow->sVal)) eid = scene.findByGuid(*g);
+                        if (auto g = Guid128::fromHex(ow->strVal)) eid = scene.findByGuid(*g);
                         if (!eid.isValid() || !scene.isAlive(eid)) row.flags |= fields::kWriteFlagMissingOwner;
                     }
                     if (ownerOk && fieldOk && eid.isValid() && scene.isAlive(eid)) {
                         refs.push_back({eid, ow, fl, vl});
-                        const auto obs = observeField(eid, fl->sVal);
+                        const auto obs = observeField(eid, fl->strVal);
                         if (!obs.cls.supported) {
                             row.flags |= fields::kWriteFlagUnsupported;
                         } else {
                             if (obs.cls.isReadWrite) row.flags |= fields::kWriteFlagReadWrite;
                             if (!obs.cls.unavailableReason.empty()) row.flags |= fields::kWriteFlagAnimated;
-                            if (ep->sVal == state->collabDocEpoch) row.flags |= fields::kWriteFlagEpochMatch;
-                            if (obs.cls.isReadWrite && static_cast<u64>(rv->nVal) == curRev) row.flags |= fields::kWriteFlagRevisionMatch;
+                            if (ep->strVal == state->collabDocEpoch) row.flags |= fields::kWriteFlagEpochMatch;
+                            if (obs.cls.isReadWrite && static_cast<u64>(rv->dblVal) == curRev) row.flags |= fields::kWriteFlagRevisionMatch;
                             if (obs.cls.isMetadata) {
                                 row.flags |= fields::kWriteFlagIsMetadata;
-                                if (fl->sVal == "name") {
+                                if (fl->strVal == "name") {
                                     row.flags |= fields::kWriteFlagIsName;
                                     row.valueKind = static_cast<u32>(fields::ValueKind::String);
-                                    if (vl->kind == MiniJson::Kind::String) {
+                                    if (vl->kind == FrameValue::Kind::String) {
                                         row.flags |= fields::kWriteFlagTypeOk;
-                                        if (fields::validateNativeNameUtf8(vl->sVal)) row.flags |= fields::kWriteFlagValueValid;
+                                        if (fields::validateNativeNameUtf8(vl->strVal)) row.flags |= fields::kWriteFlagValueValid;
                                     }
                                 } else {
                                     row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
-                                    if (vl->kind == MiniJson::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
                                 }
                             } else {
                                 const auto& spec = *obs.cls.spec;
                                 if (obs.availability == "available") row.flags |= fields::kWriteFlagValueAvail;
                                 if (!obs.choices.empty()) {
                                     row.valueKind = static_cast<u32>(fields::ValueKind::Enum);
-                                    if (vl->kind == MiniJson::Kind::String) {
+                                    if (vl->kind == FrameValue::Kind::String) {
                                         row.flags |= fields::kWriteFlagTypeOk;
                                         if (valueMatchesEnum(*vl, obs.choices)) row.flags |= fields::kWriteFlagEnumOk;
                                     }
                                 } else if (spec.kind == fields::ValueKind::Number) {
                                     row.valueKind = static_cast<u32>(fields::ValueKind::Number);
-                                    if (vl->kind == MiniJson::Kind::Number && std::isfinite(vl->nVal)) {
+                                    if (vl->kind == FrameValue::Kind::Double && std::isfinite(vl->dblVal)) {
                                         row.flags |= fields::kWriteFlagTypeOk;
-                                        row.numValue = vl->nVal;
+                                        row.numValue = vl->dblVal;
                                     }
                                     if ((spec.flags & fields::kFieldHasMin) != 0u) { row.flags |= fields::kWriteFlagHasMin; row.minVal = spec.minVal; }
                                     if ((spec.flags & fields::kFieldHasMax) != 0u) { row.flags |= fields::kWriteFlagHasMax; row.maxVal = spec.maxVal; }
                                     if ((spec.flags & fields::kFieldIsInteger) != 0u) row.flags |= fields::kWriteFlagIsInteger;
                                 } else if (spec.kind == fields::ValueKind::Boolean) {
                                     row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
-                                    if (vl->kind == MiniJson::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
                                 } else if (spec.kind == fields::ValueKind::String) {
                                     row.valueKind = static_cast<u32>(fields::ValueKind::String);
-                                    if (vl->kind == MiniJson::Kind::String) {
+                                    if (vl->kind == FrameValue::Kind::String) {
                                         row.flags |= fields::kWriteFlagTypeOk;
-                                        if (fields::validateParamStringUtf8(vl->sVal)) row.flags |= fields::kWriteFlagParamStringOk;
+                                        if (fields::validateParamStringUtf8(vl->strVal)) row.flags |= fields::kWriteFlagParamStringOk;
                                     }
                                 }
                             }
@@ -1489,14 +1528,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const auto verdict = fields::validateWriteBatch(checkRows, failedIdx);
                 if (verdict != fields::FieldStatus::Ok) {
                     std::string errMsg = fields::statusErrorMessage(verdict);
-                    if (failedIdx < arr.arr.size()) {
-                        const auto& fItem = arr.arr[failedIdx];
-                        const MiniJson* ow = fItem.get("owner");
-                        const MiniJson* fl = fItem.get("field");
-                        const std::string fName = (fl && fl->kind == MiniJson::Kind::String) ? fl->sVal : "";
+                    if (failedIdx < arr.arrayVal.size()) {
+                        const auto& fItem = arr.arrayVal[failedIdx];
+                        const FrameValue* ow = fItem.findKey("owner");
+                        const FrameValue* fl = fItem.findKey("field");
+                        const std::string fName = (fl && fl->kind == FrameValue::Kind::String) ? fl->strVal : "";
                         const std::string pKey = fName.starts_with("param:") ? fName.substr(6) : fName;
-                        if (verdict == fields::FieldStatus::InvalidArgument && ow && ow->kind == MiniJson::Kind::String &&
-                            !author_rules::isValidHex32(ow->sVal)) {
+                        if (verdict == fields::FieldStatus::InvalidArgument && ow && ow->kind == FrameValue::Kind::String &&
+                            !author_rules::isValidHex32(ow->strVal)) {
                             errMsg = "Invalid canonical owner hash";
                         } else if (verdict == fields::FieldStatus::TypeMismatch) {
                             errMsg = (fName == "name" || fName == "visible") ? ("Invalid native " + fName) : ("Invalid parameter " + pKey);
@@ -1512,11 +1551,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 // out-of-range double to u32, even in a temporary owner snapshot.
                 // Apply a tree preset before its sibling fields in either input order.
                 for (const auto& ref : refs) {
-                    if (ref.field->sVal != "param:type" || !scene.plantParams(ref.eid)) continue;
+                    if (ref.field->strVal != "param:type" || !scene.plantParams(ref.eid)) continue;
                     OwnerBag& bag = getBag(ref);
-                    const MiniJson* vl = ref.value;
+                    const FrameValue* vl = ref.value;
                     auto& pl = *bag.afterPlant;
-                    const auto pr = plants::parsePlantPreset(vl->sVal);
+                    const auto pr = plants::parsePlantPreset(vl->strVal);
                     if (pl.preset != pr) {
                         const u32 savedSeed = pl.seed;
                         const f64 savedGrowth = pl.growth, savedDay = pl.dayOfYear, savedDensity = pl.density, savedTwig = pl.twigThickness;
@@ -1530,16 +1569,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
                 for (const auto& ref : refs) {
                     OwnerBag& bag = getBag(ref);
-                    const MiniJson* fl = ref.field;
-                    const MiniJson* vl = ref.value;
-                    if (fl->sVal == "name" && vl->kind == MiniJson::Kind::String) {
-                        if (vl->sVal != *bag.beforeName) { bag.afterName = vl->sVal; bag.touchedName = true; }
-                    } else if (fl->sVal == "visible" && vl->kind == MiniJson::Kind::Bool) {
-                        if (vl->bVal != *bag.beforeVis) { bag.afterVis = vl->bVal; bag.touchedVis = true; }
-                    } else if (fl->sVal.starts_with("param:")) {
-                        const std::string_view pName = std::string_view(fl->sVal).substr(6);
+                    const FrameValue* fl = ref.field;
+                    const FrameValue* vl = ref.value;
+                    if (fl->strVal == "name" && vl->kind == FrameValue::Kind::String) {
+                        if (vl->strVal != *bag.beforeName) { bag.afterName = vl->strVal; bag.touchedName = true; }
+                    } else if (fl->strVal == "visible" && vl->kind == FrameValue::Kind::Bool) {
+                        if (vl->boolVal != *bag.beforeVis) { bag.afterVis = vl->boolVal; bag.touchedVis = true; }
+                    } else if (fl->strVal.starts_with("param:")) {
+                        const std::string_view pName = std::string_view(fl->strVal).substr(6);
                         if (pName == "crease angle") {
-                            const f64 target = vl->nVal;
+                            const f64 target = vl->dblVal;
                             if (bag.afterStock || bag.afterPlant) {
                                 f64& authored = bag.afterStock ? bag.afterStock->creaseAngleDeg : bag.afterPlant->creaseAngleDeg;
                                 if (authored == target) continue;
@@ -1562,8 +1601,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                 // subtreeOf already includes the root.
                                 for (EntityId id : scene.subtreeOf(ref.eid)) capture(id);
                             } else capture(ref.eid);
-                        } else if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == MiniJson::Kind::Number) {
-                            const f64 mm = (vl->nVal == 0.0) ? 0.0 : vl->nVal;
+                        } else if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == FrameValue::Kind::Double) {
+                            const f64 mm = (vl->dblVal == 0.0) ? 0.0 : vl->dblVal;
                             const f64 metersVal = mm * 0.001;
                             auto& ns = *bag.afterSolid;
                             if (pName == "size x" && ns.exactSizeX.resolve(ns.sizeX, 1000.0) != mm) {
@@ -1575,50 +1614,50 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                             }
                         } else if (bag.afterPatch) {
                             auto& np = *bag.afterPatch;
-                            if (pName == "mode" && vl->kind == MiniJson::Kind::String) {
-                                const auto m = (vl->sVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                            if (pName == "mode" && vl->kind == FrameValue::Kind::String) {
+                                const auto m = (vl->strVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
                                 if (np.mode != m) { np.mode = m; bag.touchedParams = true; }
-                            } else if (pName == "subdivision" && vl->kind == MiniJson::Kind::Number) {
-                                const u32 s = static_cast<u32>(vl->nVal);
+                            } else if (pName == "subdivision" && vl->kind == FrameValue::Kind::Double) {
+                                const u32 s = static_cast<u32>(vl->dblVal);
                                 if (np.subdiv != s) { np.subdiv = s; bag.touchedParams = true; }
-                            } else if (pName == "auto lod" && vl->kind == MiniJson::Kind::Bool) {
-                                if (np.autoLod != vl->bVal) { np.autoLod = vl->bVal; bag.touchedParams = true; }
+                            } else if (pName == "auto lod" && vl->kind == FrameValue::Kind::Bool) {
+                                if (np.autoLod != vl->boolVal) { np.autoLod = vl->boolVal; bag.touchedParams = true; }
                             }
                         } else if (bag.afterUnite) {
                             auto& nu = *bag.afterUnite;
-                            if (pName == "resolution" && vl->kind == MiniJson::Kind::Number) {
-                                const u32 r = static_cast<u32>(vl->nVal);
+                            if (pName == "resolution" && vl->kind == FrameValue::Kind::Double) {
+                                const u32 r = static_cast<u32>(vl->dblVal);
                                 if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
-                            } else if (pName == "smoothing" && vl->kind == MiniJson::Kind::Number) {
-                                if (nu.smoothingMm != vl->nVal) { nu.smoothingMm = vl->nVal; bag.touchedParams = true; }
-                            } else if (pName == "optimize" && vl->kind == MiniJson::Kind::Number) {
-                                const u32 op = static_cast<u32>(vl->nVal);
+                            } else if (pName == "smoothing" && vl->kind == FrameValue::Kind::Double) {
+                                if (nu.smoothingMm != vl->dblVal) { nu.smoothingMm = vl->dblVal; bag.touchedParams = true; }
+                            } else if (pName == "optimize" && vl->kind == FrameValue::Kind::Double) {
+                                const u32 op = static_cast<u32>(vl->dblVal);
                                 if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }
-                            } else if (pName == "fast" && vl->kind == MiniJson::Kind::Bool) {
-                                if (nu.fast != vl->bVal) { nu.fast = vl->bVal; bag.touchedParams = true; }
+                            } else if (pName == "fast" && vl->kind == FrameValue::Kind::Bool) {
+                                if (nu.fast != vl->boolVal) { nu.fast = vl->boolVal; bag.touchedParams = true; }
                             }
-                        } else if (bag.afterCamera && pName == "samples" && vl->kind == MiniJson::Kind::Number) {
-                            const u32 smp = static_cast<u32>(vl->nVal);
+                        } else if (bag.afterCamera && pName == "samples" && vl->kind == FrameValue::Kind::Double) {
+                            const u32 smp = static_cast<u32>(vl->dblVal);
                             if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
                         } else if (bag.afterPlant) {
                             auto& pl = *bag.afterPlant;
-                            if (pName == "type" && vl->kind == MiniJson::Kind::String) {
+                            if (pName == "type" && vl->kind == FrameValue::Kind::String) {
                                 // Already applied in pre-pass before sibling plant fields.
-                            } else if (pName == "detail" && vl->kind == MiniJson::Kind::String) {
-                                if (pl.detail != vl->sVal) { pl.detail = vl->sVal; bag.touchedParams = true; }
-                            } else if (pName == "height" && vl->kind == MiniJson::Kind::Number && pl.heightMm != vl->nVal) { pl.heightMm = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "trunks" && vl->kind == MiniJson::Kind::Number && pl.trunks != static_cast<u32>(vl->nVal)) { pl.trunks = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
-                            else if (pName == "spread" && vl->kind == MiniJson::Kind::Number && pl.spread != vl->nVal) { pl.spread = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "conifer shape" && vl->kind == MiniJson::Kind::Number && pl.coniferShape != vl->nVal) { pl.coniferShape = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "branching" && vl->kind == MiniJson::Kind::Number && pl.branching != vl->nVal) { pl.branching = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "crookedness" && vl->kind == MiniJson::Kind::Number && pl.crookedness != vl->nVal) { pl.crookedness = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "trunk thickness" && vl->kind == MiniJson::Kind::Number && pl.trunkThickness != vl->nVal) { pl.trunkThickness = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "seed" && vl->kind == MiniJson::Kind::Number && pl.seed != static_cast<u32>(vl->nVal)) { pl.seed = static_cast<u32>(vl->nVal); bag.touchedParams = true; }
-                            else if (pName == "growth" && vl->kind == MiniJson::Kind::Number && pl.growth != vl->nVal) { pl.growth = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "day of year" && vl->kind == MiniJson::Kind::Number && pl.dayOfYear != vl->nVal) { pl.dayOfYear = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "twig thickness" && vl->kind == MiniJson::Kind::Number && pl.twigThickness != vl->nVal) { pl.twigThickness = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "leaf density" && vl->kind == MiniJson::Kind::Number && pl.density != vl->nVal) { pl.density = vl->nVal; bag.touchedParams = true; }
-                            else if (pName == "leaf slenderness" && vl->kind == MiniJson::Kind::Number && pl.leafSlenderness != vl->nVal) { pl.leafSlenderness = vl->nVal; bag.touchedParams = true; }
+                            } else if (pName == "detail" && vl->kind == FrameValue::Kind::String) {
+                                if (pl.detail != vl->strVal) { pl.detail = vl->strVal; bag.touchedParams = true; }
+                            } else if (pName == "height" && vl->kind == FrameValue::Kind::Double && pl.heightMm != vl->dblVal) { pl.heightMm = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "trunks" && vl->kind == FrameValue::Kind::Double && pl.trunks != static_cast<u32>(vl->dblVal)) { pl.trunks = static_cast<u32>(vl->dblVal); bag.touchedParams = true; }
+                            else if (pName == "spread" && vl->kind == FrameValue::Kind::Double && pl.spread != vl->dblVal) { pl.spread = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "conifer shape" && vl->kind == FrameValue::Kind::Double && pl.coniferShape != vl->dblVal) { pl.coniferShape = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "branching" && vl->kind == FrameValue::Kind::Double && pl.branching != vl->dblVal) { pl.branching = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "crookedness" && vl->kind == FrameValue::Kind::Double && pl.crookedness != vl->dblVal) { pl.crookedness = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "trunk thickness" && vl->kind == FrameValue::Kind::Double && pl.trunkThickness != vl->dblVal) { pl.trunkThickness = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "seed" && vl->kind == FrameValue::Kind::Double && pl.seed != static_cast<u32>(vl->dblVal)) { pl.seed = static_cast<u32>(vl->dblVal); bag.touchedParams = true; }
+                            else if (pName == "growth" && vl->kind == FrameValue::Kind::Double && pl.growth != vl->dblVal) { pl.growth = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "day of year" && vl->kind == FrameValue::Kind::Double && pl.dayOfYear != vl->dblVal) { pl.dayOfYear = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "twig thickness" && vl->kind == FrameValue::Kind::Double && pl.twigThickness != vl->dblVal) { pl.twigThickness = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "leaf density" && vl->kind == FrameValue::Kind::Double && pl.density != vl->dblVal) { pl.density = vl->dblVal; bag.touchedParams = true; }
+                            else if (pName == "leaf slenderness" && vl->kind == FrameValue::Kind::Double && pl.leafSlenderness != vl->dblVal) { pl.leafSlenderness = vl->dblVal; bag.touchedParams = true; }
                         }
                     }
                 }
@@ -1758,8 +1797,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 for (size_t i = 0u; i < refs.size(); ++i) {
                     if (i > 0u) out.push_back(',');
                     const auto& ref = refs[i];
-                    appendFieldDescriptor(out, observeField(ref.eid, ref.field->sVal), ref.owner->sVal,
-                                          ref.eid, ref.field->sVal, postRev, postFrame);
+                    appendFieldDescriptor(out, observeField(ref.eid, ref.field->strVal), ref.owner->strVal,
+                                          ref.eid, ref.field->strVal, postRev, postFrame);
                 }
                 out.push_back(']');
                 return {true, std::move(out)};
@@ -1913,10 +1952,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         out += '}';
                     }
                 } else if (r.format == "application/json") {
-                    MiniJson legacyPayload{};
+                    FrameValue legacyPayload{};
                     std::string error;
-                    if (!parseMiniJsonValue(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
-                    if (!validAuthorJson(legacyPayload, error)) return {false, error};
+                    if (!decodeArgumentText(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
+                    if (!validAuthorValue(legacyPayload, error)) return {false, error};
                     out += r.payload;
                 } else appendJsonEscaped(out, r.payload);
                 out += ",\"refs\":[";
@@ -2014,38 +2053,40 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"id", ArgType::String, false}, {"payload", ArgType::String, false},
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
-        [&scene, state, syncCollab, parseMiniJson, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
+        [&scene, state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
          commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const AuthorEnvelope emptyEnvelope{};
             const auto* owStr   = CommandBus::getArg<std::string>(args, "owner");
-            const auto* expStr  = CommandBus::getArg<std::string>(args, "expected");
-            const auto* recsStr = CommandBus::getArg<std::string>(args, "records");
-            if (owStr && expStr && recsStr) {
+            const ValueArgument expectedInput{args, "expected"};
+            const ValueArgument recordsInput{args, "records"};
+            if (owStr && expectedInput && recordsInput) {
                 EntityId eid{};
                 Guid128 guid{};
                 bool isScene = false;
                 if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
-                MiniJson expJ{}, recsJ{};
-                if (!parseMiniJson(*expStr, expJ) || expJ.kind != MiniJson::Kind::Object ||
-                    !jsonKeys(expJ, {"epoch", "revision"})) {
+                const auto& expJ = expectedInput.value();
+                auto* records = recordsInput.request();
+                if (expJ.kind != FrameValue::Kind::Object ||
+                    !commandKeys(expJ, {"epoch", "revision"})) {
                     return {false, "expected must be an object with epoch and revision", {}, "INVALID_ARGUMENT"};
                 }
-                const MiniJson* ep = expJ.get("epoch");
-                const MiniJson* rv = expJ.get("revision");
-                if (!ep || ep->kind != MiniJson::Kind::String || !rv || rv->kind != MiniJson::Kind::Number ||
-                    std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
+                const FrameValue* ep = expJ.findKey("epoch");
+                const FrameValue* rv = expJ.findKey("revision");
+                if (!ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
+                    std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
                     return {false, "expected requires string epoch and integer revision", {}, "INVALID_ARGUMENT"};
                 }
-                if (!parseMiniJson(*recsStr, recsJ) || recsJ.kind != MiniJson::Kind::Array || recsJ.arr.size() > AuthorDataStore::kMaxRecordsPerOwner) {
+                if (!records || records->kind != FrameValue::Kind::Array || records->arrayVal.size() > AuthorDataStore::kMaxRecordsPerOwner) {
                     return {false, "records must be an array of at most 512 records", {}, "INVALID_ARGUMENT"};
                 }
                 const AuthorEnvelope* curPtr = scene.authorData().find(guid);
                 const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
                 const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
+                normalizeAuthorNumbers(*records);
                 const auto plan = author::planAuthorReplace(
-                    prevFv, {}, state->collabDocEpoch, ep->sVal,
-                    static_cast<u64>(rv->nVal), jsonFrameValue(recsJ, JsonNumbers::Author), scene.authorReplayLimit(guid));
+                    prevFv, {}, state->collabDocEpoch, ep->strVal,
+                    static_cast<u64>(rv->dblVal), *records, scene.authorReplayLimit(guid));
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
@@ -2074,10 +2115,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) rec.kind = *k;
             if (const auto* f = CommandBus::getArg<std::string>(args, "format")) rec.format = *f;
             if (rec.format == "application/json") {
-                MiniJson legacyPayload{};
+                FrameValue legacyPayload{};
                 std::string error;
-                if (!parseMiniJsonValue(rec.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
-                if (!validAuthorJson(legacyPayload, error)) return {false, error};
+                if (!decodeArgumentText(rec.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
+                if (!validAuthorValue(legacyPayload, error)) return {false, error};
             }
             const auto* expRevArg = CommandBus::getArg<i64>(args, "expectedRevision");
             if (expRevArg && *expRevArg < 0) {

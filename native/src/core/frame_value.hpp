@@ -71,5 +71,8 @@ struct FrameValue {
 FrameValue frameJsonNumber(f64 value);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError = nullptr);
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError = nullptr);
+// Existing array and value tags, sorted object members for order-insensitive
+// request identity only. Neither caller-owned records nor HASH order change.
+bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes);
 
 } // namespace frame::hash

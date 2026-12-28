@@ -353,7 +353,8 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
     return true;
 }
 
-bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
+static bool encodeValues(const FrameValue* value, std::span<const FrameValue* const> fields,
+                         std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
     std::unordered_map<std::string_view, u64> strings;
 
@@ -448,6 +449,17 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
             case FrameValue::Kind::Object:
                 outBytes.push_back(10);
                 writeUint(v.objectVal.size());
+                if (!value && !std::ranges::is_sorted(v.objectVal, {}, &std::pair<std::string, FrameValue>::first)) {
+                    std::vector<const std::pair<std::string, FrameValue>*> ordered;
+                    ordered.reserve(v.objectVal.size());
+                    for (const auto& field : v.objectVal) ordered.push_back(&field);
+                    std::ranges::stable_sort(ordered, {}, &std::pair<std::string, FrameValue>::first);
+                    for (const auto* field : ordered) {
+                        writeText(field->first);
+                        if (!self(self, field->second, depth + 1)) return false;
+                    }
+                    return true;
+                }
                 for (const auto& [k, item] : v.objectVal) {
                     writeText(k);
                     if (!self(self, item, depth + 1)) return false;
@@ -457,12 +469,26 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
         return false;
     };
 
-    if (!visit(visit, value, 0)) {
+    if (!value) {
+        outBytes.push_back(9);
+        writeUint(fields.size());
+        for (const auto* field : fields) {
+            if (!field || !visit(visit, *field, 1)) { outBytes.clear(); return false; }
+        }
+    } else if (!visit(visit, *value, 0)) {
         outBytes.clear();
         if (outError) *outError = "Failed to encode FrameValue binary tree";
         return false;
     }
     return true;
+}
+
+bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
+    return encodeValues(&value, {}, outBytes, outError);
+}
+
+bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes) {
+    return encodeValues(nullptr, fields, outBytes, nullptr);
 }
 
 } // namespace frame::hash

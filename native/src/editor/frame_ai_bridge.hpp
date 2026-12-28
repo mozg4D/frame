@@ -60,9 +60,16 @@ bool writeBytesToFile(const std::filesystem::path& outPath,
 // envelope. A completed batch may contain individual command failures.
 struct LocalCallStatus {
     bool completed = false;
+    bool ok = false;
     const char* errorCode = "COMMAND_FAILED";
     std::string errorMessage;
 };
+namespace ai_detail {
+std::string executeCommand(const std::string& tool, hash::FrameValue* input,
+                           CommandBus& bus, SceneStore& scene, LocalCallStatus* local);
+CommandResult executeBatchInput(hash::FrameValue& commands, bool stopOnError, bool atomic,
+                                CommandBus& bus, SceneStore& scene);
+}
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
                                LocalCallStatus* local = nullptr);
 
