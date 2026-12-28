@@ -108,13 +108,24 @@ def exercise():
             print(f'{label} over {time.monotonic() - start:.2f}s, GPU {sum(delta.values()) / 10000:.4f} ms', flush=True)
             assert not delta, delta
 
+        def expect_paint(label, before, start, budget):
+            # The window may return from WM_MOUSEMOVE before Windows publishes
+            # its GPU counters. Poll only the counters, with the original deadline.
+            initial = sum(before.values())
+            while True:
+                delta = sum(gpu_ticks(pid).values()) - initial
+                elapsed = time.monotonic() - start
+                assert elapsed < budget, f'{label} missed {budget * 1000:g} ms, GPU delta {delta} ticks'
+                if delta > 0:
+                    print(f'{label}, GPU {delta / 10000:.4f} ms after {elapsed * 1000:.1f} ms', flush=True)
+                    return
+                time.sleep(min(.01, budget - elapsed))
+
         def hover(label, x, y):
             before = gpu_ticks(pid)
             start = time.monotonic()
             assert send(driver, ['move', x, y])
-            delta = sum(gpu_ticks(pid).values()) - sum(before.values())
-            assert time.monotonic() - start < .5 and delta > 0, f'{label} failed to paint within 500 ms'
-            print(f'{label}, GPU {delta / 10000:.4f} ms', flush=True)
+            expect_paint(label, before, start, .5)
 
         def image():
             # Screenshot readbacks submit GPU copies. Allow the driver to publish
@@ -161,8 +172,7 @@ def exercise():
         started = time.monotonic()
         send(driver, ['click', 1205, 41])  # First Browser row at DPR 1
         assert call('scene.inspect')['result']['selected'] == 1
-        assert time.monotonic() - started < 1, 'Selection missed the 1 s budget including the 260 ms test gesture'
-        assert sum(gpu_ticks(pid).values()) > sum(before.values()), 'Input failed to wake the GPU'
+        expect_paint('Selection including the test gesture', before, started, 1)
         print(f'Hub read {latency * 1000:.1f} ms, selection woke the GPU', flush=True)
         time.sleep(.6)
         send(driver, ['move', 210, 200])

@@ -10,7 +10,7 @@ from contracts import command_union, differences
 from links import (require_hardware_links, require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
-                   verify_exe_image, verify_wasm_symbols, wasm_layout)
+                   inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -67,6 +67,22 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'journal'):
             require_journal_links(native.replace('scene_history.cpp', 'main_tests.cpp'), wasm, names, names, names)
 
+    def test_folded_tangent_adapter_needs_both_mapped_calls(self):
+        native = """ 0001:0000 ??R<lambda_1>@?1??main@@ 140001000 f main.cpp.obj
+ 0001:0010 ??R<lambda_9>@?1??registerEditing@ai_detail@editor@frame@@ 140001010 f frame_editor:frame_ai_editing.cpp.obj
+ 0001:0020 ?another 140001020 f main.cpp.obj
+ 0001:0030 ?editTangents@spline_authoring@frame@@ 140001030 f frame_geometry:spline_authoring.cpp.obj"""
+        code = bytearray(64)
+        for at in (2, 20, 32):
+            struct.pack_into('<Bi', code, at, 0xe8, 48 - at - 5)
+        self.assertTrue(inlined_tangent_calls(native, code))
+        for at in (2, 20):
+            wrong = code.copy()
+            wrong[at + 1] += 1
+            self.assertFalse(inlined_tangent_calls(native, wrong))
+        self.assertFalse(inlined_tangent_calls(native.replace('spline_authoring.cpp', 'other.cpp'), code))
+        self.assertFalse(inlined_tangent_calls(native, code[:22]))
+
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
@@ -80,6 +96,13 @@ class InventoryTests(unittest.TestCase):
         pc.add(reader)
         web = {'frame::spline_authoring::splitSpan', reader}
         rows = require_spline_links(pc, web, objects, abi, abi, abi)
+        folded = pc - {'frame::spline_edit::setVertexHandles'}
+        both = web | {'frame::spline_authoring::editTangents'}
+        for present, evidence in [(both, False), (web, True)]:
+            with self.assertRaisesRegex(ValueError, 'tangentEdit'):
+                require_spline_links(folded, present, objects, abi, abi, abi, tangent_calls=evidence)
+        inline = require_spline_links(folded, both, objects, abi, abi, abi, tangent_calls=True)
+        self.assertFalse(inline['tangentEdit']['desktopCallerStandalone'])
         self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut', 'splineCopy'})
         for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_edit::appendSplineCopies']:
             with self.assertRaisesRegex(ValueError, 'splineCopy'):
@@ -613,6 +636,14 @@ class InventoryTests(unittest.TestCase):
                 require_transfer_links(pc, web, objects, abi, abi, abi - {missing})
 
         # Exercise the same inlining as the Scene Doc Release build.
+        search_guards = {'frame::doc::Search::~Search', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'}
+        inlined = (pc - {'frame::doc::search'}) | search_guards
+        search = require_transfer_links(inlined, web, objects, abi, abi, abi)['docSearch']
+        self.assertFalse(search['desktopStandalone'])
+        self.assertEqual(set(search['supportingSymbols']), search_guards)
+        for missing in search_guards:
+            with self.assertRaisesRegex(ValueError, 'docSearch'):
+                require_transfer_links(inlined - {missing}, web, objects, abi, abi, abi)
         guards = {'frame::doc::admission', 'frame::doc::replacement', 'frame::doc::referenceStatus'}
         support = {'frame::hash::utf16Units', 'frame::SceneDocStore::setText',
                    'frame::hash::validSceneDocumentation', 'frame::SceneDocStore::utf16CodeUnitCount'}

@@ -319,7 +319,27 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
                 patchOrigin=dict(implementation=origin, wasmExport=names[2]))
 
 
-def require_spline_links(pc, web, objects, functions, exports, refs):
+def inlined_tangent_calls(native, code):
+    """Check MSVC x64 calls from both consumers when LTCG folds setVertexHandles."""
+    symbols = sorted((int(at, 16), name, obj.split(':')[-1]) for at, name, obj in
+                     re.findall(r'^ 0001:(\w+)\s+(\S+)\s+[\da-f]+ f\s+(\S+)', native, re.M))
+    targets = {at for at, name, obj in symbols if obj == 'spline_authoring.cpp.obj'
+               and name.startswith('?editTangents@spline_authoring@frame@@')}
+    if len(targets) != 1:
+        return False
+    target = targets.pop()
+    required = {'main.cpp.obj': '??main@@', 'frame_ai_editing.cpp.obj': '??registerEditing@ai_detail@editor@frame@@'}
+    for (start, name, obj), (end, _, _) in zip(symbols, symbols[1:]):
+        if obj not in required or required[obj] not in name or end > len(code):
+            continue
+        # Section-relative E8 rel32. Only inspect the mapped caller's range.
+        if any(i + 5 + struct.unpack_from('<i', code, i + 1)[0] == target
+               for i in range(start, end - 4) if code[i] == 0xe8):
+            required.pop(obj)
+    return not required
+
+
+def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_calls=False):
     """Require both the desktop caller and the live WASM consumer of each spline operation."""
     linked = functions & set(exports) & refs
     operations = {
@@ -341,6 +361,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
         # source contract also checks the actual call in each adapter.
         if key == 'splineSplit':
             proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
+        elif key == 'tangentEdit' and caller not in pc:
+            proof = tangent_calls and decision in pc and decision in web
         elif key == 'splineBoundary':
             proof = {decision, caller, 'frame::validSplineBoundaries'} <= pc and decision in web
         else:
@@ -350,6 +372,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
             raise ValueError('Missing linked spline operation ' + key)
         result[key] = dict(implementation=decision, desktop=caller, wasmExports=abi,
                            desktopStandalone=decision in pc, wasmStandalone=decision in web)
+        if key == 'tangentEdit':
+            result[key]['desktopCallerStandalone'] = caller in pc
         if key == 'splineSplit':
             result[key]['desktopEntry'] = 'frame::spline_edit::subdivideSegmentAt'
         if key == 'splineBoundary':
@@ -617,6 +641,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     scanner = 'frame::doc::references' if 'frame::doc::references' in pc else 'frame::doc::referencesIn'
     folded_guards = {
         'historyCut': {'frame::SceneStore::transferHistory', 'frame::SceneStore::enforceHistoryBudget'},
+        'docSearch': {'frame::doc::Search::~Search', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'},
         'docRefs': {'frame::doc::referencesIn'},
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
         'docStatus': {scanner, 'frame::SceneDocStore::utf16CodeUnitCount'},
@@ -738,6 +763,10 @@ def link_report(registry, sources, desktop, wasm_dir):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
         merge_helper = merge_helper or author_merge_helper(line)
+        # When search() is inlined, its result destructor belongs to the typed
+        # desktop handler. Ignore instances from tests and unrelated objects.
+        if (' ??1Search@doc@frame@@' in line and ' f ' in line and line.endswith(':frame_ai_views.cpp.obj')):
+            pc.add('frame::doc::Search::~Search')
         if (' ??$referencesIn@V?$basic_string_view@D' in line and '@doc@frame@@YA?AV?$vector@UReference@doc@frame@@' in line
                 and ' f ' in line and line.endswith('documentation.cpp.obj')):
             pc.add('frame::doc::referencesIn')
@@ -857,6 +886,12 @@ def link_report(registry, sources, desktop, wasm_dir):
     if ('position.cpp' not in objects or (position[0] not in pc and not position_helper)
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
+    tangent_calls = False
+    if 'frame::spline_edit::setVertexHandles' not in pc:
+        data = image.read_bytes()
+        offset, length = pe_layout(data)[1][b'.text']
+        tangent_calls = inlined_tangent_calls(native, memoryview(data)[offset:offset + length])
+        del data
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    hardwareSelection=require_hardware_links(pc, web, objects, functions, exports, refs),
                    commandValidation=require_command_validation_links(native, wasm, objects, functions, exports, refs),
@@ -884,7 +919,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    replicaLinks=require_replica_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    **require_patch_drag_links(pc, web, objects, functions, exports, refs),
-                   **require_spline_links(pc, web, objects, functions, exports, refs),
+                   **require_spline_links(pc, web, objects, functions, exports, refs, tangent_calls=tangent_calls),
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),

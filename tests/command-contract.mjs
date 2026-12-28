@@ -48,13 +48,19 @@ async function structuredInputs(host,call,other) {
   assert.deepEqual(await read(),[]);
   await history('undo');
   assert.deepEqual(await read(),colliders);
-  for (const target of [other,call]) {
-    const source=target===call ? other : call;
+  // Reopen locally before crossing hosts, then save back through the peer.
+  for (const [source,target] of [[call,call],[call,other],[other,call]]) {
     const {base64}=await source('scene.export',{format:'hash',includeData:true});
     await target('scene.open',{name:'typed-inputs.hash',base64});
     assert.deepEqual((await target('physics.inspect',{id})).config.colliders,colliders,
-      host+' collider precision after cross-host HASH');
+      host+' collider precision after '+(source===target?'local':'cross-host')+' HASH');
   }
+  await call('physics.configure',{id,colliders:[]});
+  assert.deepEqual(await read(),[]);
+  await history('undo');
+  assert.deepEqual(await read(),colliders,host+' collider precision after reopen and Undo');
+  await history('redo');
+  assert.deepEqual(await read(),[]);
   console.log('PASS typed material and physics arguments, invalid edits, replay and cross-HASH',host);
 }
 
