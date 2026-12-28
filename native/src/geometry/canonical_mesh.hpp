@@ -184,7 +184,13 @@ struct CanonicalMesh {
     // Computes shading normals respecting `creaseAngleDeg` (edges strictly above angle are hard)
     // and optionally splits face-varying corner UVs (`3 * triCount`) into per-vertex `uvs`.
     void computeCreaseNormals(std::span<const Vec2f> cornerUvs = {});
-    // A polygon angle edit may change shading aliases, never weld nearby positions.
+    // Keep authored indices and per-vertex attributes when a pose or angle
+    // changes. Both arrays stay empty unless a new shading row is appended.
+    struct ShadingSplit {
+        std::vector<u32> beforeIndices;
+        std::vector<u32> afterVertexToBefore;
+    };
+    void computeCreaseNormalsPreservingRows(ShadingSplit* split = nullptr);
     void setPolygonCreaseAngle(f64 degrees);
     // Computes shading normals splitting strictly along the given logical hard edge pairs (flat [a0,b0,...])
     // instead of a dihedral angle threshold (exact parity with Web PATCH_HARD_WGSL).

@@ -109,6 +109,7 @@ struct MorphTag {
     bool solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> targetVertPositions, f64 damping = 1e-3);
 
     // Evaluates weighted poses onto target mesh/cage in-place (ready for GPU upload + 0.099ms DXR BLAS Refit!)
+    bool evaluatePolygonPositions(std::vector<Vec3f>& positions) const;
     bool evaluatePolygon(CanonicalMesh& mesh) const;
     bool evaluateSpline(SplineCageData& cage) const;
 };

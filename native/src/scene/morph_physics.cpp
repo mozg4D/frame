@@ -775,29 +775,12 @@ bool MorphTag::solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> ta
     return true;
 }
 
-bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
+bool MorphTag::evaluatePolygonPositions(std::vector<Vec3f>& positions) const {
     if (!enabled || isSplineDomain || restPositions.empty()) return false;
     if (mode == MorphMode::Modelling) return false;
     if (mode == MorphMode::Edit && editSession.suspendAutoEval) return false;
 
-    std::vector<Vec2f> cornerUvs;
-    if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size() && !mesh.indices.empty()) {
-        cornerUvs.resize(mesh.indices.size());
-        for (size_t i = 0; i < mesh.indices.size(); ++i) {
-            const u32 idx = mesh.indices[i];
-            if (idx < mesh.uvs.size()) cornerUvs[i] = mesh.uvs[idx];
-        }
-    }
-
-    if (!restIndices.empty() && !mesh.indices.empty()) {
-        if (mesh.indices.size() != restIndices.size()) return false;
-        mesh.positions = restPositions;
-        mesh.indices   = restIndices;
-    } else {
-        if (mesh.positions.size() != restPositions.size()) return false;
-        mesh.positions = restPositions;
-    }
-
+    positions = restPositions;
     const bool isolateEdit = (mode == MorphMode::Edit && activePoseIndex < poses.size());
     bool allDirect = true;
     if (isolateEdit) {
@@ -811,14 +794,14 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
     if (allDirect) {
         if (isolateEdit) {
             for (const auto& [vi, d] : poses[activePoseIndex].deltas) {
-                if (vi < mesh.positions.size()) mesh.positions[vi] = mesh.positions[vi] + d;
+                if (vi < positions.size()) positions[vi] = positions[vi] + d;
             }
         } else {
             for (const auto& pose : poses) {
                 const f32 w = static_cast<f32>(pose.weight * 0.01);
                 if (std::abs(w) < 1e-9f || pose.deltas.empty()) continue;
                 for (const auto& [vi, d] : pose.deltas) {
-                    if (vi < mesh.positions.size()) mesh.positions[vi] = mesh.positions[vi] + d * w;
+                    if (vi < positions.size()) positions[vi] = positions[vi] + d * w;
                 }
             }
         }
@@ -831,20 +814,39 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
                 if (const Vec3d* pt = out.find(model.reference.vertices[li].first)) {
                     const Vec3f pf{static_cast<f32>(pt->x), static_cast<f32>(pt->y), static_cast<f32>(pt->z)};
                     for (u32 alias : polygonLogicalAliases[li]) {
-                        if (alias < mesh.positions.size()) mesh.positions[alias] = pf;
+                        if (alias < positions.size()) positions[alias] = pf;
                     }
                 }
             }
         } else {
-            const size_t nv = std::min(mesh.positions.size(), model.reference.vertices.size());
+            const size_t nv = std::min(positions.size(), model.reference.vertices.size());
             for (size_t vi = 0; vi < nv; ++vi) {
                 if (const Vec3d* pt = out.find(model.reference.vertices[vi].first)) {
-                    mesh.positions[vi] = {static_cast<f32>(pt->x), static_cast<f32>(pt->y), static_cast<f32>(pt->z)};
+                    positions[vi] = {static_cast<f32>(pt->x), static_cast<f32>(pt->y), static_cast<f32>(pt->z)};
                 }
             }
         }
     }
 
+    return true;
+}
+
+bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
+    const size_t vertexCount = mesh.positions.size();
+    const bool restoreIndices = !restIndices.empty() && !mesh.indices.empty();
+    if (restoreIndices ? mesh.indices.size() != restIndices.size() : vertexCount != restPositions.size()) return false;
+    if (!evaluatePolygonPositions(mesh.positions)) return false;
+
+    std::vector<Vec2f> cornerUvs;
+    if (mesh.hasAuthoredUv && mesh.uvs.size() == vertexCount && !mesh.indices.empty()) {
+        cornerUvs.resize(mesh.indices.size());
+        for (size_t i = 0; i < mesh.indices.size(); ++i) {
+            const u32 idx = mesh.indices[i];
+            if (idx < mesh.uvs.size()) cornerUvs[i] = mesh.uvs[idx];
+        }
+    }
+
+    if (restoreIndices) mesh.indices = restIndices;
     mesh.computeCreaseNormals(cornerUvs);
     mesh.recomputeBounds();
     return true;

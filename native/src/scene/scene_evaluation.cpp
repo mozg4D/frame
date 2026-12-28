@@ -1900,7 +1900,7 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
                 ++structureRevision_; ++cadStructureRevision_;
                 fullGpuUploadPending_ = true;
             }
-            mt->evaluatePolygon((*canonicalMeshesMut_)[targetMi]);
+            evaluatePolygonMorphPreservingVertices(*this, id, *mt, (*canonicalMeshesMut_)[targetMi]);
             localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
         }
     }

@@ -46,68 +46,11 @@ Mat4d makeMirrorMatrix(u8 axis, f64 offset) {
 
 bool evaluatePolygonMorphPreservingVertices(SceneStore& scene, EntityId id, MorphTag& morph, CanonicalMesh& mesh) {
     const size_t beforeCount = mesh.positions.size();
-    if (!morph.enabled || morph.isSplineDomain || morph.restPositions.empty() ||
-        beforeCount != morph.restPositions.size()) return false;
-
-    // Evaluate the authored pose without letting its normal pass reorder the
-    // vertex domain. Rebuild normals below with explicit corner provenance.
-    std::vector<u32> beforeIndices = std::move(mesh.indices);
-    if (!morph.evaluatePolygon(mesh)) {
-        mesh.indices = std::move(beforeIndices);
-        return false;
-    }
-    mesh.indices = beforeIndices;
-    std::vector<Vec3f> orderedPositions = mesh.positions; // Includes unused authored vertices.
-    std::vector<Vec3f> orderedNormals(beforeCount, Vec3f{0.0f, 1.0f, 0.0f});
-    std::vector<Vec2f> orderedUvs = mesh.uvs;
-    std::vector<u32> orderedFlags = mesh.vertexEdgeFlags;
-    std::vector<f32> orderedWeights = mesh.vertexSoftWeights;
-    const bool hasUvs = orderedUvs.size() == beforeCount;
-    const bool hasFlags = orderedFlags.size() == beforeCount;
-    const bool hasWeights = orderedWeights.size() == beforeCount;
-    std::vector<Vec2f> cornerUvs;
-    if (mesh.hasAuthoredUv && hasUvs) {
-        cornerUvs.reserve(beforeIndices.size());
-        for (u32 vertex : beforeIndices) cornerUvs.push_back(mesh.uvs[vertex]);
-    }
-    mesh.computeCreaseNormals(cornerUvs);
-
-    std::vector<u32> source(mesh.positions.size(), kInvalidU32);
-    for (size_t corner = 0; corner < beforeIndices.size(); ++corner) {
-        source[mesh.indices[corner]] = beforeIndices[corner];
-    }
-    std::vector<u8> primaryUsed(beforeCount, 0u);
-    std::vector<u32> remap(mesh.positions.size(), kInvalidU32);
-    std::vector<u32> afterVertexToBefore(beforeCount);
-    for (u32 vertex = 0; vertex < beforeCount; ++vertex) afterVertexToBefore[vertex] = vertex;
-    for (u32 alias = 0; alias < mesh.positions.size(); ++alias) {
-        const u32 original = source[alias];
-        if (original >= beforeCount) continue;
-        if (!primaryUsed[original]) {
-            primaryUsed[original] = 1u;
-            remap[alias] = original;
-            orderedPositions[original] = mesh.positions[alias];
-            orderedNormals[original] = mesh.normals[alias];
-            if (hasUvs) orderedUvs[original] = mesh.uvs[alias];
-            if (hasFlags) orderedFlags[original] = mesh.vertexEdgeFlags[alias];
-        } else {
-            remap[alias] = static_cast<u32>(orderedPositions.size());
-            afterVertexToBefore.push_back(original);
-            orderedPositions.push_back(mesh.positions[alias]);
-            orderedNormals.push_back(mesh.normals[alias]);
-            if (hasUvs) orderedUvs.push_back(mesh.uvs[alias]);
-            if (hasFlags) orderedFlags.push_back(mesh.vertexEdgeFlags[alias]);
-            if (hasWeights) orderedWeights.push_back(orderedWeights[original]);
-        }
-    }
-    for (u32& index : mesh.indices) index = remap[index];
-    mesh.positions = std::move(orderedPositions);
-    mesh.normals = std::move(orderedNormals);
-    if (hasUvs) mesh.uvs = std::move(orderedUvs);
-    if (hasFlags) mesh.vertexEdgeFlags = std::move(orderedFlags);
-    if (hasWeights) mesh.vertexSoftWeights = std::move(orderedWeights);
-
-    if (afterVertexToBefore.size() > beforeCount) {
+    if (beforeCount != morph.restPositions.size() || !morph.evaluatePolygonPositions(mesh.positions)) return false;
+    CanonicalMesh::ShadingSplit split;
+    mesh.computeCreaseNormalsPreservingRows(&split);
+    const auto& [beforeIndices, afterVertexToBefore] = split;
+    if (!afterVertexToBefore.empty()) {
         // A pose can create a genuinely hard edge. Keep its extra shading
         // vertices, and let every new alias follow the same rest/pose domain.
         std::vector<u32> offsets(beforeCount + 1u, 0u);

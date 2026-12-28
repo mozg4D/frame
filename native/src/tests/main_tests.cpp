@@ -3119,6 +3119,62 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                           "C-94 clearing Morph Redo releases only its unused copy");
                 }
 
+                // Entering Edit bends the hinge past the crease angle. Solve
+                // restores the rest pose while retaining both shading aliases.
+                {
+                    SceneStore scene;
+                    std::vector<CanonicalMesh> meshes(1);
+                    scene.setCanonicalMeshesRef(&meshes);
+                    auto& source = meshes[0];
+                    source.positions = {{0,0,0},{1,0,0},{0,1,0},{0,-1,0},{8,9,10}};
+                    source.indices = {0,1,2,1,0,3};
+                    source.uvs = {{.2f,0},{.3f,1},{1,1},{0,1},{.9f,.1f}};
+                    source.hasAuthoredUv = true;
+                    source.vertexEdgeFlags = {5,6,7,8,9};
+                    source.vertexSoftWeights = {.2f,.3f,.4f,.5f,.9f};
+                    source.computeCreaseNormalsPreservingRows();
+                    source.recomputeBounds();
+                    EntityCreateDesc desc{};
+                    desc.kind = EntityKind::Mesh;
+                    desc.meshIndex = 0;
+                    desc.localSphere = source.sphere;
+                    const auto owner = scene.createEntity(desc);
+                    const auto sibling = scene.createEntity(desc);
+                    scene.setSelection({&owner, 1u});
+                    auto& tag = scene.ensureMorphTag(owner);
+                    tag.capturePolygonRest(source);
+                    tag.mode = MorphMode::Solve;
+                    tag.polygonLogicalAliases = {{0},{1},{2},{3},{4}};
+                    auto& pose = tag.poses.emplace_back();
+                    pose.id = pose.name = "Bend";
+                    pose.deltas.emplace_back(3, Vec3f{0,1,1});
+                    editor::CommandBus bus;
+                    editor::registerCoreSceneCommands(bus, scene, nullptr, &meshes);
+                    const auto mode = [&](const std::string& value) {
+                        return bus.dispatch("morph.edit", {{"id", owner}, {"action", std::string("mode")}, {"mode", value}}).ok;
+                    };
+                    const auto checkPose = [&](bool edit) {
+                        const auto* current = scene.morphTag(owner);
+                        const auto mi = scene.meshIndices()[scene.toDense(owner)];
+                        if (!current || mi >= meshes.size() || current->editSession.active != edit ||
+                            current->restPositions.size() != 7 || current->polygonLogicalAliases.size() != 5) return false;
+                        const auto& m = meshes[mi];
+                        if (m.positions.size() != 7 || m.indices != current->restIndices || m.indices.size() != 6 ||
+                            m.uvs.size() != 7 || m.vertexEdgeFlags.size() != 7 || m.vertexSoftWeights.size() != 7) return false;
+                        const auto alias = m.indices[4];
+                        return alias >= 5 && alias < 7 && m.positions[4].z == 10.f &&
+                               m.vertexEdgeFlags[alias] == 5 && m.vertexSoftWeights[alias] == .2f && m.uvs[alias].x == .2f &&
+                               m.positions[3].z == (edit ? 1.f : 0.f) && current->polygonLogicalAliases[0].size() == 2 &&
+                               scene.meshIndices()[scene.toDense(sibling)] == 0 && meshes[0].positions[3].z == 0.f &&
+                               scene.selectedEntities() == std::vector<EntityId>{owner};
+                    };
+                    CHECK(mode("Edit") && checkPose(true) && mode("Solve") && checkPose(false),
+                          "C-97 Morph Edit and Solve keep a shared hinge aligned with its expanded rest pose");
+                    CHECK(scene.undo() && checkPose(true) && scene.undo() && scene.reclaimUnreferencedMeshes(meshes) == 0 &&
+                          scene.redo() && checkPose(true) && scene.redo() && checkPose(false),
+                          "C-97 Morph session replay restores split rows, attributes and selection");
+                }
+
                 // C-98: morph_math::capturePoseKey multi-component exact reconstruction at q=100 (Linear/Arc/Spline)
                 morph_math::ReferenceData mref{};
                 mref.vertices = {
