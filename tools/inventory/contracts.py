@@ -286,6 +286,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function descriptor(n,field,', 'function write(writes)', 'function checkpoint(before)', 'function frameUndoUI(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'applyBags(scene,', 'applyBags(self,'),
         'Compare field availability, observed revisions, no-op detection, publication and replay. Preserve pending Redo on refusal.')
+    add('authorData.replace', 'portable document reservation admission',
+        locate(sources, 'core/pure_math.cpp', 'ReservationLedger::Status ReservationLedger::admit(',
+               'after - before > maxIds - ids') +
+        locate(sources, 'scene/scene_data.hpp', 'reservations().admit(prior, prior + 1)') +
+        locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger(', 'plan.admit(prior, env.identityCount())') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::preflightAuthorLedger(scene.authorData(), guid') +
+        locate(sources, 'scene/scene_store.cpp', 'preflightAuthorLedger(scene.authorData(), {}, root_') +
+        locate(sources, 'io/hash_codec.cpp', 'ledger.admit(0, count)') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_author_ledger(', 'plan.admit(words[i], words[i + 1])') +
+        locate(sources, WEB, 'function reservationPlan(', 'globalThis.frameWasm.authorLedger(rows)',
+               'ex.frame_wasm_author_ledger(', 'reservationPlan([[value, next]]'),
+        'Admit distinct per-owner identity counts for editing, history, copy and HASH input. The hosts own '
+        'membership storage, replay snapshots and publication.', 'U3', 'shared')
     add('authorData.replace', 'portable authorData contract',
         locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapStoredAuthorEnvelope(', 'planAuthorReplace(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +

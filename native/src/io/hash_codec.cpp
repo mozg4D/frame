@@ -296,7 +296,7 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 
 namespace {
 struct HashAuthorAdmission {
-    size_t owners = 0, ids = 0;
+    author_rules::ReservationLedger ledger;
 
     bool accept(const std::optional<FrameValue>& parameters, std::string* outError = nullptr) {
         const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
@@ -314,13 +314,10 @@ struct HashAuthorAdmission {
         const bool map = records->kind == FrameValue::Kind::Object;
         const size_t live = map ? records->objectVal.size() : records->arrayVal.size();
         const size_t count = live + (retired ? retired->arrayVal.size() : 0u);
-        if (count) {
-            ++owners;
-            ids += count;
-            if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
-                if (outError) *outError = "Author identity reservation document limit";
-                return false;
-            }
+        const auto status = ledger.admit(0, count);
+        if (status != author_rules::ReservationLedger::Status::Ok) {
+            if (outError) *outError = author_rules::ReservationLedger::message(status);
+            return false;
         }
         // Native record maps acquire typed payloads, names and refs on save.
         // Check the actual saved shape and its expanded budget before Open.

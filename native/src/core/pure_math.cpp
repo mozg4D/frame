@@ -681,6 +681,24 @@ ProjectedPoint projectPointMm(const f64* world12,
 
 namespace author_rules {
 
+const char* ReservationLedger::message(Status status) {
+    switch (status) {
+        case Status::Conflict: return "Author transition would discard reserved IDs";
+        case Status::OwnerLimit: return "Author identity reservation owner limit";
+        case Status::DocumentLimit: return "Author identity reservation document limit";
+        default: return "";
+    }
+}
+
+ReservationLedger::Status ReservationLedger::admit(size_t before, size_t after) {
+    if (before > after || before > ids || (before && !owners)) return Status::Conflict;
+    if (after > perOwner) return Status::OwnerLimit;
+    if (owners > maxOwners || (owners == maxOwners && !before && after) ||
+        ids > maxIds || after - before > maxIds - ids) return Status::DocumentLimit;
+    exchange(before, after);
+    return Status::Ok;
+}
+
 bool isForbiddenPropertyKey(std::string_view key) {
     return key == "__proto__" || key == "prototype" || key == "constructor";
 }

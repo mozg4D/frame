@@ -3677,6 +3677,22 @@ export async function loadFrameWasm(wasmSource) {
             return fCount ? new Float64Array(mem.buffer, paValuesPtr, fCount).slice() : new Float64Array(0);
         },
 
+        authorLedger(words = null) {
+            if (words !== null) {
+                if (!Array.isArray(words)) return 'Invalid author ledger packet';
+                for (const n of words) if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) return 'Invalid author ledger count';
+            }
+            const n = words ? words.length : 3;
+            ensurePureAnimScratch(n * 4, 0, 0);
+            const view = new Uint32Array(mem.buffer, paTextPtr, n);
+            if (words) view.set(words);
+            if (!ex.frame_wasm_author_ledger(paTextPtr, n, +!words)) return lastError() || 'Invalid author ledger';
+            if (!words) return Object.freeze({ owners: view[0], ids: view[1], ownerIds: view[2] });
+            words[0] = view[0];
+            words[1] = view[1];
+            return '';
+        },
+
         authorValidateText(kind, text) {
             if (typeof text !== 'string') return false;
             const kindMap = { forbidden: 0, hex32: 1, recordId: 2, recordIdStrict: 3, owner: 4, field: 5, name: 6 };

@@ -321,26 +321,22 @@ class AuthorDataStore {
 public:
     static constexpr size_t kMaxRecordsPerOwner = author_rules::kMaxRecordsPerOwner;
     static constexpr size_t kMaxRetiredPerOwner = author_rules::kMaxRetiredPerOwner;
-    static constexpr size_t kMaxReservedOwners = 4096;
-    static constexpr size_t kMaxReservedIds = 65536;
-
-    static constexpr bool withinLedgerLimits(size_t owners, size_t ids) {
-        return owners <= kMaxReservedOwners && ids <= kMaxReservedIds;
-    }
+    using Ledger = author_rules::ReservationLedger;
+    Ledger reservations() const { return ledger_; }
 
     void clear() {
         envelopes_.clear();
         absent_.clear();
-        reservedOwners_ = reservedIds_ = 0;
+        ledger_ = {};
         ++globalCasGeneration_;
     }
 
     bool empty() const { return envelopes_.empty(); }
 
-    size_t reservedOwners() const { return reservedOwners_; }
-    size_t reservedIds() const { return reservedIds_; }
+    size_t reservedOwners() const { return ledger_.owners; }
+    size_t reservedIds() const { return ledger_.ids; }
     size_t reservedIds(Guid128 owner) const {
-        if (!reservedOwners_) return 0;
+        if (!ledger_.owners) return 0;
         if (const auto* env = find(owner)) return env->identityCount();
         auto past = absent_.find(owner);
         return past == absent_.end() ? 0 : past->second.size();
@@ -383,9 +379,12 @@ public:
             }
         }
         const auto prior = reservedIds(ownerGuid);
-        if (added && !withinLedgerLimits(reservedOwners_ + (prior == 0), reservedIds_ + 1)) {
-            if (outError) *outError = "Author identity reservation document limit";
-            return false;
+        if (added) {
+            const auto status = reservations().admit(prior, prior + 1);
+            if (status != Ledger::Status::Ok) {
+                if (outError) *outError = Ledger::message(status);
+                return false;
+            }
         }
         if (auto past = absent_.find(ownerGuid); past != absent_.end()) {
             if (prior > kMaxRetiredPerOwner || past->second.contains(rec.id)) {
@@ -399,7 +398,7 @@ public:
         rec.ordinal = env.ordinalForWrite(rec.id);
         rec.revision = ++env.revision;
         env.records[rec.id] = std::move(rec);
-        if (added) updateCounts(prior, env.identityCount());
+        if (added) ledger_.exchange(prior, env.identityCount());
         ++globalCasGeneration_;
         return true;
     }
@@ -441,7 +440,7 @@ public:
         }
         auto [it, inserted] = envelopes_.try_emplace(ownerGuid);
         std::swap(it->second, env);
-        updateCounts(prior, it->second.identityCount());
+        ledger_.exchange(prior, it->second.identityCount());
         ++globalCasGeneration_;
         return !inserted;
     }
@@ -465,20 +464,15 @@ public:
     void discardOwner(Guid128 ownerGuid) {
         const size_t prior = reservedIds(ownerGuid);
         if (envelopes_.erase(ownerGuid) || absent_.erase(ownerGuid)) {
-            updateCounts(prior, 0);
+            ledger_.exchange(prior, 0);
             ++globalCasGeneration_;
         }
     }
 
 private:
-    void updateCounts(size_t prior, size_t count) {
-        reservedIds_ = reservedIds_ - prior + count;
-        reservedOwners_ = reservedOwners_ - (prior != 0) + (count != 0);
-    }
-
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> envelopes_;
     std::unordered_map<Guid128, std::unordered_set<std::string>, Guid128Hash> absent_;
-    size_t reservedOwners_ = 0, reservedIds_ = 0;
+    Ledger ledger_;
     u64 globalCasGeneration_ = 1;
 };
 

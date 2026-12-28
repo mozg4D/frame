@@ -51,6 +51,7 @@ DECISIONS = {
     'portable field response budget': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
     'portable authorData contract': 'authorContract',
+    'portable document reservation admission': 'authorLedger',
     'portable Scene Doc literal search': 'docSearch',
     'portable Scene Doc replacement guard': 'docEdit',
     'portable Scene Doc reference scanner': 'docRefs',
@@ -98,6 +99,10 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3as', WEB, 'owners > reservationLimits.owners', 'Browser document admission guard'),
+    ('U3as', WEB, 'ids.size > reservationLimits.ownerIds', 'Browser owner admission guard'),
+    ('U3as', 'native/src/io/hash_codec.cpp', 'AuthorDataStore::withinLedgerLimits(owners, ids)', 'Desktop HASH counter guard'),
+    ('U3as', 'native/src/editor/author_contract.cpp', 'owners -= prior != 0', 'Separate desktop replacement charging'),
     ('U3ar', WEB, 'data.segments[next.edge]', 'Web cell continuity over named edges'),
     ('U3ar', WEB, "pairs.get([a, b].sort().join('|'))", 'Web delimiter-based cell projection'),
     ('U3ar', WEB, "pairs.has([v, cell[(k + 1) % cell.length]].sort().join(':'))", 'Web v3 boundary lookup'),
@@ -286,8 +291,6 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
-        'Document identity ledger': locate(sources, WEB, 'function reservationPlan(')
-            + locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger('),
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
                                         'function decode(input,reviver,stringsOnly=false){')
             + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),

@@ -202,6 +202,62 @@ test('Field replies count containers and scalar values, including nested enum ch
   }
 });
 
+test('Author admission uses owner deltas, with no partial change or stale publication', async () => {
+  const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
+  const {readFile} = await import('node:fs/promises');
+  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  for (const core of [frameWasm, loader]) {
+    assert.deepEqual(core.authorLedger(), {owners: 4096, ids: 65536, ownerIds: 4608});
+    for (const invalid of [-1,NaN,2**32,Infinity,'1',0.5]) assert.match(core.authorLedger([0,0,0,invalid]),/count/i);
+    for (const [initial, reason] of [
+      [[0,0,0,1,0,4609], /owner limit/i],
+      [[4095,4095,0,1,0,1], /document limit/i],
+      [[16,65535,4095,4096,0,1], /document limit/i],
+      [[1,10,10,9], /discard/i],
+      [[0,1,0,1], /totals/i],
+      [[0,0,1], /packet/i]
+    ]) {
+      const change = initial.slice();
+      assert.match(core.authorLedger(change), reason);
+      assert.deepEqual(change, initial);
+    }
+    const change = [15,61440,0,4095,4095,4096];
+    assert.equal(core.authorLedger(change), '');
+    assert.deepEqual(change.slice(0,2), [16,65536]);
+  }
+  const ex = loader.exports, p = ex.frame_wasm_alloc(24);
+  assert.ok(p);
+  try {
+    for (const args of [[0,4,0],[p+1,4,0],[p,4,1],[p,3,2],[p,0xffffffff,0],[loader.memory.buffer.byteLength-4,4,0]])
+      assert.equal(ex.frame_wasm_author_ledger(...args),0);
+  } finally { ex.frame_wasm_free(p); }
+  const {FrameAuthorData: store} = authorRuntime();
+  const tombstone = 'e'.repeat(32);
+  const rows = nodesFor(4097).map(n => ({...n,
+    authorData: {version:1, revision:1, records:[], retired:[tombstone]}}));
+  const plan = owners => store.reserveNodes(owners, [], null);
+  const calls = () => frameWasm.diagnostics().stats.authorLedgerChecks;
+  const before = calls();
+  plan(rows.slice(0,4095))();
+  assert.equal(calls() - before, 32, '128 changes per packet');
+  const a = rows[4095], b = rows[4096];
+  const first = plan([a,a]);
+  const cancel = store.provisionalCopies([{hash:b.nativeHash}]);
+  plan([b])();
+  assert.throws(first, {code:'LIMIT_EXCEEDED'});
+  assert.equal(store.history(null,null,a.nativeHash), null);
+  cancel(false);
+  first();
+  assert.deepEqual(store.history(null,null,a.nativeHash).retired, [tombstone]);
+  const stable = calls();
+  plan([a,a])();
+  assert.equal(calls(),stable,'No ledger traffic for retained sets');
+  const pending = plan([{...a,authorData:{...a.authorData,retired:['d'.repeat(32)]}}]);
+  store.invalidateDocument();
+  pending();
+  assert.equal(store.history(null,null,a.nativeHash), null);
+});
+
 test('B2-15 inspection indexes only referenced live owners and retains ambiguity and order', () => {
   const nodes = nodesFor(1024);
   const id = 'f'.repeat(32), owner = nodes[0].nativeHash;

@@ -8,7 +8,7 @@ import unittest
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -577,6 +577,18 @@ class InventoryTests(unittest.TestCase):
         for missing in parts:
             with self.assertRaises(ValueError):
                 require_transfer_links(folded | parts, (web | parts) - {missing}, objects, abi, abi, abi, merge_helper=True)
+
+    def test_ledger_proof_requires_the_live_admission_route(self):
+        pc = {'frame::editor::author::preflightAuthorLedger'}
+        objects = {'pure_math.cpp', 'author_contract.cpp', 'frame_ai_collaboration.cpp', 'hash_codec.cpp'}
+        abi = {'frame_wasm_author_ledger'}
+        proof = require_ledger_links(pc, set(), objects, abi, abi, abi)
+        self.assertFalse(proof['wasmStandalone'])
+        for slot in (0, 2, 3, 4, 5):
+            args = [pc, set(), objects, abi, abi, abi]
+            args[slot] = set()
+            with self.assertRaisesRegex(ValueError, 'ledger'):
+                require_ledger_links(*args)
 
     def test_author_link_proof_requires_objects_consumer_and_wasm_exports(self):
         pc = {'frame::editor::ai_detail::registerCollaborationAndData'}

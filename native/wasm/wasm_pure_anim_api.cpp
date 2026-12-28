@@ -259,6 +259,41 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisK
     return frame::wasm_abi::storeBytesResult(std::move(bytes));
 }
 
+// A transaction carries the current totals followed by (before, after)
+// sizes of the affected owner sets. The host publishes only admitted sets.
+// On failure even the caller's totals are unchanged.
+FRAME_WASM_EXPORT int32_t frame_wasm_author_ledger(uint32_t* words, uint32_t n, uint32_t limits) {
+    using Ledger = frame::author_rules::ReservationLedger;
+    using frame::wasm_abi::setLastError;
+    if (!writableRange(words, n, sizeof(uint32_t), alignof(uint32_t)) ||
+        (limits ? (limits != 1 || n != 3) : (n < 4 || (n & 1)))) {
+        setLastError("Invalid author ledger packet");
+        return 0;
+    }
+    if (limits) {
+        words[0] = Ledger::maxOwners;
+        words[1] = Ledger::maxIds;
+        words[2] = Ledger::perOwner;
+        return 1;
+    }
+    Ledger plan{words[0], words[1]};
+    if (plan.owners > Ledger::maxOwners || plan.ids > Ledger::maxIds ||
+        plan.owners > plan.ids || plan.ids > plan.owners * Ledger::perOwner) {
+        setLastError("Invalid author ledger totals");
+        return 0;
+    }
+    for (uint32_t i = 2; i < n; i += 2) {
+        const auto status = plan.admit(words[i], words[i + 1]);
+        if (status != Ledger::Status::Ok) {
+            setLastError(Ledger::message(status));
+            return 0;
+        }
+    }
+    words[0] = static_cast<uint32_t>(plan.owners);
+    words[1] = static_cast<uint32_t>(plan.ids);
+    return 1;
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_text(uint32_t kind, const char* ptr, uint32_t len) {
     if (len > 0u && !readableRange(ptr, len, 1u, 1u)) return -1;
     const std::string_view sv(ptr ? ptr : "", len);

@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U3ar'
+STAGE = 'U3as'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -232,7 +232,7 @@ def run(args):
                          'cursorZoom', 'navigationPlane', 'chordParameter', 'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'radiance', 'animationSegment',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
                          'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
-                         'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract',
+                         'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
                          'docSearch', 'docEdit', 'docRefs', 'docAppend',
                          'browserCopy', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):

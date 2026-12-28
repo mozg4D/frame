@@ -542,6 +542,18 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
                 wasmBatchStandalone='frame::editor::fields::validateWriteBatch' in web)
 
 
+def require_ledger_links(pc, web, objects, functions, exports, refs):
+    """The document decision can be inlined into Hash, editing and the WASM loop."""
+    owner = 'frame::author_rules::ReservationLedger::admit'
+    caller = 'frame::editor::author::preflightAuthorLedger'
+    abi = 'frame_wasm_author_ledger'
+    if ({'pure_math.cpp', 'author_contract.cpp', 'frame_ai_collaboration.cpp', 'hash_codec.cpp'} - objects
+            or caller not in pc or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable author ledger link evidence')
+    return dict(implementation=owner, desktop=caller, wasmExports=[abi],
+                desktopStandalone=owner in pc, wasmStandalone=owner in web)
+
+
 def require_author_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 AuthorData contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_author_validate_v1',
@@ -812,6 +824,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    numericScrub=scrub_links,
                    fieldsContract=fields_links,
                    authorContract=author_links,
+                   authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),
                    **require_transfer_links(pc, web, objects, functions, exports, refs, merge_helper=merge_helper),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),

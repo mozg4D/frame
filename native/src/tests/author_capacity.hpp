@@ -20,6 +20,21 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
         for (u64 i = 0; i < count; ++i) env.retired.insert(Guid128{i, 2}.toHex());
         return env;
     };
+    using Ledger = author_rules::ReservationLedger;
+    Ledger usage{4095, 65535};
+    check(usage.admit(0, 1) == Ledger::Status::Ok && usage.owners == 4096 && usage.ids == 65536,
+          "Ledger admits both exact document boundaries");
+    check(usage.admit(1, 1) == Ledger::Status::Ok && usage.admit(1, 2) == Ledger::Status::DocumentLimit &&
+          usage.admit(1, 0) == Ledger::Status::Conflict && usage.ids == 65536,
+          "Ledger rejects shrinking a live set and does not charge failed additions");
+    usage.exchange(1, 0);
+    check(usage.owners == 4095 && usage.ids == 65535 && usage.admit(0, 4609) == Ledger::Status::OwnerLimit,
+          "Rollback releases a provisional owner and checks per-owner capacity first");
+    Ledger empty;
+    check(empty.admit(0, 4608) == Ledger::Status::Ok && empty.owners == 1 &&
+          empty.admit(4608, 4609) == Ledger::Status::OwnerLimit && empty.ids == 4608,
+          "One full owner can hold live IDs and tombstones without consuming another namespace");
+
     const auto old = record(1), fresh = record(2), extra = record(3);
     const Guid128 owner{10, 1};
     std::string error;

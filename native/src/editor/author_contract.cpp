@@ -965,38 +965,20 @@ AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const Autho
 
 AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,
                                    std::span<const AuthorEnvelope* const> addedOwners, std::string& error) {
-    size_t owners = store.reservedOwners(), ids = store.reservedIds();
-    const auto add = [&](const AuthorEnvelope& env) {
-        if (env.records.size() > kMaxAuthorRecords || env.retired.size() > kMaxAuthorRetired) {
-            error = "Author identity reservation owner limit";
-            return false;
-        }
-        owners += env.identityCount() != 0;
-        ids += env.identityCount();
-        if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
-            error = "Author identity reservation document limit";
-            return false;
-        }
-        return true;
+    using Ledger = author_rules::ReservationLedger;
+    auto plan = store.reservations();
+    const auto add = [&](size_t prior, const AuthorEnvelope& env) {
+        return env.records.size() > kMaxAuthorRecords || env.retired.size() > kMaxAuthorRetired
+            ? Ledger::Status::OwnerLimit : plan.admit(prior, env.identityCount());
     };
-    if (replacement) {
-        const size_t prior = store.reservedIds(owner);
-        if (prior > replacement->identityCount()) {
-            error = "Author transition would discard reserved IDs";
-            return AuthorStatus::Conflict;
-        }
-        owners -= prior != 0;
-        ids -= prior;
-        if (!add(*replacement)) return AuthorStatus::LimitExceeded;
-    }
+    auto status = replacement ? add(store.reservedIds(owner), *replacement) : Ledger::Status::Ok;
     for (const auto* env : addedOwners) {
-        if (env && !add(*env)) return AuthorStatus::LimitExceeded;
+        if (status != Ledger::Status::Ok) break;
+        if (env) status = add(0, *env);
     }
-    if (!AuthorDataStore::withinLedgerLimits(owners, ids)) {
-        error = "Author identity reservation document limit";
-        return AuthorStatus::LimitExceeded;
-    }
-    return AuthorStatus::Ok;
+    if (status == Ledger::Status::Ok) return AuthorStatus::Ok;
+    error = Ledger::message(status);
+    return status == Ledger::Status::Conflict ? AuthorStatus::Conflict : AuthorStatus::LimitExceeded;
 }
 
 void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& restored) {

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-0FCUmwsjpIKkF0w6WYav5NF6YSJjgyu8BMVPABAuI6I=">
-<meta name="frame-version" content="2026 28 dec 11:15">
+<meta name="frame-wasm" content="sha256-1hcpDBvKSd401W1/4MoPNYF1YIKJr4N8L2MvNvO1Uec=">
+<meta name="frame-version" content="2026 28 dec 11:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13284,7 +13284,6 @@ const FrameAuthorData=(()=>{
  let epoch=crypto.randomUUID(),generation=0,fileRevision=0,busy=0,documentReady=false,readRoot=()=>null,writeRoot=()=>error('Native scene not ready','NOT_READY');
  const empty=()=>({version:1,revision:0,records:[]});
 
- const reservationLimits=Object.freeze({owners:4096,ids:65536,ownerIds:4608});
  let allocations = new Map(), allocationCount = 0, allocationRevision = 0;
  const entriesNodes=values=>values.filter(n=>n.authorData).map(n=>[n.nativeHash,n.authorData]),entriesObjects=values=>values.filter(o=>o.authoring?.authorData).map(o=>[o.hash,o.authoring.authorData]);
  function setReservations(namespace, ids) {
@@ -13297,34 +13296,48 @@ const FrameAuthorData=(()=>{
  }
  function reservationPlan(entries, base = allocations, checked = false) {
    const changes = new Map(), token = documentToken, revision = allocationRevision;
-   let owners = base.size, total = base === allocations ? allocationCount : 0;
+   // Keep IDs in the host sets. Only send before/after sizes for changed owners,
+   // bounded even during preflight of an untrusted document.
+   const rows = [base.size, base === allocations ? allocationCount : 0];
+   function admit() {
+     if (rows.length === 2) return;
+     const reason = globalThis.frameWasm.authorLedger(rows);
+     if (reason) error(reason, 'LIMIT_EXCEEDED');
+     rows.length = 2;
+   }
    for (const [namespace, input] of entries) {
      const value = checked ? input : envelope(input);
      if (!value) continue;
      if (!owner(namespace)) error('Invalid author allocation owner');
      const prior = base.get(namespace);
      let ids = changes.get(namespace) || prior;
+     const before = ids?.size || 0;
      function include(id) {
        if (ids?.has(id)) return;
        if (ids === prior) {
          ids = new Set(prior);
          changes.set(namespace, ids);
-         if (!prior) ++owners;
        }
        ids.add(id);
-       ++total;
      }
      if (value.retired) for (const id of value.retired) include(id);
      for (const record of value.records) include(record.id);
-     if (ids && ids.size > reservationLimits.ownerIds)
-       error('Author identity reservation owner limit', 'LIMIT_EXCEEDED');
-     if (owners > reservationLimits.owners || total > reservationLimits.ids)
-       error('Author identity reservation document limit', 'LIMIT_EXCEEDED');
+     if (ids && ids.size !== before) {
+       rows.push(before, ids.size);
+       // Flush a large owner immediately so a refused file cannot stage
+       // 128 full sets before the first admission decision.
+       if (rows.length === 2 + 2 * 128 || ids.size - before >= 128) admit();
+     }
    }
+   admit();
    return () => {
      if (!changes.size || token !== documentToken || base !== allocations) return;
      if (revision !== allocationRevision) reservationPlan(entries, base, checked)();
-     else for (const [namespace, ids] of changes) setReservations(namespace, ids);
+     else {
+       for (const [namespace, ids] of changes) allocations.set(namespace, ids);
+       allocationCount = rows[1];
+       ++allocationRevision;
+     }
      changes.clear();
    };
  }
@@ -13546,7 +13559,7 @@ const FrameAuthorData=(()=>{
      restoreNodes,
      restoreObjects,
      preflightHistory,
-     reservationLimits,
+     get reservationLimits(){return globalThis.frameWasm.authorLedger();},
      reserveNodes,
      reserveObjects,
      preflightDocument,
@@ -35954,6 +35967,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     uniteOps: 0,
     booleanOps: 0,
     morphOps: 0,
+    authorLedgerChecks: 0,
     pureAnimOps: 0
   };
   let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
@@ -40133,6 +40147,22 @@ const {FrameWasmCore,measureClearance}=(()=>{
       for(let i=0;i<arg.length;i++)units[text.length+i]=arg.charCodeAt(i);
       const h=ex.frame_wasm_doc_v1(op,paTextPtr,text.length,arg.length,start,end,inserted);
       return new Uint32Array(takeBytes(h).buffer);
+    },
+    authorLedger(words=null){
+      requireReady();
+      if(words!==null){
+        if(!Array.isArray(words))return 'Invalid author ledger packet';
+        for(const n of words)if(!Number.isInteger(n)||n<0||n>0xffffffff)return 'Invalid author ledger count';
+      }
+      const n=words?words.length:3;
+      ensurePureAnimScratch(4*n,0,0);
+      const offset=paTextPtr>>>2;
+      if(words)memU32.set(words,offset);
+      if(!ex.frame_wasm_author_ledger(paTextPtr,n,+!words))return lastErr()||'Invalid author ledger';
+      stats.authorLedgerChecks++;
+      if(!words)return Object.freeze({owners:memU32[offset],ids:memU32[offset+1],ownerIds:memU32[offset+2]});
+      words[0]=memU32[offset];words[1]=memU32[offset+1];
+      return '';
     },
     authorValidateText(kind,text){
       requireReady();stats.pureAnimOps++;

@@ -84,6 +84,24 @@ inline constexpr size_t kMaxFieldNameLength  = 128;
 inline constexpr size_t kMaxRecordIdLength   = 128;
 inline constexpr size_t kMaxPayloadBytes     = 1048576;
 
+// Owners keep the actual identities in their live or dormant store. A plan
+// charges only distinct IDs per namespace, including those retained for Undo.
+struct ReservationLedger {
+    static constexpr size_t maxOwners = 4096;
+    static constexpr size_t maxIds = 65536;
+    static constexpr size_t perOwner = kMaxRecordsPerOwner + kMaxRetiredPerOwner;
+    size_t owners = 0, ids = 0;
+
+    enum class Status : u32 { Ok, Conflict, OwnerLimit, DocumentLimit };
+    static const char* message(Status status);
+    Status admit(size_t before, size_t after);
+    // Admitted swaps, including the inverse of an unpublished copy.
+    void exchange(size_t before, size_t after) {
+        owners = owners - (before != 0) + (after != 0);
+        ids = ids - before + after;
+    }
+};
+
 enum class CasStatus : u32 {
     Ok                   = 0,
     EpochConflict        = 1,
