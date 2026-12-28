@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3az Animated hierarchy replay
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/17fadb0a55ed7e6f8d2ef43e9fdc9691ddf26d86) · [Evidence](evidence/U3az.json) · Source `a2f78da5` · Version `2026 28 dec 15:05` · Core `84973ce284041617ca0364132e76b1a48c079201fbbeaba7449e0ce3dc980301`
+
+Browser Ungroup and Redo left a removed group's track visible until reopen. Both journals now insert withdrawn records at their saved slots with `editor::restoreSlots`. The desktop exchanges scalar rows and point aliases. The PWA stores owner tracks by UI ID and passes only indices to WASM. The three-owner browser example now costs 957 bytes after Ungroup, up from 740.
+
+Plain Duplicate can retain a validated suffix of identical live owners. Changed order, replacement data and clipboard installation still use the full path. Plain group branches keep mesh topology. Motion paths reuse the pane rectangle and project each sample once with the same eye clipping. Two isolated U3ay test fixtures now load the required functions.
+
+ABBA medians on RTX 2080 Ti, DPR 1, in full API milliseconds for Duplicate / Undo / Redo. With 64 selected groups among 512 animated owners the PWA moved from 160.6 / 65.8 / 80.0 to 89.8 / 6.2 / 16.9. The EXE measured 2.12 / 0.39 / 0.40. Journal charges and live track counts were stable. One browser copy among 10,000 groups moved from 113 / 123 / 133 to 47 / 22 / 35. For 384 branches Duplicate took 221 ms in PWA and 14.33 ms in EXE, previously 228 and 14.16 ms.
+
+52 shared decisions, 35 partial operations, 2 independent implementations, 7 adapters and 145 retired paths. JS +5,060 B, WASM +386 B, EXE +1,247 B, standalone HTML +2,308 B. The two browser resources together grew 1,022 B under Brotli. Physical input, DPR 2 and the full suite remain outside these checks.
+
 ## U3ay Animation ownership on transfer
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/c8256c774f9d9d43dde758893513c051433aa6a2) · [Evidence](evidence/U3ay.json) · Source `fa49dacb` · Version `2026 28 dec 14:42` · Core `e49bf4e178defc5c8177c253e480399c87a211d03f78acd370c376260a114794`
