@@ -35,6 +35,7 @@ DECISIONS = {
     'portable scoped author references': 'scopedRefs',
     'portable Instance pivot cancellation': 'instanceLocal',
     'portable Instance source patch': 'instanceSource',
+    'portable Instance binding replay': 'instanceBinding',
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable replica dependencies': 'replicaLinks',
@@ -97,6 +98,8 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ap', 'native/src/editor/frame_ai_tools.cpp', 'self.setInstanceParams(eid, *b.instance, false)',
+     'Desktop Instance source restore through a generic parameter capture'),
     ('U3ao', WEB, 'function containsNewSource(', 'Web Cloner adoption walk'),
     ('U3ao', WEB, "next = n.type === 'instance' ? (ref ? [ref] : []) : kids.get(n.id) || [];", 'Web recursive replica graph'),
     ('U3ao', 'native/src/scene/scene_hierarchy.cpp', 'void SceneStore::queueReplicaReferences(', 'Desktop source walk'),

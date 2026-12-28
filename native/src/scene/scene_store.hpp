@@ -703,7 +703,8 @@ using HistoryOp = std::variant<
     HistoryCustomOp,
     HistoryAuthorOp,
     HistoryLocalizeOp,
-    HistorySelectionOp>;
+    HistorySelectionOp,
+    editor::InstanceBinding>;
 
 struct HistoryEntry {
     std::string            label;

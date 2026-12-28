@@ -636,6 +636,33 @@ class ReplayProjection {
     std::optional<std::unordered_map<Guid128, bool, Guid128Hash>>      materialPresence;
     size_t materialCount;
 
+    // The same owner can be rebound several times in one atomic edit.
+    // Project just its Object GUID. A file binding has no Object endpoint.
+    std::optional<std::unordered_map<Guid128, Link, Guid128Hash>> sources;
+    void projectSource(Guid128 owner, const InstanceParams& p) {
+        if (sources) (*sources)[owner] = p.externalFile.empty() ? Link{p.sourceGuid} : Link{};
+    }
+    bool binding(const editor::InstanceBinding& edit, bool undo) {
+        if (!link(edit.owner) || (edit.before.isValid() && !link(edit.before)) ||
+            (edit.after.isValid() && !link(edit.after))) return false;
+        if (!sources || !sources->contains(edit.owner)) {
+            const auto id = scene.findByGuid(edit.owner);
+            const auto* params = id.isValid() ? scene.instanceParams(id) : nullptr;
+            if (!params) return false;
+            if (!sources) {
+                const auto* target = params->externalFile.empty()
+                    ? editor::instanceTarget(edit, params->sourceGuid, undo) : nullptr;
+                return target && (!target->isValid() || scene.isInstanceLinkValid(id, scene.findByGuid(*target)));
+            }
+            projectSource(edit.owner, *params);
+        }
+        auto& current = sources->at(edit.owner);
+        const auto* next = current ? editor::instanceTarget(edit, *current, undo) : nullptr;
+        if (!next) return false;
+        current = *next;
+        return true;
+    }
+
     Link link(Guid128 guid) const {
         if (links) {
             const auto it = links->find(guid);
@@ -665,6 +692,7 @@ class ReplayProjection {
         return true;
     }
     bool lifetime(const EntitySnapshot& snap, bool restore) {
+        if (restore && snap.hasInstance) projectSource(snap.guid, snap.instanceParams);
         if (snap.kind != EntityKind::Group) return lifetime(snap.guid, snap.parentGuid, restore);
         auto current = link(snap.guid);
         if (!restore && !group(snap.guid)) return false;
@@ -701,7 +729,12 @@ class ReplayProjection {
     }
 
 public:
-    explicit ReplayProjection(const SceneStore& source) : scene(source), materialCount(source.materials().size()) {}
+    ReplayProjection(const SceneStore& source, std::span<const HistoryOp> ops)
+        : scene(source), materialCount(source.materials().size()) {
+        if (ops.size() > 1 && std::any_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
+            return std::holds_alternative<editor::InstanceBinding>(op);
+        })) sources.emplace();
+    }
 
     bool accept(const HistoryOp& op, bool undo) {
         return std::visit([&](const auto& item) -> bool {
@@ -756,7 +789,11 @@ public:
                 }
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
+                if (const auto* p = std::get_if<MetaBeforeAfter<InstanceParams>>(&item.payload))
+                    projectSource(item.entityGuid, undo ? p->before : p->after);
                 return link(item.entityGuid).has_value();
+            } else if constexpr (std::is_same_v<T, editor::InstanceBinding>) {
+                return binding(item, undo);
             } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
                 auto hasMat = [&](Guid128 uid) -> bool {
                     if (!uid.isValid()) return false;
@@ -790,6 +827,7 @@ public:
                 }
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryLocalizeOp>) {
+                if (undo) projectSource(item.owner, item.source);
                 return link(item.owner).has_value() && (!undo || selection(item.before));
             } else if constexpr (std::is_same_v<T, HistorySelectionOp>) {
                 for (const auto& key : item.keys) if (!link(key.guid)) return false;
@@ -959,6 +997,13 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                 }
                 if (!toKill.empty()) destroyEntitiesBatch(toKill);
             }
+        } else if constexpr (std::is_same_v<T, editor::InstanceBinding>) {
+            const auto id = findByGuid(item.owner);
+            const auto* current = id.isValid() ? instanceParams(id) : nullptr;
+            const auto* next = current && current->externalFile.empty()
+                ? editor::instanceTarget(item, current->sourceGuid, isUndo) : nullptr;
+            if (!next) { ok = false; return; }
+            setInstanceParams(id, InstanceParams{*next, {}}, false);
         } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
             const auto target = findByGuid(item.owner);
             if (!target.isValid()) { ok = false; return; }
@@ -1114,7 +1159,7 @@ bool SceneStore::transferHistory(bool isUndo) {
 #if defined(__cpp_exceptions)
     try {
 #endif
-        ReplayProjection projection(*this);
+        ReplayProjection projection(*this, entry.ops);
         for (size_t i = 0; i < replay.count; ++i)
             if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) return false;
         if (to.size() == to.capacity()) to.reserve(to.size() + std::max<size_t>(1, to.size() / 2));

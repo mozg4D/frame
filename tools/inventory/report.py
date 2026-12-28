@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U3ao'
+STAGE = 'U3ap'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -47,7 +47,6 @@ PRIMITIVES = {'document.createElement', 'document.createTextNode', 'document.cre
 # Keep a row for the complete expression even if the grammar recovered only a
 # subtree. New parser gaps must be reviewed before accepting a new baseline.
 RECOVERIES = {
-    ('native/src/editor/parent_edit.hpp', 'enum : u32 {'): ('U4', 'ReplicaRow dependency flags'),
     ('native/src/io/web_io_xml.cpp', 'ry = rx, true'): ('U7', 'SVG circle radius assignment'),
     ('native/src/scene/animation.cpp', 'Params::*... members'): ('U6', 'Capture parameter member pack'),
     ('native/src/scene/animation.cpp', 'params->*members'): ('U6', 'Read authoring member values'),
@@ -235,7 +234,7 @@ def run(args):
                          'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract',
                          'docSearch', 'docEdit', 'docRefs', 'docAppend',
-                         'browserCopy', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal'):
+                         'browserCopy', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):
                 raise ValueError('Review changed U1 inventory: links.' + link_key)
     print('PASS', public, 'routes', dict(dispositions), 'see', OUT / 'summary.json')

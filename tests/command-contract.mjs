@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
-  parentHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
+  parentHistoryBytes,instanceHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
   nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,cameraHorizon,targetOrigin,pointProjection,solidPlacement,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict,
   transientPosition,positionAdmission,positionLiveReplay,historyBoundary,historyOrderConflict} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
@@ -365,6 +365,7 @@ try {
   const groupBytes={pwa:await groupHistoryBytes('PWA',web),native:await groupHistoryBytes('EXE',desktop.call)};
   const atomicParents=await parentTransaction('PWA',web,rawWeb);
   assert.equal(await parentTransaction('EXE',desktop.call,rawDesktop),atomicParents);
+  const bindingBytes={pwa:await instanceHistoryBytes('PWA',web),native:await instanceHistoryBytes('EXE',desktop.call)};
   const parentBytes={pwa:await parentHistoryBytes('PWA',web),native:await parentHistoryBytes('EXE',desktop.call)};
   const positionStates=await absolutePosition('PWA',web,rawWeb);
   assert.equal(await absolutePosition('EXE',desktop.call,rawDesktop),positionStates);
@@ -399,7 +400,7 @@ try {
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
     constraints,targetStates,targetReplyStates,dependencyStates,deletionStates,horizonStates,originStates,projectionStates,solidStates,propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,ambiguous,
-    descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors,documentStates,parentStates,parentBytes,bindingBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

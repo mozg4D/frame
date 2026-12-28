@@ -766,6 +766,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_freeze_targets_v1(editor::TargetFreeze* ro
     return 1;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_instance_v1(editor::InstanceBinding* edit, uint32_t inverse) {
+    static_assert(sizeof(editor::InstanceBinding) == 48 && sizeof(Guid128) == 16);
+    if (!edit || inverse > 1 || reinterpret_cast<uintptr_t>(edit) % alignof(editor::InstanceBinding) ||
+        !validInputBytes(edit, 64)) return 0;
+    auto* live = reinterpret_cast<Guid128*>(edit + 1);
+    const auto* target = editor::instanceTarget(*edit, *live, inverse != 0);
+    if (!target) return 0;
+    *live = *target;
+    return 1;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_replica_links_v1(editor::ReplicaRow* rows, uint32_t count) {
     static_assert(sizeof(editor::ReplicaRow) == 24);
     if (!rows || !count || count > UINT32_MAX / sizeof(*rows) ||

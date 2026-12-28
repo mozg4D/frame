@@ -1864,7 +1864,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<cad::UniteParams>            unite;
                 std::optional<SymmetryParams>              symmetry;
                 std::optional<ClonerParams>                cloner;
-                std::optional<InstanceParams>              instance;
                 std::optional<CameraParams>                camera;
                 std::optional<LightParams>                 light;
                 std::optional<plants::PlantParams>         plant;
@@ -1898,7 +1897,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* p = scene.uniteParams(eid))       b.unite       = *p;
                 if (const auto* p = scene.symmetryParams(eid))    b.symmetry    = *p;
                 if (const auto* p = scene.clonerParams(eid))      b.cloner      = *p;
-                if (const auto* p = scene.instanceParams(eid))    b.instance    = *p;
                 if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
                 if (const auto* p = scene.lightParams(eid))       b.light       = *p;
                 if (const auto* p = scene.plantParams(eid)) {
@@ -1981,7 +1979,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (b.unite)       { self.setUniteParams(eid, *b.unite, false); needCad = true; }
                 if (b.symmetry)    { self.setSymmetryParams(eid, *b.symmetry, false); }
                 if (b.cloner)      { self.setClonerParams(eid, *b.cloner, false); }
-                if (b.instance)    { self.setInstanceParams(eid, *b.instance, false); }
                 if (b.camera)      { self.setCameraParams(eid, *b.camera, false); }
                 if (b.light)       { self.setLightParams(eid, *b.light, false); }
                 if (b.plant) {
@@ -2115,7 +2112,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            const ParamStateBag beforeBag = editsParams && !pobj.o.empty() ? captureParams(id) : ParamStateBag{};
+            const ParamStateBag beforeBag = kind != EntityKind::Instance && editsParams && !pobj.o.empty() ? captureParams(id) : ParamStateBag{};
             HistoryEntry he{};
             he.label = "Update Entity";
             if (kind == EntityKind::Target && reference) {
@@ -2143,13 +2140,36 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
 
+            if (kind == EntityKind::Instance) {
+                if (beforeName != afterName)
+                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Name, beforeName, afterName));
+                if (beforeVis != afterVis)
+                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Visible, beforeVis, afterVis));
+                if (beforeEn != afterEn)
+                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Enabled, beforeEn, afterEn));
+                if (instanceSource) {
+                    const auto& prior = *scene.instanceParams(id);
+                    const InstanceBinding binding{g, prior.sourceGuid, instanceSource->sourceGuid};
+                    if (prior.externalFile.empty() && instanceSource->externalFile.empty() &&
+                        (!prior.sourceGuid.isValid() || scene.isAlive(scene.findByGuid(prior.sourceGuid))) &&
+                        instanceTarget(binding, prior.sourceGuid, false))
+                        he.ops.emplace_back(binding);
+                    else
+                        he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::InstanceParams, prior, *instanceSource));
+                    scene.setInstanceParams(id, *instanceSource, false);
+                    if (meshes && scene.hasCadGenerators()) {
+                        std::vector<u32> reb;
+                        scene.evaluateCadGenerators(*meshes, reb);
+                    }
+                }
+                if (!he.ops.empty()) scene.commitHistory(std::move(he));
+                return {true, "Updated entity", id};
+            }
+
             bool paramsChanged = false;
             const size_t matsBeforeParams = scene.materials().size();
             if (editsParams && !pobj.o.empty()) {
-                if (instanceSource) {
-                    scene.setInstanceParams(id, *instanceSource, false);
-                    paramsChanged = true;
-                } else if (kind != EntityKind::Instance) paramsChanged = applyCanonicalParamsJson(id, pobj, reference);
+                paramsChanged = applyCanonicalParamsJson(id, pobj, reference);
                 // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
                 afterName = scene.names()[scene.toDense(id)];
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {

@@ -1394,6 +1394,52 @@ export async function parentHistoryBytes(host,call){
   return results;
 }
 
+// A source exchange retains only identity and editor context. The new
+// endpoint, current selection and unrelated rows must survive every replay.
+export async function instanceHistoryBytes(host,call){
+  const history=action=>call('edit.history',{action}),results=[];
+  for(const extra of [0,32]){
+    await call('scene.new');
+    const create=async(type,params={},name=type)=>(await call('scene.create',{type,params,name})).hash;
+    const a=await create('cube',{'size x':18},'A'),b=await create('cube',{'size x':57},'B');
+    const id=await create('instance',{object:a},'Copy'),outer=await create('instance',{object:id},'Nested');
+    for(let i=0;i<extra;i++)await create('group');
+    await call('scene.select',{ids:[outer]});
+    await history('clear');
+    const update=object=>call('scene.update',{id,params:{object}});
+    const verify=async source=>{
+      const {objects}=await call('scene.inspect'),row=h=>objects.find(o=>o.hash===h);
+      assert.equal(row(id).params.object,source,host+' Instance endpoint');
+      assert.equal(row(outer).params.object,id);
+      assert.equal(row(id).name,'Copy');
+      assert.equal(objects.length,extra+4);
+    };
+    await update('B');
+    const retained=[];
+    for(const action of [null,'undo','redo']){
+      if(action)assert.equal((await history(action)).changed,true);
+      if(action==='undo')await update(a); // a no-op cannot consume Redo
+      await verify(action==='undo'?a:b);
+      const s=await history('status');
+      assert.deepEqual([s.undoDepth,s.redoDepth],action==='undo'?[0,1]:[1,0]);
+      assert.ok(s.historyBytes>0);
+      retained.push(s.historyBytes);
+    }
+    results.push(retained);
+    await update('');
+    await verify('');
+    await history('undo');
+    await verify(b);
+    const saved=await call('scene.export',{format:'hash',includeData:true});
+    await call('scene.new');
+    await call('scene.open',{name:'binding.hash',base64:saved.base64});
+    await verify(b);
+  }
+  assert.deepEqual(results[1],results[0],host+' binding history grew with unrelated rows');
+  console.log('PASS',host,'Instance edit, Undo and Redo bytes at 4 and 36 rows',results);
+  return results;
+}
+
 // Change one live authoring link outside history, as in testReplayAdmission.
 // Keep the destination present. A stale edge must not be silently repaired by
 // replacing the whole document or by writing the first sibling of a wrap.
@@ -1404,7 +1450,8 @@ export async function parentReplayAdmission(page){
   const state=async()=>({
     journal:await history('status'),
     ...await page.evaluate(()=>({
-      links:nodes.map(n=>[n.nativeHash,n.parent]),
+      links:nodes.map(n=>[n.nativeHash,n.parent,n.params?.object,n.params?.file]),
+      author:[FrameAuthorData.epoch,FrameAuthorData.generation,FrameAuthorData.fileRevision],
       selected:[...selected],primary:focusId,poses:frameEngine.poseSnapshot()
     }))
   });
@@ -1464,7 +1511,35 @@ export async function parentReplayAdmission(page){
     assert.deepEqual([parent(a),parent(b)],action==='undo'?[null,null]:[b,c]);
     count++;
   }
-  console.log('PASS PWA',count,'stale parent replay cases, repeat rejection and repair');
+  for(const action of ['undo','redo'])for(const stale of ['source','cycle','file']){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B'),gap=await create('Gap');
+    const id=(await call('scene.create',{type:'instance',params:{object:a}})).hash;
+    await history('clear');
+    await call('scene.update',{id,params:{object:b}});
+    if(action==='redo')await history('undo');
+    const target=action==='undo'?a:b,live=action==='undo'?b:a;
+    const change=repair=>page.evaluate(({id,target,live,stale,gap,repair})=>{
+      const owner=frameNodeByHash(id);
+      if(stale==='cycle')owner.parent=repair?null:frameNodeByHash(target).id;
+      else if(stale==='source')owner.params.object=repair?live:gap;
+      else owner.params.file=repair?'':'Ref.hash';
+    },{id,target,live,stale,gap,repair});
+    await change(false);
+    const before=await state();
+    for(let i=0;i<2;i++){
+      const code=await page.evaluate(async action=>{
+        try{return await frameAI.call('edit.history',{action});}catch(e){return e.code;}
+      },action);
+      assert.equal(code,'HISTORY_CONFLICT',action+' stale Instance '+stale);
+      assert.deepEqual(await state(),before);
+    }
+    await change(true);
+    assert.equal((await history(action)).changed,true);
+    assert.equal((await call('scene.inspect')).objects.find(o=>o.hash===id).params.object,target);
+    count++;
+  }
+  console.log('PASS PWA',count,'stale parent and Instance replay cases, repeat rejection and repair');
   return count;
 }
 

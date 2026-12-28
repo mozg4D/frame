@@ -413,6 +413,20 @@ def public_rows(scan, sources, registry):
                    'FrameSpline.dependencyValid(a.parent', 'FrameSpline.dependencyValid(parents,new Map(),[group])'),
             'Validate the final child and replica edges together, including newly adopted paths and indirect placement sources.',
             'U3', 'shared')
+    for name in ('scene.update', 'edit.history'):
+        add(name, 'portable Instance binding replay',
+            locate(sources, 'editor/parent_edit.cpp', 'const Guid128* instanceTarget(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'const InstanceBinding binding{',
+                   'instanceTarget(binding, prior.sourceGuid, false)') +
+            locate(sources, 'scene/scene_history.cpp', 'return binding(item, undo);',
+                   'editor::instanceTarget(edit, *current, undo)', 'editor::instanceTarget(item, current->sourceGuid, isUndo)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_instance_v1(',
+                   'editor::instanceTarget(*edit, *live, inverse != 0)') +
+            locate(sources, WEB, 'ex.frame_wasm_write_instance_v1(', 'FrameWasmCore.writeInstance(',
+                   'commitInstanceSource(n,params)', 'prepareInstanceWrite(state.instanceEdit,back,projection',
+                   'frameNodeByHash(writes.binding.hash).params.object=writes.binding.source;'),
+            'Write the other Object GUID only if the live Instance matches the recorded endpoint.',
+            'U3', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

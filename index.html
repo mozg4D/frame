@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Zh+wVQqpYZMenqJ54ynMcTEE/FqF2AKAs7CrAFFNTlo=">
-<meta name="frame-version" content="2026 28 dec 09:43">
+<meta name="frame-wasm" content="sha256-xkiMMJonV8+nhH/OdICwis41lLeNo9++Or+oHJ36T7s=">
+<meta name="frame-version" content="2026 28 dec 10:08">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -16349,6 +16349,8 @@ function createSceneProgramRuntime(services) {
     if(disposed)return {delivered:0};
     const runningList=[...instances.values()].filter(i=>i.live&&i.state==='running');
     if(!runningList.length)return {delivered:0};
+    // Defer pose snapshots until an editor or worker is actually listening.
+    if(typeof payload==='function')payload=payload();
     const tasks=[];
     const mainActive=runningList.some(i=>i.context==='main');
     if(mainActive)tasks.push(main.dispatchEvent(null,payload).catch(e=>notify({type:'diagnostic',phase:'event',error:problem(e)})));
@@ -16585,12 +16587,12 @@ const FrameScenePrograms=(()=>{
      testCopies: false
    });
  let eventSeq = 0, beforeSaveActive = false;
- function buildEventPayload({ type = 'transform', reason = null, history = null, objects = null, fields = null, frame = timelineFrame, isPlaying = !!playing } = {}) {
+ function buildEventPayload(revision,{ type = 'transform', reason = null, history = null, objects = null, fields = null, frame = timelineFrame, isPlaying = !!playing } = {}) {
    const snap = window.frameEngine?.poseSnapshot?.(objects) || { objects: [], poses: {} };
    return {
      type,
      reason: reason || type,
-     revision: ++eventSeq,
+     revision,
      frame,
      playing: isPlaying,
      history,
@@ -16601,11 +16603,13 @@ const FrameScenePrograms=(()=>{
  }
  function notifyChange(detail = {}) {
    if (!runtime || !installed) return Promise.resolve({ delivered: 0 });
-   return runtime.dispatchEvent(buildEventPayload(detail));
+   const revision=++eventSeq;
+   return runtime.dispatchEvent(()=>buildEventPayload(revision,detail));
  }
  function notifyFrame(frame, isPlaying) {
    if (!runtime || !installed) return;
-   runtime.dispatchEvent(buildEventPayload({ type: 'frame', reason: 'frame', frame, isPlaying }));
+   const revision=++eventSeq;
+   runtime.dispatchEvent(()=>buildEventPayload(revision,{ type: 'frame', reason: 'frame', frame, isPlaying }));
  }
  async function runBeforeSave(detail = {}) {
    if (!runtime || !installed || beforeSaveActive) return { ran: 0 };
@@ -16861,7 +16865,7 @@ function checkpoint(before) {
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
   const edits = arguments[1]?.parentEdits;
-  const compact = old.parentOnly || old.groupOnly;
+  const compact = old.parentOnly || old.groupOnly || old.instanceEdit;
   const removedCards = visibilityOnly || compact ? null : framePruneRemovedMaterials(old);
   // A type or object-count change already proves that the transaction changed
   // the document. Only the pre-edit snapshot enters the undo stack.
@@ -16894,7 +16898,7 @@ function checkpoint(before) {
   if (edits || arguments[1]?.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
-  if (old.parentEdits || old.groupEdits || old.rowOrder) frameHierarchySnapshots.add(before);
+  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit) frameHierarchySnapshots.add(before);
   // A full metadata snapshot in a batch carries payloads for the same
   // objects. It has no authority to insert or remove a missing owner.
   if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
@@ -16904,7 +16908,7 @@ function checkpoint(before) {
   redoStack = [];
   frameUIRedoSequence = [];
   frameTrimUIUndo();
-  if (!visibilityOnly) {
+  if (!visibilityOnly && !old.instanceEdit) {
     frameSyncMaterials();
     window.FrameSpline?.request();
     window.frameEngine?.requestLibrary();
@@ -17016,7 +17020,7 @@ async function frameUndoUI(back) {
   if (!from.length) return;
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
   const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
-  if (state.parentOnly || state.groupOnly) {
+  if (state.parentOnly || state.groupOnly || state.instanceEdit) {
     const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes);
     frameHierarchySnapshots.add(reverse);
     from.pop();
@@ -17459,9 +17463,11 @@ function render() {
       refreshTabActions();
       frameRefreshAnimationUI();
     });
-  frameSyncEngineVisibility();
+  const owner=arguments[0]?.instanceSource;
+  const updated=owner&&window.frameEngine?.syncInstanceSource?.(owner);
+  if (!updated) frameSyncEngineVisibility();
   frameSyncMaterials();
-  window.FrameSpline?.request();
+  if (!updated) window.FrameSpline?.request();
   window.frameEngine?.requestLibrary();
   window.frameEngine?.draw(false);
   window.frameFiles?.request();
@@ -18077,6 +18083,7 @@ function frameSetObjectReference(field, source = null) {
         !FrameSpline.dependencyValid(new Map(), new Map(targets.map(t=>[t.id,value]))))
       throw Error('Instance/generator dependency cycle');
     const patches = targets.map(t => [t, FramePlugins.parameterPatch(t, { [key]: value })]);
+    if (n.type==='instance' && patches.length===1 && window.frameEngine?.commitInstanceSource?.(n,patches[0][1])) return true;
     commit(() => {
         for (const [t, patch] of patches) {
           Object.assign(t.params, patch);
@@ -38631,6 +38638,17 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return new Uint8Array(mem.buffer,dst,slots.byteLength).slice();
       }finally{ex.frame_wasm_free(ptr);}
     },
+    writeInstance(edit,live,inverse){
+      requireReady();
+      if(edit.byteLength!==48||live.byteLength!==16)return null;
+      const ptr=ex.frame_wasm_alloc(64)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const bytes=new Uint8Array(mem.buffer,ptr,64);
+        bytes.set(edit);bytes.set(live,48);
+        return ex.frame_wasm_write_instance_v1(ptr,inverse?1:0)?bytes.slice(48):null;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     writeParents(edits,live,inverse){
       requireReady();
       const count=live.length,bytes=count*352;
@@ -57746,7 +57764,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return;
       const stepUndo = async (kind,parentPlan) => {
         coreNumeric = null;
-        FrameAuthorData.reset();
+        if (kind!=='ui') FrameAuthorData.reset();
         if (kind==='ui') {
           undoBusy = true;
           try {
@@ -57826,7 +57844,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return;
       const stepRedo = async (kind,parentPlan) => {
         coreNumeric = null;
-        FrameAuthorData.reset();
+        if (kind!=='ui') FrameAuthorData.reset();
         if (kind==='ui') {
           undoBusy = true;
           try {
@@ -62799,10 +62817,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function nativeRecord(id,type,value){return {id,type,value};}
     function nativePut(map, id, field, type, value) {
       if (map === scene?.records && (field || id === FrameHash.K.all)) {
-        if (['matrix', 'pivot', 'projection', 'flags'].includes(field) && poseRecordCache?.records === map) {
+        if (['matrix', 'pivot', 'projection', 'flags', 'spline'].includes(field) && poseRecordCache?.records === map) {
           const byHash = poseRecordCache.byHash ??= new Map(poseRecordCache.objects.map(o => [o.hash, o])), o =
             byHash.get(id);
-          if (o) o[field] = field === 'flags' ? (value?.[0] ?? 3) : value;
+          if (o) o[field] = field === 'flags' ? (value?.[0] ?? 3) :
+            field === 'spline' ? FrameSpline.decodeShape(value) : value;
         } else poseRecordCache = null;
       }
       const key = field ? FrameHash.address(id, field) : id;
@@ -64570,6 +64589,59 @@ state.pending = false; }
       }
       return {targets};
     }
+    function prepareInstanceWrite(edit,back,projection,checkGraph=false){
+      const conflict=()=>{throw Object.assign(Error('Instance history no longer matches this document'),{code:'HISTORY_CONFLICT'});};
+      if(edit.length!==48)conflict();
+      const hash=FrameHash.hex(edit.subarray(0,16));
+      const owner=projection.at(projection.slotOf(hash));
+      if(owner?.type!=='instance'||owner.params.file||owner.fileMount)conflict();
+      const current=projection.sources?.get(hash)??owner.params.object;
+      if(current&&!/^[a-f0-9]{32}$/.test(current))conflict();
+      const write=FrameWasmCore.writeInstance(edit,FrameHash.idBytes(current||rootGuid),back);
+      if(!write)conflict();
+      const target=FrameHash.hex(write),source=target===rootGuid?'':target;
+      if(current&&projection.slotOf(current)===0xffffffff||source&&projection.slotOf(source)===0xffffffff)conflict();
+      if(checkGraph&&source&&!FrameSpline.dependencyValid(new Map(),new Map([[owner.id,source]])))conflict();
+      (projection.sources??=new Map()).set(hash,source);
+      return {hash,source};
+    }
+    // Only the Instance payload changed. A consuming generator can also
+    // replace its geometry or release inputs, so keep its full evaluation.
+    function syncInstanceSource(owner){
+      if(!scene||nativeIOBusy||replicaBuilding||FramePlugins.hooks().length||
+         !scene.records?.has(FrameHash.address(owner.nativeHash,'spline'))||
+         nodes.some(n=>FrameSpline.generators.has(n.type)||n.type==='cloner'||n.type==='symmetry'||n.fileSource))
+        return false;
+      nativePut(scene.records,owner.nativeHash,'spline',FrameHash.T.bytes,FrameSpline.encodeShape(FrameSpline.shape(owner)));
+      syncReplicas();
+      return true;
+    }
+    function commitInstanceSource(n,patch){
+      if(n.type!=='instance'||!n.nativeHash||n.fileMount||n.fileSource||n.params.file||patch?.file||
+         typeof patch?.object!=='string'||Object.keys(patch).some(key=>key!=='object'&&key!=='file')||
+         frameBatchDepth||elementMode!=='object'||frameAtomicHistory)return false;
+      const old=n.params.object,next=patch.object;
+      if(typeof old!=='string'||n.params.file!==''||
+         old&&(!/^[a-f0-9]{32}$/.test(old)||old===n.nativeHash||!frameNodeByHash(old))||
+         next&&!/^[a-f0-9]{32}$/.test(next))return false;
+      if(old===next)return true;
+      const edit=new Uint8Array(48);
+      edit.set(FrameHash.idBytes(n.nativeHash));
+      if(old)edit.set(FrameHash.idBytes(old),16);
+      if(next)edit.set(FrameHash.idBytes(next),32);
+      const {source}=prepareInstanceWrite(edit,false,historyRows(nodes));
+      const before=hierarchySnapshot({instanceEdit:edit});
+      frameUITransaction++;
+      try{
+        n.params.object=source;
+        checkpoint(before);
+        render({instanceSource:n});
+      }catch(error){
+        FrameAuthorData.changed();
+        throw error;
+      }finally{frameUITransaction--;}
+      return true;
+    }
     function prepareHistoryWrite(state,back,links,projection){
       if(state.selectionRecord)projection??=historyRows(nodes);
       const groups=state.groupEdits&&frameProjectGroups(state.groupEdits,back,links,state.nodes,projection);
@@ -64594,7 +64666,8 @@ state.pending = false; }
       if(state.groupOnly||state.rowOrder)placement=preparePlacements(state,projection,groups);
       const selection=prepareSelectionWrite(state,projection);
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
-      return {parents,selection,groups,groupRows,placement};
+      const binding=state.instanceEdit&&prepareInstanceWrite(state.instanceEdit,back,projection,!links);
+      return {parents,selection,groups,groupRows,placement,binding};
     }
     function admitPosition({hash,edit},links){
       const present=links?.has(hash)?links.get(hash)!==undefined:!!frameNodeByHash(hash);
@@ -64623,7 +64696,7 @@ state.pending = false; }
         if(step.kind!=='ui')continue;
         projection??=historyRows(nodes);
         const state=FrameHash.openSnapshot(stack[i]);
-        if(state.parentEdits||state.groupEdits||state.rowOrder){
+        if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit){
           const writes=prepareHistoryWrite(state,back,links,projection);
           plan.set(stack[i],writes);
           if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
@@ -64794,7 +64867,13 @@ state.pending = false; }
         const order=placement?.plan?.inverse;
         if(state.groupOnly){
           reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows,order);
+        }else if(state.instanceEdit){
+          reverse=hierarchySnapshot({instanceEdit:state.instanceEdit});
         }else reverse=parentSnapshot(state.parentEdits,order,state.fold?.hash);
+        // A refused replay must keep both the field epoch and the file revision.
+        // Full UI snapshots reset them in restore() after preflight.
+        FrameAuthorData.reset();
+        if(writes.binding)frameNodeByHash(writes.binding.hash).params.object=writes.binding.source;
         if(writes.placement)publishPlacements(writes);
         if(writes.parents)publishParentWrites(writes.parents);
         if(state.fold)frameNodeByHash(state.fold.hash).folded=state.fold.folded;
@@ -64804,7 +64883,7 @@ state.pending = false; }
         selectedTags=new Set(state.selectedTags);
         activeMaterial=state.activeMaterial;
         selectedMaterials=new Set(state.selectedMaterials);
-        render();
+        render(writes.binding?{instanceSource:frameNodeByHash(writes.binding.hash)}:undefined);
         syncMaterial();
         if(elementMode==='object')frameSelectEngineObjects(false,true);
         FramePlugins.dispatch('restored');
@@ -75282,6 +75361,11 @@ return splinePipelinePromise;
               ))
               fail('INVALID_ARGUMENT', 'Generator input Instance must reference native spline geometry');
           }
+          if (a.parent===undefined&&a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&
+              commitInstanceSource(n,params)) {
+            await settle();
+            return describe(n);
+          }
           const reparentBefore = a.parent !== undefined && FramePlugins.hooks().some(h=>h.beforeReparent) ? snapshot() : null;
           let detached = false;
           let committed = false;
@@ -78984,7 +79068,7 @@ return splinePipelinePromise;
       save3MF,
       saveGLB,
       loadHash,
-      syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows,
+      syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows, commitInstanceSource, syncInstanceSource,
       prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(

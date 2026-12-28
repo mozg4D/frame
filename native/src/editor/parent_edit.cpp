@@ -175,6 +175,14 @@ u32 targetOrder(std::span<TargetRow> rows) {
     return solveTargetGraph(rows, &head) ? head : TargetRow::none;
 }
 
+const Guid128* instanceTarget(const InstanceBinding& edit, Guid128 current, bool inverse) {
+    const auto& from = inverse ? edit.after : edit.before;
+    const auto& to = inverse ? edit.before : edit.after;
+    if (!edit.owner.isValid() || current != from || to == from || from == edit.owner || to == edit.owner)
+        return nullptr;
+    return &to;
+}
+
 const ParentState* parentTarget(const ParentEdit& edit, Guid128 current, bool inverse) {
     const auto& source = inverse ? edit.after : edit.before;
     const auto& target = inverse ? edit.before : edit.after;

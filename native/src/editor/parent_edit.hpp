@@ -12,7 +12,7 @@ namespace frame::editor {
 // including children of an Instance. Indices belong to this call only.
 struct ReplicaRow {
     static constexpr u32 none = 0xffffffffu;
-    enum : u32 {
+    enum Flag : u32 {
         Moved = 1,       // new incoming parent edge
         Bound = 2,       // newly assigned or activated source
         Independent = 4 // Instance or Object Cloner
@@ -45,6 +45,13 @@ struct TargetFreeze {
     std::array<double, 3> pivot;
 };
 bool freezeTargetLocal(TargetFreeze& row);
+
+// One internal Object binding. Empty GUIDs represent an unbound Instance.
+// File links also own resources and remain with the file transaction.
+struct InstanceBinding {
+    Guid128 owner, before, after;
+};
+const Guid128* instanceTarget(const InstanceBinding& edit, Guid128 current, bool inverse);
 
 // A slot is only valid for a single call. Keep both authored endpoints
 // together across deletion, compaction, Undo and Redo.

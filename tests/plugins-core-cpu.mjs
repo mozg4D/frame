@@ -109,8 +109,8 @@ async function pluginReferenceChecks(){
  check('Plugin type equal to a copied hash remains unchanged',()=>assert.equal(FramePlugins.remapAuthoring({...metadata,plugin:{id:A,type:A,params:{Owner:A}}},mapping).plugin.type,A));
  check('Null and non-plugin authoring preserve their shapes',()=>{assert.equal(FramePlugins.remapAuthoring(null,mapping),null);assert.deepEqual(FramePlugins.remapAuthoring({version:1,tags:[]},mapping),{version:1,tags:[]});});
  const owner={id:'n1',nativeHash:A,type:'group',parent:null,params:{}},other={id:'n2',nativeHash:B,type:'group',parent:null,params:{}},ref={id:'n3',nativeHash:C,type:declaration.type,parent:null,params:{...metadata.plugin.params,Number:7}},wrong={id:'n4',nativeHash:E,type:'mesh',parent:null,params:{}},nodes=[owner,other,ref,wrong];
- const node=id=>nodes.find(n=>n.id===id),descendants=id=>nodes.filter(n=>n.parent===id).flatMap(n=>[n.id,...descendants(n.id)]);
- const objectReference=runtimeFunction('nodes',between('function createFrameNodeLookup(','let frameLoadNodeIndex=null;')+line('function objectReference(')+';return objectReference;')(nodes);
+ const node=id=>nodes.find(n=>n.id===id);
+ const {objectReference,frameLookupNode}=runtimeFunction('nodes',between('function createFrameNodeLookup(','let frameLoadNodeIndex=null;')+line('function objectReference(')+';return {objectReference,frameLookupNode};')(nodes);
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const frameWasm=await loadActualBrowserFrameWasmCore();
  const frameTargetValid=runtimeFunction('objectReference','nodes','node','globalThis',
@@ -118,7 +118,11 @@ async function pluginReferenceChecks(){
  let validates=0,history=[],errors=[];
  entry.editor={parameters(n,changes){validates++;for(const key of ['Owner','External'])if(Object.hasOwn(changes,key)&&changes[key]&&!nodes.some(q=>q.nativeHash===changes[key]&&q.type==='group'))throw Error('Expected canonical group reference');return {...changes};}};
  const definitions=Object.fromEntries(['instance','cloner','target'].map(type=>[type,[type,'icon',{object:''}]]));
- const setReference=runtimeFunction('node','FramePlugins','definitions','descendants','frameTargetValid','FrameSpline','commit','fileOperationError',line('function frameSetObjectReference(')+';return frameSetObjectReference;')(node,FramePlugins,definitions,descendants,frameTargetValid,{dependencyValid:()=>true},fn=>{history.push(structuredClone(nodes));fn();},e=>errors.push(e.message));
+ const FrameSpline=runtimeFunction('nodes','frameLookupNode','objectReference','globalThis',
+   line('  function dependencyValid(')+';return {dependencyValid};')(nodes,frameLookupNode,objectReference,{frameWasm});
+ const setReference=runtimeFunction('node','FramePlugins','definitions','window','frameTargetValid','FrameSpline','commit','fileOperationError',
+   line('function frameSetObjectReference(')+';return frameSetObjectReference;')(
+     node,FramePlugins,definitions,{},frameTargetValid,FrameSpline,fn=>{history.push(structuredClone(nodes));fn();},e=>errors.push(e.message));
  const field={dataset:{owner:ref.id,field:'Owner'}};
  check('Native reference drop validates the canonical hash before committing',()=>{assert.equal(setReference(field,other.id),true);assert.equal(ref.params.Owner,B);assert.equal(ref.params.Number,0);assert.equal(validates,1);assert.equal(history.length,1);assert.equal(history[0][2].params.Owner,A);});
  check('Wrong-type drop reports normal UI error without mutation or history',()=>{const before=structuredClone(nodes),count=history.length;assert.doesNotThrow(()=>assert.equal(setReference(field,wrong.id),false));assert.deepEqual(nodes,before);assert.equal(history.length,count);assert.equal(errors.at(-1),'Expected canonical group reference');});
@@ -150,7 +154,17 @@ async function pluginReferenceChecks(){
   const n={id:'builtin-'+type,nativeHash:hash(type==='instance'?'1':type==='cloner'?'2':'3'),type,parent:null,params:{object:''}};nodes.push(n);const f={dataset:{owner:n.id,field:'object'}};
   check(type+' drop stores a canonical native reference',()=>{assert.equal(setReference(f,owner.id),true);assert.equal(n.params.object,A);});
   check(type+' clear is a valid native edit',()=>{assert.equal(setReference(f),true);assert.equal(n.params.object,'');});
-  if(type==='instance'){other.parent=n.id;check('Instance descendant source is rejected before mutation',()=>assert.equal(setReference(f,other.id),false));other.parent=null;}
+  if(type==='instance'){
+   other.parent=n.id;
+   check('Instance descendant source is rejected before mutation',()=>{
+    const depth=history.length;
+    assert.equal(setReference(f,other.id),false);
+    assert.match(errors.at(-1),/dependency cycle/);
+    assert.equal(n.params.object,'');
+    assert.equal(history.length,depth);
+   });
+   other.parent=null;
+  }
   if(type==='target'){n.parent=owner.id;check('Target cycle is rejected using the native constraint validator',()=>assert.equal(setReference(f,owner.id),false));n.parent=null;const target={id:'target-other',nativeHash:hash('4'),type:'target',parent:null,params:{object:''}};nodes.push(target);check('Target-to-Target is rejected',()=>assert.equal(setReference(f,target.id),false));}
  }
  ref.tags=[];setReference(field,owner.id);

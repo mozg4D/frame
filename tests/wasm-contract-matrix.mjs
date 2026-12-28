@@ -950,6 +950,22 @@ export async function wasmContractMatrix() {
     try{
       const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
       {
+        const bind=api.exports.frame_wasm_write_instance_v1;
+        for(const [p,dir] of [[0,0],[ptr+1,0],[end-56,0],[ptr,2]])assert.equal(bind(p,dir),0);
+        for(const [before,after] of [[2,3],[0,3],[2,0],[2,2],[0,0],[1,3],[2,1]]){
+          ids.fill(0);ids[0]=1;ids[16]=before;ids[32]=after;ids[48]=before;ids[64]=71;
+          const original=ids.slice(),ok=before!==after&&before!==1&&after!==1;
+          assert.equal(bind(ptr,0),+ok);
+          assert.equal(ids[48],ok?after:before);
+          const changed=ids.slice();
+          assert.equal(bind(ptr,0),0,'Do not overwrite a mismatched live binding');
+          assert.deepEqual(ids,changed);
+          assert.equal(bind(ptr,1),+ok);
+          assert.deepEqual(ids,original,'Exchange preserves edit bytes and guard');
+          ids[0]=0;assert.equal(bind(ptr,0),0);
+        }
+      }
+      {
         const payload=api.exports.frame_wasm_write_owner_payload_v1;
         for(const [p,size,n,mode] of [[0,8,1,0],[ptr+1,8,1,0],[ptr,0,1,0],[ptr,8,0,1],
           [end-8,16,1,0],[ptr,9,1,0],[ptr,8,0xffffffff,0],[ptr,8,1,3]])

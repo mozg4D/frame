@@ -520,12 +520,14 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::ai_detail::registerViewAndDiagnostics', 'frame::hash::importHashToScene',
               'frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
               'frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
+              'frame::editor::instanceTarget', 'frame::SceneStore::replayHistory',
               'frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
               'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
               'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
-        objects = {'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp', 'scene_instances.cpp', 'scene_hierarchy.cpp'}
-        abi = {'frame_wasm_doc_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
+        objects = {'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
+                   'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
+        abi = {'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1', 'frame_wasm_move_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
             with self.assertRaises(ValueError):
@@ -533,7 +535,7 @@ class InventoryTests(unittest.TestCase):
         proof = require_transfer_links(pc, web, objects, abi, abi, abi)
         self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop',
                                       'docSearch', 'docEdit', 'docRefs', 'docAppend',
-                                      'scopedRefs', 'instanceSource', 'instanceLocal'})
+                                      'scopedRefs', 'instanceSource', 'instanceLocal', 'instanceBinding'})
         for missing in objects:
             with self.assertRaises(ValueError):
                 require_transfer_links(pc, web, objects - {missing}, abi, abi, abi)

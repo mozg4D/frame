@@ -585,6 +585,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         # both targets, the placement consumer and its dedicated Web adapter.
         'instanceLocal': ('frame::Mat4d::tryInverseAffine', 'frame::SceneStore::bakeGeneratorToEntities',
                           'frame_wasm_instance_local_v1', 'scene_hierarchy.cpp'),
+        'instanceBinding': ('frame::editor::instanceTarget', 'frame::SceneStore::replayHistory',
+                            'frame_wasm_write_instance_v1', 'parent_edit.cpp'),
         'instanceSource': ('frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
                            'frame_wasm_instance_source_v1', 'scene_instances.cpp'),
         'authorMerge': ('frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',

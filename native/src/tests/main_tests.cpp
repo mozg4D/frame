@@ -24047,6 +24047,59 @@ static void testPortableUngroup(JobSystem& jobs) {
 }
 
 static void testReplayAdmission(JobSystem& jobs) {
+    for (bool redo : {false, true}) for (std::string_view stale : {"source", "file", "owner", "target", "cycle"}) {
+        SceneStore doc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, doc);
+        const auto a = doc.createGroup({}, "First"), b = doc.createGroup({}, "Second");
+        const auto c = doc.createGroup({}, "Neighbor");
+        const auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Instance;
+        desc.instanceParams.sourceGuid = guid(a);
+        auto owner = doc.createEntity(desc);
+        const auto assign = [&](EntityId source) {
+            return bus.dispatch("scene.update", {{"id", owner},
+                {"params", std::string("{\"object\":\"") + guid(source).toHex() + "\"}"}}).ok;
+        };
+        doc.clearHistory();
+        const bool single = stale == "cycle";
+        if (!single) CHECK(doc.beginAtomicBatch(3), "Begin link transaction");
+        const auto position = [&] { return doc.setObjectPositionMm(c, 0, 16., false, true); };
+        CHECK((single || !redo || position()) && (single || assign(c)) && assign(b) &&
+              (single || redo || position()) && (single || doc.commitAtomicBatch()), "Record projected links");
+        if (redo) CHECK(doc.undo(), "Prepare source Redo");
+        const auto from = redo ? a : b, target = redo ? b : a;
+        const auto next = guid(target);
+        const auto repair = *doc.instanceParams(owner);
+        CHECK(repair.sourceGuid == guid(from), "Live binding matches the recorded endpoint");
+        const auto victim = stale == "owner" ? owner : target;
+        const auto saved = doc.snapshotEntity(victim);
+        if (stale == "owner" || stale == "target") doc.destroyEntity(victim);
+        else if (stale == "cycle") {
+            CHECK(doc.reparentEntity(owner, target, true, false), "Move below a dormant source");
+        } else if (stale == "source") doc.setInstanceParams(owner, {guid(c), {}}, false);
+        else doc.setInstanceParams(owner, {{}, "Ref.hash"}, false);
+        doc.selectSingle(c);
+        const auto status = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyReplayRevision(), doc.structureRevision(),
+                doc.transformRevision(), doc.historyBytes(), doc.guids(), doc.selectedEntity(),
+                doc.parentSlots(), doc.localFrames(), doc.worldFrames()};
+        };
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        const auto before = status();
+        CHECK(!replay() && !replay() && before == status(), "Stale Instance rejects before the first write");
+        if (stale == "owner" || stale == "target") {
+            const auto restored = doc.restoreEntitySnapshot(saved);
+            CHECK(doc.isAlive(restored), "Restore stale endpoint");
+            if (stale == "owner") owner = restored;
+        } else if (stale == "cycle") {
+            CHECK(doc.reparentEntity(owner, {}, true, false), "Remove stale ancestor");
+        } else doc.setInstanceParams(owner, repair, false);
+        CHECK(replay() && doc.instanceParams(owner)->sourceGuid == next && doc.selectedEntity() == c &&
+              (single || doc.snapshotEntity(c).local.packedMm()[9] == (redo ? 16. : 0.)),
+              "Repair admits the same live transaction and keeps unrelated selection");
+    }
     for (const bool undo : {false, true}) {
         const auto empty = editor::replayOrder(0, undo);
         CHECK(!empty.count, "An empty branch has no replay steps");
