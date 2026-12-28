@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bh Typed command input and document replies
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/1a997a825361f956163e033f379ed053b910ee0b) · [Evidence](evidence/U3bh.json) · Source `33676a34` · Version `2026 28 dec 21:01` · Core `a5f59db744dd092fa42d75c632e92ad42e59640ae9369b8426c2a65de5661e10`
+
+The desktop decodes external requests into FrameValue once. Plugins and nested commands borrow input. Seven Scene Doc handlers bind typed results, including isolated UTF-16 units in batch references. Material parameters and analytic collider coordinates survive edits, history and HASH. Convert authored millimetres only in solver scratch. Other handlers still parse replies. Both hosts retain document writers.
+
+The release includes Windows idle and hover changes through `c61f2d63`. Both EXEs passed 15 idle intervals with zero measured GPU time. Check positive feedback within 500 ms by polling GPU counters after one input. The old test sampled once near 140 ms and failed on both builds. Hardware checks used a private Windows desktop and headless WebGPU on RTX 2080 Ti, DPR 1. Physical input and DPR 2 remain unverified.
+
+Against U3bg, median desktop time for an attributed 4,096-number edit fell from 23.55 to 4.41 ms, retries from 12.92 to 1.84 ms. Initial browser medians were 4.65 and 4.95 ms. Four more launches per build gave 4.80 and 4.70 ms. Eight browser calls removed eight JSON encodes and reduced sampled allocations from about 18.8 to 13.5 MB. Sampled private memory ranged from 550 to 619 MiB in the initial browser comparison and 439 to 455 MiB on desktop.
+
+Byte changes since U3bg were +1,693 application JS, +541 common C++, −2,638 desktop C++, +4,864 headers, unchanged WASM adapter and WASM size, +880 standalone HTML and +6,782 EXE. The Windows fixes account for 3,584 of those EXE bytes. See [the plan](../UNIFIED_CORE_PLAN.md) for remaining ownership work.
+
 ## 2026-12-28 · Windows pointer motion
 
 The desktop now separates passive mouse movement and window entry or exit from edits and captured gestures. The last clipped Yoga rectangles can reject ordinary movement over an empty viewport. For other hovers, the host compares the emitted UI and overlay quads with the last presentation of that window. Unchanged pixels need no DX12 submission. Changed highlights reuse the pane colors and skip scene evaluation, geometry rendering and path tracing. Menus, shader progress, notices and selection flashes also use this path. No shared core, browser or file format changes.

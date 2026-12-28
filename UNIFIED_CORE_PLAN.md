@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U3 in progress. Hold broad manual acceptance.** [U3bg](native/WEB_SYNC.md#u3bg-hardware-selection-and-typed-wasm-outputs) owns fastener choices and removes six WASM JSON readers. Next, move nested command input and batch references onto typed values, then consolidate document ownership. Keep the four documented legacy field and author callers working. The first release candidate for user review must pass the [acceptance checklist](#manual-acceptance). Keep measured results in the [sync log](native/WEB_SYNC.md) and active work here.
+**U3 in progress. Hold broad manual acceptance.** [U3bh](native/WEB_SYNC.md#u3bh-typed-command-input-and-document-replies) binds nested command inputs and Scene Doc replies directly. Remaining work includes typed replies and batch references, then document ownership. Preserve the four documented legacy field and author callers. A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -80,7 +80,7 @@ Check an item off only with the corresponding code, removed paths and recorded e
 
 Freeze feature and UI development until U11. Fix data loss, incorrect behavior and compatibility defects as they surface. Tie performance work to a port or a demonstrated regression. Batch related changes in one release pair.
 
-The U3bg inventory verifies 60 shared decisions within larger operations. It still lists 36 partial operations, the separate FrameValue codec and seven host boundaries. Counts cover reviewed paths only. The shared journal now orders records and retires branches. Both hosts still prepare inverses, manage payloads and restore live state. Closing a row below requires one live owner through every entry point.
+The U3bh inventory verifies 60 shared decisions within larger operations. It still lists 36 partial operations, the separate FrameValue codec and seven host boundaries. Counts cover reviewed paths only. The shared journal now orders records and retires branches. Both hosts still prepare inverses, manage payloads and restore live state. Closing a row below requires one live owner through every entry point.
 
 | Order | Canonical data and portable owner | Exit evidence and code to retire |
 | --- | --- | --- |
@@ -228,6 +228,8 @@ For the U1 inventory, store one row per behavior and input route with the follow
 - [x] **U3be, Scene chronology.** One journal owns both branch orders, IDs, staging, recovery and retirement. Preserve both branches on rejected STL import. Inverse application, payload charges and derived state remain split. [Evidence](native/evidence/U3be.json).
 - [x] **U3bf, Command admission.** Generate schema discovery from the portable catalogue. Share argument validation for all built-ins and reject malformed suffixes before mutation. Gate legacy DOM diagnostics. Command effects and legacy native responses remain open. [Evidence](native/evidence/U3bf.json).
 - [x] **U3bg, Typed WASM results.** Share fastener dimensions and choices. Read OBJ, Boolean, field options and presets without text conversion. Fix declared native plugin dispatch under the original ticket. Native handler values and reference results remain open. [Evidence](native/evidence/U3bg.json).
+- [x] **U3bh, Command inputs.** Borrow validated values for nested commands, carry typed Scene Doc replies and preserve authored collider units. [Evidence](native/evidence/U3bh.json).
+- [ ] Remove reply reparsing and prefix inference in the remaining command handlers. Retain requested fields only through their last batch use. Bound large inspections and preserve external envelopes.
 - [ ] Bring document replay and local edit history under one transaction policy. Exercise the actual Windows input route and check the embedded editor before manual acceptance.
 - [ ] Consolidate identity storage, copy payload installation and history dispatch. Reduce full-scene installation for clipboard and placed copies and desktop API reply cost on large selections. Share the remaining conversion decisions for mixed geometry and Quad Patch.
 
