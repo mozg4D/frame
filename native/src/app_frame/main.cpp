@@ -1004,6 +1004,12 @@ int main(int argc, char** argv) {
     EntityId    lastSyncedEnvCam     = EntityId::invalid();
     std::string lastSyncedEnvModeStr{};
     std::string lastSyncedEnvPath{};
+    auto clearDocumentTextures = [&]() {
+        materials.clearTextures();
+        lastSyncedEnvCam = EntityId::invalid();
+        lastSyncedEnvModeStr.clear();
+        lastSyncedEnvPath.clear();
+    };
     std::function<void()> resetTransientTools;
 
     auto clearToNewScene = [&]() {
@@ -1012,11 +1018,7 @@ int main(int argc, char** argv) {
         scene.clear();
         scene.ensureDefaultMaterial();
         fileInstanceMgr.clear();
-        materials.clearTextures();
-        materials.setEnvironmentMode(0u);
-        lastSyncedEnvCam = EntityId::invalid();
-        lastSyncedEnvModeStr.clear();
-        lastSyncedEnvPath.clear();
+        clearDocumentTextures();
         pathTracer.resetAccumulation();
         assets.clear();
         syncGpuMeshes();
@@ -1177,11 +1179,7 @@ int main(int argc, char** argv) {
                     statusBanner = "Invalid HASH document";
                     return false;
                 }
-                materials.clearTextures();
-                materials.setEnvironmentMode(0u);
-                lastSyncedEnvCam = EntityId::invalid();
-                lastSyncedEnvModeStr.clear();
-                lastSyncedEnvPath.clear();
+                clearDocumentTextures();
                 installSceneMeshes(hashMeshes);
                 scene.ensureDefaultMaterial();
                 if (gpuPatchFn && scene.hasCadGenerators()) {
@@ -1289,11 +1287,7 @@ int main(int argc, char** argv) {
             syncGpuMeshes();
             statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(res.importedEntities) + " objs)";
         } else {
-            materials.clearTextures();
-            materials.setEnvironmentMode(0u);
-            lastSyncedEnvCam = EntityId::invalid();
-            lastSyncedEnvModeStr.clear();
-            lastSyncedEnvPath.clear();
+            clearDocumentTextures();
             installSceneMeshes(tempMeshes);
             scene.ensureDefaultMaterial();
             syncGpuMeshes();
@@ -3809,6 +3803,53 @@ int main(int argc, char** argv) {
     };
 
     // P1-19: Sync renderer environment dome from authoritative CameraParams (honoring Undo/Redo, Load & New!)
+    auto syncCameraEnvironment = [&](EntityId envCam) {
+        const auto* cp = envCam.isValid() ? scene.cameraParams(envCam) : nullptr;
+        if (!cp) {
+            if (lastSyncedEnvCam.isValid()) {
+                lastSyncedEnvCam = EntityId::invalid();
+                materials.setEnvironmentMode(0u);
+                pathTracer.resetAccumulation();
+            }
+            return;
+        }
+        if (envCam == lastSyncedEnvCam && cp->environment == lastSyncedEnvModeStr && cp->envImagePath == lastSyncedEnvPath)
+            return;
+        lastSyncedEnvCam = envCam;
+        lastSyncedEnvModeStr = cp->environment;
+        lastSyncedEnvPath = cp->envImagePath;
+        if (cp->environment == "image") {
+            const std::filesystem::path key = pathFromUtf8(cp->envImagePath);
+            bool loaded = !key.empty() && materials.envImagePath() == key;
+            if (!loaded && !key.empty()) {
+                const auto ai = scene.findEnvironmentAsset(cp->envImagePath);
+                const auto* asset = ai < scene.textureAssets().size() ? &scene.textureAssets()[ai] : nullptr;
+                if (asset && !asset->encodedBytes.empty()) {
+                    loaded = materials.loadEnvironmentImageFromMemory(asset->encodedBytes, key);
+                } else if (asset || !Guid128::fromHex(cp->envImagePath)) {
+                    std::filesystem::path envDiskPath = asset ? pathFromUtf8(asset->path) : key;
+                    std::error_code eec;
+                    if (envDiskPath.is_relative()) {
+                        const std::filesystem::path envBase = exePlayerMode
+                            ? exePlayerFilesRoot
+                            : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+                        if (!envBase.empty() && std::filesystem::is_regular_file(envBase / envDiskPath, eec) && !eec) {
+                            envDiskPath = envBase / envDiskPath;
+                        } else if (!embeddedAssetsDir.empty() &&
+                                   std::filesystem::is_regular_file(embeddedAssetsDir / envDiskPath, eec) && !eec) {
+                            envDiskPath = embeddedAssetsDir / envDiskPath;
+                        }
+                    }
+                    loaded = materials.loadEnvironmentImage(envDiskPath);
+                }
+            }
+            materials.setEnvironmentMode(loaded ? 2u : 1u);
+        } else {
+            materials.setEnvironmentMode(cp->environment == "off" ? 1u : 0u);
+        }
+        pathTracer.resetAccumulation();
+    };
+
     auto syncEnvironmentFromActiveCamera = [&]() {
         EntityId envCam = EntityId::invalid();
         if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity) &&
@@ -3823,49 +3864,7 @@ int main(int argc, char** argv) {
         } else {
             envCam = scene.firstEnabledCamera();
         }
-        if (!envCam.isValid()) return;
-        const auto* cp = scene.cameraParams(envCam);
-        if (!cp) return;
-        if (envCam == lastSyncedEnvCam && cp->environment == lastSyncedEnvModeStr && cp->envImagePath == lastSyncedEnvPath) {
-            return;
-        }
-        lastSyncedEnvCam     = envCam;
-        lastSyncedEnvModeStr = cp->environment;
-        lastSyncedEnvPath    = cp->envImagePath;
-        if (cp->environment == "off") {
-            materials.setEnvironmentMode(1u);
-        } else if (cp->environment == "image" && !cp->envImagePath.empty()) {
-            const std::filesystem::path key = pathFromUtf8(cp->envImagePath);
-            if (materials.envImagePath() != key) {
-                bool loadedEmbedded = false;
-                if (auto g = Guid128::fromHex(cp->envImagePath)) {
-                    const u32 ai = scene.findTextureAssetByGuid(*g);
-                    if (ai < scene.textureAssets().size() && !scene.textureAssets()[ai].encodedBytes.empty()) {
-                        loadedEmbedded = materials.loadEnvironmentImageFromMemory(scene.textureAssets()[ai].encodedBytes, key);
-                    }
-                }
-                if (!loadedEmbedded) {
-                    std::filesystem::path envDiskPath = key;
-                    std::error_code eec;
-                    if (envDiskPath.is_relative()) {
-                        const std::filesystem::path envBase = exePlayerMode
-                            ? exePlayerFilesRoot
-                            : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
-                        if (!envBase.empty() && std::filesystem::is_regular_file(envBase / envDiskPath, eec) && !eec) {
-                            envDiskPath = envBase / envDiskPath;
-                        } else if (!embeddedAssetsDir.empty() &&
-                                   std::filesystem::is_regular_file(embeddedAssetsDir / envDiskPath, eec) && !eec) {
-                            envDiskPath = embeddedAssetsDir / envDiskPath;
-                        }
-                    }
-                    materials.loadEnvironmentImage(envDiskPath);
-                }
-            }
-            materials.setEnvironmentMode(2u);
-        } else {
-            materials.setEnvironmentMode(0u);
-        }
-        pathTracer.resetAccumulation();
+        syncCameraEnvironment(envCam);
     };
 
     auto syncCameraEntityFromViewport = [&](EntityId camId, const ViewportCamera& srcCam, bool commitUndo, const Mat4d* beforeLocalOpt = nullptr) {
@@ -4177,7 +4176,7 @@ int main(int argc, char** argv) {
                     if (!hash::decodeHashBytes(bytes, doc, &err) || !hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
                         return {false, err.empty() ? "Invalid HASH payload" : err};
                     }
-                    materials.clearTextures();
+                    clearDocumentTextures();
                     installSceneMeshes(hashMeshes);
                     scene.ensureDefaultMaterial();
                     if (scene.hasCadGenerators()) {
@@ -4258,11 +4257,7 @@ int main(int argc, char** argv) {
                 if (!hash::importShareUrlToScene(p, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
                     return {false, "Invalid share URL"};
                 }
-                materials.clearTextures();
-                materials.setEnvironmentMode(0u);
-                lastSyncedEnvCam = EntityId::invalid();
-                lastSyncedEnvModeStr.clear();
-                lastSyncedEnvPath.clear();
+                clearDocumentTextures();
                 installSceneMeshes(hashMeshes);
                 scene.ensureDefaultMaterial();
                 if (scene.hasCadGenerators()) {
@@ -5726,20 +5721,14 @@ int main(int argc, char** argv) {
                                                      : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
         scene.setSurfaceClonerMeshes(assets.canonical);
 
-        // Choose active Camera entity if present, otherwise active Perspective viewport camera
-        EntityId camEnt = EntityId::invalid();
-        CameraParams camParams{};
-        for (u32 si = 0; si < scene.count(); ++si) {
-            if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
-                camEnt = scene.entityIds()[si];
-                if (const auto* cp = scene.cameraParams(camEnt)) camParams = *cp;
-                break;
-            }
-        }
-        const u32 rw = std::clamp<u32>(reqW > 0u ? reqW : (camEnt.isValid() ? camParams.resX : 512u), 16u, 2048u);
-        const u32 rh = std::clamp<u32>(reqH > 0u ? reqH : (camEnt.isValid() ? camParams.resY : 384u), 16u, 2048u);
-        const u32 spp = std::clamp<u32>(reqSpp > 0u ? reqSpp : (camEnt.isValid() ? camParams.samples : 2u), 1u, 4096u);
-        const bool doDxr = preferDxr && (!camEnt.isValid() || camParams.usePathTracer) && pathTracer.isSupported();
+        // The offscreen renderer bypasses the window loop. Resolve its own enabled Camera once.
+        const EntityId camEnt = scene.firstEnabledCamera();
+        syncCameraEnvironment(camEnt);
+        const auto* cp = camEnt.isValid() ? scene.cameraParams(camEnt) : nullptr;
+        const u32 rw = std::clamp<u32>(reqW ? reqW : (cp ? cp->resX : 512u), 16u, 2048u);
+        const u32 rh = std::clamp<u32>(reqH ? reqH : (cp ? cp->resY : 384u), 16u, 2048u);
+        const u32 spp = std::clamp<u32>(reqSpp ? reqSpp : (cp ? cp->samples : 2u), 1u, 4096u);
+        const bool doDxr = preferDxr && (!cp || cp->usePathTracer) && pathTracer.isSupported();
 
         ViewportCamera rCam = panes[activePaneIdx].cam;
         if (camEnt.isValid()) syncViewportFromCameraEntity(camEnt, rCam);
@@ -6118,11 +6107,7 @@ int main(int argc, char** argv) {
             showStartupErrorDialog("Invalid packed scene HASH");
             return 1;
         }
-        materials.clearTextures();
-        materials.setEnvironmentMode(0u);
-        lastSyncedEnvCam = EntityId::invalid();
-        lastSyncedEnvModeStr.clear();
-        lastSyncedEnvPath.clear();
+        clearDocumentTextures();
         installSceneMeshes(hashMeshes);
         scene.ensureDefaultMaterial();
         scene.evaluateHierarchy(jobs);

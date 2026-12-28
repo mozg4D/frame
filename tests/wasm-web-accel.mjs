@@ -336,6 +336,27 @@ async function main() {
         assert.equal(bDecWasm.res.width, W);
         assert.equal(bDecWasm.res.height, H);
         assertBitExact(bDecWasm.res.data, bDecJs.res.data, 'RGBE RLE 512x256');
+        for (const rle of [false, true]) {
+            const bytes = makeSyntheticRGBE(1025, 513, rle);
+            const full = refs.jsDecodeRGBE(bytes);
+            const pixels = new Float32Array(512 * 256 * 4);
+            for (let y = 0; y < 256; ++y) {
+                const sy = Math.floor((y + 0.5) * full.height / 256);
+                for (let x = 0; x < 512; ++x) {
+                    const sx = Math.floor((x + 0.5) * full.width / 512);
+                    const i = (sy * full.width + sx) * 4;
+                    pixels.set(full.data.subarray(i, i + 4), (y * 512 + x) * 4);
+                }
+            }
+            for (const codec of [core, loader]) {
+                const sampled = codec.decodeRGBE(bytes, true);
+                assert.deepEqual([sampled.width, sampled.height], [512, 256]);
+                assertBitExact(codec.decodeRGBE(bytes).data, full.data, 'RGBE full resolution');
+                assertBitExact(sampled.data, pixels, 'RGBE camera pixel centers and independent output');
+                // The last row is skipped during sampling, but must still be validated.
+                assert.throws(() => codec.decodeRGBE(bytes.subarray(0, -1), true), /Invalid RGBE/);
+            }
+        }
         assert.throws(() => core.decodeRGBE(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])), /Invalid RGBE/);
         results.push({ name: 'HDR RGBE Decode (512x256)', jsMs: bDecJs.ms, wasmMs: bDecWasm.ms });
 

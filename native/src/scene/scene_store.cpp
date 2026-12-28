@@ -304,13 +304,12 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
                 if (frozenIdx != kInvalidU32) snap.meshIndex = frozenIdx;
             }
         }
-        // Camera environments may reference an embedded asset by path without
-        // a material map. Preserve that payload across source prune/New/Open.
-        if (snap.hasCamera && !snap.cameraParams.envImagePath.empty()) {
-            for (const auto& asset : scene.textureAssets()) {
-                if (asset.path != snap.cameraParams.envImagePath) continue;
+        // A Camera can own an image without a material map.
+        if (snap.hasCamera) {
+            const u32 index = scene.findEnvironmentAsset(snap.cameraParams.envImagePath);
+            if (index < scene.textureAssets().size()) {
+                const auto& asset = scene.textureAssets()[index];
                 if (capturedTextures.insert(asset.uid).second) frozenTextures_.push_back(asset);
-                break;
             }
         }
         // Freeze assigned (or root-inherited) material appearance AND masked material tags at Copy time!
@@ -642,7 +641,10 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
             }
         }
         if (copy.hasCamera) {
-            if (const auto it = environmentPathRemap.find(copy.cameraParams.envImagePath); it != environmentPathRemap.end()) {
+            const auto key = Guid128::fromHex(copy.cameraParams.envImagePath);
+            if (key && textureRemap.contains(*key)) {
+                copy.cameraParams.envImagePath = scene.textureAssets()[textureRemap.at(*key)].uid.toHex();
+            } else if (const auto it = environmentPathRemap.find(copy.cameraParams.envImagePath); it != environmentPathRemap.end()) {
                 copy.cameraParams.envImagePath = it->second;
             }
         }
@@ -936,14 +938,21 @@ bool SceneStore::isTextureReferencedLive(u32 assetIdx) const {
             if (mat.mapAssets[s] == assetIdx || (guid.isValid() && mat.mapGuids[s] == guid)) return true;
         }
     }
-    const std::string& path = textureAssets_[assetIdx].path;
-    if (!path.empty()) {
-        for (const auto& [rawId, cam] : cameraParams_) {
-            (void)rawId;
-            if (cam.environment == "image" && cam.envImagePath == path) return true;
-        }
+    for (const auto& [id, camera] : cameraParams_) {
+        if (findEnvironmentAsset(camera.envImagePath) == assetIdx) return true;
     }
     return false;
+}
+
+u32 SceneStore::findEnvironmentAsset(std::string_view reference) const {
+    if (reference.empty()) return kInvalidU32;
+    if (const auto guid = Guid128::fromHex(reference)) {
+        const u32 index = findTextureAssetByGuid(*guid);
+        if (index != kInvalidU32) return index;
+    }
+    for (u32 i = 0; i < textureAssets_.size(); ++i)
+        if (textureAssets_[i].path == reference) return i;
+    return kInvalidU32;
 }
 
 void SceneStore::setTextureCardHidden(Guid128 guid, bool hidden) {
@@ -2426,10 +2435,8 @@ void SceneStore::prepareHistoryTextureLeases(HistoryEntry& entry) const {
         for (const auto guid : material.mapGuids) if (guid.isValid()) entry.textureLeases.push_back(guid);
     };
     const auto appendCamera = [&](const CameraParams& camera) {
-        if (camera.environment != "image" || camera.envImagePath.empty()) return;
-        for (const auto& asset : textureAssets_) {
-            if (asset.path == camera.envImagePath) entry.textureLeases.push_back(asset.uid);
-        }
+        const u32 index = findEnvironmentAsset(camera.envImagePath);
+        if (index < textureAssets_.size()) entry.textureLeases.push_back(textureAssets_[index].uid);
     };
     for (auto& op : entry.ops) {
         if (auto* material = std::get_if<HistoryMaterialOp>(&op)) {
@@ -2465,26 +2472,7 @@ void SceneStore::adjustHistoryTextureLeases(const HistoryEntry& entry, bool reta
                 historyTextureRefs_.erase(it);
                 const u32 index = findTextureAssetByGuid(guid);
                 if (index >= textureAssets_.size()) continue;
-                bool live = false;
-                for (const auto& material : materials_) {
-                    for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
-                        if (material.mapAssets[slot] == index || material.mapGuids[slot] == guid) {
-                            live = true;
-                            break;
-                        }
-                    }
-                    if (live) break;
-                }
-                if (!live) {
-                    for (const auto& [id, camera] : cameraParams_) {
-                        if (camera.environment == "image" && !camera.envImagePath.empty() &&
-                            camera.envImagePath == textureAssets_[index].path) {
-                            live = true;
-                            break;
-                        }
-                    }
-                }
-                if (!live) {
+                if (!isTextureReferencedLive(index)) {
                     // Release real allocations when history evicts its last
                     // owner. Keep the unreferenced row until explicit prune
                     // compacts indices; retaining its payload would silently
@@ -2511,10 +2499,8 @@ void SceneStore::refreshHistoryTextureBytes() {
         }
     }
     for (const auto& [id, camera] : cameraParams_) {
-        if (camera.environment != "image" || camera.envImagePath.empty()) continue;
-        for (size_t index = 0; index < textureAssets_.size(); ++index) {
-            if (textureAssets_[index].path == camera.envImagePath) live[index] = 1u;
-        }
+        const u32 index = findEnvironmentAsset(camera.envImagePath);
+        if (index < live.size()) live[index] = 1u;
     }
     for (const auto& ref : historyTextureRefs_) {
         const u32 index = findTextureAssetByGuid(ref.guid);
@@ -2538,8 +2524,8 @@ u32 SceneStore::pruneUnusedTextureAssets() {
         }
     }
     for (const auto& [id, camera] : cameraParams_) {
-        if (camera.environment != "image" || camera.envImagePath.empty()) continue;
-        for (u32 i = 0; i < orig; ++i) if (textureAssets_[i].path == camera.envImagePath) used[i] = true;
+        const u32 index = findEnvironmentAsset(camera.envImagePath);
+        if (index < orig) used[index] = true;
     }
     for (const auto& ref : historyTextureRefs_) {
         const u32 index = findTextureAssetByGuid(ref.guid);

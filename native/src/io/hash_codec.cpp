@@ -2124,7 +2124,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto s = obj.spline->findStringParam("realtime during navigation")) desc.cameraParams.realtimeDuringNav = (*s != "off");
             else if (auto b = obj.spline->findBoolParam("realtime during navigation")) desc.cameraParams.realtimeDuringNav = *b;
             if (auto s = obj.spline->findStringParam("environment"))  desc.cameraParams.environment = *s;
-            if (auto s = obj.spline->findStringParam("environment image")) desc.cameraParams.envImagePath = *s;
+            if (auto s = obj.spline->findStringParam("environment image")) {
+                desc.cameraParams.envImagePath = *s;
+                if (merge) {
+                    if (const auto id = Guid128::fromHex(*s)) {
+                        const auto asset = assetIdByGuid.find(*id);
+                        if (asset != assetIdByGuid.end() && asset->second < scene.textureAssets().size())
+                            desc.cameraParams.envImagePath = scene.textureAssets()[asset->second].uid.toHex();
+                    }
+                }
+            }
             if (auto v = obj.spline->findNumberParam("fov"))          desc.cameraParams.fovDeg = std::clamp(*v, 10.0, 140.0);
             else if (obj.projection.size() == 4 && obj.projection[0] >= 10.0 && obj.projection[0] <= 140.0) {
                 desc.cameraParams.fovDeg = obj.projection[0]; // Legacy native 4-double fallback
@@ -4260,9 +4269,8 @@ bool exportSceneToHash(const SceneStore& scene,
         }
         for (u32 i = 0; i < n; ++i) {
             if (const CameraParams* cp = scene.cameraParams(scene.entityIds()[i]); cp && !cp->envImagePath.empty()) {
-                for (u32 ai = 0; ai < static_cast<u32>(texAssets.size()); ++ai) {
-                    if (texAssets[ai].path == cp->envImagePath) authoredAssets.insert(ai);
-                }
+                const u32 ai = scene.findEnvironmentAsset(cp->envImagePath);
+                if (ai < texAssets.size()) authoredAssets.insert(ai);
             }
         }
         std::vector<Guid128> assetIds;
@@ -4724,7 +4732,12 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"realtime", std::string(cp->realtime ? "on" : "off")});
                 sb.params.push_back({"realtime during navigation", cp->realtimeDuringNav});
                 sb.params.push_back({"environment", cp->environment});
-                if (!cp->envImagePath.empty()) sb.params.push_back({"environment image", cp->envImagePath});
+                if (!cp->envImagePath.empty()) {
+                    const u32 image = scene.findEnvironmentAsset(cp->envImagePath);
+                    // Embedded assets carry no path record. The Camera must point at their wire ID.
+                    const bool embedded = image < texAssets.size() && !texAssets[image].encodedBytes.empty();
+                    sb.params.push_back({"environment image", embedded ? texAssets[image].uid.toHex() : cp->envImagePath});
+                }
                 sb.params.push_back({"fov", cp->fovDeg});
                 if (std::abs(cp->nearClip - 0.05) > 1e-9) sb.params.push_back({"near", cp->nearClip});
                 if (std::abs(cp->farClip - 10000.0) > 1e-6) sb.params.push_back({"far", cp->farClip});

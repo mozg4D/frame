@@ -572,6 +572,10 @@ void MaterialSystem::clearTextures() {
     }
     derivedNormalsByGuid_.clear();
     derivedNormalHashByGuid_.clear();
+    // Reopening a document can reuse an image ID with different bytes.
+    if (envTex_.valid()) ctx_->destroyTexture(envTex_);
+    envImagePath_.clear();
+    setEnvironmentMode(0u);
     syncedRevision_ = 0;
     studioLightRevision_ = studioVisibilityRevision_ = studioStructureRevision_ = 0;
 }
@@ -583,7 +587,6 @@ void MaterialSystem::shutdown() {
         ctx_->destroyTexture(tex);
     }
     standaloneTexturesByPath_.clear();
-    if (envTex_.valid()) ctx_->destroyTexture(envTex_);
     if (studioEnvTex_.valid()) ctx_->destroyTexture(studioEnvTex_);
     if (studioAmbientEnvTex_.valid()) ctx_->destroyTexture(studioAmbientEnvTex_);
     ctx_->destroyBuffer(materialsBuf_);

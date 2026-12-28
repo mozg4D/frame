@@ -351,6 +351,95 @@ try{
   })();
 }
 
+async function chooseCameraHDR(page,buffer) {
+  await page.evaluate(async () => {
+    await frameAI.call('scene.new');
+    const mesh = await frameAI.call('scene.create',{type:'cube'});
+    await frameAI.call('view.set',{index:0,single:true,focus:mesh.hash,shading:'solid'});
+    const camera = await frameAI.call('scene.create',{type:'render',params:{renderer:'Path tracer',realtime:'on',samples:2,environment:'off','resolution x':96,'resolution y':64}});
+    await frameAI.call('scene.select',{ids:[camera.hash]});
+  });
+  await page.locator('#tabAttributes').click();
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'),
+    page.locator('[data-field="environment"][data-value="image"]').click({timeout:5000})]);
+  await chooser.setFiles({name:'environment.hdr',mimeType:'image/vnd.radiance',buffer});
+}
+
+// A Camera can be the only owner of an embedded image. Reuse both file IDs
+// on the second open to catch an environment cached across documents.
+export async function cameraHDRExchange(page, web, native) {
+  const save = async host => (await host('scene.export',{format:'hash',includeData:true})).base64;
+  const open = async (host,base64) => host('scene.open',{name:'camera.hash',base64});
+  const image = async (src,expected) => {
+    const blob = new Blob([Buffer.from(src,'base64')]), map = await H.index(blob);
+    assert.ok(map.has(H.K.assets),'Camera image missing from HASH');
+    const ids = await H.read(blob,map.get(H.K.assets));
+    assert.equal(ids.length,1);
+    const entry = map.get(H.address(ids[0],'image'));
+    assert.deepEqual(Buffer.from(await H.read(blob,entry)),expected,'Camera HDR bytes changed');
+    return {blob,entry};
+  };
+  const hdr = channel => Buffer.concat([
+    Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n'),
+    ...Array.from({length:8},()=>Buffer.from([2,2,0,16,144,channel?4:192,144,channel?192:4,144,4,144,129]))
+  ]);
+  await page.evaluate(()=>{
+    const write = GPUQueue.prototype.writeTexture;
+    window.restoreHdrProbe = ()=>{GPUQueue.prototype.writeTexture=write;delete window.restoreHdrProbe;delete window.hdrSeen;};
+    GPUQueue.prototype.writeTexture = function(dst,data,...rest) {
+      const result = write.call(this,dst,data,...rest);
+      const t = dst.texture;
+      if (t.label==='PT environment HDR' && t.width===16 && t.height===8)
+        window.hdrSeen = Array.from(new Uint16Array(data.buffer,data.byteOffset,4));
+      return result;
+    };
+  });
+  try {
+    const check = async channel => {
+      await page.waitForFunction(()=>window.hdrSeen,null,{timeout:15000});
+      const expected = [0x2800,0x2800,0x2800,0x3c00];
+      expected[channel] = 0x3e00;
+      assert.deepEqual(await page.evaluate(()=>window.hdrSeen),expected);
+    };
+    await chooseCameraHDR(page,hdr(0));
+    await check(0);
+    const source = await save(web);
+    const {blob,entry} = await image(source,hdr(0));
+    const replacement = await H.pack({id:entry.id,type:entry.type,value:hdr(1)});
+    const changed = new Blob([blob.slice(0,entry.offset-26),replacement.blob,blob.slice(entry.offset+entry.length)]);
+    const observations = [];
+    for(const [channel,base64] of [source,Buffer.from(await changed.arrayBuffer()).toString('base64')].entries()) {
+      const bytes = hdr(channel);
+      await open(native,base64);
+      for (const pass of ['incoming','reopened']) {
+        const status = await native('render.start');
+        assert.ok(status.ready);
+        const {pixels} = await native('render.pixels',{points:[[.05,.05],[.95,.05],[.5,.5],[.05,.95],[.95,.95]]});
+        await native('render.stop');
+        const colors = pixels.map(p=>p.rgba);
+        assert.equal(colors.length,5);
+        if (status.dxr) assert.ok(colors.filter(p=>p[channel]>p[1-channel]+30&&p[channel]>p[2]+30).length>=3,
+          'DXR Camera lost HDR channel '+channel+' on '+pass+' '+JSON.stringify(colors));
+        observations.push({channel,pass,dxr:status.dxr,colors});
+        const saved = await save(native);
+        await image(saved,bytes);
+        if (pass==='incoming') await open(native,saved);
+        else {
+          await web('scene.new');
+          await page.evaluate(()=>{window.hdrSeen=null;});
+          await open(web,saved);
+          await check(channel);
+          await image(await save(web),bytes);
+        }
+      }
+    }
+    console.log('PASS Camera HDR bytes and WebGPU returns',observations.every(r=>r.dxr)?'with four DXR pixel checks':'(DXR unavailable)');
+    return observations;
+  } finally {
+    await page.evaluate(()=>window.restoreHdrProbe());
+  }
+}
+
 // Verify the actual camera upload, including environment bytes in the offline package.
 export async function htmlPlayerHDRChecks(page) {
   const dir = await mkdtemp(join(tmpdir(),'frame-player-hdr-'));
@@ -380,18 +469,8 @@ export async function htmlPlayerHDRChecks(page) {
   let player;
   try {
     await page.evaluate(capture);
-    await page.evaluate(async () => {
-      await frameAI.call('scene.new');
-      const mesh = await frameAI.call('scene.create',{type:'cube'});
-      await frameAI.call('view.set',{index:0,single:true,focus:mesh.hash,shading:'solid'});
-      const camera = await frameAI.call('scene.create',{type:'render',params:{renderer:'Path tracer',realtime:'on',samples:1,environment:'off'}});
-      await frameAI.call('scene.select',{ids:[camera.hash]});
-    });
-    await page.locator('#tabAttributes').click();
-    const [chooser] = await Promise.all([page.waitForEvent('filechooser'),
-      page.locator('[data-field="environment"][data-value="image"]').click({timeout:5000})]);
-    await chooser.setFiles({name:'two.hdr',mimeType:'image/vnd.radiance',buffer:Buffer.concat([
-      Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n'),Buffer.from([128,64,32,129,32,64,128,130])])});
+    await chooseCameraHDR(page, Buffer.concat([
+      Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n'),Buffer.from([128,64,32,129,32,64,128,130])]));
     const editor = await check(page);
     const exported = await page.evaluate(() => frameAI.call('scene.export',{format:'html',includeData:true}));
     const path = join(dir,'player.html');

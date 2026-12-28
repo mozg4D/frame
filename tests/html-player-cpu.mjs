@@ -485,6 +485,25 @@ for(const signature of ['#?RADIANCE','#?RGBE']){
  check(signature+' decodes through the shipped HDR codec',image&&image.width===2&&image.height===1&&Array.from(image.data).join(',')==='1,0.5,0.25,1,0.5,1,2,1');
 }
 check('Non-HDR bytes return null without throwing',decodeRGBE(Uint8Array.of(137,80,78,71,13,10,26,10,0,0,0,0))===null);
+const hdrRows=(size,pixels,magic='#?RGBE')=>Uint8Array.from([...new TextEncoder().encode(magic+'\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n'+size+'\r\n'),...pixels]);
+const line=(r,e=129)=>[2,2,0,2,130,r,130,64,130,32,130,e];
+for(const sign of ['-','+']){
+ const bytes=hdrRows(sign+'Y 2 +X 2',[...line(128),...line(32)]);
+ const expected=sign==='-'?'1,0.25':'0.25,1';
+ for(const image of [decodeRGBE(bytes),frameWasm.decodeRGBE(bytes)]){
+  check(sign+'Y short RLE scanlines preserve screen order',image&&[image.data[0],image.data[8]].join(',')===expected);
+ }
+}
+check('Camera texture bounds very bright HDR channels',decodeRGBE(hdrRows('-Y 1 +X 2',line(255,255))).data[0]===60000);
+for(const [label,bytes] of [
+ ['bad signature',hdrRows('-Y 1 +X 2',line(128),'#?x')],
+ ['extra resolution tokens',hdrRows('-Y 1 +X 2 extra',line(128))],
+ ['width mismatch',hdrRows('-Y 1 +X 3',line(128))],
+ ['zero run',hdrRows('-Y 1 +X 2',[2,2,0,2,0,128,...line(128).slice(6)])],
+ ['long run',hdrRows('-Y 1 +X 2',[2,2,0,2,131,128,...line(128).slice(6)])],
+ ['short literal',hdrRows('-Y 1 +X 2',[2,2,0,2,2,128])],
+ ['truncated scanline',hdrRows('-Y 1 +X 2',line(128).slice(0,-1))]
+])check('Camera rejects HDR with '+label,decodeRGBE(bytes)===null);
 check('Oversized HDR dimensions are rejected safely',decodeRGBE(new TextEncoder().encode('#?RADIANCE\n\n-Y 9999 +X 9999\n'))===null);
 check('Environment loader checks Radiance magic bytes before falling back to LDR image decode',hasCode(envSource,'envAsset.bytes[0] === 35 && envAsset.bytes[1] === 63')&&hasCode(envSource,'decodeRGBE(envAsset.bytes)'));
 check('Environment loader converts LDR image sRGB pixels to linear float and caps resolution',hasCode(envSource,'host.loadImage(envAsset.url)')&&hasCode(envSource,'Math.min(512,')&&hasCode(envSource,'Math.pow((s + 0.055) / 1.055, 2.4)'));

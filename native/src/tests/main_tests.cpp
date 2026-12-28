@@ -4532,8 +4532,81 @@ static void testRadiance() {
           "Desktop keeps bright values through filtering and the WebGPU camera uses its half-float ceiling");
 }
 
+static void testCameraImageOwnership(JobSystem& jobs) {
+    SceneStore source;
+    TextureAssetRecord image{};
+    image.uid = source.allocateFreshGuid();
+    const std::string header = "#?RGBE\n\n-Y 1 +X 1\n";
+    image.encodedBytes.assign(header.begin(), header.end());
+    image.encodedBytes.insert(image.encodedBytes.end(), {192,4,4,129});
+    const u32 slot = source.addTextureAsset(image);
+    EntityCreateDesc desc{};
+    desc.kind = EntityKind::Camera;
+    desc.name = "Embedded";
+    desc.cameraParams.environment = "image";
+    desc.cameraParams.envImagePath = image.uid.toHex();
+    const auto cam = source.createEntity(desc);
+    const auto intact = [&](const SceneStore& sc, bool remapped) {
+        const auto* cp = sc.cameraParams(sc.firstEnabledCamera());
+        if (!cp) return false;
+        const auto i = sc.findEnvironmentAsset(cp->envImagePath);
+        if (i >= sc.textureAssets().size()) return false;
+        const auto& a = sc.textureAssets()[i];
+        return (a.uid != image.uid) == remapped && cp->envImagePath == a.uid.toHex() &&
+               a.encodedBytes == image.encodedBytes;
+    };
+    CHECK(source.isTextureReferencedLive(slot) && !source.pruneUnusedTextureAssets() && intact(source, false),
+          "Pathless Camera image survives live prune");
+    auto disabled = desc.cameraParams;
+    disabled.environment = "off";
+    source.setCameraParams(cam, disabled);
+    CHECK(!source.pruneUnusedTextureAssets(), "Camera keeps its image when switched off");
+    source.setCameraParams(cam, desc.cameraParams);
+    std::vector<u8> wire;
+    hash::HashDocument doc{};
+    CHECK(hash::exportSceneToHash(source, {}, wire) && hash::decodeHashBytes(wire, doc) &&
+          doc.assets.size() == 1 && doc.assets[0].imageBytes == image.encodedBytes,
+          "Camera-only HASH retains exact embedded HDR bytes");
+    SceneClipboard clip;
+    source.setSelected(cam, true);
+    CHECK(clip.copySelected(source), "Copy a Camera with no material maps");
+    const std::array selected{cam};
+    CHECK(source.deleteEntitiesWithUndo(selected) && !source.pruneUnusedTextureAssets() && source.undo() &&
+          intact(source, false) && source.redo() && !source.pruneUnusedTextureAssets() && source.undo(),
+          "Camera image is leased through Delete, prune, Undo and Redo");
+    source.clearHistory();
+    CHECK(intact(source, false), "Releasing a history lease keeps live Camera pixels");
+    TextureAssetRecord collision = image;
+    collision.encodedBytes[header.size()] = 4;
+    collision.encodedBytes[header.size() + 1] = 192;
+    for (const bool merge : {false, true}) {
+        SceneStore dst;
+        std::vector<CanonicalMesh> meshes;
+        const auto conflict = dst.addTextureAsset(collision);
+        hash::HashImportResult result{};
+        const bool added = merge ? hash::mergeHashToScene(doc, dst, meshes, jobs, result, 0.001, true)
+                                 : !clip.paste(dst, true).empty();
+        CHECK(added && intact(dst, true) && dst.textureAssets()[conflict].encodedBytes == collision.encodedBytes,
+              "Camera copy and Merge remap colliding image IDs without replacing bytes");
+        CHECK(dst.undo() && !dst.firstEnabledCamera().isValid() && dst.redo() && intact(dst, true),
+              "Camera copy and Merge replay the remapped asset");
+    }
+    image.path = "env/source.hdr";
+    source.addTextureAsset(image);
+    desc.cameraParams.envImagePath = image.path;
+    source.setCameraParams(cam, desc.cameraParams);
+    SceneStore reopened;
+    std::vector<CanonicalMesh> meshes;
+    hash::HashImportResult result{};
+    hash::HashDocument named{};
+    CHECK(hash::exportSceneToHash(source, {}, wire) && hash::decodeHashBytes(wire, named) &&
+          hash::importHashToScene(named, reopened, meshes, jobs, result) && intact(reopened, false),
+          "Embedded Camera image exports by ID even with a source filename");
+}
+
 static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
     testRadiance();
+    testCameraImageOwnership(jobs);
     std::printf("[Test] Core Application: STL/OBJ/GLB IO, HASH Merge+Camera+Light, Ortho Cameras & Gizmo Q/S/Ctrl ...\n");
 
     // Build a small source scene with 2 meshes, 2 materials, 1 Light, and a Perspective Camera

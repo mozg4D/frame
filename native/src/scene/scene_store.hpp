@@ -1238,6 +1238,7 @@ public:
     u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
     bool removeTextureAssetByGuid(Guid128 guid);
     u32  findTextureAssetByGuid(Guid128 guid) const;
+    u32  findEnvironmentAsset(std::string_view reference) const;
     bool isTextureReferencedLive(u32 assetIdx) const;
     bool isTextureCardHidden(Guid128 guid) const { return hiddenTextureCards_.contains(guid); }
     void setTextureCardHidden(Guid128 guid, bool hidden);

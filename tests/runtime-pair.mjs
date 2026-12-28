@@ -1260,6 +1260,17 @@ try {
   const authorOnly=process.argv.includes('--author-only');
   assert.equal(adapter.dpr,1);
   assert.ok(dx12 && !/warp|software/i.test(dx12), 'Expected a hardware DX12 adapter');
+  const cameraOnly=process.argv.includes('--camera-only');
+  const historyOnly=process.argv.includes('--history-only');
+  const full=!inventory && !authorOnly && !historyOnly && !cameraOnly;
+  if(cameraOnly || full) {
+    const {cameraHDRExchange}=await import('./html-player-browser.mjs');
+    const result=await cameraHDRExchange(session.page,web,native);
+    const dir=join(repoRoot,'tests/results/unified-core');
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,'camera-hdr.json'),JSON.stringify({coreSourceId:id,adapter,dx12,result},null,2));
+    if(cameraOnly) assert.ok(result.every(r=>r.dxr),'Focused Camera comparison requires hardware DXR');
+  }
   if(inventory) {
     const registries = {
       coreSourceId:id, adapter, dx12,
@@ -1274,14 +1285,14 @@ try {
     console.log('Captured live registries',registries.web.length,'WebGPU,',registries.native.length,'DX12');
     console.log('Explicit ungroup with unrelated selection',registries.ungroup);
     assert.deepEqual(registries.ungroup.native,registries.ungroup.web);
-  } else if(!authorOnly) {
+  } else if(!authorOnly && !cameraOnly) {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
     const interchange=await documentHash(web,documentCall,session.page);
     const resultDir=join(repoRoot,'tests/results/unified-core');
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
-  if(!inventory && !process.argv.includes('--history-only')) {
+  if(!inventory && !historyOnly && !cameraOnly) {
     const {authorInterchange}=await import('./document-author-interchange.mjs');
     const filter=authorOnly?option('only',''):'';
     const results=await authorInterchange(web,documentCall,filter,session.page);
@@ -1290,7 +1301,7 @@ try {
     await writeFile(join(dir,filter?'author-focused.json':'author-interchange.json'),
       JSON.stringify({coreSourceId:id,adapter,dx12,...results},null,2));
   }
-  if(!inventory && !authorOnly && !process.argv.includes('--history-only')) {
+  if(full) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
   console.log('PASS explicit and implicit ungroup, nested targets, selection, Undo and Redo');
   await native('scene.new');
