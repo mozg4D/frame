@@ -435,7 +435,8 @@ class InventoryTests(unittest.TestCase):
         abis = ['frame_wasm_field_validate_text_v1',
                 'frame_wasm_field_write_preflight_v1',
                 'frame_wasm_field_native_options_v1',
-                'frame_wasm_field_validate_number_v1']
+                'frame_wasm_field_validate_number_v1',
+                'frame_wasm_field_response_v1']
         proof = require_fields_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmBatchStandalone'])

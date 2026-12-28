@@ -40,6 +40,7 @@ DECISIONS = {
     'portable Curves dependency plot': 'curvePlot',
     'portable Curves value bounds': 'curveBounds',
     'portable fields contract': 'fieldsContract',
+    'portable field response budget': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
     'portable authorData contract': 'authorContract',
     'portable Scene Doc literal search': 'docSearch',
@@ -65,6 +66,9 @@ PARTIAL = {
     'docs.replace': 'host document versions and publication',
     'authorData.replace': 'host author publication and replay',
     'fields.write': 'host field classification and publication',
+    'fields.read': 'host descriptor construction and wire measurement',
+    'fields.list': 'host descriptor construction and wire measurement',
+    'fields.readBatch': 'host descriptor construction and wire measurement',
     'scene.group': 'group journals retained on each host',
     'edit.history': 'separate UI, resource and desktop histories',
     'edit.copy': 'separate geometry capture and clipboard storage',
@@ -79,6 +83,13 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'std::string descriptorJson;', 'Temporary descriptor JSON for field preflight and inspection'),
+    ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'serializeMiniJsonValue(out.rawValue, out.valueJson)', 'Intermediate scalar serialization for field reads'),
+    ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'return jsonText.size() <= fields::kMaxResponseBytes', 'Desktop byte-only field admission'),
+    ('U3ah', WEB, 'if (++count > limits.values || depth > 64)', 'Browser-only field reply limits'),
+    ('U3ah', WEB, 'return utf8.encode(JSON.stringify(s)).byteLength', 'Temporary Unicode field encodings'),
+    ('U3ah', WEB, 'function ownersFor(requested)', 'Private lookup for field owners'),
+    ('U3ah', WEB, 'const index = ownersFor(new Set(reads.map(r => r.owner)))', 'Rebuild the validated field owner set'),
     ('U3ag', WEB, 'u = t * za / ((1 - t) * zb + t * za)', 'Browser perspective chord conversion'),
     ('U3ag', 'native/src/app_frame/viewport_picking.cpp', 'prevD + (curD - prevD) * u', 'Linear screen depth for a 3D spline hit'),
     ('U3ag', 'native/src/geometry/mesh_edit.cpp', 'const f64 local = (u * wa) /', 'Separate polygon cut chord conversion'),

@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ah field responses and author references
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/482542f4651f36055a8580f8a9548246c122d7ab) · [Evidence](evidence/U3ah.json) · Source `a88e17d4` · Version `2026 28 dec 04:43` · Core `1d978a80fc961b00d161790dcb7de0b931cc4f220f50706c6d3ac944bf2c66b4`
+
+The shared C++ contract admits responses for `fields.read`, `fields.list` and `fields.readBatch`. The browser counts escaped UTF-8 bytes and crosses WASM with three counters. The desktop observes live fields during validation and reference inspection, then writes requested descriptors directly to the reply. Both hosts still build and measure their own results.
+
+Both packaged editors accepted 262,144 bytes and refused one extra byte with unchanged history. Undo and Redo restored the exact Unicode names. The adapter and native tests covered 8,192 values and depth 64 on both sides of each limit. On the RTX 2080 Ti at DPR 1, WebGPU and offscreen DX12 exposed 153 tools and passed 187 authoring routes, including four ordered reference round trips. Both offline exports passed. The focused checks included 613 native assertions, 230 WASM checks and 28 inventory tests.
+
+On 10,000 groups, the median for reading 128 long names fell from 1.9 to 1.2 ms in the PWA and from 6.63 to 5.81 ms in the EXE including the pipe. Two runs per build in ABBA order gave 40 samples per operation. The browser took 17.5 ms to edit 128 ordinary fields against 17.7 ms before. In a separate trace, canvas or tree measurements forced 6.4–6.9 ms of layout. These timings exclude presentation.
+
+Desktop inspection of 512 references to one owner took 30.42 ms on suffix counters and 7.34 ms with the same ID bytes reversed. The GUID table needs better distribution for structured IDs. The inventory records 38 shared decisions, 27 partial operations, six separate implementations, six adapters and 78 retired paths. Scripts grew 1,119 bytes, WASM 67 and standalone HTML 664. The EXE shrank 1,622 bytes. Whole-process RAM, physical input, DPR 2 and the full local suite were outside this check.
+
 ## U3ag polygon identity and spline editing
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/adaed589edb94e670e5a5e0eda66ad08d8e9b644) · [Evidence](evidence/U3ag.json) · Source `de065d49` · Version `2026 28 dec 04:05` · Core `2f569a15428c677c10e4af957314a5e1f5f13326719c75d7701b01a290547c91`

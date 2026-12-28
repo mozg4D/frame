@@ -441,7 +441,8 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
     abis = ('frame_wasm_field_validate_text_v1',
             'frame_wasm_field_write_preflight_v1',
             'frame_wasm_field_native_options_v1',
-            'frame_wasm_field_validate_number_v1')
+            'frame_wasm_field_validate_number_v1',
+            'frame_wasm_field_response_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
     checker = 'frame::editor::ai_detail::validateCanonicalParams'
     if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'} - objects
@@ -453,6 +454,7 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
                 wasmExports=list(abis),
                 parameterConsumer=checker,
                 classifyStandalone='frame::editor::fields::classifyField' in pc,
+                responseStandalone='frame::editor::fields::validateResponse' in pc,
                 batchStandalone='frame::editor::fields::validateWriteBatch' in pc,
                 nameStandalone='frame::editor::fields::validateNativeNameUtf8' in pc,
                 wasmBatchStandalone='frame::editor::fields::validateWriteBatch' in web)

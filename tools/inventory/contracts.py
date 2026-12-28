@@ -226,6 +226,26 @@ def public_rows(scan, sources, registry):
                    'function writeCreaseSettings(', 'writeCreaseSettings(gpu,proxy)', 'fn classifyEdgeCrease('),
             'Compute the cosine before narrowing and preserve the smooth tie at 90 degrees. GPU normals and alias allocation remain host operations.',
             'U3', 'shared')
+    for name, entry, response, native in (
+        ('fields.read', 'FrameFields.read(a.owner, a.field)', 'return bounded({ owner, field, ...state })',
+         'finishFieldRead(std::move(out), values, 2u)'),
+        ('fields.list', 'FrameFields.list(a.owner)', 'return bounded({ owner, fields })',
+         'finishFieldRead(std::move(out), values, 4u)'),
+        ('fields.readBatch', 'FrameFields.readBatch(a.reads, a.epoch)', 'return bounded({ ...observation, items })',
+         'finishFieldRead(std::move(body), values, 4u)'),
+    ):
+        add(name, 'portable field response budget',
+            locate(sources, 'editor/fields_contract.cpp', 'FieldStatus validateResponse(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', native, 'fields::validateResponse(body.size(), values, depth)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_response_v1(',
+                   'editor::fields::validateResponse(bytes, values, depth)') +
+            locate(sources, WEB, entry, response, 'globalThis.frameWasm.fieldResponseStatus(', 'ex.frame_wasm_field_response_v1('),
+            'Check response bytes, nested values and depth before returning the result.', 'U9', 'shared')
+        add(name, 'host descriptor construction and wire measurement',
+            locate(sources, WEB, 'function stringBytes(s)', 'function bounded(value)', 'function descriptor(n,field,') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto observeField =', 'auto appendFieldDescriptor =',
+                   'values += 1u + obs.choices.size()'),
+            'Assemble the observed fields and measure the response in the host representation.')
     add('fields.write', 'portable fields contract',
         locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::validateWriteBatch(') +

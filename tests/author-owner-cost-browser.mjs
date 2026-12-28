@@ -4,8 +4,12 @@ import {isMainModule, runBrowserSuite} from './test-policy.mjs';
 
 // Make a fixed scene outside the measured editor. Loading one HASH avoids
 // benchmarking thousands of creation transactions before the first read.
-async function ownerFixture(size) {
-  const ids = Array.from({length: size}, (_, i) => (i + 1).toString(16).padStart(32, '0'));
+export async function ownerFixture(size, firstByte = false) {
+  // Compare the same monotone IDs with the counter at opposite wire ends.
+  const ids = Array.from({length: size}, (_, i) => {
+    const hex = (i + 1).toString(16).padStart(32, '0');
+    return firstByte ? hex.match(/../g).reverse().join('') : hex;
+  });
   const parts = [];
   async function add(id, type, value) {
     parts.push((await H.pack({id, type, value})).blob);
@@ -26,8 +30,8 @@ async function ownerFixture(size) {
     bytes: bytes.length, targets: ids.slice(-128), names};
 }
 
-async function runProbe({file, targets, names, samples, warmup}) {
-  const result = [], call = (name, args = {}) => frameAI.call(name, args);
+export async function measureOwners({file, targets, names, samples, warmup}, call = (name, args = {}) => frameAI.call(name, args)) {
+  const result = [];
   const check = (ok, message) => { if (!ok) throw Error(message); };
   async function sample(label, operation, args, verify) {
     const values = [];
@@ -81,7 +85,7 @@ export async function authorOwnerCosts(page) {
     viewport: page.viewportSize(), browser: page.context().browser().version(),
     core: await page.evaluate(() => frameWasm.coreSourceId)}];
   console.log('Measuring Unicode field responses and sparse references');
-  for (const row of await page.evaluate(runProbe, {...setup, ...options})) {
+  for (const row of await page.evaluate(measureOwners, {...setup, ...options})) {
     console.log(row.name, 'p50/p95/max ms', row.p50, row.p95, row.max);
     checks.push(row);
   }
@@ -89,7 +93,17 @@ export async function authorOwnerCosts(page) {
 }
 
 if (isMainModule(import.meta.url)) {
-  await runBrowserSuite('author-owner-cost-browser', [
+  if (process.argv.includes('--desktop')) {
+    assert.ok(process.argv.includes('--headless'));
+    const {desktopHost} = await import('./ungroup-baseline-hosts.mjs');
+    const host = await desktopHost(process.cwd());
+    try {
+      console.log(host.adapter, (await host.call('diagnostics.frame')).coreSourceId);
+      const setup = await ownerFixture(10000, process.argv.includes('--first-byte'));
+      for (const row of await measureOwners({...setup, samples:20, warmup:3},host.call))
+        console.log(row.name, 'p50/p95/max ms including pipe', row.p50, row.p95, row.max);
+    } finally { await host.close(); }
+  } else await runBrowserSuite('author-owner-cost-browser', [
     {id: 'authorOwnerCosts', run: authorOwnerCosts}
   ], {cli: true, headless: true});
 }
