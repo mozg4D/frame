@@ -285,14 +285,21 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
     edges = {namespace + name for name in ('cadEdgeSamples', 'organicEdgeSamples')}
     origin = namespace + 'controlOrigin'
     begin, update = 'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update'
-    dispatch = 'frame::render::Dx12SplinePatchGenerator::recordPreview'
+    # MSVC folds the two short preview wrappers into draw. Require the
+    # initiating gesture, the renderer's range setup and the emitting body.
+    start = 'frame::render::VisBufRenderer::beginSplinePreview'
+    entry = 'frame::app::SplineDragPreview::draw'
+    dispatch = 'frame::render::Dx12SplinePatchGenerator::recordPlan'
+    preview = 'frame::render::Dx12SplinePatchGenerator::recordPreview'
     names = ['frame_wasm_fast_patch_' + op + '_v1' for op in ('jobs', 'edge', 'origin')]
-    if ({'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp'} - objects
-            or {begin, update, dispatch, origin} - pc or origin not in web
+    if ({'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
+         'visbuf_renderer.cpp', 'main.cpp'} - objects
+            or {begin, update, start, entry, dispatch, origin} - pc or origin not in web
             or edges - (web & pc) or set(names) - linked):
         raise ValueError('Missing patch control link evidence')
     jobs = namespace + 'IncidentJobs::addCell'
-    return dict(patchIncidence=dict(implementation=jobs, desktop=begin, dispatch=dispatch, wasmExport=names[0],
+    return dict(patchIncidence=dict(implementation=jobs, desktop=begin, renderer=start, entry=entry,
+                                    dispatch=dispatch, previewStandalone=preview in pc, wasmExport=names[0],
                                     desktopStandalone=jobs in pc, wasmStandalone=jobs in web),
                 patchSampling=dict(implementation=sorted(edges), desktop=update, wasmExport=names[1]),
                 patchOrigin=dict(implementation=origin, wasmExport=names[2]))

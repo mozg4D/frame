@@ -276,11 +276,17 @@ class InventoryTests(unittest.TestCase):
     def test_patch_control_owners(self):
         calculators = {'frame::fast_patch::' + name for name in ('cadEdgeSamples', 'organicEdgeSamples', 'controlOrigin')}
         pc = calculators | {'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update',
-                            'frame::render::Dx12SplinePatchGenerator::recordPreview'}
-        objects = {'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp'}
+                            'frame::render::VisBufRenderer::beginSplinePreview', 'frame::app::SplineDragPreview::draw',
+                            'frame::render::Dx12SplinePatchGenerator::recordPlan'}
+        objects = {'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
+                   'visbuf_renderer.cpp', 'main.cpp'}
         abi = {'frame_wasm_fast_patch_' + name + '_v1' for name in ('jobs', 'edge', 'origin')}
         args = [pc, calculators, objects, abi, abi, abi]
-        self.assertEqual(set(require_patch_drag_links(*args)), {'patchIncidence', 'patchSampling', 'patchOrigin'})
+        proof = require_patch_drag_links(*args)
+        self.assertEqual(set(proof), {'patchIncidence', 'patchSampling', 'patchOrigin'})
+        self.assertFalse(proof['patchIncidence']['previewStandalone'])
+        standalone = pc | {'frame::render::Dx12SplinePatchGenerator::recordPreview'}
+        self.assertTrue(require_patch_drag_links(standalone, *args[1:])['patchIncidence']['previewStandalone'])
         for i, names in enumerate(args):
             for name in names:
                 with self.assertRaisesRegex(ValueError, 'patch control'):

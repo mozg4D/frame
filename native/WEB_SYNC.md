@@ -2,6 +2,20 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3an resident spline gestures and shared patch controls
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/f2853903bff2fb4739bc17968ee10485671ab4f2) · [Evidence](evidence/U3an.json) · Source `efd13bd0` · Version `2026 28 dec 08:46` · Core `6ea8d8dd61fc0182c45b061eaf27d70cef3de9eb1d00ea6b397af740e243a4a1`
+
+Both hosts use the same C++ incident ranges, edge resampling and local origin rule. A prior desktop splice on two compatible cages dropped half the triangles. That splice is gone. Multiple inputs, changing dependencies and unsupported layouts use a canonical solve. Eligible held edits keep the original boundaries, update incident aliases in the live vertex buffer and suspend culling for affected bounds. The hosts own GPU dispatch and settlement. Release restores the canonical plan. Cancellation restores the exact previous bytes.
+
+On WebGPU a coalesced pointer move can now submit within the same animation frame. In ABBA runs with 96 trusted pointer events per version on 2,304 cells, the median from input to geometry submission fell from 18.5 to 3.3 ms and p95 from 18.8 to 4.3 ms. CPU medians were 1.8 and 1.7 ms, GPU medians 0.266 ms each. A further 48 events on the final WASM confirmed 3.3/4.3 ms. Each event touched four edges and four cells. Only the dragged point changed. Keyboard Undo, Redo and HASH reopen restored the expected coordinates.
+
+Offscreen DX12 at 640 × 360 exercised the gizmo on 64 cubes at 10 km. CAD updated 108 of 13,824 aliases and Organic 243 of 31,104. Readback found no error in tested positions or changes outside the chosen rows or to metadata. First submissions took 1.004/0.479 ms. The following 24 moves per mode measured 0.234/0.209 ms median and 0.285/0.439 ms p95 including ring waits. A separate 2,304-cell CPU setup probe measured 194.937 ms cold and 0.294 ms with a retained 2,365,600-byte layout. Eviction from the 8 MiB cache can still incur the cold cost.
+
+On the 500k instance orbit, 40 warmed frames measured 1.700/1.690 ms CPU/GPU medians and 6.482/6.396 ms p95. The second depth pyramid pass took 4.848 ms in an earlier isolated frame and at most 0.127 ms in the series. The cause of the remaining latency spikes is open. Measurements exclude physical input and presentation.
+
+Application JS fell by 1,002 bytes and desktop C++ by 1,562. Shared C++ grew by 5,411, headers by 6,941 and the WASM adapter by 3,775. WASM, EXE and standalone HTML grew by 4,376, 17,421 and 2,360 bytes respectively. Eight Windows suites passed 69,364 assertions. All 32 inventory tests passed. Coverage is 44 single implementations, 34 partial, 6 separate, 7 adapters and 109 retired paths. The desktop link map retains the gesture entry, range preparation and command recorder. The preview wrapper and incident tiler have no standalone desktop symbols. No DPR 2 or full suite.
+
 ## U3am detached wheel anchors and assembly navigation
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/4c2191eb61be5642fc60db14a02e4a4cd97e9a1c) · [Evidence](evidence/U3am.json) · Source `8a454eec` · Version `2026 28 dec 08:22` · Core `69ba5a8a69bc20fdcc879c4b827ac09b8d67e64eb11fd9207fbc29e1a8c0d5a6`

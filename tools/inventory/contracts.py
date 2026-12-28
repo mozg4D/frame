@@ -566,7 +566,9 @@ def public_rows(scan, sources, registry):
         'Choose a local origin before packing Float32 vertices for small features and large distant parts.', 'U3', 'shared')
     add('Spline control drag', 'host input, mesh updates and settlement',
         locate(sources, APP, 'splinePreview.hold(', 'splinePreview.draw(') +
-        locate(sources, 'render/gpu_spline_patch.cpp', 'Dx12SplinePatchGenerator::recordPreview(') +
+        locate(sources, 'app_frame/viewport_tools.hpp', 'renderer.beginSplinePreview(', 'renderer.drawSplinePreview(') +
+        locate(sources, 'render/visbuf_renderer.cpp', 'generator.recordPreview(') +
+        locate(sources, 'render/gpu_spline_patch.cpp', 'Dx12SplinePatchGenerator::recordPreview(', 'recordPlan(cmd, drag.plan') +
         locate(sources, WEB, 'function packIncidentControls(', 'function dispatchFastPatchLod(', 'function finishTransform('),
         'Hosts own gesture latching, eligibility, GPU dispatch, normal updates and history.', 'U3')
     add('view.set', 'portable patch detail',
