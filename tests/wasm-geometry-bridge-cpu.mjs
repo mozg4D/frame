@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
 import {isMainModule, printSuiteResult} from './test-policy.mjs';
 import {createActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 
@@ -41,6 +42,7 @@ async function allocatorProbe() {
 // Exercise the shipped editor bridge, including the serialized worker factory.
 export async function wasmGeometryBridgeCPU() {
   const core = await loadActualBrowserFrameWasmCore(), checks = [];
+  const loader = await loadFrameWasm(core.compiledModule());
   const check = name => checks.push({name, pass: true});
   const a = {
     id: 'AΩ', occurrenceId: 'AΩ#2',
@@ -54,6 +56,7 @@ export async function wasmGeometryBridgeCPU() {
   const options = {direction: [0,1,0], travelMin: 1, travelMax: 10, clearanceMargin: 1, tolerance: 1e-5};
   const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-5, String(value));
   const gap = core.clearanceClosest([a], [b], {shiftA: [0,1,0]});
+  assert.deepEqual(loader.clearanceClosest([a], [b], {shiftA: [0,1,0]}), gap);
   assert.ok(gap.valid && !gap.intersecting && gap.pairsChecked === 1);
   near(gap.distance, 3.5);
   near(gap.pointA[1], 1);
@@ -61,6 +64,7 @@ export async function wasmGeometryBridgeCPU() {
   assert.deepEqual([gap.idA, gap.idB, gap.occurrenceA, gap.occurrenceB], [a.id, b.id, a.occurrenceId, b.id]);
   check('Closest points preserve shifted subarrays, scale, Unicode and occurrence identity');
   const sweep = core.clearanceSwept([a], [b], options);
+  assert.deepEqual(loader.clearanceSwept([a], [b], options), sweep);
   assert.ok(sweep.valid && !sweep.clear && sweep.firstContact.hit && sweep.minClearance.hit);
   assert.deepEqual([sweep.travelMin, sweep.travelMax, sweep.clearanceMargin], [1, 10, 1]);
   near(sweep.firstContact.travel, 3.5);
@@ -193,6 +197,24 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(worker.earcut2D([0,0, 1,0, 1,1, 0,1]).length, 6);
   assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
   check('Spline worker triangulates independently of the editor-only clearance adapters');
+  for (const [kind, params, faces] of [
+    ['cube', {'size x': 40, 'size y': 40, 'size z': 40}, 6],
+    ['sphere', {diameter: 100}, 8],
+  ]) {
+    const cage = core.paramSolidCage(kind, params).data;
+    const cell = core.resolveCage(cage).fills[0];
+    const expected = core.buildSplineCell(cage, cell, 10).report;
+    assert.equal(expected.builder === 'frame-planar', kind === 'cube');
+    assert.ok(expected.triangles > 0);
+    for (const bridge of [core, loader, worker]) {
+      const {fillReports, triangles} = bridge.buildSplineSurface(cage, {angle: 10}).report;
+      assert.equal(fillReports.length, faces);
+      assert.equal(fillReports.reduce((n, r) => n + r.triangles, 0), triangles);
+      assert.deepEqual(fillReports[0], expected);
+      assert.deepEqual(bridge.buildSplineCell(cage, cell, 10).report, expected);
+    }
+    check(kind + ' reports agree for single cells and complete surfaces in the editor, loader and worker');
+  }
   return {pass: true, checks};
 }
 
