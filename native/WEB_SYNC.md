@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ap Instance source history
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/94387b59b0dc49134a1510c4065d5ed159c044ac) · [Evidence](evidence/U3ap.json) · Source `5f4409ef` · Version `2026 28 dec 10:08` · Core `62eb9ec001d17a4976b97bda8e7a92a59cb93474c37189e42164bef2c93ccf44`
+
+The portable editor checks the live Object GUID and chooses the opposite endpoint. Desktop projects repeated writes in transaction order. The web journal keeps a 48-byte edit and editor context. With no dependent generators or plugin hooks it updates one HASH payload and publishes replicas. File transitions and compound web edits retain their resource snapshots. Rejected UI history used to reset the field epoch and file revision. Eighteen stale browser cases now preserve both on repeated refusal and replay after repair.
+
+In ABBA runs on 10,000 groups with two cubes and two nested Instances, the PWA median for a source change fell from 603.050 to 30.484 ms, Undo from 807.515 to 53.338 and Redo from 807.249 to 48.059. The new p95 values were 32.080, 55.054 and 56.806 ms over 24 calls each. Desktop medians moved from 0.326/0.368/0.367 to 0.308/0.356/0.359 ms. Compare each host to itself because their transports differ. Twelve retained edits fell from 19,180,548 to 2,592 bytes on web and from 125,928 to 48,192 on desktop. Steady GPU frame medians were 0.070 to 0.071 ms on web and 0.149 to 0.148 on desktop.
+
+Three native suites passed 3,326 assertions. Real browser input covered drop, Escape, clear, history and shared GPU buffers. The U3ao portable CI failure came from an isolated plugin test always accepting references. The fixture now uses shipped WASM and checks rejected writes. A stale draw expectation reproduced on U3ao. One draw packs 1,000 exact copies and a separate 255-copy case checks the bundle fallback.
+
+Application JS grew by 4,963 bytes, common C++ by 2,979, desktop C++ by 1,246, headers by 334 and the WASM adapter by 537. WASM, EXE and standalone HTML grew by 227, 7,545 and 1,872 bytes. The register has 46 shared, 34 partial, 5 separate and 7 adapter entries, with 114 retired paths.
+
 ## U3ao shared replica dependencies
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/3896bb925761326e3237e192907212391975a150) · [Evidence](evidence/U3ao.json) · Source `f30aa486` · Version `2026 28 dec 09:43` · Core `2b218f6f1216bd3c94ade34290f011e932139544b652e67ee2831e2a9ea50099`
