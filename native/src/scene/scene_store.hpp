@@ -2,6 +2,7 @@
 
 #include "core/job_system.hpp"
 #include "editor/position.hpp"
+#include "editor/history_journal.hpp"
 #include "editor/parent_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/scene_frame.hpp"
@@ -1342,7 +1343,7 @@ public:
     struct UndoMark {
         u64 seq = 0u;
     };
-    UndoMark undoMark() const noexcept { return UndoMark{nextHistorySeq_}; }
+    UndoMark undoMark() const noexcept { return UndoMark{history_.mark()}; }
     Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
     bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
@@ -1350,7 +1351,7 @@ public:
     void coalesceUndoEntriesSince(UndoMark mark, std::string label);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
     bool beginAtomicBatch(size_t calls, u64 byteLimit = kMaxHistoryBytes);
-    bool atomicBatchFailed() const { return atomic_.failed; }
+    bool atomicBatchFailed() const { return history_.failed; }
     bool commitAtomicBatch();
     bool rollbackAtomicBatch();
     bool undo();
@@ -1358,17 +1359,15 @@ public:
     void clearHistory();
     u64  historyReplayRevision() const { return historyReplayRevision_; }
     const std::string& lastHistoryReplayAction() const { return lastHistoryReplayAction_; }
-    u32  undoDepth() const { return static_cast<u32>(undoStack_.size()); }
-    u32  redoDepth() const { return static_cast<u32>(redoStack_.size()); }
+    u32  undoDepth() const { return static_cast<u32>(history_.depth(true)); }
+    u32  redoDepth() const { return static_cast<u32>(history_.depth(false)); }
     u64  historyBytes() const {
-        return historyBytes_ + atomic_.selection.capacity() * sizeof(Guid128) +
-                               (atomic_.entries.capacity() - atomic_.entries.size()) * sizeof(HistoryEntry) +
-                               historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef) +
-                               ((undoStack_.capacity() - undoStack_.size()) +
-                                (redoStack_.capacity() - redoStack_.size())) * sizeof(HistoryEntry);
+        return historyBytes_ + batchSelection_.ordered.capacity() * sizeof(Guid128) +
+                               history_.unused() * sizeof(HistoryEntry) +
+                               historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef);
     }
-    std::string lastUndoLabel() const { return undoStack_.empty() ? std::string{} : undoStack_.back().label; }
-    std::string lastRedoLabel() const { return redoStack_.empty() ? std::string{} : redoStack_.back().label; }
+    std::string lastUndoLabel() const { const auto* e = history_.head(true); return e ? e->label : std::string{}; }
+    std::string lastRedoLabel() const { const auto* e = history_.head(false); return e ? e->label : std::string{}; }
 
     // Accessors by dense index (SoA hot arrays)
     const std::vector<EntityId>&         entityIds() const { return entityIds_; }
@@ -1851,8 +1850,7 @@ private:
     void adjustHistoryMeshCustomRef(u32 mi, bool retain);
     void adjustHistoryMeshLeases(const HistoryEntry& entry, bool retain);
 
-    std::vector<HistoryEntry> undoStack_;
-    std::vector<HistoryEntry> redoStack_;
+    editor::HistoryJournal<HistoryEntry> history_;
     u64 historyBytes_ = 0;
     struct HistoryTextureRef {
         Guid128 guid{};
@@ -1860,17 +1858,9 @@ private:
     };
     std::vector<HistoryTextureRef> historyTextureRefs_;
     u64 historyTextureBytes_ = 0;
-    struct AtomicBatch {
-        std::vector<HistoryEntry> entries;
-        std::vector<Guid128> selection;
-        Guid128 primary{};
-        u64 limit = 0;
-        bool active = false;
-        bool failed = false;
-    } atomic_;
+    HistorySelection batchSelection_;
     u64 historyEvictionRevision_ = 1;
     u64 historyReplayRevision_   = 0;
-    u64 nextHistorySeq_          = 1;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;
     static constexpr u64    kMaxHistoryBytes = 256ull * 1024ull * 1024ull;

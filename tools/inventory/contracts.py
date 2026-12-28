@@ -467,13 +467,27 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentWrites(', 'function publishParentWrites('),
         'Check the live source link and publish the chosen GUID and local frame on edit, replay and rollback.',
         'U2.2', 'shared')
-    add('edit.history', 'portable replay order',
-        locate(sources, 'editor/command_service.cpp', 'ReplayOrder replayOrder(', 'bool indexHistory(') +
-        locate(sources, 'scene/scene_history.cpp', 'const auto replay = editor::replayOrder(', 'projection.accept(entry.ops[replay.index(i)]', 'entry.ops[steps.index(i)]', 'const auto rollback = editor::replayOrder(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_order_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_history_order_v1(', 'function historySchedule(', 'function prepareHistoryReplay(', 'async function transferHistory('),
-        'Choose the current transaction and its direction once. Admit and apply the same record sequence. Hosts retain their storage.',
-        'U2.2', 'shared')
+    for name in ('edit.history', 'api.batch'):
+        add(name, 'portable transaction journal',
+            locate(sources, 'editor/history_journal.hpp', 'class HistoryJournal {', 'bool begin(', 'uint64_t append(',
+                   'void combine(', 'ReplayOrder plan(', 'bool complete(', 'void retire(') +
+            locate(sources, 'editor/command_service.cpp', 'ReplayOrder replayOrder(') +
+            locate(sources, 'scene/scene_store.hpp', 'editor::HistoryJournal<HistoryEntry> history_') +
+            locate(sources, 'scene/scene_history.cpp', 'history_.begin(', 'history_.append(', 'history_.combine(',
+                   'history_.rollback()', 'history_.plan(isUndo)', 'history_.complete(isUndo, entry.seq)',
+                   'projection.accept(entry.ops[replay.index(i)]', 'entry.ops[steps.index(i)]') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::HistoryJournal<ResourceHistory>',
+                   'frame_wasm_journal_v1(', 'journal.combine(combined)', 'journal.complete(') +
+            locate(sources, WEB, 'ex.frame_wasm_journal_v1(', 'journal.begin(plans.length)', 'journal.commit()',
+                   'function prepareHistoryReplay(', 'async function transferHistory(', 'journal.complete(back,steps.serial)',
+                   'FrameWasmCore.journal.status()'),
+            'Assign ordered transaction IDs, stage batches, select and move complete ranges, preserve Redo on rollback '
+            'and expose branch status. Hosts retain their inverse payloads.', 'U3', 'shared')
+    add('edit.history', 'host inverse payloads and resource accounting',
+        locate(sources, WEB, 'async function frameUndoUI(', 'function trimMetadataHistory(',
+               'function reserveArchiveBytes(', 'async function undoGeometryEdit(') +
+        locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::applyHistoryOp(', 'void SceneStore::enforceHistoryBudget('),
+        'Unify creation and application of inverses and resource charging. Retain actual device transfers on each host.', 'U3')
     add('edit.history', 'portable history retention',
         locate(sources, 'editor/command_service.cpp', 'HistoryCut historyCut(') +
         locate(sources, 'scene/scene_history.cpp', 'const auto cut = editor::historyCut(', 'if (editor::historyCut({1, 1}') +
@@ -584,7 +598,7 @@ def public_rows(scan, sources, registry):
     add('spline.tangents', 'host tangent selection and publication',
         locate(sources, WEB, 'function tangentVertices()', 'function menuItems(vertices = tangentVertices())') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'using Mode = spline_edit::TangentMode;'),
-        'Reconcile selection resolution, live preview and the two history journals.', 'U4')
+        'Reconcile selection resolution, live preview and inverse payload installation.', 'U4')
     add('Spline handle drag', 'portable tangent transport',
         locate(sources, spline, 'TangentCarry::TangentCarry(', 'Vec3d TangentCarry::apply(') +
         locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +
@@ -944,7 +958,7 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding&65535]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
-    add('api.batch', 'host result traversal, command execution and journal replay',
+    add('api.batch', 'host result traversal, command execution and payload replay',
         locate(sources, WEB, 'function batchReference(', 'const plans=preflightBatch(a);', 'context.finishBatch(rolledBack)',
                'savedUIRedo = globalThis.frameSwapUIRedo(null)') +
         locate(sources, BRIDGE, 'CommandResult bindBatchRefs(', 'commandInputSchema(toolName, legacy)',

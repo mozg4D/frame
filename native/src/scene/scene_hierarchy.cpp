@@ -1918,8 +1918,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     const u64 minEntryBytes = compactCount * sizeof(CompactMeshDeleteRecord) +
                               fullCount * sizeof(HistoryOp) +
                               (compactCount > 0u ? sizeof(HistoryOp) : 0ull);
-    if (atomic_.active && minEntryBytes > atomic_.limit - std::min(atomic_.limit, historyBytes())) {
-        atomic_.failed = true;
+    if (history_.recording() && minEntryBytes > history_.limit - std::min(history_.limit, historyBytes())) {
+        history_.failed = true;
         return false;
     }
     TransformDeltaEntry freezeDelta{};

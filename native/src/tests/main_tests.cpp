@@ -24445,29 +24445,51 @@ static void testReplayAdmission(JobSystem& jobs) {
     for (const bool undo : {false, true}) {
         const auto empty = editor::replayOrder(0, undo);
         CHECK(!empty.count, "An empty branch has no replay steps");
-        constexpr double base = 4294967296.;
-        std::array<editor::HistoryKey, 5> keys = {{
-            {base + 1, 0}, {base + 4, 9}, {base + 2, 9}, {base + 5, 0}, {base + 3, 9}}};
-        if (undo) {
-            std::swap(keys[0], keys[1]);
-            std::swap(keys[2], keys[3]);
+        // A staged batch owns one ordered range. Rollback never has to
+        // reconstruct order by sorting independent metadata and UI lists.
+        struct Entry { u64 seq = 0; std::vector<u64> ops; };
+        constexpr u64 base = 1ull << 42;
+        editor::HistoryJournal<Entry> journal(base + 1);
+        size_t discarded = 0;
+        auto record = [&](u64 key) {
+            return journal.append({0, {key}}, [&](const auto& rows) { discarded += rows.size(); });
+        };
+        CHECK(record(1) == base + 1, "A document serial is exact above 32 bits");
+        CHECK(journal.begin(3, 4096, 0), "Enter the common journal");
+        for (u64 n = 2; n <= 4; ++n) CHECK(record(n) == base + n, "Ordered payload identity");
+        CHECK(!journal.begin(1, 4096, 0) && !journal.plan(true).count, "No nested batch or intervening Undo");
+        CHECK(!journal.prepareCommit(4095, 2) && journal.pending().size() == 3, "Failed growth keeps all inverses");
+        CHECK(journal.prepareCommit(100, 3 * sizeof(u64)), "Admit complete batch");
+        Entry tx;
+        tx.ops.reserve(3);
+        journal.combine(tx);
+        CHECK(journal.append(std::move(tx), [](const auto&) {}) == base + 2, "The group retains its first serial");
+        if (!undo) {
+            journal.reserveInverse(true);
+            CHECK(journal.complete(true, base + 2), "Prepare Redo");
         }
-        std::array<uint32_t, 5> index{};
-        const auto first = editor::replayOrder(keys.size(), undo, keys, index, 2, 2);
-        CHECK(first.count == 1 && keys[index[first.index(0)]].sequence == base + (undo ? 5 : 1),
-              "The next ungrouped action precedes the compound transaction");
-        std::array<editor::HistoryKey, 3> mixed = {{{base + 4, 9}, {base + 2, 9}, {base + 3, 9}}};
-        auto scratch = std::span(index).first(3);
-        const auto sparse = editor::replayOrder(3, undo, mixed, scratch, 1, 1);
-        const auto contiguous = editor::replayOrder(3, undo);
-        CHECK(sparse.count == 3 && contiguous.count == 3, "Each member of a three-journal entry transfers once");
-        for (size_t i = 0; i < 3; ++i)
-            CHECK(mixed[index[sparse.index(i)]].sequence == base + 2 + contiguous.index(i),
-                  "The dense entry and three sparse journals visit the same authored ordinal");
-        mixed[2].group = 12;
-        CHECK(!editor::replayOrder(3, undo, mixed, scratch, 1, 1).count, "Reject split transactions");
-        mixed[2] = mixed[0];
-        CHECK(!editor::replayOrder(3, undo, mixed, scratch, 1, 1).count, "Reject ambiguous serials");
+        const auto order = journal.plan(undo);
+        CHECK(order.count == 3 && !journal.plan(undo, 4).count, "Reject split or excessive recovery");
+        for (size_t n = 0; n < 3; ++n)
+            CHECK(journal.head(undo)->ops[order.index(n)] == (undo ? 4 - n : 2 + n), "Visit each operation once");
+        for (size_t prefix = 1; prefix <= order.count; ++prefix) {
+            const auto recover = journal.plan(undo, prefix);
+            CHECK(recover.count == prefix, "Recover the exact moved prefix");
+            for (size_t n = 0; n < prefix; ++n)
+                CHECK(recover.index(n) == order.index(prefix - 1 - n), "Recover in reverse order");
+        }
+        journal.reserveInverse(undo);
+        CHECK(!journal.complete(undo, base + 3) && journal.depth(undo) == (undo ? 2u : 1u), "Reject stale transfer");
+        CHECK(journal.complete(undo, base + 2), "Publish a complete transaction");
+        CHECK(!journal.complete(undo, base + 2), "Do not transfer twice");
+        CHECK(journal.begin(1, 4096, 0), "Stage a cancelled edit");
+        record(5);
+        CHECK(journal.rollback().count == 1, "Rollback sees all staged edits");
+        journal.close();
+        CHECK(journal.depth(false) == (undo ? 1u : 0u) && !discarded, "Rollback preserves Redo");
+        CHECK(record(6) == base + 6 && discarded == (undo ? 1u : 0u), "Release displaced Redo on publish");
+        journal.clear();
+        CHECK(!journal.head(true) && !journal.head(false) && record(7) == base + 7, "Clear cannot recycle a stale key");
     }
     for (bool redo : {false, true}) for (std::string_view mode : {"single", "positions", "first", "last"}) {
         SceneStore doc;

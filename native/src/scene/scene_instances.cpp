@@ -53,7 +53,7 @@ bool SceneStore::localizeInstances(std::span<const EntityId> ids, const std::fun
 
     // Retain the pending Redo branch and all provisional identities until
     // the last placement has succeeded. A surrounding api.batch owns rollback.
-    const bool ownBatch = !atomic_.active;
+    const bool ownBatch = !history_.recording();
     if (ownBatch && !beginAtomicBatch(roots.size() + 1u)) return false;
     for (EntityId id : roots) {
         if (!unpack(id) || atomicBatchFailed()) {

@@ -413,41 +413,94 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports.frame_wasm_history_cut_v1(1,0,0,0,1,n,1),-2147483648);
   });
 
-  await check('History order, split journals, invalid serials and exact sequence IDs above 32 bits', async () => {
-    const core=await loadActualBrowserFrameWasmCore();
-    const base=2**42;
+  await check('One journal owns staging, order, transfer identity and cancellation across all resource layouts', async () => {
+    const {journal:j}=await loadActualBrowserFrameWasmCore(),raw=api.exports.frame_wasm_journal_v1;
+    const labels=['UI','Transform','Geometry'];
+    const status=()=>{const s=j.status();return [s.undoDepth,s.redoDepth,s.lastUndo,s.lastRedo];};
+    const conflict=fn=>assert.throws(fn,{code:'HISTORY_CONFLICT'});
     let cases=0;
-    for(const back of [false,true])for(let value=0;value<3**6;value++){
-      // Each disjoint journal owns its run top first. Compare the exact
-      // references returned by WASM against an independent flat timeline.
-      const steps=Array.from({length:6},(_,i)=>({
-        sequence:base+i+1,group:i===0||i===5?0:base+7,kind:Math.floor(value/3**i)%3
-      }));
-      if(back)steps.reverse();
-      for(const slice of [steps,steps.slice(1),steps.slice(1,5)]){
-        const lanes=[0,1,2].map(k=>slice.filter(s=>s.kind===k));
-        const result=core.historyOrder(back,lanes.flat(),lanes[0].length,lanes[1].length);
-        const expected=slice[0].group?slice.filter(s=>s.group===slice[0].group):slice.slice(0,1);
-        assert.equal(result.length,expected.length);
-        result.forEach((step,i)=>assert.equal(step,expected[i]));
-        ++cases;
+    for(let value=0;value<3**6;value++){
+      j.clear();
+      const steps=Array.from({length:6},(_,i)=>{
+        const label=labels[Math.floor(value/3**i)%3];
+        if(i===1)j.begin(4);
+        const sequence=j.record(label);
+        if(i===4)assert.equal(j.commit(),4);
+        return {sequence,label};
+      });
+      assert.deepEqual(status(),[3,0,steps[5].label,'']);
+      for(const back of [true,false]){
+        const rows=back?[...steps].reverse():steps;
+        for(const expected of [rows.slice(0,1),rows.slice(1,5),rows.slice(5)]){
+          const plan=j.plan(back);
+          assert.equal(plan.length,expected.length);
+          plan.forEach(({sequence,kind,group},i)=>{
+            const item=expected[i];
+            assert.equal(sequence,item.sequence);
+            assert.equal(kind,item.label==='UI'?'ui':back&&item.label==='Geometry'?'geometry':'metadata');
+            assert.equal(group,expected.length>1?steps[1].sequence:0);
+          });
+          const original=status();
+          assert.equal(original[back?2:3],expected.length>1?'Atomic Batch':expected[0].label);
+          conflict(()=>j.complete(!back,plan.serial));
+          conflict(()=>j.complete(back,plan.serial+1));
+          conflict(()=>j.plan(back,plan.length+1));
+          for(let n=1;n<=plan.length;n++){
+            const restore=j.plan(back,n);
+            assert.deepEqual(Array.from(restore,s=>s.sequence),expected.slice(0,n).reverse().map(s=>s.sequence));
+            for(let i=0;i<n;i++)if(expected[n-1-i].label==='Geometry')
+              assert.equal(restore[i].kind,back?'metadata':'geometry');
+          }
+          assert.deepEqual(status(),original);
+          j.complete(back,plan.serial);
+          conflict(()=>j.complete(back,plan.serial));
+          ++cases;
+        }
       }
     }
     assert.equal(cases,4374);
-    const order=api.exports.frame_wasm_history_order_v1,end=api.memory.buffer.byteLength;
-    for(const [ptr,n,undo] of [[0,1,0],[end-16,1,1],[end-32,0xffffffff,1],[end-31,1,0],[end-32,1,2]])
-      assert.equal(order(ptr,n,1,0,undo),0);
-    for(const seq of [0,-1,NaN,Infinity,1.5,2**53]){
-      assert.throws(()=>core.historyOrder(true,[{sequence:seq,group:0}],1,0),{code:'HISTORY_CONFLICT'});
-      assert.throws(()=>core.historyOrder(false,[{sequence:1,group:seq===0?-1:seq}],0,1),{code:'HISTORY_CONFLICT'});
+    for(const id of [-1,NaN,Infinity,1.5,2**53]){
+      assert.equal(raw(13,id,1),-1);
+      assert.equal(raw(12,id,0),-1);
     }
-    const row=(sequence,group=42)=>({sequence,group});
-    for(const back of [true,false]){
-      for(const [rows,ui,meta] of [
-        [[row(2),row(2)],1,1],[[row(1),row(2,1),row(3)],1,1],[[row(1)],1,1],
-        [back?[row(1),row(2)]:[row(2),row(1)],2,0]
-      ])assert.throws(()=>core.historyOrder(back,rows,ui,meta),{code:'HISTORY_CONFLICT'});
-    }
+    for(const args of [[0,0,2],[6,0,0],[6,1001,0],[7,0,0],[8,0,0],[9,0,0],[11,2**32,1],[12,0,1],[13,0,0],[99,0,0]])
+      assert.equal(raw(...args),-1);
+    j.clear();
+    const old=j.record('UI');
+    j.complete(true,j.plan(true).serial);
+    j.begin(1);
+    assert.equal(j.commit(),0);
+    assert.deepEqual(status(),[0,1,'','UI']);
+    j.begin(2);
+    const first=j.record('Copy'),second=j.record('UI');
+    assert.equal(j.pending(),2);
+    conflict(()=>j.begin(1));
+    conflict(()=>j.plan(false));
+    const rollback=j.plan(true);
+    assert.deepEqual(Array.from(rollback,s=>s.sequence),[second,first]);
+    conflict(()=>j.complete(true,rollback.serial));
+    j.cancel();
+    assert.deepEqual(status(),[0,1,'','UI']);
+    assert.equal(j.plan(false)[0].sequence,old);
+    const id=j.record('UI');
+    assert.ok(id>second);
+    assert.deepEqual(status(),[1,0,'UI','']);
+    j.record('UI');
+    assert.ok(j.join(id));
+    assert.equal(j.status().undoDepth,1);
+    const staged=j.plan(true).serial;
+    j.clear();
+    assert.ok(j.record('Position')>staged);
+    conflict(()=>j.complete(true,staged));
+    j.begin(3);
+    const keys=['UI','Copy','UI'].map(label=>j.record(label));
+    j.commit();
+    assert.equal(j.join(keys[1]),0);
+    j.complete(true,j.plan(true).serial);
+    assert.equal(j.keepRedo(),2);
+    assert.equal(j.retire(false,keys[1]),keys[0]);
+    assert.deepEqual(status(),[1,0,'Position','']);
+    j.clear();
   });
 
   await check('Group inspection, geometry propagation, indirect inputs, cycles and scratch bounds', async () => {

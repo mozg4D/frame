@@ -655,6 +655,20 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     return proof
 
 
+def require_journal_links(native, wasm, functions, exports, refs):
+    # These are distinct instantiations of the same header. Only qualify
+    # methods attached to the actual storage types in the shipping targets.
+    abi = 'frame_wasm_journal_v1'
+    desktop = sorted(set(re.findall(
+        r'^\s*\S+\s+\?(\w+)@\?\$HistoryJournal@UHistoryEntry@frame@@@editor@frame@@[^\n]*'
+        r' f [^\n]*frame_scene:scene_history\.cpp\.obj\s*$', native, re.M)))
+    web = sorted(set(re.findall(
+        r'^\d+:frame::editor::HistoryJournal<\(anonymous namespace\)::ResourceHistory>::(\w+)\(', wasm, re.M)))
+    if not desktop or not web or abi not in functions & set(exports) & refs:
+        raise ValueError('Missing document journal template or live ABI')
+    return dict(header='native/src/editor/history_journal.hpp', desktop=desktop, wasm=web, wasmExport=abi)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -853,6 +867,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    fieldsContract=fields_links,
                    authorContract=author_links,
                    authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),
+                   transactionJournal=require_journal_links(native, wasm, functions, exports, refs),
                    **require_transfer_links(pc, web, objects, functions, exports, refs, merge_helper=merge_helper),
                    rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web,
                                  restoreSlots=dict(desktopCaller=exchange, wasmExport=slot_abi,

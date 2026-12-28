@@ -24,8 +24,8 @@ u32 SceneStore::authorReplayLimit(Guid128 owner) const {
                     limit = std::min(limit, edit->inverseLimit);
         }
     };
-    include(undoStack_);
-    if (atomic_.active) include(atomic_.entries);
+    include(history_.branch(true));
+    if (history_.recording()) include(history_.pending());
     return limit;
 }
 
@@ -40,12 +40,11 @@ void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, Autho
 }
 
 void SceneStore::clearHistory() {
-    if (atomic_.active) { atomic_.failed = true; return; }
-    const bool hadEntries = !undoStack_.empty() || !redoStack_.empty();
-    for (const auto& entry : undoStack_) adjustHistoryTextureLeases(entry, false);
-    for (const auto& entry : redoStack_) adjustHistoryTextureLeases(entry, false);
-    std::vector<HistoryEntry>{}.swap(undoStack_);
-    std::vector<HistoryEntry>{}.swap(redoStack_);
+    if (history_.recording()) { history_.failed = true; return; }
+    const bool hadEntries = !history_.branch(true).empty() || !history_.branch(false).empty();
+    for (const auto& entry : history_.branch(true)) adjustHistoryTextureLeases(entry, false);
+    for (const auto& entry : history_.branch(false)) adjustHistoryTextureLeases(entry, false);
+    history_.clear();
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
     std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
     historyBytes_ = 0;
@@ -161,18 +160,9 @@ void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
 void SceneStore::commitHistory(HistoryEntry&& entry) {
     if (entry.ops.empty()) return;
     prepareHistoryTextureLeases(entry);
-    if (atomic_.active) {
-        // A producer may record several inverses per command. Keep even the
-        // first over-budget inverse until the dispatcher rolls the command back.
-        adjustHistoryTextureLeases(entry, true);
-        adjustHistoryMeshLeases(entry, true);
-        historyBytes_ += entry.approxBytes();
-        atomic_.entries.push_back(std::move(entry));
-        refreshHistoryTextureBytes();
-        enforceHistoryBudget();
-        return;
-    }
-    if (entry.approxBytes() > kMaxHistoryBytes) {
+    // Retain every staged inverse, including the edit that first exceeded
+    // the batch budget. The dispatcher will replay it before releasing it.
+    if (!history_.recording() && entry.approxBytes() > kMaxHistoryBytes) {
         // The edit itself has already succeeded. An unrecordable edit is a
         // history barrier, never permission to exceed the hard memory cap or
         // replay older entries across a state we cannot restore.
@@ -188,46 +178,41 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
 }
 
 void SceneStore::publishHistory(HistoryEntry&& entry) {
-    const bool hadRedo = !redoStack_.empty();
-    for (const auto& e : redoStack_) {
-        historyBytes_ -= std::min(historyBytes_, e.approxBytes());
-        adjustHistoryTextureLeases(e, false);
-        adjustHistoryMeshLeases(e, false);
-    }
-    std::vector<HistoryEntry>{}.swap(redoStack_);
-    if (hadRedo) ++historyEvictionRevision_;
-    if (entry.seq == 0u) entry.seq = nextHistorySeq_++;
     historyBytes_ += entry.approxBytes();
-    undoStack_.push_back(std::move(entry));
+    history_.append(std::move(entry), [&](const auto& discarded) {
+        for (const auto& e : discarded) {
+            historyBytes_ -= std::min(historyBytes_, e.approxBytes());
+            adjustHistoryTextureLeases(e, false);
+            adjustHistoryMeshLeases(e, false);
+        }
+        ++historyEvictionRevision_;
+    });
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
 }
 
 void SceneStore::coalesceUndoEntriesSince(UndoMark mark, std::string label) {
-    if (atomic_.active || mark.seq == 0u || undoStack_.size() < 2u) return;
-    auto it = std::lower_bound(undoStack_.begin(), undoStack_.end(), mark.seq,
-        [](const HistoryEntry& e, u64 s) { return e.seq < s; });
-    const size_t startIdx = static_cast<size_t>(std::distance(undoStack_.begin(), it));
-    if (undoStack_.size() <= startIdx + 1u) return;
+    const size_t startIdx = history_.since(mark.seq);
+    if (history_.depth(true) <= startIdx + 1u) return;
     coalesceUndoEntriesSince(static_cast<u32>(startIdx), std::move(label));
 }
 
 void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
-    if (atomic_.active || undoStack_.size() <= static_cast<size_t>(startDepth) + 1u) return;
+    if (history_.recording() || history_.branch(true).size() <= static_cast<size_t>(startDepth) + 1u) return;
     HistoryEntry combined{};
     combined.label = std::move(label);
-    combined.seq   = undoStack_[startDepth].seq;
+    combined.seq   = history_.branch(true)[startDepth].seq;
     std::vector<HistoryEntry> absorbed;
-    absorbed.reserve(undoStack_.size() - startDepth);
+    absorbed.reserve(history_.branch(true).size() - startDepth);
     u64 absorbedBytes = 0u;
-    for (size_t i = startDepth; i < undoStack_.size(); ++i) {
-        auto& e = undoStack_[i];
+    for (size_t i = startDepth; i < history_.branch(true).size(); ++i) {
+        auto& e = history_.branch(true)[i];
         absorbedBytes += e.approxBytes();
         combined.hasAuthor |= e.hasAuthor;
         for (auto& op : e.ops) combined.ops.push_back(std::move(op));
         absorbed.push_back(std::move(e));
     }
-    undoStack_.resize(startDepth);
+    history_.branch(true).resize(startDepth);
 
     // Acquire combined texture leases BEFORE releasing absorbed entries' leases (C-19),
     // otherwise history-only textures whose refcount temporarily hits 0 get wiped immediately!
@@ -252,33 +237,31 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
 }
 
 bool SceneStore::beginAtomicBatch(size_t calls, u64 byteLimit) {
-    if (atomic_.active || historyReplay_) return false;
+    if (history_.recording() || historyReplay_) return false;
     const auto limit = std::min(byteLimit, kMaxHistoryBytes);
     const auto used = historyBytes();
     if (used > limit || calls > (limit - used) / sizeof(HistoryEntry)) return false;
-    AtomicBatch batch;
-    batch.limit = limit;
+    HistorySelection selection;
 #if defined(__cpp_exceptions)
     try {
 #endif
         const auto selected = selectionOrder();
         if (selected.size() > (limit - used - calls * sizeof(HistoryEntry)) / sizeof(Guid128)) return false;
-        batch.selection.reserve(selected.size());
-        for (const auto id : selected) batch.selection.push_back(guids_[handles_.toDense(id)]);
-        if (isAlive(primarySelected_)) batch.primary = guids_[handles_.toDense(primarySelected_)];
-        batch.entries.reserve(calls);
+        selection.ordered.reserve(selected.size());
+        for (const auto id : selected) selection.ordered.push_back(guids_[handles_.toDense(id)]);
+        if (isAlive(primarySelected_)) selection.primary = guids_[handles_.toDense(primarySelected_)];
+        if (!history_.begin(calls, limit, used + selection.ordered.capacity() * sizeof(Guid128))) return false;
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return false; }
 #endif
-    batch.active = true;
-    atomic_ = std::move(batch);
+    batchSelection_ = std::move(selection);
     return true;
 }
 
 bool SceneStore::commitAtomicBatch() {
-    if (!atomic_.active || atomic_.failed) return false;
-    auto& entries = atomic_.entries;
-    if (entries.empty()) { atomic_ = {}; return true; }
+    if (!history_.recording() || history_.failed) return false;
+    auto& entries = history_.pending();
+    if (entries.empty()) { history_.close(); batchSelection_ = {}; return true; }
 
     HistoryEntry combined;
     combined.label = "Atomic Batch";
@@ -293,14 +276,10 @@ bool SceneStore::commitAtomicBatch() {
     // Reserve all merge scratch before moving any inverse. A single entry
     // transfers its vectors directly. The old Redo branch is still live.
     const u64 scratch = entries.size() == 1 ? 0 : ops * sizeof(HistoryOp) + leases * sizeof(Guid128);
-    const auto used = historyBytes();
-    const auto slots = undoStack_.capacity();
-    const auto extra = slots == undoStack_.size() ? std::max<size_t>(1, slots / 2) : 0;
-    if (used > atomic_.limit || scratch + extra * sizeof(HistoryEntry) > atomic_.limit - used) return false;
 #if defined(__cpp_exceptions)
     try {
 #endif
-        if (extra) undoStack_.reserve(slots + extra);
+        if (!history_.prepareCommit(historyBytes(), scratch)) return false;
         if (entries.size() > 1) {
             combined.ops.reserve(ops);
             combined.textureLeases.reserve(leases);
@@ -309,58 +288,58 @@ bool SceneStore::commitAtomicBatch() {
     } catch (const std::bad_alloc&) { return false; }
 #endif
     if (entries.size() == 1) {
-        combined.ops = std::move(entries.front().ops);
         combined.textureLeases = std::move(entries.front().textureLeases);
     } else {
         for (auto& entry : entries) {
-            for (auto& op : entry.ops) combined.ops.push_back(std::move(op));
             combined.textureLeases.insert(combined.textureLeases.end(), entry.textureLeases.begin(), entry.textureLeases.end());
         }
         // Transfer every lease (including repeated owners) with its reference
         // count. No image can be freed between staging and publication.
     }
     historyBytes_ -= std::min(historyBytes_, stagedBytes);
-    atomic_ = {};
+    history_.combine(combined);
+    batchSelection_ = {};
     publishHistory(std::move(combined));
     return true;
 }
 
 bool SceneStore::rollbackAtomicBatch() {
-    if (!atomic_.active) return false;
+    if (!history_.recording()) return false;
     u64 stagedBytes = 0;
-    for (const auto& entry : atomic_.entries) stagedBytes += entry.approxBytes();
+    for (const auto& entry : history_.pending()) stagedBytes += entry.approxBytes();
     bool restored = true;
-    const auto rollback = editor::replayOrder(atomic_.entries.size(), true);
+    const auto rollback = history_.rollback();
     for (size_t i = 0; i < rollback.count; ++i) {
-        auto& entry = atomic_.entries[rollback.index(i)];
+        auto& entry = history_.pending()[rollback.index(i)];
         if (!replayHistory(entry, editor::replayOrder(entry.ops.size(), true))) restored = false;
     }
-    std::vector<EntityId> selected(atomic_.selection.size());
+    std::vector<EntityId> selected(batchSelection_.ordered.size());
     EntityId focus;
-    if (editor::writeSelection({atomic_.selection, atomic_.primary}, std::span(selected), focus,
+    if (editor::writeSelection({batchSelection_.ordered, batchSelection_.primary}, std::span(selected), focus,
                                EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); }))
         setSelectionWithPrimary(selected, focus);
     else restored = false;
-    for (const auto& entry : atomic_.entries) {
+    for (const auto& entry : history_.pending()) {
         adjustHistoryTextureLeases(entry, false);
         adjustHistoryMeshLeases(entry, false);
     }
     historyBytes_ -= std::min(historyBytes_, stagedBytes);
-    atomic_ = {};
+    history_.close();
+    batchSelection_ = {};
     refreshHistoryTextureBytes();
     return restored;
 }
 
 void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch) {
-    if (atomic_.active) {
-        if (historyBytes() > atomic_.limit) atomic_.failed = true;
+    if (history_.recording()) {
+        if (historyBytes() > history_.limit) history_.failed = true;
         return;
     }
     // Include unused stack capacity and both branches. Prefer releasing empty
     // slots before discarding another chronological action.
     if (historyBytes() > kMaxHistoryBytes) {
-        undoStack_.shrink_to_fit();
-        redoStack_.shrink_to_fit();
+        history_.branch(true).shrink_to_fit();
+        history_.branch(false).shrink_to_fit();
         historyTextureRefs_.shrink_to_fit();
     }
     // shrink_to_fit and prefix erasure can both move the inverse.
@@ -368,7 +347,7 @@ void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protected
         return {stack.size(), &stack == protectedBranch ? 1u : 0u};
     };
     for (;;) {
-        const auto cut = editor::historyCut(branch(undoStack_), branch(redoStack_),
+        const auto cut = editor::historyCut(branch(history_.branch(true)), branch(history_.branch(false)),
                                             kMaxHistorySteps, historyBytes(), kMaxHistoryBytes);
         using enum editor::HistoryAction;
         if (cut.action == Keep) break;
@@ -377,7 +356,7 @@ void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protected
             if (!protectedBranch) clearHistory();
             break;
         }
-        auto& stack = cut.action == RetireUndo ? undoStack_ : redoStack_;
+        auto& stack = cut.action == RetireUndo ? history_.branch(true) : history_.branch(false);
         // The linked texture charge can fall as an entry releases its last
         // lease. Recheck the actual resident cost while freeing one prefix.
         const auto target = kMaxHistoryBytes - kMaxHistoryBytes / 128;
@@ -390,9 +369,8 @@ void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protected
             if (!victim.textureLeases.empty()) refreshHistoryTextureBytes();
         } while (n < cut.count || (n < cut.available && historyBytes() > target &&
                  (historyBytes() > kMaxHistoryBytes || n + 1 < cut.available)));
-        stack.erase(stack.begin(), stack.begin() + static_cast<ptrdiff_t>(n));
-        if (stack.empty()) std::vector<HistoryEntry>{}.swap(stack);
-        else if (historyBytes() > kMaxHistoryBytes) stack.shrink_to_fit();
+        history_.retire(cut.action == RetireUndo, n);
+        if (historyBytes() > kMaxHistoryBytes) stack.shrink_to_fit();
         if (historyMeshRefs_.empty()) std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
         refreshHistoryTextureBytes();
         ++historyEvictionRevision_;
@@ -598,7 +576,7 @@ bool SceneStore::restoreSelection(const HistorySelection& saved) {
 
 bool SceneStore::exchangeSelection(HistorySelection& saved) {
     // Rollback discards staged entries and needs no Redo snapshot.
-    if (atomic_.active) return restoreSelection(saved);
+    if (history_.recording()) return restoreSelection(saved);
     auto live = captureSelection();
     if (!restoreSelection(saved)) return false;
     saved = std::move(live);
@@ -947,7 +925,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
         } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
             if (isUndo) {
                 restoreCompactMeshBatch(item.records);
-                if (atomic_.active) for (const auto& rec : item.records) if (!findByGuid(rec.guid).isValid()) ok = false;
+                if (history_.recording()) for (const auto& rec : item.records) if (!findByGuid(rec.guid).isValid()) ok = false;
             } else {
                 std::vector<EntityId> toKill;
                 toKill.reserve(item.records.size());
@@ -1084,7 +1062,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             item.exchange(animation_, item.create != isUndo);
         } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
             // Only committed actions retire the newly allocated identities.
-            if (!atomic_.active) editor::author::exchangeAuthorHistory(authorData_, item.owner, item.alternate);
+            if (!history_.recording()) editor::author::exchangeAuthorHistory(authorData_, item.owner, item.alternate);
             else if (item.hadEnvelope) authorData_.exchangeEnvelope(item.owner, item.alternate);
             else authorData_.discardOwner(item.owner);
         } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
@@ -1112,12 +1090,9 @@ bool SceneStore::redo() {
 }
 
 bool SceneStore::transferHistory(bool isUndo) {
-    auto& from = isUndo ? undoStack_ : redoStack_;
-    auto& to = isUndo ? redoStack_ : undoStack_;
-    if (atomic_.active || historyReplay_ || from.empty()) return false;
-    auto& entry = from.back();
-    const auto replay = editor::replayOrder(entry.ops.size(), isUndo);
-    if (!replay.count) return false;
+    const auto replay = history_.plan(isUndo);
+    if (historyReplay_ || !replay.count) return false;
+    auto& entry = history_.branch(isUndo).back();
     const u64 beforeBytes = entry.approxBytes();
 #if defined(__cpp_exceptions)
     try {
@@ -1127,7 +1102,7 @@ bool SceneStore::transferHistory(bool isUndo) {
             if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) return false;
         if (editor::historyCut({1, 1}, {}, kMaxHistorySteps, projection.bytes(), kMaxHistoryBytes).action ==
             editor::HistoryAction::Blocked) return false;
-        if (to.size() == to.capacity()) to.reserve(to.size() + std::max<size_t>(1, to.size() / 2));
+        history_.reserveInverse(isUndo);
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return false; }
 #endif
@@ -1143,11 +1118,9 @@ bool SceneStore::transferHistory(bool isUndo) {
     }
     const u64 afterBytes = entry.approxBytes();
     historyBytes_ = historyBytes_ - std::min(historyBytes_, beforeBytes) + afterBytes;
-    to.push_back(std::move(entry));
-    from.pop_back();
-    if (from.empty()) std::vector<HistoryEntry>{}.swap(from);
+    if (!history_.complete(isUndo, entry.seq)) return false;
     refreshHistoryTextureBytes();
-    enforceHistoryBudget(&to);
+    enforceHistoryBudget(&history_.branch(!isUndo));
     lastHistoryReplayAction_ = isUndo ? "undo" : "redo";
     ++historyReplayRevision_;
     return true;
@@ -1235,7 +1208,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                 for (const auto& pm : pendingCreatePlantMats) {
                     const u32 idx = findMaterialByGuid(pm.matGuid);
                     if (idx < materials_.size() && !isDefaultMaterial(idx) && !isMaterialReferencedLive(idx)) {
-                        if (!atomic_.active && pm.createOp) {
+                        if (!history_.recording() && pm.createOp) {
                             MaterialRecord rec = materials_[idx];
                             captureMaterialTextureGuids(rec);
                             pm.createOp->prunedPlantMaterials.push_back(StashedPlantMaterial{idx, std::move(rec)});
@@ -1256,7 +1229,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             // Stack transfers have already projected the complete entry.
             // Atomic rollback consumes its private entries directly. Resolve
             // the same row transition here without allocating another journal.
-            if (atomic_.active && snap) {
+            if (history_.recording() && snap) {
                 const auto id = findByGuid(snap->guid);
                 std::optional<Guid128> live;
                 if (isAlive(id)) {
@@ -1271,14 +1244,14 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             }
             if (erase) {
                 const EntityId id = findByGuid(snap->guid);
-                if (!id.isValid() || (snap->groupPayload && !atomic_.active &&
+                if (!id.isValid() || (snap->groupPayload && !history_.recording() &&
                     !saveGroupPayload(*snap, handles_.toDense(id), true))) restored = false;
                 else {
                     if (isUndo && create != nullptr) {
                         // Atomic rollback removes unpublished copies. Regular Undo keeps their IDs.
-                        if (atomic_.active && snap->hasAuthorData) authorData_.discardOwner(snap->guid);
+                        if (history_.recording() && snap->hasAuthorData) authorData_.discardOwner(snap->guid);
                         const u32 slot = handles_.toDense(id);
-                        if (!atomic_.active) {
+                        if (!history_.recording()) {
                             create->prunedPlantMaterials.clear();
                             if (create->snap.meshIndex == kInvalidU32 && meshIndices_[slot] != kInvalidU32) {
                                 create->snap.meshIndex = meshIndices_[slot];
@@ -1299,7 +1272,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                             }
                         }
                         if (auto pit = plantMatBindings_.find(id.raw); pit != plantMatBindings_.end()) {
-                            if (!atomic_.active) {
+                            if (!history_.recording()) {
                                 create->hasStashedPlantBinding = true;
                                 create->stashedPlantBinding    = pit->second;
                                 create->stashedBarkMatGuid     = (pit->second.barkMatId < materials_.size()) ? materials_[pit->second.barkMatId].uid : Guid128{};

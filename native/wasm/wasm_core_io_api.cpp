@@ -230,22 +230,139 @@ FRAME_WASM_EXPORT int32_t frame_wasm_history_cut_v1(uint32_t undo, uint32_t redo
     return cut.action == RetireRedo ? -n : n;
 }
 
-// Three top runs of (sequence, transaction) Float64 pairs, then one
-// uint32_t of scratch per pair. Replace the input prefix with ordered
-// record indices only after the complete transaction is admitted.
-FRAME_WASM_EXPORT uint32_t frame_wasm_history_order_v1(editor::HistoryKey* keys, uint32_t count,
-        uint32_t ui, uint32_t metadata, uint32_t undo) {
-    constexpr size_t stride = sizeof(editor::HistoryKey) + sizeof(uint32_t);
-    static_assert(stride == 20);
-    if (!keys || !count || undo > 1 || count > UINT32_MAX / stride ||
-        reinterpret_cast<uintptr_t>(keys) % alignof(editor::HistoryKey) ||
-        !validInputBytes(keys, count * stride)) return 0;
-    auto* index = reinterpret_cast<uint32_t*>(keys + count);
-    const auto order = editor::replayOrder(count, undo != 0, {keys, count}, {index, count}, ui, metadata);
-    auto* output = reinterpret_cast<std::byte*>(keys);
-    for (size_t i = 0; i < order.count; ++i)
-        std::memcpy(output + i * sizeof(uint32_t), &index[order.index(i)], sizeof(uint32_t));
-    return static_cast<uint32_t>(order.count);
+// A resource operation points at an existing host lease. The chronological
+// transaction, including staging and both branches, belongs to the same
+// HistoryJournal used by SceneStore. No snapshots cross this boundary.
+namespace {
+enum HistoryStorage : u32 { Ui = 1, Transform, Position, Copy, Geometry, Atomic };
+struct ResourceEdit { u64 id; HistoryStorage storage; };
+struct ResourceHistory {
+    u64 seq = 0;
+    std::vector<ResourceEdit> ops;
+    bool atomic = false;
+    u32 label() const { return atomic ? Atomic : ops.front().storage; }
+};
+editor::HistoryJournal<ResourceHistory> resourceJournal;
+std::vector<double> historyReply;
+
+// The reply is consumed synchronously. The host can retain identifiers only.
+// Recovery reads the original transaction without committing the moved prefix.
+double historyPlan(bool back, size_t recover) {
+    auto& journal = resourceJournal;
+    const bool rollback = journal.recording();
+    if (rollback && (!back || recover)) return -1;
+    const auto order = rollback ? journal.rollback() : journal.plan(back, recover);
+    if (!order.count) return recover ? -1 : 0;
+    const auto* entry = rollback ? &journal.pending().front() : journal.head(back);
+    const auto id = static_cast<double>(entry->seq);
+    if (!rollback && !recover) journal.reserveInverse(back);
+    historyReply.resize(3 + 2 * order.count);
+    historyReply[0] = id;
+    historyReply[1] = rollback || entry->atomic ? id : 0;
+    historyReply[2] = static_cast<double>(order.count);
+    for (size_t i = 0; i < order.count; ++i) {
+        const auto idx = order.index(i);
+        const auto& op = rollback ? journal.pending()[idx].ops.front() : entry->ops[idx];
+        historyReply[3 + i * 2] = static_cast<double>(op.id);
+        historyReply[4 + i * 2] = op.storage == Ui ? 0 : op.storage == Geometry && order.undo ? 2 : 1;
+    }
+    return static_cast<double>(reinterpret_cast<uintptr_t>(historyReply.data()));
+}
+} // namespace
+
+// The editor owns one WASM instance. A serial survives transfers and is never
+// reused after Clear or New. Negative results reject stale or malformed calls.
+FRAME_WASM_EXPORT double frame_wasm_journal_v1(u32 command, double value, u32 back) {
+    enum : u32 { Status = 0, Begin = 6, Commit, Pending, Cancel, Clear, Plan, Complete,
+                 Retire, JoinSnapshots, KeepRedo, DropRedo, Last };
+    if (back > 1 || !(value >= 0 && value <= 9007199254740991. && value == std::trunc(value))) return -1;
+    const auto id = static_cast<u64>(value);
+    auto& journal = resourceJournal;
+    if (command >= Ui && command <= Geometry) {
+        if (journal.mark() > 9007199254740991ull) return -1;
+        ResourceHistory entry;
+        entry.ops.push_back({journal.mark(), static_cast<HistoryStorage>(command)});
+        return static_cast<double>(journal.append(std::move(entry), [](const auto&) {}));
+    }
+    switch (command) {
+    case Status: {
+        const auto* undo = journal.head(true);
+        const auto* redo = journal.head(false);
+        historyReply.resize(4);
+        historyReply[0] = static_cast<double>(journal.depth(true));
+        historyReply[1] = static_cast<double>(journal.depth(false));
+        historyReply[2] = undo ? undo->label() : 0;
+        historyReply[3] = redo ? redo->label() : 0;
+        return static_cast<double>(reinterpret_cast<uintptr_t>(historyReply.data()));
+    }
+    case Begin:
+        // The host already accounts for its resources and temporary holds.
+        return id && id <= 1000 && journal.begin(static_cast<size_t>(id), UINT64_MAX, 0) ? 1 : -1;
+    case Commit: {
+        if (!journal.prepareCommit(0, 0)) return -1;
+        const auto count = journal.pending().size();
+        if (!count) { journal.close(); return 0; }
+        ResourceHistory combined;
+        combined.atomic = true;
+        if (count > 1) combined.ops.reserve(count);
+        journal.combine(combined);
+        journal.append(std::move(combined), [](const auto&) {});
+        return static_cast<double>(count);
+    }
+    case Pending:
+        return journal.recording() ? static_cast<double>(journal.pending().size()) : -1;
+    case Cancel:
+        if (!journal.recording()) return -1;
+        journal.close();
+        return 1;
+    case Clear:
+        journal.clear();
+        std::vector<double>{}.swap(historyReply);
+        return 1;
+    case Plan:
+        if (id > UINT32_MAX) return -1;
+        return historyPlan(back != 0, static_cast<size_t>(id));
+    case Complete:
+        return journal.complete(back != 0, id) ? 1 : -1;
+    case Retire: {
+        if (!id || journal.recording()) return -1;
+        const auto& branch = journal.branch(back != 0);
+        size_t count = 0;
+        for (const auto& entry : branch) {
+            ++count;
+            if (id < entry.seq || id > entry.ops.back().id) continue;
+            const auto through = back ? entry.ops.back().id : entry.seq;
+            journal.retire(back != 0, count);
+            return static_cast<double>(through);
+        }
+        return -1;
+    }
+    case JoinSnapshots: {
+        // A continuous stroke keeps the original before-image. No interleaved
+        // operation, evicted snapshot or batch can join that stroke.
+        const auto i = journal.since(id);
+        auto& branch = journal.branch(true);
+        if (i + 2 != branch.size() || branch[i].seq != id || branch[i+1].seq != id + 1 ||
+            branch[i].label() != Ui || branch[i+1].label() != Ui) return 0;
+        branch.erase(branch.end() - 2);
+        return 1;
+    }
+    case KeepRedo:
+        for (const auto& entry : std::views::reverse(journal.branch(false))) {
+            size_t n = 0;
+            for (const auto& op : entry.ops) if (op.storage == Ui) ++n;
+            if (n) return static_cast<double>(n);
+        }
+        return 0;
+    case DropRedo:
+        if (journal.recording()) return -1;
+        journal.forgetRedo();
+        return 1;
+    case Last:
+        return static_cast<double>(journal.mark() - 1);
+    default:
+        return -1;
+    }
 }
 
 // One UTF-8 span of (kind, byte length, text) tokens per batch. Only the

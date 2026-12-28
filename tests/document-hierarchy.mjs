@@ -1589,6 +1589,15 @@ export async function historyReplies(host,call,raw){
   await step('undo',true,[b],b);
   const saved=await depth(3,1);
   assert.deepEqual(await depth(3,1,'inspect'),saved);
+  // A failed import never earned ownership of the document. Check a
+  // compound redo alongside both UI and position inverses, then replay it.
+  const live=await call('scene.inspect');
+  await assert.rejects(call('scene.open',{name:'truncated.stl',base64:'AAECAwQ='}),/STL file is too short/);
+  assert.deepEqual(await depth(3,1),saved);
+  const retained=await call('scene.inspect');
+  assert.deepEqual(retained.objects,live.objects);
+  assert.deepEqual(retained.selection,live.selection);
+
   if(raw){
     for(const args of [{},{action:'bad'},{action:1},{action:'redo',extra:true}]){
       assert.equal((await raw('edit.history',args)).code,'INVALID_ARGUMENT');
@@ -1630,7 +1639,7 @@ export async function historyReplies(host,call,raw){
   assert.equal(batch.results[0].result.changed,true);
   assert.equal(batch.results[1].result.primary,b);
   await depth(0,1);
-  console.log('PASS',host,checks,'history replies, empty branches, status, clear and batch');
+  console.log('PASS',host,checks,'history replies, empty branches, rejected STL, status, clear and batch');
   return checks;
 }
 
@@ -2433,10 +2442,10 @@ export async function historyOrderConflict(page){
     };
     const before=await read();
     const original=await page.evaluate(undo=>{
-      const seq=undo?frameUIUndoSequence:frameUIRedoSequence,id=seq.at(-1),group=frameHistoryGroup(id);
-      const other=[...frameAtomicGroups].find(([n,g])=>n!==id&&g===group);
-      if(!group||!other)throw Error('Missing mixed transaction');
-      seq[seq.length-1]=other[0];
+      const seq=undo?frameUIUndoSequence:frameUIRedoSequence,id=seq.at(-1);
+      const order=frameWasm.journal.plan(undo),other=order.find(step=>step.sequence!==id);
+      if(order.length!==2||!other?.group)throw Error('Missing mixed transaction');
+      seq[seq.length-1]=other.sequence;
       return id;
     },undo);
     for(let i=0;i<2;i++){

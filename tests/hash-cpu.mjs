@@ -413,7 +413,7 @@ async function hashDocsLifecycleChecks(){
  await check('Successful copy history excludes rollback-only appearance snapshots',async()=>{
   const c=env();
   c.FrameSpline.flush=async()=>{};
-  Object.assign(c,{transformSequence:0,releaseRedo:()=>{c.metaRedo.length=0;},trimMetadataHistory:()=>{}});
+  Object.assign(c,{FrameWasmCore:frameWasm,releaseRedo:()=>{c.metaRedo.length=0;},trimMetadataHistory:()=>{}});
   vm.runInContext(extractFunction(html,'commitObjectCopy'),c);
   await c.mergeFile({name:'test.hash'});
   const action=c.metaUndo.at(-1);

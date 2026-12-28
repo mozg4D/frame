@@ -64,6 +64,7 @@ DECISIONS = {
     'portable Scene Doc replacement guard': 'docEdit',
     'portable Scene Doc reference scanner': 'docRefs',
     'portable Scene Doc reference status': 'docStatus',
+    'portable transaction journal': 'transactionJournal',
     'portable history retention': 'historyCut',
     'portable Scene Doc append policy': 'docAppend',
 }
@@ -80,7 +81,7 @@ PARTIAL = {
     'render.export': 'host environment selection and texture publication',
     'measure.gap': 'host mesh collection and directional projection',
     'curves.inspect': 'host axis choices, Time mode and rendering',
-    'api.batch': 'host result traversal, command execution and journal replay',
+    'api.batch': 'host result traversal, command execution and payload replay',
     'Cursor zoom': 'host input, depth sampling and publication',
     'Spline Split': 'host split insertion and history',
     'Spline copy': 'host spline identity allocation and history',
@@ -97,8 +98,8 @@ PARTIAL = {
     'fields.read': 'host descriptor construction and wire measurement',
     'fields.list': 'host descriptor construction and wire measurement',
     'fields.readBatch': 'host descriptor construction and wire measurement',
-    'scene.group': 'group journals retained on each host',
-    'edit.history': 'separate UI, resource and desktop histories',
+    'scene.group': 'group payloads and host restoration',
+    'edit.history': 'host inverse payloads and resource accounting',
     'edit.copy': 'separate geometry capture and clipboard storage',
     'edit.paste': 'separate owner restoration and resource installation',
     'scene.merge': 'separate geometry, material and document publication',
@@ -111,6 +112,19 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3be', WEB, 'function historySchedule(back){', 'Browser arbitration over three independent payload stacks'),
+    ('U3be', WEB, 'const frameAtomicGroups=new Map();', 'Web transaction membership map and periodic sweep'),
+    ('U3be', WEB, 'let atomicGroupCounter = 0;', 'Browser batch identity allocator'),
+    ('U3be', WEB, 'sequence=++transformSequence', 'Browser serial allocator for committed transforms'),
+    ('U3be', WEB, 'sequence: ++transformSequence', 'Speculative serials for uncommitted geometry and readbacks'),
+    ('U3be', WEB, 'historyOrder(back,records,ui,metadata){', 'Browser sorting request and per-replay WASM allocations'),
+    ('U3be', WEB, "for(const seq of back?frameUIUndoSequence:frameUIRedoSequence)add(seq,'UI');", 'Browser status scan over stored payloads'),
+    ('U3be', 'native/src/scene/scene_store.hpp', 'std::vector<HistoryEntry> undoStack_;', 'Desktop-owned Undo entry stack'),
+    ('U3be', 'native/src/scene/scene_store.hpp', 'std::vector<HistoryEntry> redoStack_;', 'Desktop-owned Redo entry stack'),
+    ('U3be', 'native/src/scene/scene_history.cpp', 'if (entry.seq == 0u) entry.seq = nextHistorySeq_++;', 'Desktop-only serial issuance'),
+    ('U3be', 'native/src/scene/scene_history.cpp', 'auto& from = isUndo ? undoStack_ : redoStack_;', 'Desktop-only branch dispatch'),
+    ('U3be', 'native/src/editor/command_service.cpp', 'bool indexHistory(', 'Replay reconstruction by merging sparse host lists'),
+    ('U3be', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_order_v1(', 'Legacy sparse history sort export'),
     ('U3bd', WEB, 'if(!reserveArchiveBytes(bytes))action.held=[...action.created];', 'Second GPU copy readback path after archive admission'),
     ('U3bd', 'native/src/scene/scene_history.cpp', 'item.stashedMeshTriMats = cm.triMaterialIds;', 'Unreachable second desktop mesh snapshot during transfer'),
     ('U3bd', 'native/src/scene/scene_history.cpp', '&stack.back() == protectedTail', 'Tail pointer invalidated by stack compaction'),
@@ -306,6 +320,11 @@ def source_bytes(sources, index, units):
     for block in index['blocks']:
         if block.get('language') == 'js':
             sizes['applicationJs'] += block['bodyBytes']
+    if WEB in sources:
+        html = sources[WEB]
+        start = html.index('const {FrameWasmCore,measureClearance}=')
+        end = html.index('})();', html.index('return {FrameWasmCore:api,measureClearance};', start)) + len('})();')
+        sizes['frameWasmCore'] = len(html[start:end].encode('utf-8'))
     source_lists = {unit['path']: unit['sourceList'] for unit in units}
     for path, source in sources.items():
         if not path.startswith(('native/src/', 'native/wasm/')):
@@ -351,8 +370,6 @@ def architecture(rows, links, sources, index):
         'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer){',
                                         'function decode(input,reviver,stringsOnly=false){')
             + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
-        'Undo stack dispatch': locate(sources, WEB, 'async function frameUndoUI(')
-            + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
     }
     adapters = {
         'WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures':
@@ -382,7 +399,31 @@ def architecture(rows, links, sources, index):
         if needle in sources[path]:
             raise ValueError('Retired code returned in ' + path)
         retired[name] = issue
-    return dict(singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
+    # Close a complete responsibility separately from the operations which
+    # still create and install host-specific payloads. Require the actual call
+    # routes, both storage instantiations and the deleted dispatchers above.
+    journal = shared['portable transaction journal']
+    if set(journal['callers']) != {'api.batch', 'edit.history'}:
+        raise ValueError('Both batch and history must use the document journal')
+    ownership = {
+        'Scene history chronology': dict(
+            status='shared', owner=proof['transactionJournal']['header'],
+            state='Transaction IDs, staged operations and both ordered branches',
+            decisions=['portable transaction journal', 'portable history retention'],
+            publication='Append after admission. Reverse a rejected prefix without moving the original transaction.',
+            results='Depth and head from the journal. Host payload labels and resident sizes.',
+            invalidation='Release abandoned Redo after publication. Invalidate displaced keys on eviction or reset.'),
+        'Scene transaction execution': dict(
+            status='partial', operations=['edit.history', 'api.batch'],
+            remaining=['Resource charges, typed inverses and stale lease recovery',
+                       'Payload installation, selection and invalidation after replay',
+                       'Result traversal and command errors']),
+        'Document and command ownership': dict(
+            status='partial', remaining=['Identity and row storage', 'Authoritative selection and mutation dispatch',
+                                         'Clipboard and merge payloads', 'Normalized input']),
+        'FrameValue': dict(status='separate', remaining=['FrameValue wire codec']),
+    }
+    return dict(ownership=ownership, singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
                 removed=retired, sourceBytes=source_bytes(sources, index, links['units']))
 
 
@@ -392,6 +433,7 @@ def trend(receipt):
     return dict(stage=receipt['stage'], revision=receipt['revision'],
                 reviewed={key: len(review[key]) for key in ('singleImplementation', 'partial', 'separate',
                                                            'adapters', 'removed') if key in review},
+                ownership={k: v['status'] for k, v in review.get('ownership', {}).items()},
                 sourceBytes=review.get('sourceBytes'),
                 deliveryBytes={name: item['bytes'] for name, item in receipt['artifacts'].items()},
                 performance=receipt.get('measuredOperations'))

@@ -7,7 +7,7 @@ import unittest
 
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
-from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -25,6 +25,20 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_journal_requires_both_payload_instantiations_and_live_export(self):
+        native = ' 0001:ac ?complete@?$HistoryJournal@UHistoryEntry@frame@@@editor@frame@@QEAAX f i frame_scene:scene_history.cpp.obj'
+        wasm = '42:frame::editor::HistoryJournal<(anonymous namespace)::ResourceHistory>::close()'
+        names = {'frame_wasm_journal_v1'}
+        proof = require_journal_links(native, wasm, names, names, names)
+        self.assertEqual((proof['desktop'], proof['wasm']), (['complete'], ['close']))
+        for bad in range(5):
+            args = [native, wasm, names, names, names]
+            args[bad] = '' if bad < 2 else set()
+            with self.assertRaisesRegex(ValueError, 'journal'):
+                require_journal_links(*args)
+        with self.assertRaisesRegex(ValueError, 'journal'):
+            require_journal_links(native.replace('scene_history.cpp', 'main_tests.cpp'), wasm, names, names, names)
+
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
@@ -81,6 +95,9 @@ class InventoryTests(unittest.TestCase):
         sources.update({'native/src/api.hpp': 'abc', 'plugins/example/plugin.js': 'separate'})
         self.assertEqual(source_bytes(sources, index, units),
                          dict(commonCpp=2, wasmAdapterCpp=2, desktopCpp=2, headers=3, applicationJs=5))
+        bridge = 'const {FrameWasmCore,measureClearance}=(()=>{ /* Ω */ return {FrameWasmCore:api,measureClearance};})();'
+        sources['index.html'] = 'prelude\n' + bridge + '\nrest'
+        self.assertEqual(source_bytes(sources, index, units)['frameWasmCore'], len(bridge.encode('utf-8')))
         old = trend(dict(stage='before', revision='abc', artifacts={'Frame.exe': dict(bytes=44)}))
         self.assertIsNone(old['performance'])
         self.assertIsNone(old['sourceBytes'])

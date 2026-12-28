@@ -719,7 +719,7 @@ function affineChecks() {
       splineLoadFinalizing: false, poseEpoch: 0, selectionScope: 'objects', selectionBox: null,
       componentPivot: null, displayUnitIndex: 0, rescaleUnitIndex: 0,
       cameraNavigationRevisions: new Map(), metaUndo: [], metaRedo: ['existing-redo'],
-      transformSequence: 0, pivotEditing: false,
+      FrameWasmCore: frameWasm, pivotEditing: false,
       FrameHash: {address: (h, f) => `${h}:${f}`, T: {float64: 1, ids: 2}},
       FrameSpline: {K: () => ({primitivePivot: () => null})},
       frameNodeByHash: h => nodes.get(h), frameLoadNodes: () => null,
@@ -906,8 +906,9 @@ function historyChecks() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    Object.assign(e, {frameWasm, undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
-      transformSequence: 0, disposed: [], collected: 0, frames: [], evaluations: []});
+    frameWasm.journal.clear();
+    Object.assign(e, {frameWasm, FrameWasmCore:frameWasm, undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+      disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
     e.replayLimits = new Map();
@@ -943,18 +944,24 @@ function historyChecks() {
     assert.equal(budget, desktop.bytes);
     const e = uiFixture();
     e.undoStack = [{byteLength: 128 * MiB}, {byteLength: 128 * MiB}];
-    e.frameUIUndoSequence = [1, 2];
+    const j=frameWasm.journal;
+    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
+    const a=j.record('UI'), b=j.record('UI');
+    e.frameUIUndoSequence = [a,b];
     e.frameTrimUIUndo();
     assert.equal(e.undoStack.length, 2, 'The exact UI snapshot boundary remains usable');
-    e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(3);
+    const last=j.record('UI');
+    e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(last);
     e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence, [2, 3]);
-    e.replayLimits.set('scene',{sequence:3,prior:{sequence:2}});
-    e.metaUndo = Array.from({length: desktop.steps + 3}, (_, sequence) => ({sequence}));
+    assert.deepEqual(e.frameUIUndoSequence, [b,last]);
+    e.metaUndo = Array.from({length: desktop.steps + 3}, () => ({sequence:j.record('Transform')}));
+    const sequence=e.metaUndo[3].sequence;
+    e.replayLimits.set('scene',{sequence,prior:{sequence:e.metaUndo[2].sequence}});
     e.trimMetadataHistory();
     assert.equal(e.metaUndo.length, desktop.steps);
-    assert.equal(e.metaUndo[0].sequence, 3);
-    assert.deepEqual(e.replayLimits.get('scene'),{sequence:3,prior:undefined});
+    assert.equal(e.metaUndo[0].sequence, sequence);
+    assert.deepEqual(e.replayLimits.get('scene'),{sequence,prior:undefined});
+    assert.equal(j.status().undoDepth,desktop.steps);
   });
   check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
     const e = uiFixture(), s = budget / (256 * MiB);
@@ -963,27 +970,36 @@ function historyChecks() {
     e.FramePluginRecords.bytes = () => 8 * s * MiB;
     e.undoStack = [{byteLength: 24 * s * MiB}, {byteLength: 16 * s * MiB}];
     e.redoStack = [{byteLength: 16 * s * MiB}];
-    e.frameUIUndoSequence = [1, 2]; e.frameUIRedoSequence = [3];
+    const j=frameWasm.journal;
+    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
+    const a=j.record('UI'),b=j.record('UI'),c=j.record('UI');
+    j.complete(true,j.plan(true).serial);
+    e.frameUIUndoSequence = [a,b]; e.frameUIRedoSequence = [c];
     e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence, [2]);
-    assert.deepEqual(e.frameUIRedoSequence, [3]);
+    assert.deepEqual(e.frameUIUndoSequence, [b]);
+    assert.deepEqual(e.frameUIRedoSequence, [c]);
     assert.equal(e.window.frameUIUndoBytes(), 40 * s * MiB);
     assert.equal(e.undoBytes + e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
   });
   check('UI byte pressure retires a whole mixed entry and keeps newer steps', () => {
     const e=uiFixture();
-    e.frameHistoryGroup=e.window.frameHistoryGroup=seq=>seq>=1&&seq<=4?7:0;
+    const j=frameWasm.journal;
+    j.begin(4);
+    const a=j.record('UI'),b=j.record('Position'),c=j.record('Geometry'),d=j.record('Geometry');
+    j.commit();
+    const next=j.record('UI'),last=j.record('Transform');
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    e.replayLimits.set('scene',{sequence:4});
-    e.replayLimits.set('other',{sequence:6});
-    const archived={sequence:3,bytes:64,ram:[{}]},gpu={sequence:4},newer={sequence:6,metadataBytes:8};
+    e.replayLimits.set('scene',{sequence:d});
+    e.replayLimits.set('other',{sequence:last});
+    const archived={sequence:c,bytes:64,ram:[{}]},gpu={sequence:d},newer={sequence:last,metadataBytes:8};
     Object.assign(e,{
-      undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[1,5],
+      undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[a,next],
       redoStack:[],frameUIRedoSequence:[],undoRAM:[archived],undoGPU:gpu,undoBytes:104,
-      metaUndo:[{sequence:2,metadataBytes:32},newer],metaRedo:[]
+      metaUndo:[{sequence:b,metadataBytes:32},newer],metaRedo:[]
     });
     e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence,[5]);
+    assert.deepEqual(e.frameUIUndoSequence,[next]);
+    assert.equal(j.status().undoDepth,2);
     assert.deepEqual(e.metaUndo,[newer]);
     assert.deepEqual([...e.replayLimits.keys()],['other']);
     assert.equal(e.undoRAM.length,0);
@@ -994,16 +1010,21 @@ function historyChecks() {
   });
   check('Redo eviction releases both metadata and archived geometry charges exactly once', () => {
     const e=uiFixture();
-    e.frameHistoryGroup=e.window.frameHistoryGroup=seq=>seq===3||seq===4?1:0;
+    const j=frameWasm.journal,first=j.record('UI');
+    j.begin(2);
+    const geo=j.record('Geometry'),last=j.record('UI');
+    j.commit();
+    for(let i=0;i<2;i++)j.complete(true,j.plan(true).serial);
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    const geometry={bytes:512,ram:[{}]},action={sequence:3,geometry,metadataBytes:32};
+    const geometry={bytes:512,ram:[{}]},action={sequence:geo,geometry,metadataBytes:32};
     Object.assign(e,{
       undoStack:[],frameUIUndoSequence:[],redoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],
-      frameUIRedoSequence:[4,2],undoGPU:null,undoBytes:544,metaUndo:[],metaRedo:[action]
+      frameUIRedoSequence:[last,first],undoGPU:null,undoBytes:544,metaUndo:[],metaRedo:[action]
     });
     e.frameTrimUIUndo();
     e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIRedoSequence,[2]);
+    assert.deepEqual(e.frameUIRedoSequence,[first]);
+    assert.equal(j.status().redoDepth,1);
     assert.equal(e.metaRedo.length,0);
     assert.equal(geometry.discarded,true);
     assert.equal(action.metadataBytes,0);
@@ -1071,11 +1092,11 @@ function historyChecks() {
     await e.frameUndoUI(true);
     const old = e.redoStack[0], metadata = {sequence: 90};
     e.metaRedo = [metadata];
-    const sequence = e.transformSequence;
+    const sequence = frameWasm.journal.last();
     e.commit(() => { e.nodes[0].name = 'before'; });
     assert.equal(e.undoStack.length, 0);
     assert.equal(e.redoStack[0], old); assert.equal(e.metaRedo[0], metadata);
-    assert.equal(e.transformSequence, sequence);
+    assert.equal(frameWasm.journal.last(), sequence);
   });
   check('Navigation-only native frames do not create a UI checkpoint', () => {
     const e = uiFixture(); const camera = e.object(1, 0, 'render');
@@ -1389,7 +1410,9 @@ function historyChecks() {
       ['meta','ui','geometry'],['meta','geometry','ui'],
       ['geometry','ui','meta'],['geometry','meta','ui']];
     for (const order of permutations) {
-      const seq = Object.fromEntries(order.map((kind, i) => [kind, i + 1]));
+      const j=frameWasm.journal;
+      j.clear();
+      const seq=Object.fromEntries(order.map(kind=>[kind,j.record({ui:'UI',meta:'Transform',geometry:'Geometry'}[kind])]));
       const trace = [], uiUndo = [seq.ui], uiRedo = [];
       const e = load(line('    function prepareHistoryReplay(') +
         take('    async function undoEdit(){', '    function reportUndo(){'), {

@@ -2575,9 +2575,9 @@ u32 SceneStore::pruneUnusedTextureAssets() {
             }
         }
     };
-    remapHistoryAssets(undoStack_);
-    remapHistoryAssets(redoStack_);
-    remapHistoryAssets(atomic_.entries);
+    remapHistoryAssets(history_.branch(true));
+    remapHistoryAssets(history_.branch(false));
+    remapHistoryAssets(history_.pending());
     refreshHistoryTextureBytes();
     if (!historyReplay_) enforceHistoryBudget();
     ++materialRevision_;
@@ -2857,7 +2857,7 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const Enti
         }
         if (!changes->empty()) { ++structureRevision_; ++cadStructureRevision_; }
     }
-    auto& entries = atomic_.active ? atomic_.entries : undoStack_;
+    auto& entries = history_.writable();
     if (!isAlive(id) || entries.empty()) return;
     const Guid128 g = guids_[handles_.toDense(id)];
     auto& top = entries.back();
