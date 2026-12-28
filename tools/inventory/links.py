@@ -387,6 +387,22 @@ def require_clearance_links(pc, web, objects, functions, exports, refs):
     return dict(implementations=sorted(impl), wasmExports=sorted(abi), wasmStandalone=sorted(impl & web))
 
 
+def require_segment_links(pc, web, objects, functions, exports, refs):
+    consumer = 'frame::AnimationTrack::evaluate'
+    sampler = 'frame::anim::evalTrackAxis'
+    helpers = {'frame::anim::solveBezierTime', 'frame::anim::evalCubicScalar'}
+    kernel = 'frame::anim::evalCubicSegment'
+    abi = 'frame_wasm_anim_sample_batch'
+    # WASM LTO folds the segment function into the packed sampler. Verify
+    # both numerical kernels and the native segment symbol separately.
+    if ({'animation.cpp', 'animation_eval.cpp'} - objects or helpers - (pc & web) or
+            {consumer, kernel} - pc or sampler not in web or abi not in functions & set(exports) & refs):
+        raise ValueError('Missing animation sampler, numerical kernel or ABI')
+    return dict(implementation=kernel, desktop=consumer, wasm=sampler,
+                numericalKernels=sorted(helpers), wasmExport=abi,
+                desktopStandalone=kernel in pc, wasmStandalone=kernel in web)
+
+
 def require_curve_bounds_links(pc, web, objects, functions, exports, refs):
     impl = 'frame::anim::extendAxisValueBounds'
     consumer = 'frame::AnimationTrack::extendValueBounds'
@@ -727,6 +743,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
                    meshClearance=require_clearance_links(pc, web, objects, functions, exports, refs),
                    radiance=require_radiance_links(pc, web, objects, functions, exports, refs),
+                   animationSegment=require_segment_links(pc, web, objects, functions, exports, refs),
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),

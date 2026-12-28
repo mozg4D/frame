@@ -39,6 +39,7 @@ DECISIONS = {
     'portable polygon crease cosine': 'creaseCosine',
     'portable Curves dependency plot': 'curvePlot',
     'portable Curves value bounds': 'curveBounds',
+    'portable animation segment sampling': 'animationSegment',
     'portable mesh clearance': 'meshClearance',
     'portable Radiance decoder': 'radiance',
     'portable fields contract': 'fieldsContract',
@@ -54,6 +55,9 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'animation.seek': 'host timeline mutation and evaluation order',
+    'animation.trajectory': 'host motion path assembly and key selection',
+    'animation.sampleTransforms': 'host timed constraints and reply shape',
     'render.start': 'host environment selection and texture publication',
     'render.export': 'host environment selection and texture publication',
     'measure.gap': 'host mesh collection and directional projection',
@@ -88,6 +92,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3al', 'native/src/scene/animation.cpp', 'f64 segmentFraction(', 'Desktop interval fraction'),
+    ('U3al', 'native/src/scene/animation.cpp', 'const auto mode = k0.segmentModeTo(k1);', 'Desktop scalar segment mode branch'),
+    ('U3al', 'native/src/scene/animation_eval.cpp', 'solveBezierTime(ctrl[0], ctrl[2], ctrl[4], ctrl[6], frame)', 'Packed track absolute time solve'),
+    ('U3al', 'native/src/scene/animation_eval.cpp', 'const f64 daHalf = da * 0.5;', 'Separate control-point overflow limiter'),
+    ('U3al', 'native/src/scene/animation.cpp', 'if (chain.size() > 64)', 'Depth-truncated motion path loops'),
+    ('U3al', 'native/src/editor/frame_ai_animation.cpp', 'vals[k] * unitMul', 'Desktop key authoring metre round trip'),
     ('U3ak', 'native/src/render/material_system.cpp', 'auto rgbeToFloat =', 'Desktop RGBE mantissa conversion'),
     ('U3ak', 'native/src/render/material_system.cpp', 'const bool newRle =', 'Desktop Radiance scanline reader'),
     ('U3ak', 'native/wasm/wasm_web_accel_api.cpp', 'if (readLine().empty()) break;', 'WASM Radiance header scan'),

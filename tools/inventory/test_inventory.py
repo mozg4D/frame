@@ -8,7 +8,7 @@ import unittest
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -342,6 +342,19 @@ class InventoryTests(unittest.TestCase):
             for name in required:
                 with self.assertRaises(ValueError):
                     require_clearance_links(*args[:i], required - {name}, *args[i+1:])
+
+    def test_segment_links(self):
+        helpers = {'frame::anim::solveBezierTime', 'frame::anim::evalCubicScalar'}
+        abi = {'frame_wasm_anim_sample_batch'}
+        args = [helpers | {'frame::AnimationTrack::evaluate', 'frame::anim::evalCubicSegment'},
+                helpers | {'frame::anim::evalTrackAxis'},
+                {'animation.cpp', 'animation_eval.cpp'}, abi, abi, abi]
+        self.assertTrue(require_segment_links(*args)['desktopStandalone'])
+        self.assertFalse(require_segment_links(*args)['wasmStandalone'])
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    require_segment_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_curve_bounds_links(self):
         consumer = 'frame::AnimationTrack::extendValueBounds'

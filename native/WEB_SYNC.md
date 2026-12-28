@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3al motion paths and relative time
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/a9e265b032a2873a986003bda9a06e63ecd752f3) · [Evidence](evidence/U3al.json) · Source `0b7c2dff` · Version `2026 28 dec 07:19` · Core `69ba5a8a69bc20fdcc879c4b827ac09b8d67e64eb11fd9207fbc29e1a8c0d5a6`
+
+EXE and WASM now use `anim::evalCubicSegment` for Step, linear and cubic scalar intervals. Handle times stay relative through the solve. The packed track resolves optional and automatic handles, and the desktop uses its evaluated handles. Moving the four-frame probe to 2⁵² previously changed all three WASM samples. The translated results now match exactly. This numerical probe lies outside the UI timeline.
+
+Position tracks and their handle offsets stay in millimetres through import, editing and export. The renderer and native charts still consume metres. A 9 mm key used to become 9.000000000000002 mm on save. Live key and tangent edits, seek, Undo, Redo, two saves, mixed Step exchanges and a subsequent edit passed on both hosts. Playback respects a fractional last frame and advances at most one frame per tick.
+
+The desktop previously stopped at 65 transforms, returning 65 mm for a 96-object chain whose end should lie at 104 mm. Both queries now report 104 mm. A path collects its ancestor frames and channel pointers once, with temporary storage proportional to depth. On 512 groups and 1,536 tracks, median desktop `animation.trajectory` time in ms went from 0.225 to 0.174 at depth 1, 1.575 to 0.272 at depth 32 and 3.033 to 0.476 at depth 96. The last p95 went from 3.651 to 0.599 ms. Four ABBA sessions measured 40 calls per depth per build through the command bridge. The old depth-96 result omitted 31 owners.
+
+Against U3ak, the portable sources shrank by 1,842 bytes. Desktop sources grew by 1,475 bytes and headers by 244. Application JS was unchanged. EXE shrank by 771 bytes, WASM grew by 618 and standalone HTML grew by 268. Five focused native suites covered the sampling changes before the playback fix. The two CPU matrices verified 31 animation and three HASH cases, including the corrected playback, Camera leveling and handle-length witnesses. All 31 inventory tests passed. The verified counts are 41 single implementations, 33 partial, 6 separate, 7 adapters and 102 retired paths. Timed Target and Camera constraints, reply formats and motion editing remain open. No physical input, DPR 2 or full suite.
+
 ## U3ak shared Radiance cameras
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/169b3597c46cc451921b7ccb17d13e0fe15e146b) · [Evidence](evidence/U3ak.json) · Source `973e0eb0` · Version `2026 28 dec 06:22` · Core `9d7756e7df6ea6d1181eb5d407085b0cbf6f1ad9b46918c9cb453a5e537e7cda`

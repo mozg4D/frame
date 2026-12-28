@@ -458,10 +458,29 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'const {map, created, edgeCopies} = copySplineEdges(') +
         locate(sources, edit, 'u32 duplicateSplineSelection(', 'std::vector<u32> extrudeSplineSegments('),
         'Allocate vertex and edge identities, attach the plan to a cage and commit through the host journal.', 'U4')
+    for op, native_call, web_call, residual in (
+            ('animation.seek', 'scene.animation().evaluateIntoScene(scene, f);',
+             'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
+            ('animation.trajectory', 'scene.animation().sampleEntityMotionPath(',
+             'function motionPoint(', 'host motion path assembly and key selection'),
+            ('animation.sampleTransforms', 'scene.animation().evaluateEntityWorldMm(scene, ids[i]',
+             'function pluginSampleTransforms(', 'host timed constraints and reply shape')):
+        add(op, 'portable animation segment sampling',
+            locate(sources, 'scene/animation_eval.cpp', 'f64 evalCubicSegment(', 'const f64 v = evalCubicSegment(',
+                   'void limitHandles(', 'f64 solveBezierTime(', 'f64 evalCubicScalar(') +
+            locate(sources, 'scene/animation.cpp', 'f64 AnimationTrack::evaluate(', 'return anim::evalCubicSegment(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_sample_batch(', 'frame::anim::evalTrackAxisBatch(') +
+            locate(sources, WEB, 'function frameSampleRaw(', 'globalThis.frameWasm.animSampleTrackAxis(',
+                   'ex.frame_wasm_anim_sample_batch(paKeysPtr,cnt'),
+            'Sample Step, hard and cubic intervals with relative handle times and proportional clamping.', 'U6', 'shared')
+        add(op, residual,
+            locate(sources, 'editor/frame_ai_animation.cpp', '{"' + op + '",', native_call) +
+            locate(sources, WEB, "register('" + op + "'", web_call),
+            'Check live and sampled transforms, selection of key frames and host result schemas.', 'U6')
     add('curves.inspect', 'portable Curves value bounds',
         locate(sources, 'scene/animation_eval.cpp', 'void extendAxisValueBounds(') +
         locate(sources, 'scene/animation.cpp', 'void AnimationTrack::extendValueBounds(', 'anim::extendAxisValueBounds(pair, 2,') +
-        locate(sources, 'ui/editor_ui_frame.cpp', 'track.extendValueBounds(minV, maxV)') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'track.extendValueBounds(lo, hi)') +
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_value_bounds(', 'frame::anim::extendAxisValueBounds(') +
         locate(sources, WEB, 'function frameCurveValueBounds(', 'globalThis.frameWasm.curvesValueBounds(', 'ex.frame_wasm_curves_value_bounds('),
         'Extend the visible value range using the same keys, interpolation and segment extrema.', 'U6', 'shared')
