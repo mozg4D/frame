@@ -257,6 +257,48 @@ async function navigationInput(page) {
   return {checks, timings};
 }
 
+async function nestedNavigation(page) {
+  const {checks, timings, check, call} = await navigationHost(page);
+  const {nested} = await page.evaluate(navigationFixture, {count: 32});
+  await call('transform.apply', {ids: [nested], position: [280, 0, 0]});
+  await call('view.set', {index: 0, single: true, shading: 'solid-isoparms', focus: nested});
+  async function picture(ids) {
+    if (ids) await call('scene.select', {ids, mode: 'object'});
+    await call('diagnostics.frame', {frames: 3});
+    const result = await page.evaluate(raster);
+    assert.ok(result.hits && !result.invalid);
+    return result;
+  }
+  const selected = await picture([nested]);
+  const packed = await page.evaluate(() => {
+    const r = frameEngine.renderer, plan = r.orderedReplicas;
+    const lines = JSON.parse(document.querySelector('#frame-engine-canvas').dataset.surfaceLines);
+    return {meshes: frameEngine.scene.meshes.length, starts: plan?.runs.filter(v => v.source).map(v => v.start),
+      draws: r.replicaDraws?.get(0), lines};
+  });
+  check('Two 32-copy runs share their position and line buffers across both Instance levels',
+    packed.meshes >= 64 && packed.meshes < 256 && packed.starts?.join() === '0,32' &&
+    packed.draws?.packed === 64 && packed.lines.instances > packed.lines.draws, packed);
+  const normal = await picture([]);
+  check('Selection changes the classified line color and preserves visible face IDs',
+    normal.color !== selected.color && normal.ids === selected.ids, {normal, selected});
+  assert.deepEqual(await picture([nested]), selected);
+  await call('scene.update', {id: nested, visible: false});
+  const hidden = await picture();
+  check('Hiding the second run retires its visible IDs', hidden.ids !== selected.ids, {hidden});
+  for (const [action, reference] of [['undo', selected], ['redo', hidden], ['undo', selected]]) {
+    await call('edit.history', {action});
+    assert.deepEqual(await picture(), reference);
+  }
+  checks.push({name:'Undo and Redo restore every line pixel and face ID across the visibility change', pass:true});
+  const {base64} = await call('scene.export', {includeData: true});
+  await call('scene.open', {name:'Nested.hash', base64});
+  const reopened = await picture([nested]);
+  check('The nested selection keeps its pixels after HASH reopen',
+    reopened.color === selected.color && reopened.hits === selected.hits, {reopened});
+  return {checks, timings};
+}
+
 async function wireNavigation(page) {
   const {checks, timings, check, call} = await navigationHost(page);
   const {src, nested} = await page.evaluate(navigationFixture, {count: 32});
@@ -431,6 +473,7 @@ async function cornerAdjacency(page) {
 export const navigationInputBrowserStages = [
   {id: 'cornerAdjacency', run: cornerAdjacency, isolated: true},
   {id: 'navigationInput', run: navigationInput, isolated: true},
+  {id: 'nestedNavigation', run: nestedNavigation, isolated: true},
   {id: 'wireNavigation', run: wireNavigation, isolated: true}
 ];
 if (isMainModule(import.meta.url))

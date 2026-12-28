@@ -8994,6 +8994,109 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
               pkLobe.hitValid != 0u && pkLobe.entityRaw == heroId.raw,
               "Hero_TorusKnot lower-left front lobe is intact with zero dropped meshlets");
 
+        // The even split belongs to the right/lower pane, including the last odd pixel.
+        const auto tl = app::ViewportTile::of(1185, 861, true, 0);
+        const auto br = app::ViewportTile::of(1185, 861, true, 3);
+        CHECK(tl.contains(591, 429) && !tl.contains(592, 430) && br.contains(592, 430) &&
+              br.contains(1184, 860) && !br.contains(1185, 861) && br.width == 593 && br.height == 431,
+              "Odd-sized detached panes share an exact pixel boundary");
+        const u32 x = static_cast<u32>(lobePx.x), y = static_cast<u32>(lobePx.y);
+        constexpr auto mode = render::ShadingMode::SolidIsoparms;
+        render::ViewportTargets detached;
+        detached.resize(dx12, kW, kH);
+        render::PickResultCpu nav{};
+        auto read = [&](const ViewportCamera& view, u32 window, u32 pane, u32 w, u32 px) {
+            return renderer.navigationPick(sc, view, window, pane, w, kH, mode, px, y, nav);
+        };
+        auto submit = [&](u32 fi, ViewportCamera& view, bool hovered, bool checkBeforeSubmit) {
+            const bool full = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+            view.updateMatrices(f32(kW) / kH, sc.gpuOrigin());
+            auto* cmd = dx12.beginFrameCommands(fi);
+            renderer.readCompletedReadbacks(fi);
+            renderer.syncInstances(cmd, fi, gpuInst, full, dirty, &materials);
+            render::RenderViewportOptions opts{};
+            opts.pickScene = &sc;
+            renderer.renderViewport(cmd, fi, targets, nullptr, cam, sc.gpuOrigin(), u32(gpuInst.size()), mode,
+                                    true, kW / 2, kH / 2, 0.1f, false, &materials, false, true, opts);
+            opts.pickScene = hovered ? &sc : nullptr;
+            opts.pickWindowId = 17;
+            opts.pickPaneTag = 3;
+            renderer.renderViewport(cmd, fi, detached, nullptr, view, sc.gpuOrigin(), u32(gpuInst.size()), mode,
+                                    true, x, y, 0.1f, false, &materials, false, false, opts);
+            if (checkBeforeSubmit)
+                CHECK(!read(view, 17, 3, kW, x), "Unsubmitted pick cannot read a recycled frame slot");
+            const u64 fence = dx12.submitFrameCommands(fi);
+            renderer.notePickSubmission(fi, fence);
+            return fence;
+        };
+        auto view = cam;
+        dx12.waitForFenceValue(submit(0, view, true, true));
+        renderer.readCompletedReadbacks(0);
+        CHECK(renderer.lastPickPaneTag() == 0 && renderer.lastPickCursorX() == kW / 2 &&
+              renderer.lastPick().meshletAndTri == pkCenter.meshletAndTri &&
+              renderer.lastCullStats().totalInstances == gpuInst.size(),
+              "Detached rendering preserves the primary readback and culling counters");
+        CHECK(renderer.navigationPick(sc, cam, 0, 0, kW, kH, mode, kW / 2, kH / 2, nav) &&
+              nav.hitValid && nav.entityRaw == heroId.raw && nav.meshletAndTri == pkCenter.meshletAndTri,
+              "Main and detached navigation samples can share one completed frame");
+        CHECK(read(view, 17, 3, kW, x) && nav.hitValid && nav.entityRaw == heroId.raw &&
+              nav.meshletAndTri == pkLobe.meshletAndTri && nav.meshletAndTri != pkCenter.meshletAndTri &&
+              nav.depth == pkLobe.depth, "Detached wheel sees the exact off-center pixel of a synchronous probe");
+        const Vec3d surface = view.positionWorld() + Vec3d{nav.hitPosCamRel.x, nav.hitPosCamRel.y, nav.hitPosCamRel.z};
+        const f32 px = f32(x) + 0.5f, py = f32(y) + 0.5f;
+        bool fromSurface = false;
+        const auto anchor = view.resolveSceneAnchor(sc, px, py, kW, kH, 1.0f, &surface, fromSurface);
+        Vec2f before{}, after{};
+        CHECK(fromSurface && length(anchor - surface) < 1e-9 && view.projectWorldToScreen(anchor, kW, kH, before),
+              "Navigation chooses the mesh over the fallback plane");
+        view.zoomAtCursor(1, px, py, kW, kH, &anchor);
+        CHECK(!read(view, 17, 3, kW, x) && view.projectWorldToScreen(anchor, kW, kH, after) &&
+              std::hypot(after.x - before.x, after.y - before.y) < 0.01,
+              "Wheel keeps the hit under the pointer and rejects depth from before the zoom");
+        view.zoomAtCursor(-1, px, py, kW, kH, &anchor);
+        CHECK(length(view.positionWorld() - cam.positionWorld()) < 1e-8,
+              "A reverse tick around the sampled point restores the original eye");
+        view = cam;
+        view.setFovDeg(87);
+        CHECK(!read(view, 17, 3, kW, x) && !read(cam, 18, 3, kW, x) && !read(cam, 17, 1, kW, x) &&
+              !read(cam, 17, 3, kW + 1, x) && !read(cam, 17, 3, kW, x + 1) &&
+              !renderer.navigationPick(sc, cam, 17, 3, kW, kH, render::ShadingMode::Solid, x, y, nav),
+              "Projection, window, pane, size, mode and cursor must all match the sampled view");
+        view.setTargetAndAngles({0.0, 1000.0, 0.0}, 0.65, 0.0, 19.5);
+        dx12.waitForFenceValue(submit(1, view, true, false));
+        CHECK(read(view, 17, 3, kW, x) && !nav.hitValid && !read(cam, 17, 3, kW, x),
+              "A completed background sample prevents reuse of the previous surface");
+        dx12.waitForFenceValue(submit(0, cam, false, false));
+        CHECK(!read(view, 17, 3, kW, x), "A pane with no hover publishes no detached sample");
+        // Measure the optional copy on the same pair of warmed viewports.
+        // Wait only in this harness, outside CPU submission and GPU timestamps.
+        std::array<f64, 12> cpu[2]{}, gpuMs[2]{};
+        for (u32 i = 0; i < 28; ++i) {
+            const u32 hover = (i ^ (i >> 1)) & 1u;
+            const u32 fi = i % gpu::kFramesInFlight;
+            const f64 start = Clock::nowMs();
+            const u64 fence = submit(fi, cam, hover != 0, false);
+            const f64 elapsed = Clock::nowMs() - start;
+            dx12.waitForFenceValue(fence);
+            dx12.profiler().readCompleted(fi);
+            if (i >= 4) {
+                cpu[hover][(i - 4) / 2] = elapsed;
+                gpuMs[hover][(i - 4) / 2] = dx12.profiler().totalGpuMs();
+            }
+        }
+        auto median = [](auto values) {
+            std::sort(values.begin(), values.end());
+            return (values[5] + values[6]) * 0.5;
+        };
+        std::printf("  Two panes, detached idle/hover, median CPU submission %.3f/%.3f ms, GPU %.3f/%.3f ms\n",
+                    median(cpu[0]), median(cpu[1]), median(gpuMs[0]), median(gpuMs[1]));
+        dx12.waitForFenceValue(submit(1, cam, true, false));
+        CHECK(read(cam, 17, 3, kW, x) && nav.hitValid, "A recycled slot accepts the next valid hover");
+        sc.setVisible(heroId, false);
+        CHECK(!read(cam, 17, 3, kW, x) && !nav.hitValid, "Visibility changes invalidate a completed pick before submission");
+        detached.destroy(dx12);
+
+
         targets.destroy(dx12);
     }
 

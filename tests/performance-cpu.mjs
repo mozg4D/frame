@@ -1656,11 +1656,43 @@ const {nativeLineBatchOrderChecks} = await (async () => {
   const source=extractFunction(html,'drawNativeSurfaceLines');assert.ok(hasCode(source,'firsts?.get(mesh)'));
   function fixture(code=source){const draws=[],a={name:'selected source A',highlight:true,edgeCounts:[4],classified:true,visible:true},b={name:'source B',highlight:false,edgeCounts:[4],classified:true,visible:false},first={...b,name:'B first',replicaMatrix:{},visible:true},last={...b,name:'B last',replicaMatrix:{},visible:true},batch={viewIndex:0,slot:'scene',surfaceFrame:5,list:[first,last],buffer:{}},scene={meshes:[a,b,first,last]},r={nativeSurfaceLines:{pipeline:'single',instancePipeline:'batch',instanceLayout:{}},device:{createBindGroup:()=>({})}},canvas={dataset:{}},pass={setPipeline(value){this.pipeline=value;},setBindGroup(slot,value){if(slot===1)this.row=value;},draw(_count,instances=1){draws.push({owner:this.row.name,highlight:this.pipeline==='batch'?false:this.row.highlight,instances});}},environment={frameNavigation:null,splineLineStreams:new WeakMap(),shadingMode:'solid-isoparms',scene,canvas,frameCount:5,viewIndex:0,polygonWire:()=>true,meshVisible:m=>m.visible,classifiedSurfaceWire:m=>m.classified,materialTransparent:()=>false,pluginSurfaceStyle:()=>false,pluginSurfaceFilter:m=>m.filter,nativeFilteredLinePipeline:()=>null,nativeLineGlobal:()=>({}),nativeSurfaceLineRow:(_r,_s,m)=>({group:m}),deferPluginSceneLines:()=>false};b.replicaBatches=new Map([['B',batch]]);const edges=extractBetween(html,'function issueNativeLineEdges(','const SPLINE_WIRE_MARK=');const render=Function(...Object.keys(environment),edges+'\n'+code+'\nreturn drawNativeSurfaceLines;')(...Object.values(environment));return {scene,r,draws,first,last,batch,a,b,run(background=null){draws.length=0;render(r,pass,{},{},100,100,background,{});return draws;}};}
   const f=fixture();assert.deepEqual(f.run().map(d=>d.owner),['selected source A','source B']);assert.deepEqual(f.draws.map(d=>d.instances),[1,2]);assert.equal(f.draws.at(-1).highlight,false);checks.push({name:'Native line batches issue at their first authored occurrence after earlier independent owners',pass:true});
-  const beforeFirst=replaceCode(source,'for(const mesh of scene.meshes){const batches=firsts?.get(mesh);','for(const mesh of [...firsts?.keys()||[],...scene.meshes]){const batches=firsts?.get(mesh);firsts?.delete(mesh);');const historical=fixture(beforeFirst);assert.deepEqual(historical.run().map(d=>d.owner),['source B','selected source A']);assert.equal(historical.draws.at(-1).highlight,true);checks.push({name:'Historical upfront batch schedule is a negative control for a coplanar highlight painter',pass:true});
+  const beforeFirst=replaceCode(source,'for(const item of ordered?.runs||scene.meshes){','for(const item of [...firsts?.keys()||[],...scene.meshes]){');const historical=fixture(replaceCode(beforeFirst,'const batches=firsts?.get(mesh);','const batches=firsts?.get(mesh);firsts?.delete(mesh);'));assert.deepEqual(historical.run().map(d=>d.owner),['source B','selected source A']);assert.equal(historical.draws.at(-1).highlight,true);checks.push({name:'Historical upfront batch schedule is a negative control for a coplanar highlight painter',pass:true});
   const ordinary=fixture();ordinary.b.replicaBatches.clear();assert.deepEqual(ordinary.run().map(d=>d.owner),['selected source A','B first','B last']);assert.deepEqual(ordinary.draws.map(d=>d.instances),[1,1,1]);checks.push({name:'An unbatched scene preserves ordinary owner order and issues no extra draws',pass:true});
   const stale=fixture();stale.batch.surfaceFrame=4;assert.deepEqual(stale.run().map(d=>d.owner),['selected source A','B first','B last']);stale.batch.surfaceFrame=5;stale.batch.viewIndex=1;assert.deepEqual(stale.run().map(d=>d.owner),['selected source A','B first','B last']);checks.push({name:'Stale frames and other view batches fall back to each ordinary owner',pass:true});
   const background=fixture();background.batch.slot='background';background.batch.surfaceFrame=3;assert.deepEqual(background.run({cache:{builtFrame:3}}).map(d=>d.owner),['selected source A','source B']);assert.deepEqual(background.draws.map(d=>d.instances),[1,2]);checks.push({name:'A live transform background line batch retains first-member ordering',pass:true});
   const parts=fixture();parts.b.parts=[{},{},{}];assert.deepEqual(parts.run().map(d=>d.owner),['selected source A','source B','source B','source B']);assert.deepEqual(parts.draws.map(d=>d.instances),[1,2,2,2]);checks.push({name:'Source parts remain adjacent inside the same occurrence batch',pass:true});
+  // Two 32-copy runs reference the same source through different Instance levels.
+  const row = {positions:{}, normals:{}, indices:{}, renderIndices:{}, lines:{}, splineWireEdges:{},
+    connected:{flags:{}}, frameVisible:true, triangleCount:1, boundsMin:[0,0,0], boundsMax:[1,1,1]};
+  const meshes = Array.from({length:64}, (_,i) => ({...row, hashId:i<32?'rack':'instance', faceBase:i,
+    frameWords:new Uint32Array(32), replicaSource:i<32?row:{replicaSource:row}}));
+  const writes=[], mock = {device:{limits:{maxBufferSize:16384,maxStorageBufferBindingSize:16384},
+    createBindGroup:()=>({}),queue:{writeBuffer(_b,_offset,data){writes.push(data);}}}};
+  const env = {scene:{meshes,topologyRevision:1}, poseEpoch:1, floatingOriginRebases:0, frameNavigation:{},
+    surfaceLineColorState:{}, classifiedSurfaceWire:m=>!!m.splineWireEdges, GPUBufferUsage:{STORAGE:1,COPY_DST:2},
+    makeGPUBuffer:(_d,spec)=>spec, replicaFrameLayout:()=>({}), releaseGPU(){}};
+  const build = Function('env', `with(env){${extractFunction(html,'replicaOwner')}
+    ${extractFunction(html,'retireOrderedReplicas')}
+    ${extractFunction(html,'orderedReplicaFrameBytes')}
+    ${extractFunction(html,'orderedReplicaPlan')}return orderedReplicaPlan;}`)(env);
+  const plan=build(mock);
+  assert.deepEqual(plan.runs.map(r=>[r.from,r.to,r.start]),[[0,32,0],[32,64,32]]);
+  assert.equal(build(mock),plan);
+  assert.equal(writes.length,1);
+  assert.equal(writes[0][63*32+30],64);
+  meshes[42].frameWords[19]=173;
+  env.surfaceLineColorState={};
+  assert.equal(build(mock).buffer,plan.buffer);
+  assert.equal(writes[1][42*32+19],173);
+  for(const [field,value] of Object.entries({hashId:'other',lines:{},indices:{},splineWireEdges:{},
+      connected:{flags:{}},materialTags:[{}],replicaSource:{replicaSource:{}}})){
+    const old=meshes[42][field];
+    meshes[42][field]=value;
+    env.scene.topologyRevision++;
+    assert.equal(build(mock).instances,32,field);
+    meshes[42][field]=old;
+  }
+  checks.push({name:'Nested runs share exact geometry and masks, respect owner boundaries and refresh selection tint',pass:true});
   return {pass:true,checks};
  }catch(error){return {pass:false,checks,error:error.stack};}
 }

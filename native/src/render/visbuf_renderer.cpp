@@ -773,10 +773,11 @@ void VisBufRenderer::createWorkingBuffers() {
     syncPickReadback_ = ctx_->createBuffer(
         sizeof(PickResultCpu), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"SyncPickReadback");
 
-    // Per-frame readback buffers (48B counters + 32B pickResult = 80B)
+    // One hovered detached pane can share the main frame slot without overwriting its pick or stats.
     for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
-        readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
+        readbackBufs_[i] = ctx_->createBuffer(kDetachedPickOffset + sizeof(PickResultCpu), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
         readbackWritten_[i] = false;
+        navigation_[i] = {};
         readbackPageCount_[i] = 1u;
     }
 
@@ -821,6 +822,7 @@ void VisBufRenderer::ensureLightsBuffer(u32 minCapacity) {
 }
 
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask) {
+    ++pickGeometryRevision_;
     ctx_->waitIdle();
     ctx_->destroyBuffer(meshesBuf_);
     ctx_->destroyBuffer(verticesBuf_);
@@ -932,6 +934,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
 }
 
 bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag, bool updateMeshletBounds) {
+    ++pickGeometryRevision_;
     if (!ctx_ || !verticesBuf_.valid() || meshIdx >= meshVertexBases_.size() || meshIdx >= meshVertexCounts_.size()) {
         return false;
     }
@@ -983,6 +986,7 @@ bool VisBufRenderer::updateMeshVerticesFromGpuBuffer(u32 meshIdx,
                                                      u32 vertexCount,
                                                      std::span<const GpuMeshlet> updatedMeshlets,
                                                      u64 waitComputeFenceVal) {
+    ++pickGeometryRevision_;
     if (!ctx_ || !verticesBuf_.valid() || !srcGpuVertices.valid() ||
         meshIdx >= meshVertexBases_.size() || meshIdx >= meshVertexCounts_.size()) {
         return false;
@@ -1228,6 +1232,8 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
                                    const std::vector<u32>& dirtySlots,
                                    const MaterialSystem* materials) {
     const u32 count = static_cast<u32>(cpuInstances.size());
+    navigation_[frameIdx] = {};
+    if (fullUpload || !dirtySlots.empty() || count != uploadedInstanceCount_) ++pickGeometryRevision_;
     uploadedInstanceCount_ = count;
     if (count == 0) {
         if (!cachedCpuInstances_.empty()) {
@@ -2493,17 +2499,19 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         gpu::Dx12Context::emitBarriers(cmd, {}, {&dToSrv, 1});
         depthInReadOnly = false;
     }
-    {
+    const bool detachedPick = opts.pickScene && opts.pickWindowId != 0;
+    const bool needPick = writePickAndStats || detachedPick;
+    if (needPick) {
         auto pb = gpu::Dx12Context::makeBufferBarrier(
             pickResultBuf_.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         gpu::Dx12Context::emitBarriers(cmd, {&pb, 1}, {});
+        PickPushConstants pickPush{pickResultBuf_.uavIndex, cursorX, cursorY, 0u};
+        cmd->SetPipelineState(psoPick_.Get());
+        cmd->SetComputeRoot32BitConstants(0, sizeof(pickPush) / 4, &pickPush, 0);
+        cmd->Dispatch(1u, 1u, 1u);
     }
-    PickPushConstants pickPush{pickResultBuf_.uavIndex, cursorX, cursorY, 0u};
-    cmd->SetPipelineState(psoPick_.Get());
-    cmd->SetComputeRoot32BitConstants(0, sizeof(pickPush) / 4, &pickPush, 0);
-    cmd->Dispatch(1u, 1u, 1u);
 
     // 9. Copy readbacks (counters + pick) and blit ColorTex -> BackBuffer
     {
@@ -2540,7 +2548,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON),
             };
-            gpu::Dx12Context::emitBarriers(cmd, rbPre, postShade);
+            gpu::Dx12Context::emitBarriers(cmd, {rbPre, needPick ? 2u : 1u}, postShade);
         } else {
             D3D12_TEXTURE_BARRIER postPick[2]{
                 gpu::Dx12Context::makeTextureBarrier(
@@ -2554,7 +2562,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
                     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
             };
-            gpu::Dx12Context::emitBarriers(cmd, rbPre, postPick);
+            gpu::Dx12Context::emitBarriers(cmd, {rbPre, needPick ? 2u : 1u}, postPick);
         }
     }
 
@@ -2568,11 +2576,19 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         if (!countersCopied) {
             cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0, countersBuf_.resource.Get(), multiPage ? 48u : 0u, 48);
         }
-        cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
+        cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), kMainPickOffset, pickResultBuf_.resource.Get(), 0, sizeof(PickResultCpu));
         readbackWritten_[frameIdx]   = true;
         readbackPageCount_[frameIdx] = static_cast<u32>(worklistPages_.size());
         readbackMeta_[frameIdx]      = {camera.positionWorld(), cursorX, cursorY, opts.pickPaneTag, true};
         lastCullStats_.totalInstances = instanceCount;
+    }
+    if (needPick && opts.pickScene) {
+        if (detachedPick)
+            cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), kDetachedPickOffset, pickResultBuf_.resource.Get(), 0, sizeof(PickResultCpu));
+        auto& samples = navigation_[frameIdx];
+        auto& sample = detachedPick ? samples.detached : samples.main;
+        sample = {navigationView(*opts.pickScene, camera, opts.pickWindowId, opts.pickPaneTag,
+                                 targets.width, targets.height, mode), cursorX, cursorY, true};
     }
 
     if (!skipShadingAndBlit) {
@@ -2613,6 +2629,53 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     }
 }
 
+VisBufRenderer::NavigationView VisBufRenderer::navigationView(
+        const SceneStore& scene, const ViewportCamera& camera, u32 window, u32 pane,
+        u32 width, u32 height, ShadingMode mode) const {
+    const Vec3d pos = camera.positionWorld();
+    Vec3d right{}, up{}, forward{};
+    camera.basisFloat64(right, up, forward);
+    return {window, pane, width, height, mode,
+            {pickGeometryRevision_, scene.structureRevision(), scene.transformRevision(),
+             scene.visibilityRevision(), scene.cadGeneratorRevision(), scene.meshPaletteRevision(),
+             scene.materialRevision()},
+            {pos.x, pos.y, pos.z, right.x, right.y, right.z, up.x, up.y, up.z,
+             forward.x, forward.y, forward.z,
+             camera.isOrtho() ? -camera.orthoHalfHeight() : camera.fovYRad64(),
+             camera.nearPlane(), camera.farPlane()}};
+}
+
+void VisBufRenderer::notePickSubmission(u32 frameIdx, u64 fence) {
+    navigation_[frameIdx].fence = fence;
+}
+
+bool VisBufRenderer::navigationPick(const SceneStore& scene, const ViewportCamera& camera,
+                                    u32 window, u32 pane, u32 width, u32 height, ShadingMode mode,
+                                    u32 x, u32 y, PickResultCpu& out) const {
+    out = {};
+    if (!ctx_ || !uploadedInstanceCount_ || x >= width || y >= height) return false;
+    // Never wait for a frame slot on the input path. Only the latest completed
+    // result may answer, including an explicit miss on a different surface.
+    const u64 done = ctx_->directFence()->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    u32 best = kInvalidU32;
+    u64 newest = 0;
+    for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
+        const auto& sample = navigation_[i];
+        if (sample.fence > newest && sample.fence <= done) {
+            best = i;
+            newest = sample.fence;
+        }
+    }
+    if (best == kInvalidU32 || !readbackBufs_[best].mapped) return false;
+    const auto& sample = window ? navigation_[best].detached : navigation_[best].main;
+    if (!sample.recorded || sample.x != x || sample.y != y ||
+        sample.view != navigationView(scene, camera, window, pane, width, height, mode)) return false;
+    const u32 offset = window ? kDetachedPickOffset : kMainPickOffset;
+    std::memcpy(&out, static_cast<const u8*>(readbackBufs_[best].mapped) + offset, sizeof(out));
+    return true;
+}
+
 void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {
     if (!readbackWritten_[frameIdx] || !readbackBufs_[frameIdx].mapped) return;
     const auto* c = static_cast<const u32*>(readbackBufs_[frameIdx].mapped);
@@ -2628,7 +2691,7 @@ void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {
     lastCullStats_.occludedOverflow    = c[11];
     lastCullStats_.worklistPages       = std::max(1u, readbackPageCount_[frameIdx]);
 
-    std::memcpy(&lastPick_, static_cast<const u8*>(readbackBufs_[frameIdx].mapped) + 48, sizeof(PickResultCpu));
+    std::memcpy(&lastPick_, static_cast<const u8*>(readbackBufs_[frameIdx].mapped) + kMainPickOffset, sizeof(PickResultCpu));
     lastPickMeta_ = readbackMeta_[frameIdx];
 }
 

@@ -9752,7 +9752,8 @@ int main(int argc, char** argv) {
                                        render::PickResultCpu& outPk,
                                        Vec3d& outWorld,
                                        f32& outDepth,
-                                       bool* outPickExecutedOpt = nullptr) -> bool {
+                                       bool* outPickExecutedOpt = nullptr,
+                                       bool navigation = false) -> bool {
                 outPk    = {};
                 outWorld = {};
                 outDepth = -1.0f;
@@ -9774,6 +9775,13 @@ int main(int argc, char** argv) {
                     if (renderer.pickPixelSync(pickTargets, panes[paneIdx].cam, renderer.uploadedInstanceCount(), cx, cy, outPk)) {
                         pickCamPos = pickTargets.visBufCamPoseValid ? pickTargets.visBufCamPosWorld : panes[paneIdx].cam.positionWorld();
                         validPick  = (outPk.hitValid != 0u);
+                    }
+                } else if (navigation) {
+                    const auto& pane = panes[paneIdx];
+                    if (renderer.navigationPick(scene, pane.cam, 0u, paneIdx, pwP, phP, pane.shadingMode, cx, cy, outPk)) {
+                        if (outPickExecutedOpt) *outPickExecutedOpt = true;
+                        pickCamPos = pane.cam.positionWorld();
+                        validPick = outPk.hitValid != 0u;
                     }
                 } else if (renderer.lastPickHasMeta() &&
                            renderer.lastPickPaneTag() == paneIdx &&
@@ -9805,7 +9813,7 @@ int main(int argc, char** argv) {
                 render::PickResultCpu tmpPk{};
                 Vec3d meshW{};
                 f32   meshD = -1.0f;
-                const bool hasMesh = resolvePanePick(paneIdx, lxP, lyP, pwP, phP, allowSync, tmpPk, meshW, meshD, outPickExecutedOpt);
+                const bool hasMesh = resolvePanePick(paneIdx, lxP, lyP, pwP, phP, allowSync, tmpPk, meshW, meshD, outPickExecutedOpt, true);
                 if (outPkOpt) *outPkOpt = tmpPk;
                 if (outMeshWorldOpt) *outMeshWorldOpt = meshW;
                 if (outHasMeshHitOpt) *outHasMeshHitOpt = hasMesh;
@@ -11925,9 +11933,8 @@ int main(int argc, char** argv) {
 
             u32 hoveredDwPane = dw.activePaneIdx;
             if (dw.quadView) {
-                const u32 col = (din.mouseX >= static_cast<f32>(dwW) * 0.5f) ? 1u : 0u;
-                const u32 row = (din.mouseY >= static_cast<f32>(dwH) * 0.5f) ? 1u : 0u;
-                hoveredDwPane = row * 2u + col;
+                for (u32 pi = 0; pi < 4; ++pi)
+                    if (ViewportTile::of(dwW, dwH, true, pi).contains(din.mouseX, din.mouseY)) hoveredDwPane = pi;
                 if (din.leftJustPressed || din.middleJustPressed || din.rightJustPressed || std::abs(din.wheelDelta) > 1e-4f) {
                     dw.activePaneIdx = hoveredDwPane;
                 }
@@ -11942,10 +11949,9 @@ int main(int argc, char** argv) {
             EntityId dCompOwner{}; u32 dCompMeshIdx = kInvalidU32;
             const bool dHasCompTarget = ensureComponentTopology(dCompOwner, dCompMeshIdx);
             const EntityId dActiveSplineId = syncSplineSelOwner();
-            const u32 paneW = dw.quadView ? std::max(dwW / 2u, 1u) : dwW;
-            const u32 paneH = dw.quadView ? std::max(dwH / 2u, 1u) : dwH;
-            const f32 paneOx = dw.quadView ? ((dw.activePaneIdx & 1u) ? static_cast<f32>(paneW) : 0.0f) : 0.0f;
-            const f32 paneOy = dw.quadView ? ((dw.activePaneIdx >= 2u) ? static_cast<f32>(paneH) : 0.0f) : 0.0f;
+            const auto tile = ViewportTile::of(dwW, dwH, dw.quadView, dw.activePaneIdx);
+            const u32 paneW = std::max(tile.width, 1u), paneH = std::max(tile.height, 1u);
+            const f32 paneOx = static_cast<f32>(tile.x), paneOy = static_cast<f32>(tile.y);
             const f32 dlx = din.mouseX - paneOx;
             const f32 dly = din.mouseY - paneOy;
 
@@ -11953,13 +11959,18 @@ int main(int argc, char** argv) {
                 render::PickResultCpu dPk{};
                 bool hasMesh = false;
                 Vec3d meshW{};
-                auto& dTargets = dw.panes[dw.activePaneIdx].targets;
-                if (allowSync && dTargets.visBufValid && dTargets.width > 0 && dTargets.height > 0 && renderer.uploadedInstanceCount() > 0u) {
+                auto& pane = dw.panes[dw.activePaneIdx];
+                auto& dTargets = pane.targets;
+                if (dTargets.visBufValid && dTargets.width && dTargets.height && renderer.uploadedInstanceCount()) {
                     const u32 dcx = static_cast<u32>(std::clamp(dlx, 0.0f, static_cast<f32>(dTargets.width - 1u)));
                     const u32 dcy = static_cast<u32>(std::clamp(dly, 0.0f, static_cast<f32>(dTargets.height - 1u)));
-                    if (renderer.pickPixelSync(dTargets, dCam, renderer.uploadedInstanceCount(), dcx, dcy, dPk) && dPk.hitValid != 0u) {
-                        const Vec3d pickCamPos = dTargets.visBufCamPoseValid ? dTargets.visBufCamPosWorld : dCam.positionWorld();
-                        meshW   = pickCamPos + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                    const bool read = allowSync
+                        ? renderer.pickPixelSync(dTargets, dCam, renderer.uploadedInstanceCount(), dcx, dcy, dPk)
+                        : renderer.navigationPick(scene, dCam, dw.windowId, dw.activePaneIdx, paneW, paneH,
+                                                  pane.shadingMode, dcx, dcy, dPk);
+                    if (read && dPk.hitValid) {
+                        const Vec3d eye = allowSync && dTargets.visBufCamPoseValid ? dTargets.visBufCamPosWorld : dCam.positionWorld();
+                        meshW = eye + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
                         hasMesh = true;
                     }
                 }
@@ -12408,10 +12419,8 @@ int main(int argc, char** argv) {
                 if (din.mouseInside) {
                     const bool dPolyToolHidesGizmo = meshLineCutActive || meshBridgeActive || meshCloseHoleActive || meshLoopSelectActive;
                     const u32 hDwP = dw.quadView ? hoveredDwPane : dw.activePaneIdx;
-                    const f32 hOx = dw.quadView ? ((hDwP & 1u) ? static_cast<f32>(paneW) : 0.0f) : 0.0f;
-                    const f32 hOy = dw.quadView ? ((hDwP >= 2u) ? static_cast<f32>(paneH) : 0.0f) : 0.0f;
-                    const f32 hLx = din.mouseX - hOx;
-                    const f32 hLy = din.mouseY - hOy;
+                    const auto hovered = ViewportTile::of(dwW, dwH, dw.quadView, hDwP);
+                    const f32 hLx = din.mouseX - hovered.x, hLy = din.mouseY - hovered.y;
                     const ViewportCamera& hCam = dw.panes[hDwP].cam;
                     if (dPolyToolHidesGizmo) {
                         gizmo.clearHover();
@@ -12432,7 +12441,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             gizmo.hitTestFrame(spPivot, basis, allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit(),
-                                               hCam, paneW, paneH, dUiScale, hLx, hLy);
+                                               hCam, hovered.width, hovered.height, dUiScale, hLx, hLy);
                         } else {
                             gizmo.clearHover();
                         }
@@ -12451,12 +12460,12 @@ int main(int argc, char** argv) {
                                 }
                             }
                             gizmo.hitTestFrame(compPivot, basis, !loneVert && !gizmo.pivotEdit(), !loneVert || gizmo.pivotEdit(),
-                                               hCam, paneW, paneH, dUiScale, hLx, hLy);
+                                               hCam, hovered.width, hovered.height, dUiScale, hLx, hLy);
                         } else {
                             gizmo.clearHover();
                         }
                     } else {
-                        gizmo.hitTest(scene, hCam, paneW, paneH, dUiScale, hLx, hLy);
+                        gizmo.hitTest(scene, hCam, hovered.width, hovered.height, dUiScale, hLx, hLy);
                     }
                     dw.compHover.clear();
                     dw.splineHover.clear();
@@ -12465,7 +12474,7 @@ int main(int argc, char** argv) {
                             if (dActiveSplineId.isValid()) {
                                 if (const SplineNodeData* sd = scene.splineData(dActiveSplineId)) {
                                     const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
-                                    auto projFn = [&](Vec3d wp, Vec2f& outPx) { return hCam.projectWorldToScreen(wp, paneW, paneH, outPx); };
+                                    auto projFn = [&](Vec3d wp, Vec2f& outPx) { return hCam.projectWorldToScreen(wp, hovered.width, hovered.height, outPx); };
                                     const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, hLx, hLy, 11.0f * dUiScale);
                                     if (hit.kind != spline_edit::SplinePickKind::None) {
                                         dw.splineHover.valid         = true;
@@ -12479,11 +12488,11 @@ int main(int argc, char** argv) {
                                 const render::PickResultCpu emptyPk{};
                                 const bool hOcc = isSurfaceSnapShadingMode(dw.panes[hDwP].shadingMode);
                                 if (meshBridgeActive || meshCloseHoleActive || meshLoopSelectActive) {
-                                    updatePolygonToolHover(dCompOwner, dCompMeshIdx, hCam, paneW, paneH, dUiScale,
+                                    updatePolygonToolHover(dCompOwner, dCompMeshIdx, hCam, hovered.width, hovered.height, dUiScale,
                                                            hLx, hLy, false, emptyPk, hOcc);
                                 } else {
                                     dw.compHover = pickMeshComponentScreen(
-                                        scene, assets, dCompOwner, compTopo, editMode, hCam, paneW, paneH, dUiScale,
+                                        scene, assets, dCompOwner, compTopo, editMode, hCam, hovered.width, hovered.height, dUiScale,
                                         hLx, hLy, false, emptyPk, hOcc);
                                 }
                             }
@@ -12907,15 +12916,7 @@ int main(int argc, char** argv) {
             dw.multiPaneOverlays.clear();
 
             const u8 dFlashAlpha = currentBoundsFlashAlpha(Clock::nowSeconds());
-            const u32 hw = std::max(dwW / 2u, 1u);
-            const u32 hh = std::max(dwH / 2u, 1u);
-            const Vec4f qRects[4] = {
-                {0.0f, 0.0f, static_cast<f32>(hw), static_cast<f32>(hh)},
-                {static_cast<f32>(hw), 0.0f, static_cast<f32>(dwW), static_cast<f32>(hh)},
-                {0.0f, static_cast<f32>(hh), static_cast<f32>(hw), static_cast<f32>(dwH)},
-                {static_cast<f32>(hw), static_cast<f32>(hh), static_cast<f32>(dwW), static_cast<f32>(dwH)},
-            };
-            const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
+
 
             bool dHasSpFrame = false;
             Vec3d dSpPivot{};
@@ -12969,7 +12970,7 @@ int main(int argc, char** argv) {
             dw.multiPaneOverlays.paneCount = dPaneCount;
             for (u32 slotIdx = 0u; slotIdx < dPaneCount; ++slotIdx) {
                 const u32 pi = dw.quadView ? slotIdx : dw.activePaneIdx;
-                const Vec4f pR = dw.quadView ? qRects[pi] : fullR;
+                const Vec4f pR = ViewportTile::of(dwW, dwH, dw.quadView, pi).rect();
                 const u32 pW = std::max<u32>(1u, static_cast<u32>(pR.z - pR.x));
                 const u32 pH = std::max<u32>(1u, static_cast<u32>(pR.w - pR.y));
                 const ViewportCamera& pCam = dw.panes[pi].cam;
@@ -13299,11 +13300,11 @@ int main(int argc, char** argv) {
                 }
                 for (const auto& dw : detachedWindows) {
                     if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
-                    const f64 dh = static_cast<f64>(dw.quadView ? std::max(dw.win->height() / 2u, 1u) : dw.win->height());
                     if (!dw.quadView) {
-                        pushPaneView(dw.panes[dw.activePaneIdx].cam, dh);
+                        pushPaneView(dw.panes[dw.activePaneIdx].cam, dw.win->height());
                     } else {
-                        for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(dw.panes[pi].cam, dh);
+                        for (u32 pi = 0; pi < 4u; ++pi)
+                            pushPaneView(dw.panes[pi].cam, ViewportTile::of(dw.win->width(), dw.win->height(), true, pi).height);
                     }
                 }
                 if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews, componentEdit);
@@ -13527,13 +13528,11 @@ int main(int argc, char** argv) {
                 if (dw.compositeTargets.width != dwW || dw.compositeTargets.height != dwH) {
                     dw.compositeTargets.resize(dx12, dwW, dwH);
                 }
-                const u32 hw = std::max(dwW / 2u, 1u);
-                const u32 hh = std::max(dwH / 2u, 1u);
-                const u32 qw[4] = {hw, dwW - hw, hw, dwW - hw};
-                const u32 qh[4] = {hh, hh, dwH - hh, dwH - hh};
                 for (u32 pi = 0; pi < 4; ++pi) {
-                    auto& dp = dw.panes[pi];
-                    if (dp.targets.width != qw[pi] || dp.targets.height != qh[pi]) dp.targets.resize(dx12, qw[pi], qh[pi]);
+                    const auto tile = ViewportTile::of(dwW, dwH, true, pi);
+                    auto& dst = dw.panes[pi].targets;
+                    if (dst.width != tile.width || dst.height != tile.height)
+                        dst.resize(dx12, tile.width, tile.height);
                 }
             }
         }
@@ -13635,6 +13634,7 @@ int main(int argc, char** argv) {
         vpOpts.hideGrid           = false;
         vpOpts.transformCacheMode = bgCacheMode;
         vpOpts.dpiScale           = uiState.osDpiScale;
+        vpOpts.pickScene          = in.mouseInside ? &scene : nullptr;
 
         if (!quadView) {
             ViewportCamera& cam = panes[activePaneIdx].cam;
@@ -13745,30 +13745,34 @@ int main(int argc, char** argv) {
 
         // Detached secondary OS viewports sharing the exact same DX12 device & command list
         // (independent Single/Quad layout, independent per-pane ShadingMode, full DXR Path Tracer, 3D Gizmo, Helpers & Marquee!)
-        render::RenderViewportOptions detVpOpts{};
+
         for (auto& dw : detachedWindows) {
             if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
             const f32 dUiScale = dw.win->dpiScale() * userUiScale;
-            detVpOpts.dpiScale = dw.win->dpiScale();
+            const auto& pointer = dw.win->input();
+            auto drawPane = [&](u32 pi) {
+                const auto tile = ViewportTile::of(dwW, dwH, dw.quadView, pi);
+                auto& pane = dw.panes[pi];
+                const bool hover = pointer.mouseInside && tile.contains(pointer.mouseX, pointer.mouseY);
+                render::RenderViewportOptions opts{};
+                opts.dpiScale = dw.win->dpiScale();
+                opts.pickPaneTag = pi;
+                opts.pickWindowId = dw.windowId;
+                opts.pickScene = hover ? &scene : nullptr;
+                const u32 x = hover ? static_cast<u32>(pointer.mouseX - tile.x) : tile.width / 2;
+                const u32 y = hover ? static_cast<u32>(pointer.mouseY - tile.y) : tile.height / 2;
+                pane.cam.updateMatrices(f32(tile.width) / f32(std::max(tile.height, 1u)), scene.gpuOrigin());
+                renderPaneWithOptionalDxr(pane.targets, pane.cam, pane.shadingMode,
+                                          resolvePaneUseDxr(pane.shadingMode, false), x, y, false, opts,
+                                          true, 100u + dw.windowId * 4u + pi);
+                return tile;
+            };
 
             if (!dw.quadView) {
                 auto& dp = dw.panes[dw.activePaneIdx];
-                const render::ShadingMode dMode = dp.shadingMode;
-                const bool dwUseDxr = resolvePaneUseDxr(dMode, false);
-                const f32 detAspect = static_cast<f32>(dwW) / static_cast<f32>(dwH);
-                dp.cam.updateMatrices(detAspect, scene.gpuOrigin());
-                renderPaneWithOptionalDxr(dp.targets,
-                                          dp.cam,
-                                          dMode,
-                                          dwUseDxr,
-                                          dwW / 2,
-                                          dwH / 2,
-                                          false,
-                                          detVpOpts,
-                                          true,
-                                          100u + dw.windowId * 4u + dw.activePaneIdx);
+                drawPane(dw.activePaneIdx);
                 // Composite 3D Gizmo, Scene Helpers, Splines & Marquee onto dp.targets.colorTex!
                 const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
@@ -13805,34 +13809,12 @@ int main(int argc, char** argv) {
                 };
                 gpu::Dx12Context::emitBarriers(cmd, {}, postB);
             } else {
-                const u32 hw = std::max(dwW / 2u, 1u);
-                const u32 hh = std::max(dwH / 2u, 1u);
-                const u32 qx[4] = {0, hw, 0, hw};
-                const u32 qy[4] = {0, 0, hh, hh};
-                const u32 qw[4] = {hw, dwW - hw, hw, dwW - hw};
-                const u32 qh[4] = {hh, hh, dwH - hh, dwH - hh};
                 for (u32 pi = 0; pi < 4; ++pi) {
-                    auto& dp = dw.panes[pi];
-                    const render::ShadingMode dMode = dp.shadingMode;
-                    const bool dwUseDxr = resolvePaneUseDxr(dMode, false);
-                    dp.cam.updateMatrices(static_cast<f32>(qw[pi]) / static_cast<f32>(std::max(qh[pi], 1u)), scene.gpuOrigin());
-                    renderPaneWithOptionalDxr(dp.targets,
-                                              dp.cam,
-                                              dMode,
-                                              dwUseDxr,
-                                              qw[pi] / 2,
-                                              qh[pi] / 2,
-                                              false,
-                                              detVpOpts,
-                                              true,
-                                              100u + dw.windowId * 4u + pi);
-                    render::VisBufRenderer::copyColorRegion(cmd, dw.compositeTargets, qx[pi], qy[pi], dp.targets);
+                    const auto tile = drawPane(pi);
+                    render::VisBufRenderer::copyColorRegion(cmd, dw.compositeTargets, tile.x, tile.y, dw.panes[pi].targets);
                 }
                 const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
-                const Vec4f activeClip{
-                    static_cast<f32>(qx[dw.activePaneIdx]), static_cast<f32>(qy[dw.activePaneIdx]),
-                    static_cast<f32>(qx[dw.activePaneIdx] + qw[dw.activePaneIdx]), static_cast<f32>(qy[dw.activePaneIdx] + qh[dw.activePaneIdx])
-                };
+                const Vec4f activeClip = ViewportTile::of(dwW, dwH, true, dw.activePaneIdx).rect();
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
                 ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, activeClip, true, dw.gizmoDrawList, dw.componentOverlay,
                                                    dw.marqueeDragging, dw.marqueeRectPx, {}, dUiScale, &dw.boundsFlashOverlay, &dw.multiPaneOverlays);
@@ -13894,7 +13876,7 @@ int main(int argc, char** argv) {
             if (twEv != ui::EditorHostEvent::None) pendingToolEvents.push_back(twEv);
         }
 
-        dx12.submitFrameCommands(frameIdx);
+        renderer.notePickSubmission(frameIdx, dx12.submitFrameCommands(frameIdx));
         streamline.markRenderSubmitEnd();
         streamline.markPresentStart();
         if (!mainMin) mainWin.present(uiState.vsync);

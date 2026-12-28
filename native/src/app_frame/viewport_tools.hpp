@@ -171,6 +171,23 @@ struct SceneAssets {
     }
 };
 
+// Detached targets split at an integer pixel. The right and lower tiles
+// receive the remainder, including for pointer routing before a wheel tick.
+struct ViewportTile {
+    u32 x, y, width, height;
+
+    static ViewportTile of(u32 w, u32 h, bool quad, u32 pane) {
+        if (!quad) return {0, 0, w, h};
+        const u32 hw = std::max(w / 2u, 1u), hh = std::max(h / 2u, 1u);
+        const u32 x = pane & 1u ? hw : 0u, y = pane & 2u ? hh : 0u;
+        return {x, y, x ? w - x : hw, y ? h - y : hh};
+    }
+    bool contains(f32 px, f32 py) const {
+        return px >= x && py >= y && px < x + width && py < y + height;
+    }
+    Vec4f rect() const { return {f32(x), f32(y), f32(x + width), f32(y + height)}; }
+};
+
 struct ViewportPane {
     ViewportCamera          cam{ViewKind::Perspective};
     render::ViewportTargets targets;

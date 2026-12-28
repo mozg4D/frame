@@ -693,7 +693,16 @@ async function navigationLodChecks(page){
         await frameEngine.renderer.device.queue.onSubmittedWorkDone();
         let faces=0,ranges=true;
         for(const m of scene.meshes){ranges&&=m.faceBase===faces;faces+=m.triangleCount;}
-        const bindings=rows.map(({m})=>[m.shadingBindGroup,m.edgeBindGroup,m.nativeSurfaceLines?.group,m.nativeSurfaceLines?.counts]);
+        // Each packed draw binds the first occurrence's geometry and line
+        // group. Verify every member against that exact binding at both tiers.
+        const leaders=new Map(),plan=frameEngine.renderer.orderedReplicas;
+        if(plan?.buffer)for(const run of plan.runs)if(run.source)for(let i=run.from;i<run.to;i++)leaders.set(scene.meshes[i],run.first);
+        const bindings=rows.map(({m})=>{
+          const draw=leaders.get(m)??m,line=draw.nativeSurfaceLines;
+          ranges&&=line?.resources[0]===m.positions&&line.resources[1]===m.lines&&
+            line.resources[5]===m.renderIndices&&line.resources[6]===m.normals;
+          return [draw.shadingBindGroup,draw.edgeBindGroup,line?.group,line?.counts];
+        });
         const last=tiers.get(coarse),other=tiers.get(!coarse);
         const matches=(prior,k)=>bindings.every((b,i)=>b[k]&&b[k]===prior[i][k]);
         const distinct=(prior,k)=>bindings.every((b,i)=>b[k]&&prior[i][k]&&b[k]!==prior[i][k]);
@@ -716,7 +725,7 @@ async function navigationLodChecks(page){
     phases.every(p=>p.coarse?p.level<8&&p.triangles<phases[1].triangles:p.level===8&&p.triangles===phases[1].triangles),phases);
   check('Camera LOD keeps occurrence identity, pose, ranges and shared geometry',
     phases.every(p=>p.stable&&p.ranges&&p.bound),phases);
-  check('Changed tiers rebind geometry and keep the occurrence line uniform',phases.slice(1).every(p=>p.rebound),phases);
+  check('Changed tiers rebind geometry and preserve line uniforms across batches',phases.slice(1).every(p=>p.rebound),phases);
   check('Both cached tiers recover the exact shading, edge and line bindings',phases.slice(2).every(p=>p.reused),phases);
   check('Camera LOD does not publish transform edits',transforms===0,result);
   check('Camera-only occurrences do not allocate connected selection ranges',result.traversalRanges===0,result);
@@ -725,13 +734,29 @@ async function navigationLodChecks(page){
   check('Cached camera LOD settles within budget',ms<500,phases);
   const box=await page.locator('#frame-engine-canvas').boundingBox();
   await page.mouse.move(box.x+box.width*.6,box.y+box.height*.45);
+  // The warm coarse tier must remain unbound throughout a continuous zoom,
+  // including frames that invalidate retained draw state at a 128 m rebase.
+  await page.evaluate(()=>{
+    const canvas=document.querySelector('#frame-engine-canvas'),s=frameEngine.scene;
+    const fp=s.meshes.find(m=>m.fastPatch&&!m.replicaMatrix).fastPatch;
+    const rebases=()=>JSON.parse(canvas.dataset.floatingOrigin).rebases;
+    const initial=rebases(),rows=[];
+    const observer=new MutationObserver(()=>{
+      if(rebases()!==initial&&performance.now()<s.lodMotionUntil)rows.push([rebases(),fp.activeLod]);
+    });
+    observer.observe(canvas,{attributes:true,attributeFilter:['data-floating-origin']});
+    window.readZoomTiers=()=>{observer.disconnect();return {initial,rows,full:fp.fullLod};};
+  });
   const start=performance.now();
-  for(let i=0;i<4;i++)await page.mouse.wheel(0,1000);
+  for(let i=0;i<6;i++)await page.mouse.wheel(0,1000);
   // No draw or diagnostic calls here. A quiet wheel must publish the last view by itself.
   await page.waitForFunction(()=>{
     const m=frameEngine.scene.meshes.find(m=>m.fastPatch&&!m.replicaMatrix);
     return m.fastPatch.activeLod<m.fastPatch.fullLod;
   },null,{timeout:3000});
+  const zoomTiers=await page.evaluate(()=>{const result=readZoomTiers();delete window.readZoomTiers;return result;});
+  check('Floating origin keeps the current tier during wheel input',zoomTiers.rows.length>0&&
+    zoomTiers.rows.every(([,active])=>active===zoomTiers.full),zoomTiers);
   const settled=performance.now()-start;
   timings.push({name:'Wheel to settled assembly LOD',ms:settled,budgetMs:2000});
   check('Real wheel input converges without another redraw request',settled<2000,settled);

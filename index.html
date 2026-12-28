@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-yorkljkPJ4QmBN+O2DrKeRwBp1mrSxXA17YTlDQZ5q8=">
-<meta name="frame-version" content="2026 28 dec 07:19">
+<meta name="frame-version" content="2026 28 dec 08:22">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -50313,7 +50313,8 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         canvas.dataset.surfaceLines = '';
         return;
       }
-      if (!scene.meshes.some(m => meshVisible(m) && classifiedSurfaceWire(m))) {
+      const ordered=!background&&frameNavigation?.orderedReplicas;
+      if (!ordered && !scene.meshes.some(m => meshVisible(m) && classifiedSurfaceWire(m))) {
         canvas.dataset.surfaceLines = JSON.stringify({ draws: 0, instances: 0 });
         return;
       }
@@ -50321,7 +50322,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       const global={group:nativeLineGlobal(r,state,depth,ids,planes)};
       let draws=0,instances=0;pass.setPipeline(state.pipeline);pass.setBindGroup(0,global.group);
       state.depthGuard=deferPluginSceneLines(r);const stamp=r.nativeSurfaceLineStamp=(r.nativeSurfaceLineStamp||0)+1;let firsts=null;
-      for (const source of scene.meshes) {
+      if(!ordered)for (const source of scene.meshes) {
         if (source.replicaMatrix || !source.replicaBatches || !classifiedSurfaceWire(source))
           continue;
         for (const slot of background ? ['background', 'scene'] : ['scene'])
@@ -50333,7 +50334,22 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         else firsts.set(first, [entry]);
         for (const mesh of batch.list) mesh.nativeSurfaceLineStamp = stamp;
       }}
-      for(const mesh of scene.meshes){const batches=firsts?.get(mesh);if(batches)for(const {source,batch}of batches){
+      for(const item of ordered?.runs||scene.meshes){
+        const mesh=ordered?item.first:item;
+        if(ordered&&item.source){
+          if(mesh.frameVisible===false||!classifiedSurfaceWire(mesh)||materialTransparent(mesh))continue;
+          ordered.lineGroup??=r.device.createBindGroup({layout:state.instanceLayout,entries:[{binding:0,resource:{buffer:ordered.buffer}}]});
+          pass.setPipeline(state.instancePipeline);
+          pass.setBindGroup(2,ordered.lineGroup);
+          for(const part of mesh.parts||[mesh]){
+            pass.setBindGroup(1,nativeSurfaceLineRow(r,state,mesh,part).group);
+            for(const b of item.blocks)if(meshVisible(b)){
+              pass.draw(mesh.edgeCounts[0]*2,b.count,0,b.start);draws++;instances+=b.count;
+            }
+          }
+          continue;
+        }
+        const batches=firsts?.get(mesh);if(batches)for(const {source,batch}of batches){
         if (!batch.nativeLineGroup || batch.nativeLineBuffer !== batch.buffer) {
           batch.nativeLineBuffer = batch.buffer;
           batch.nativeLineGroup = r.device.createBindGroup({
@@ -50904,6 +50920,7 @@ plainSurfaceWire: plain
       else if(polygonWire(first)||material&&(material.bindings.grouped||material.bindings.uv))pass.draw(first.count,count,0,start);
       else{pass.setIndexBuffer(first.renderIndices,'uint32');pass.drawIndexed(first.count,count,0,0,start);}
     }
+    function replicaOwner(mesh){while(mesh.replicaSource)mesh=mesh.replicaSource;return mesh;}
     function drawReplicaBatches(r,pass,include,slot){
       r.replicaDraws??=new Map();r.replicaResourceIds??=new WeakMap();r.replicaResourceSerial??=0;
       const resourceId = resource => {
@@ -50916,7 +50933,7 @@ plainSurfaceWire: plain
       const retire=(source,key,batch)=>{releaseGPU(batch.buffer);source.buffers=source.buffers.filter(buffer=>buffer!==batch.buffer);source.replicaBatches.delete(key);};
       for(const mesh of scene.meshes){
         if(!mesh.replicaMatrix||mesh.paged||pluginSurfaceStyle(mesh)||pluginSurfaceFilter(mesh)||!include(mesh)||!meshVisible(mesh)||materialTransparent(mesh))continue;
-        let source=mesh;while(source.replicaSource)source=source.replicaSource;const material=mesh.materialTags?.length?materialMeshGPU(r,mesh):null;if(material&&!material.state.group)continue;
+        const source=replicaOwner(mesh),material=mesh.materialTags?.length?materialMeshGPU(r,mesh):null;if(material&&!material.state.group)continue;
         const geometry = [
           mesh.positions, mesh.indices, mesh.normals, mesh.renderIndices, mesh.connected.flags,
           mesh.splineWireEdges
@@ -51035,16 +51052,22 @@ plainSurfaceWire: plain
       return bytes;
     }
     function orderedReplicaPlan(r){
-      const meshes=scene.meshes,prior=r.orderedReplicas,topology=scene.topologyRevision,minimum=256,sharedKey='';
-      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.originRev===floatingOriginRebases&&prior.topology===topology&&prior.minimum===minimum&&prior.sharedKey===sharedKey)return prior;
+      const meshes=scene.meshes,prior=r.orderedReplicas,topology=scene.topologyRevision,minimum=frameNavigation?32:256,sharedKey=surfaceLineColorState;
+      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.originRev===floatingOriginRebases&&prior.topology===topology&&prior.minimum===minimum&&(!prior.hasLines||prior.sharedKey===sharedKey))return prior;
       const plan={scene,meshes,epoch:poseEpoch,originRev:floatingOriginRebases,topology,minimum,sharedKey,runs:[],instances:0,ordinary:0};
       for(let i=0;i<meshes.length;){
-        const first=meshes[i],source=first.replicaSource;
+        const first=meshes[i],source=first.replicaSource,canonical=source&&replicaOwner(source);
+        // A nested Instance can reference a different intermediate occurrence per row.
+        // Only untagged rows with identical owner and GPU bindings may cross that boundary.
+        const plain=frameNavigation&&!first.materialTags?.length;
         let end=i+1;
-        if(source&&!first.paged&&!classifiedSurfaceWire(first)&&first.triangleCount){
+        if(source&&!first.paged&&first.triangleCount&&(!classifiedSurfaceWire(first)||plain)){
           for(;end<meshes.length;end++){
             const mesh=meshes[end];
-            if(mesh.hashId!==first.hashId||mesh.frameVisible!==first.frameVisible||mesh.replicaSource!==source||
+            if(mesh.hashId!==first.hashId||mesh.frameVisible!==first.frameVisible||
+              plain&&mesh.materialTags?.length||
+              mesh.replicaSource!==source&&(!plain||!mesh.replicaSource||replicaOwner(mesh)!==canonical)||
+              mesh.lines!==first.lines||mesh.connected?.flags!==first.connected?.flags||
               mesh.positions!==first.positions||mesh.indices!==first.indices||mesh.normals!==first.normals||
               mesh.renderIndices!==first.renderIndices||mesh.splineWireEdges!==first.splineWireEdges)break;
           }
@@ -51055,7 +51078,8 @@ plainSurfaceWire: plain
           for(;i<end;i++)plan.runs.push({first:meshes[i]});
           continue;
         }
-        plan.runs.push({first,source,from:i,to:end,start:plan.instances,blocks:[]});
+        if(classifiedSurfaceWire(first))plan.hasLines=true;
+        plan.runs.push({first,source:canonical,from:i,to:end,start:plan.instances,blocks:[]});
         plan.instances+=end-i;i=end;
       }
       if(plan.instances<minimum||plan.ordinary>128){
@@ -51065,8 +51089,7 @@ plainSurfaceWire: plain
       const values=new Uint32Array(bytes/4);
       for(const run of plan.runs){
         if(!run.source)continue;
-        let source=run.source;while(source.replicaSource)source=source.replicaSource;
-        const plant=source.plantPreview;
+        const plant=run.source.plantPreview;
         for(let i=run.from;i<run.to;){
           const end=Math.min(i+128,run.to),start=run.start+i-run.from;
           const block={from:i,start,count:end-i,boundsMin:[Infinity,Infinity,Infinity],boundsMax:[-Infinity,-Infinity,-Infinity],triangleCount:1,diameter:0};
@@ -51113,8 +51136,7 @@ plainSurfaceWire: plain
     }
     function replicaPlantPreview(mesh,material){
       if(shadingMode!=='solid'||!material)return null;
-      let source=mesh.replicaSource;
-      while(source?.replicaSource)source=source.replicaSource;
+      const source=mesh.replicaSource&&replicaOwner(mesh);
       const preview=source?.plantPreview,tags=mesh.materialTags;
       return preview&&material.bindings.uv===preview.uv&&
         (preview.foliage?tags.length===2&&!tags[0].mask&&polygonSet(tags[1].mask)===preview.foliage:tags.length===1&&!tags[0].mask)?preview:null;
@@ -51149,7 +51171,7 @@ plainSurfaceWire: plain
     }
     function prepareOrderedReplicaDraw(r){
       const unsupported=()=>null;
-      if(elementMode!=='object'||scene.meshes.length<256||r.patchPreview)return unsupported();
+      if(elementMode!=='object'||(!frameNavigation&&scene.meshes.length<256)||r.patchPreview)return unsupported();
       const plan=orderedReplicaPlan(r);
       if(!plan.buffer)return unsupported();
       const prepared=[];let pending=false;
@@ -52545,7 +52567,7 @@ plainSurfaceWire: plain
       if(previous)previous.previous=null;plan.previous=aligned?previous:null;r.validatedNavigation=plan;
     }
     function tryRenderGeometryBundles(r,pass,batched){
-      if(elementMode!=='object'||scene.meshes.length<256||!r.device.createRenderBundleEncoder)return null;
+      if(!useSceneBundles(r))return null;
       if(frameNavigation?.ready&&frameNavigation.geometry)return issueNavigationSurfaces(r,pass,frameNavigation);
       let cache=r.geometryBundles;if(!cache||cache.scene!==scene)cache=r.geometryBundles={scene,order:scene.meshes.slice(),variants:new Map(),builds:0,executions:0};cache.meshes=scene.meshes;
       const key = shadingMode + ':' + !!frameViewKind(viewIndex);
@@ -52651,6 +52673,9 @@ plainSurfaceWire: plain
         visible=issueNavigationSurfaces(r,pass,frameNavigation);
       }if(membershipChanged)for(const variant of cache.variants.keys())if(variant!==key)cache.variants.delete(variant);return visible;
     }
+    function useSceneBundles(r){
+      return elementMode==='object'&&(frameNavigation||scene.meshes.length>=256)&&!!r.device.createRenderBundleEncoder;
+    }
     function issuePatchRegion(r,pass,preview){
       const base=opaqueMeshDraw(r,preview.base),local=opaqueMeshDraw(r,preview.mesh);
       function range(state,start,count){if(count<=0)return;const row=state.parts[0];pass.setPipeline(state.pipeline);pass.setBindGroup(1,row.group);
@@ -52672,11 +52697,11 @@ plainSurfaceWire: plain
       if(ordered!==null)visible+=ordered;
       else if(!wire){
         if(frameNavigation)frameNavigation.orderedReplicas=null;
-        const bundledScene=fullScene&&elementMode==='object'&&scene.meshes.length>=256&&!!r.device.createRenderBundleEncoder;
+        const bundledScene=fullScene&&useSceneBundles(r);
         const batched=!bundledScene&&scene.meshes.some(m=>m.replicaMatrix)?drawReplicaBatches(r,pass,include,cages?'scene':'background'):new Set();
         if(bundledScene)r.replicaDraws?.set(viewIndex,{instances:0,calls:0});
         visible+=batched.size;
-        const bundled = fullScene ? tryRenderGeometryBundles(r, pass, batched) : null;
+        const bundled = bundledScene ? tryRenderGeometryBundles(r, pass, batched) : null;
         if (bundled !== null) visible += bundled - batched.size;
         else
           for (const mesh of scene.meshes) {
@@ -54389,7 +54414,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function renderFrame(){
       const saved=navigationScene,revision=navigationRevision;
       const eligible=scene&&renderer&&single&&!FrameViewWindows.size&&elementMode==='object'&&
-        scene.meshes.length>=256&&isSurfaceShading(shadingMode)&&
+        // One complete 64-row render bundle is enough to retain camera-only draws.
+        scene.meshes.length>=64&&isSurfaceShading(shadingMode)&&
         !pathTracerWantsDisplay(viewIndex)&&
         (!gizmoSession || gizmoSession.scope === 'objects' && gizmoSession.before?.poseScope?.work?.retain &&
             !gizmoSession.before.poseScope.work.generators?.length) &&
@@ -54425,6 +54451,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       syncSurfaceLineColors();
       if (!frameNavigation || frameNavigation.camera)
         syncCameraView();
+      // A rebase retires origin-relative draw data during the same wheel burst.
+      const holdPatchTiers=frameNavigation?.autoLod;
       if (syncFloatingOriginSector()) frameNavigation = null;
       if (scene?.center)
         canvas.dataset.floatingOrigin = JSON.stringify({
@@ -54690,7 +54718,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       if(sceneFrameDirty||r.cachedScene!==scene||scene.checkPatchLod){
         scene.checkPatchLod=false;
-        if(updateFastPatchLODs(r,width,height)){
+        if(updateFastPatchLODs(r,width,height,holdPatchTiers)){
           // Retain the new ranges in this draw so the next gesture starts warm.
           navigationScene=null;
           frameNavigation=frameNavigation&&frameNavigation.epoch===poseEpoch?createNavigationPlan():null;
@@ -69577,9 +69605,9 @@ state.pending = false; }
         if(fastPatchLodPending.size)scheduleFastPatchLodFlush();
       }
     }
-    function updateFastPatchLODs(gpu,width,height){
+    function updateFastPatchLODs(gpu,width,height,holdTiers){
       if(!scene?.meshes?.length||!gpu||gpu.dead||fastPatchFullLodLocks>0||splineLoadBatch||splineLoadFinalizing)return false;
-      if(frameNavigation?.autoLod&&scene.lodMotionUntil>performance.now()&&!FrameSpline.isEditing()){
+      if(holdTiers&&scene.lodMotionUntil>performance.now()&&!FrameSpline.isEditing()){
         requestPatchLodFrame(gpu,scene,scene.lodMotionUntil-performance.now());return false;
       }
       const ortho=!!frameViewKind(viewIndex),cam=cameraFrame(),camPos=cam.position||[0,0,500];
@@ -71641,14 +71669,14 @@ return splinePipelinePromise;
       }
       plan.curves=renderer.navigationCurves={space:scene,epoch:poseEpoch,displays,tree:navigationTree(rows),world:FM.I()};
     }
-    function navigationDisplays(x,y,key){
-      const plan=navigationScene;
-      if(!plan?.ready||plan.scene!==scene||plan.epoch!==poseEpoch||plan.view!==viewIndex)return splineDisplays.values();
+    function navigationDisplays(x,y,key,plan){
+      if(!plan)return splineDisplays.values();
       if(!plan.curves)prepareNavigationCurves(plan);const c=splineProjection(plan.curves,key,plan.curves.world);
       return queryNavigationTree(plan.curves.tree,n=>splineNavigationBoxHit(null,c,x,y,8,n,true));
     }
     function splineNavigationPoint(x,y,skipCovered=false){if(!scene||!splineDisplays.size)return null;const ray=cameraRay(x,y),projectionKey=splineProjectionKey();let best=null,surfaces=null;
-      for (const d of navigationDisplays(x, y, projectionKey)) {
+      const p=navigationScene,plan=p?.ready&&p.scene===scene&&p.epoch===poseEpoch&&p.view===viewIndex&&p.meshes===scene.meshes&&p.count===scene.meshes.length?p:null;
+      for (const d of navigationDisplays(x, y, projectionKey, plan)) {
         const owner = frameNodeByHash(d.hash);
         if (!splineShown(d) || d.generated && !['isoparms', 'solid-isoparms', 'render-isoparms'].includes(
             shadingMode
@@ -71656,7 +71684,12 @@ return splinePipelinePromise;
               ['vertex', 'edge'].includes(elementMode)))
           continue;
         if(skipCovered&&scene.meshes?.length){
-          if(!surfaces){surfaces=new Map();for(const sm of scene.meshes)if(!sm.replicaMatrix&&sm.frameVisible!==false)surfaces.set(sm.hashId,sm);}
+          surfaces??=plan?.curveSurfaces;
+          if(!surfaces){
+            surfaces=new Map();
+            for(const sm of scene.meshes)if(!sm.replicaMatrix&&sm.frameVisible!==false)surfaces.set(sm.hashId,sm);
+            if(plan)plan.curveSurfaces=surfaces;
+          }
           const surf=surfaces.get(d.hash)||surfaces.get(FrameSpline.patchOwner?.(owner)?.nativeHash);
           if(surf&&!materialTransparent(surf)){
             if(d.generated&&!d.booleanSeamOnly)continue;

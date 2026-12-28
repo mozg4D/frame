@@ -96,6 +96,10 @@ struct RenderViewportOptions {
     std::span<const WorldLineVertex> worldLines         = {};
     u32                              pickPaneTag        = 0u;
     f32                              dpiScale           = 1.0f;
+    // Schedule a non-blocking copy for the hovered viewport. The main
+    // editor already records the same pixel with its statistics.
+    const SceneStore*               pickScene          = nullptr;
+    u32                             pickWindowId       = 0u;
 };
 
 // Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
@@ -251,6 +255,11 @@ public:
 
     // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
     void readCompletedReadbacks(u32 frameIdx);
+    // The fence belongs to the command list that copied this frame slot.
+    void notePickSubmission(u32 frameIdx, u64 fence);
+    bool navigationPick(const SceneStore& scene, const ViewportCamera& camera,
+                        u32 window, u32 pane, u32 width, u32 height, ShadingMode mode,
+                        u32 x, u32 y, PickResultCpu& out) const;
 
     const PickResultCpu& lastPick() const { return lastPick_; }
     const Vec3d&         lastPickCamPosWorld() const { return lastPickMeta_.camPosWorld; }
@@ -406,7 +415,30 @@ private:
     gpu::GpuBuffer marqueeOutBuf_;
     gpu::GpuBuffer marqueeReadbackBuf_;
 
-    // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result) + pick camera/cursor metadata
+    struct NavigationView {
+        u32 window, pane, width, height;
+        ShadingMode mode;
+        std::array<u64, 7> revisions;
+        std::array<f64, 15> camera;
+        bool operator==(const NavigationView&) const = default;
+    };
+    struct NavigationSample {
+        NavigationView view{};
+        u32 x{}, y{};
+        bool recorded{};
+    };
+    struct NavigationFrame {
+        NavigationSample main{}, detached{};
+        u64 fence{};
+    };
+    NavigationView navigationView(const SceneStore&, const ViewportCamera&, u32 window, u32 pane,
+                                  u32 width, u32 height, ShadingMode mode) const;
+    u64 pickGeometryRevision_{};
+    std::array<NavigationFrame, gpu::kFramesInFlight> navigation_{};
+    static constexpr u32 kMainPickOffset = 48;
+    static constexpr u32 kDetachedPickOffset = kMainPickOffset + sizeof(PickResultCpu);
+
+    // Each frame slot holds counters and two independent pick results.
     struct PickReadbackMeta {
         Vec3d camPosWorld{};
         u32   cursorX = 0;
