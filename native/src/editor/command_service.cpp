@@ -61,7 +61,7 @@ bool reversible(std::string_view name) {
     if (const auto* spec = commandSpec(name))
         return spec->history == HistoryPolicy::Reversible || spec->history == HistoryPolicy::ReadOnly;
     constexpr std::string_view pending =
-        " app.describe scene.catalogue scene.create scene.update scene.duplicate scene.delete "
+        " app.describe scene.catalogue scene.create scene.update scene.delete "
         "scene.connect scene.convert transform.set transform.apply "
         "mesh.inspect mesh.create mesh.replace mesh.edit mesh.toSplinePatch geometry.bevel "
         "spline.inspect spline.replace spline.rebuild spline.delete spline.border spline.tangents "

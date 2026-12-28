@@ -66,7 +66,7 @@ export async function duplicateOrder(web,desktop) {
       await call('scene.select',{ids:[s,g]});
       const before={rows,selected:[g,s],primary:s,depth:[0,0]};
       await checkDocument(call,before,label+' before');
-      await call('scene.duplicate',{ids});
+      const reply=await call('scene.duplicate',{ids});
       const {objects}=await call('scene.inspect');
       const copies=objects.filter(o=>!existing.has(o.hash)), mapped=new Map(copies.map(o=>[o.name,o.hash]));
       assert.equal(copies.length,keys.length,label);
@@ -74,6 +74,8 @@ export async function duplicateOrder(web,desktop) {
       const key=name=>mapped.get(name), parent={C:key('A'),D:key('A'),E:key('B'),A:g,B:g};
       const after={rows:[...Array.from(keys,name=>[key(name),name,parent[name]]),...rows],
         selected:Array.from(roots,key),primary:key(focus),depth:[1,0]};
+      assert.deepEqual(reply.objects.map(o=>o.hash),after.selected,label+' ordered result');
+      assert.deepEqual(reply.objects.map(o=>o.name),[...roots],label+' root names');
       await checkDocument(call,after,label+' created');
       await call('scene.select',{ids:[s]});
       await history(call,'undo');
@@ -89,6 +91,7 @@ export async function duplicateOrder(web,desktop) {
       assert.deepEqual(decoded.objects.map(o=>[o.hash,o.name,o.parent]),after.rows,label+' opposite host');
       results.push(label);
     }
+    await duplicateTransactions(host,call);
     const costs=[];
     for(const extra of [0,512]){
       const groups=rows.map(([hash,name,parent])=>({hash,name,parent}));
@@ -112,4 +115,73 @@ export async function duplicateOrder(web,desktop) {
   }
   await web('scene.new');
   return results;
+}
+
+// A copied GUID may be absent at admission and present at a later step.
+// Both hosts must bind exactly the same ordered reply before replay starts.
+export async function duplicateTransactions(host,call){
+  const {default:assert}=await import('node:assert/strict');
+  const {guid,history}=await import('./document-author-checks.mjs');
+  const {authorFile}=await import('./document-author-fixtures.mjs');
+  const [a,b,c]=[21,22,23].map(guid);
+  const input=await authorFile({groups:[{hash:c,name:'Child',parent:a},{hash:a,name:'Source'},{hash:b,name:'Witness'}]});
+  const copy={name:'scene.duplicate',args:{ids:[c,a,a]},as:'copy'};
+  const id={$ref:'copy.objects.0.hash'};
+  const move=ids=>({name:'transform.set',args:{...ids&&{ids},channel:'position',coordinates:'world',axis:0,value:42.25}});
+  const steps={
+    selected:move(),ref:move([id]),
+    intoCopy:{name:'scene.update',args:{id:b,parent:id}},
+    underParent:{name:'scene.update',args:{id,parent:b}},
+    createChild:{name:'scene.create',args:{type:'group',name:'Born',parent:id}},
+    groupCopy:{name:'scene.group',args:{ids:[id,b]}},
+    reference:{name:'scene.create',args:{type:'instance',params:{object:id}}},
+    repeat:{name:'scene.duplicate',args:{ids:[id]}}
+  };
+  const state=async()=>{
+    const {objects,selection}=await call('scene.inspect');
+    const {undoDepth,redoDepth}=await history(call,'status');
+    return {rows:objects.map(o=>[o.hash,o.name,o.parent,o.matrix,o.params?.object]),
+      selected:selection.objects,primary:selection.primary,depth:[undoDepth,redoDepth]};
+  };
+  for(const [name,step] of Object.entries(steps)){
+    const label=host+' atomic Duplicate '+name;
+    await call('scene.open',input);
+    await call('scene.select',{ids:[b]});
+    const initial=await state();
+    const receipt=await call('api.batch',{atomic:true,commands:[copy,step]});
+    assert.equal(receipt.ok,true,label);
+    const result=receipt.results[0].result;
+    assert.ok(Array.isArray(result.objects),label+' returned objects');
+    assert.deepEqual(result.objects.map(o=>o.name),['Source'],label+' root');
+    const hash=result.objects[0].hash,applied=await state();
+    const parent=h=>applied.rows.find(r=>r[0]===h)?.[2];
+    assert.ok(hash&&![a,b,c].includes(hash)&&applied.rows.some(r=>r[1]==='Child'&&r[2]===hash),label+' new branch');
+    if(name==='selected'||name==='ref')assert.equal(applied.rows.find(r=>r[0]===hash)[3][9],42.25,label);
+    if(name==='intoCopy')assert.equal(parent(b),hash,label);
+    if(name==='underParent')assert.equal(parent(hash),b,label);
+    if(name==='createChild')assert.equal(parent(receipt.results[1].result.hash),hash,label);
+    if(name==='groupCopy')assert.ok(parent(hash)&&parent(hash)===parent(b),label);
+    if(name==='reference')assert.ok(applied.rows.some(r=>r[4]===hash),label);
+    if(name==='repeat')assert.equal(applied.rows.length,7,label);
+    assert.deepEqual(applied.depth,[1,0],label);
+    for(let i=0;i<2;i++){
+      assert.equal((await history(call,'undo')).changed,true,label);
+      assert.deepEqual(await state(),{...initial,depth:[0,1]},label+' Undo');
+      assert.equal((await history(call,'redo')).changed,true,label);
+      assert.deepEqual(await state(),applied,label+' Redo');
+    }
+  }
+  await call('scene.open',input);
+  await call('scene.select',{ids:[b]});
+  await call('transform.set',move([b]).args);
+  await history(call,'undo');
+  const prior=await state();
+  const missing={name:'scene.update',args:{id:'f'.repeat(32),name:'Missing'}};
+  const rejected=await call('api.batch',{atomic:true,commands:[copy,steps.ref,missing]});
+  assert.deepEqual([rejected.ok,rejected.failedIndex,rejected.rolledBack],[false,2,true],host+' Duplicate rollback');
+  assert.deepEqual(await state(),prior,host+' rollback kept Redo');
+  assert.equal((await history(call,'redo')).changed,true);
+  assert.equal((await state()).rows.find(r=>r[0]===b)[3][9],42.25);
+  await call('scene.new');
+  console.log('PASS',host,Object.keys(steps).length,'atomic Duplicate references, two replay cycles and rollback');
 }

@@ -102,6 +102,8 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3aw', WEB, 'Make an independent copy using the native object copy transaction', 'Browser-only Duplicate contract'),
+    ('U3aw', 'native/src/editor/command_service.cpp', 'scene.update scene.duplicate scene.delete', 'Separate Duplicate eligibility in the pending command list'),
     ('U3av', 'native/src/scene/scene_history.cpp', 'link(guid).has_value() == restore', 'Desktop presence-only replay rule for non-group records'),
     ('U3av', WEB, 'g.before = snapshotFrames();', 'Unconditional whole-scene gesture snapshot after Duplicate'),
     ('U3au', WEB, 'const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root()', 'Unconditional second root merge after geometry import'),

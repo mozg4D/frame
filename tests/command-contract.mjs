@@ -32,6 +32,7 @@ const invalid=[
   {commands:[make,lift(ref('00.hash'))]},{commands:[make,lift(ref('missing.hash'))]},
   {commands:[make,lift(ref('1.hash'))]},{commands:[make,lift(ref('later.hash')),{...make,as:'later'}]},
   {commands:[make,{name:'scene.ungroup',args:ref('made')}]},
+  {commands:[make,{name:'scene.duplicate',args:{ids:[ref('made.hash'),1]}}]},
   {commands:[make,{name:'scene.create',args:{type:'group',parent:ref('missing.hash')}}]}
 ];
 async function mixedHistory(host,call){
@@ -160,11 +161,12 @@ async function probe(host,call,raw) {
   }
   const a=await create('A'),b=await create('B',a),c=await create('C',b);
   const initial=await state();
-  for (const args of [{},{ids:[]},{ids:['bad',1]},{ids:[a],parent:b}]) {
-    const error=await raw('scene.group',args);
+  for(const name of ['scene.group','scene.duplicate'])for(const args of [{},{ids:[]},{ids:['bad',1]},{ids:[a],parent:b}]) {
+    const error=await raw(name,args);
     assert.equal(error.code,'INVALID_ARGUMENT',JSON.stringify(error));
   }
-  assert.equal((await raw('scene.group',{ids:[b,missing]})).code,'NOT_FOUND');
+  for(const name of ['scene.group','scene.duplicate'])
+    assert.equal((await raw(name,{ids:[b,missing]})).code,'NOT_FOUND');
   assert.deepEqual(await state(),initial);
   const wrap={name:'scene.group',args:{ids:[c,b,b]},as:'wrapped'};
   const rollback=await batch({atomic:true,commands:[wrap,lift(missing)]});
@@ -282,7 +284,7 @@ try {
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
   const tools=await page.evaluate(()=>frameAI.listTools());
-  const descriptors=['scene.ungroup','scene.group','scene.select','scene.inspect','edit.history','api.batch'];
+  const descriptors=['scene.ungroup','scene.group','scene.duplicate','scene.select','scene.inspect','edit.history','api.batch'];
   for(const name of descriptors) {
     const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
     assert.deepEqual(b.inputSchema,a.inputSchema);

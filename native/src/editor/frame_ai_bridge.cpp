@@ -766,9 +766,13 @@ bool validateArguments(const JsonVal& schema, const JsonVal* args, std::string& 
     return validateInput(schema, empty, error);
 }
 
+bool acceptsHandleList(Operation op) {
+    return op == Operation::Select || op == Operation::Duplicate;
+}
+
 const JsonVal* commandInputSchema(std::string_view name, bool legacy) {
     if (const auto* spec = commandSpec(name))
-        return legacy && spec->operation == Operation::Select ? nullptr : &inputSchema(spec->operation);
+        return legacy && acceptsHandleList(spec->operation) ? nullptr : &inputSchema(spec->operation);
     if (legacy) return nullptr;
     static const auto schemas = [] {
         JsonVal inputs;
@@ -1076,12 +1080,13 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
             bus.observeApiCommand(toolName, targetJson, nullptr);
         }
         auto result = missingOwner ? CommandResult{false, "Object not found: " + *missingOwner, {}, "NOT_FOUND"}
-                                   : bus.dispatch(toolName, args, ticket, CommandBus::Reply::Api);
+                                   : bus.dispatch(toolName, args, ticket, legacy && spec && spec->operation == Operation::Duplicate
+                                        ? CommandBus::Reply::Status : CommandBus::Reply::Api);
         if (observe) bus.observeApiCommand(toolName, targetJson, &result);
         return result;
     };
     // The low-level batch protocol can reference numeric native handles.
-    const bool typed = spec && !(legacy && spec->operation == Operation::Select);
+    const bool typed = spec && !(legacy && acceptsHandleList(spec->operation));
     const bool create = !legacy && toolName == "scene.create";
     const bool update = !legacy && toolName == "scene.update";
     const auto* argsV = callObj.find("args");
@@ -1137,7 +1142,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
                 std::vector<EntityId> ids;
                 ids.reserve(v.aVal.size());
                 for (const auto& ref : v.aVal) {
-                    if (create || spec->operation == Operation::Select) {
+                    if (create || acceptsHandleList(spec->operation)) {
                         CommandArg owner{};
                         if (!coerceJsonToArg(ref, ArgType::EntityId, scene, owner) || !std::get<EntityId>(owner).isValid())
                             return dispatchApi(cargs, &ref.sVal);
@@ -1191,10 +1196,11 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     return result;
 }
 
-std::string serializeResult(const CommandResult& r, const SceneStore& scene) {
+std::string serializeResult(const CommandResult& r, const SceneStore& scene, std::string_view data = {}) {
     std::ostringstream oss;
     oss << "{\"ok\":" << (r.ok ? "true" : "false")
         << ",\"message\":" << jsonEscape(r.message);
+    if (!data.empty()) oss << ",\"result\":" << data;
     if (r.code) oss << ",\"code\":" << jsonEscape(r.code);
     if (r.affectedEntity.isValid()) {
         oss << ",\"entity\":" << r.affectedEntity.raw;
@@ -1511,6 +1517,9 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         if (local) local->completed = result.ok;
         if (result.projection || commandSpec(callTool->sVal)) {
             if (local && result.ok) return result.message;
+            // Direct pipe clients also read the primary copy handle and GUID.
+            if (result.ok && callTool->sVal == "scene.duplicate")
+                return serializeResult(duplicateStatus(scene.selectionOrder().size(), result.affectedEntity), scene, result.message);
             if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
             if (!result.code) result.code = "INVALID_ARGUMENT";
         }

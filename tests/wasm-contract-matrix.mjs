@@ -463,7 +463,7 @@ export async function wasmContractMatrix() {
     assert.equal(core.openCommand(9,1,false,false,true),0);
     assert.equal(core.commandStep(inspection,true),2);
     assert.deepEqual(core.closeCommand(inspection),{completed:1,failedIndex:-1});
-    for(const operation of [10,11]) {
+    for(const operation of [10,11,12]) {
       assert.equal(core.openCommand(operation,1,false,false,true),0);
       const ticket=core.openCommand(operation,1,false,false,false);
       assert.ok(ticket);

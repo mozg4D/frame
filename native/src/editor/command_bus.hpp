@@ -75,6 +75,10 @@ struct CommandResult {
     bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
 };
 
+inline CommandResult duplicateStatus(size_t roots, EntityId primary) {
+    return {true, "Duplicated " + std::to_string(roots) + " root(s)", primary};
+}
+
 struct CommandLogEntry {
     u64           seq = 0;
     std::string   name;

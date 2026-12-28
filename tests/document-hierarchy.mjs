@@ -2388,15 +2388,17 @@ export async function lifetimeAdmission(page){
     poses:frameEngine.poseSnapshot()
   }))];
   let count=0;
-  for(const kind of ['create','wrap','promote','empty','multi','mixed','metadata','copy'])for(const action of ['undo','redo']){
-    const mixed=kind==='mixed'||kind==='metadata';
+  for(const kind of ['create','wrap','promote','empty','multi','mixed','metadata','copy','copyMove'])for(const action of ['undo','redo']){
+    const compoundCopy=kind==='copyMove',mixed=kind==='mixed'||kind==='metadata'||compoundCopy;
     const creating=mixed||kind==='create'||kind==='wrap'||kind==='copy',insert=creating===(action==='redo');
-    for(const fault of insert?['collision','missing parent']:['missing owner','changed parent']){
+    const faults=insert?['collision','missing parent']:['missing owner','changed parent'];
+    if(compoundCopy&&!insert)faults.push('foreign child');
+    for(const fault of faults){
       const label=[kind,action,fault].join(' ');
       await call('scene.new');
       const p=await create('P'),gap=await create('Gap'),other=await create('Other');
       let owner=creating?null:await create('Life',p),source;
-      if(kind==='copy'){
+      if(kind==='copy'||compoundCopy){
         source=(await call('scene.create',{type:'target',name:'Copy',parent:p})).hash;
         await create('Within',source);
       }
@@ -2407,13 +2409,15 @@ export async function lifetimeAdmission(page){
       await call('scene.select',{ids:[other]});
       await history('clear');
       if(mixed){
-        const commands=[{name:'scene.create',args:{type:'group',name:'Life',parent:p}},
+        const commands=[compoundCopy?{name:'scene.duplicate',args:{ids:[source]}}:
+          {name:'scene.create',args:{type:'group',name:'Life',parent:p}},
           {name:'transform.set',args:{ids:[other],coordinates:'world',channel:'position',axis:0,value:42.25}}];
         if(kind==='metadata')commands.splice(1,0,{name:'scene.update',args:{id:other,name:'Renamed'}});
         if(action==='redo')commands.reverse();
         const batch=await call('api.batch',{atomic:true,commands});
         assert.equal(batch.ok,true);
-        owner=batch.results.find(r=>r.name==='scene.create').result.hash;
+        owner=compoundCopy?batch.results.find(r=>r.name==='scene.duplicate').result.objects[0].hash:
+          batch.results.find(r=>r.name==='scene.create').result.hash;
       }else if(kind==='copy'){
         await call('scene.duplicate',{ids:[source]});
         owner=(await call('scene.inspect')).selection.primary;
@@ -2424,9 +2428,10 @@ export async function lifetimeAdmission(page){
       if(action==='redo')assert.equal((await history('undo')).changed,true);
       await call('scene.select',{ids:[other]});
       const mutate=prior=>page.evaluate(({owner,p,gap,fault,prior})=>{
-        const n=prior?node(prior.id):frameNodeByHash(fault==='collision'?gap:fault==='missing parent'?p:owner);
+        const n=prior?node(prior.id):frameNodeByHash(fault==='collision'||fault==='foreign child'?gap:fault==='missing parent'?p:owner);
         const old={id:n.id,hash:n.nativeHash,parent:n.parent};
         if(prior){n.nativeHash=prior.hash;n.parent=prior.parent;}
+        else if(fault==='foreign child')n.parent=frameNodeByHash(owner).id;
         else if(fault==='changed parent')n.parent=frameNodeByHash(gap).id;
         else n.nativeHash=fault==='collision'?owner:FrameHash.newId();
         return old;

@@ -24334,7 +24334,7 @@ static void testReplayAdmission(JobSystem& jobs) {
     }
     // A stale link on a copied non-group must stop the whole entry, even
     // when the first projected removal was a valid descendant.
-    for (auto kind : {EntityKind::Target, EntityKind::Mesh, EntityKind::Camera}) {
+    for (bool compound : {false, true}) for (auto kind : {EntityKind::Target, EntityKind::Mesh, EntityKind::Camera}) {
         SceneStore doc;
         const auto parent = doc.createGroup(EntityId::invalid(), "Parent"), other = doc.createGroup(EntityId::invalid(), "Other");
         EntityCreateDesc desc{};
@@ -24344,11 +24344,14 @@ static void testReplayAdmission(JobSystem& jobs) {
         const auto source = doc.createEntity(desc);
         doc.createGroup(source, "Child");
         doc.clearHistory();
+        if (compound) CHECK(doc.beginAtomicBatch(2), "Begin Duplicate and move");
         const auto copies = doc.duplicateEntities(std::array{source});
         CHECK(copies.size() == 1, "Duplicate a non-group with a child");
         if (copies.empty()) continue;
         const auto owner = copies.front();
         const auto guid = doc.guids()[doc.toDense(owner)];
+        if (compound) CHECK(doc.setObjectPositionMm(owner, 0, 42.25, false, true) && doc.commitAtomicBatch(),
+                            "Move a non-group born inside the same transaction");
         CHECK(doc.reparentEntity(owner, other, true, false), "Displace a copied branch outside history");
         const auto state = [&] {
             return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.historyReplayRevision(),
@@ -25507,6 +25510,9 @@ static void testU3vUnifiedAuthorContractAndMerge() {
         // scene.duplicate: keeps rawRefsValue + inspect available, leaves missing owner:scene ref WITHOUT unresolved (rootMapping=null)
         const std::string dupResp = e.run("{\"op\":\"call\",\"tool\":\"scene.duplicate\",\"args\":{\"ids\":[\"" + a + "\"]}}");
         const std::string dup = extractStrField(dupResp, "guid", false);
+        CHECK(dupResp.find(R"("result":{"objects":[{)") != std::string::npos &&
+              extractStrField(dupResp, "hash", false) == dup && dupResp.find("Duplicated 1 root(s)") != std::string::npos,
+              "Duplicate reply preserves the pipe identity and projects the same root");
         const std::string dupInsp = e.run("{\"op\":\"call\",\"tool\":\"authorData.inspect\",\"args\":{\"owner\":\"" + dup + "\"}}");
         const auto [dupEp, dupRv] = authorResponseVersion(dupInsp);
         CHECK(!dup.empty() && dup != a &&

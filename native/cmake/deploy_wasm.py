@@ -41,7 +41,7 @@ if count != 1:
 if set(registry) != {
         "collab.join", "collab.update", "collab.leave", "collab.participants", "collab.claims", "collab.claim",
         "collab.release", "collab.message", "collab.events", "collab.run", "collab.request",
-        "scene.ungroup", "scene.group", "scene.select", "scene.inspect", "edit.history", "api.batch"}:
+        "scene.ungroup", "scene.group", "scene.duplicate", "scene.select", "scene.inspect", "edit.history", "api.batch"}:
     raise SystemExit("Incomplete portable command registry")
 updated, count = re.subn(r"const editorCommands=.*?; // generated", lambda _:
     "const editorCommands=" + json.dumps(registry, separators=(",", ":")) + "; // generated", updated)

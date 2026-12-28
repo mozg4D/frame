@@ -699,6 +699,7 @@ def public_rows(scan, sources, registry):
     for name, web in [('scene.create', 'inspectSceneObjects([n],true)'),
                       ('scene.update', 'inspectSceneObjects([n])'),
                       ('scene.group', 'return inspectSceneObjects(out)[0]'),
+                      ('scene.duplicate', 'objects: inspectSceneObjects(nodes.filter'),
                       ('scene.ungroup', 'objects: inspectSceneObjects(out)')]:
         add(name, 'portable group reply', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
             locate(sources, BRIDGE, 'CommandBus::Reply::Api') +
@@ -744,7 +745,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'scene/scene_history.cpp', 'lifetime(item.snap, !undo)', 'editor::writeOwnerLink(current') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_owner_links_v1(') +
         locate(sources, WEB, 'function copyTarget(', 'frameProjectOwners({create: true,records,copies}', 'ex.frame_wasm_write_owner_links_v1('),
-        'Verify owner availability and parent links before replaying a copy. Ordinary browser Duplicate retains the inserted rows. Compound and placement snapshots remain host-owned.', 'U3', 'shared')
+        'Verify owner availability and parent links before replaying a copy. Ordinary and atomic Duplicate project inserted rows before dependent commands. Placement snapshots remain host-owned.', 'U3', 'shared')
     add('scene.duplicate', 'host copy payload installation and history',
         locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
@@ -869,7 +870,7 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect', 'scene.convert', 'scene.connect'):
+    for name in ('scene.ungroup', 'scene.group', 'scene.duplicate', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect', 'scene.convert', 'scene.connect'):
         add(name, 'portable admission and transaction policy',
             locate(sources, 'editor/command_service.hpp', '"' + name + '"}') +
             locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +

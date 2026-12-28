@@ -945,7 +945,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             result.projection = ResultType::BranchObject;
             return;
         }
-        const bool promoted = op == Operation::Ungroup ||
+        const bool promoted = op == Operation::Ungroup || op == Operation::Duplicate ||
             (op == Operation::Connect && result.projection == ResultType::PromotedObjects);
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;

@@ -297,7 +297,7 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.duplicate", "Duplicate specified entity hierarchies (one Undo)",
+        {"scene.duplicate", std::string(commandSpec("scene.duplicate")->description),
          {{"ids", ArgType::EntityList, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
@@ -307,7 +307,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto created = scene.duplicateEntities(ids, true, &authorError);
             if (created.empty() && !authorError.empty()) return {false, std::move(authorError), {}, "LIMIT_EXCEEDED"};
             if (created.empty()) return {false, "Duplicate failed"};
-            return {true, "Duplicated " + std::to_string(created.size()) + " root(s)", created[0]};
+            return duplicateStatus(created.size(), created[0]);
         });
 
     bus.registerCommand(

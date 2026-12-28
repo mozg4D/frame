@@ -24,7 +24,7 @@ ReplayOrder replayOrder(size_t size, bool undo, std::span<const HistoryKey> keys
 // Numeric values are part of the versioned WASM ABI.
 enum class Operation : uint32_t {
     Ungroup = 1, Batch = 2, Group = 3, Create = 4, Update = 5,
-    Select = 6, Transform = 7, History = 8, Inspect = 9, Connect = 10, Convert = 11
+    Select = 6, Transform = 7, History = 8, Inspect = 9, Connect = 10, Convert = 11, Duplicate = 12
 };
 // Admission is shared even where a descriptor still covers other kinds of
 // objects, component edits or host-specific history queries.
@@ -35,7 +35,7 @@ inline constexpr EntryPoint entryPoints[] = {
     {Operation::Update, "scene.update"}, {Operation::Select, "scene.select"},
     {Operation::Transform, "transform.set"}, {Operation::History, "edit.history"},
     {Operation::Inspect, "scene.inspect"}, {Operation::Connect, "scene.connect"},
-    {Operation::Convert, "scene.convert"}
+    {Operation::Convert, "scene.convert"}, {Operation::Duplicate, "scene.duplicate"}
 };
 constexpr std::optional<Operation> operationFor(std::string_view name) {
     for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;
@@ -89,6 +89,9 @@ inline constexpr CommandSpec commandRegistry[] = {
     {Operation::Ungroup, HistoryPolicy::Reversible, ResultType::PromotedObjects,
      "scene.ungroup", "Ungroup selected Group roots, preserving child world transforms in one Undo.",
      R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false})json"},
+    {Operation::Duplicate, HistoryPolicy::Reversible, ResultType::PromotedObjects,
+     "scene.duplicate", "Copy the requested branches in one Undo and return the copied roots in document order.",
+     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":10000,"minItems":1}},"additionalProperties":false,"required":["ids"]})json"},
     {Operation::Group, HistoryPolicy::Reversible, ResultType::BranchObject,
      "scene.group", "Group selected roots at the first Browser row, preserving hierarchy and world transforms.",
      R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false})json"},
