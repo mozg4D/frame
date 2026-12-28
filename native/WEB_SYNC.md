@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## 2026-12-28 · Windows pointer motion
+
+The desktop now separates passive mouse movement and window entry or exit from edits and captured gestures. The last clipped Yoga rectangles can reject ordinary movement over an empty viewport. For other hovers, the host compares the emitted UI and overlay quads with the last presentation of that window. Unchanged pixels need no DX12 submission. Changed highlights reuse the pane colors and skip scene evaluation, geometry rendering and path tracing. Menus, shader progress, notices and selection flashes also use this path. No shared core, browser or file format changes.
+
+The first wheel tick after passive motion can pick its own pixel from the settled scene. Component editing can read the last visible IDs and depth after the submission fence completes. One readback covers the main panes, with a 96 MiB limit and a single-pixel fallback. Ordinary object mode needs no such image. The NavigationHoverAndDeterminism suite compares cached samples against shader picks and checks invalidation.
+
+On an RTX 2080 Ti, the previous EXE (`0172bdb1`) used 58.28 ms of GPU engine time over 90 moves on the empty grid, 35.18 ms over the blank panel, and 98.39 ms crossing a cube. The same paths measured 0 ms after the change. `python tests/native-idle.py` also checks real highlight changes and restoration, movement within one control, quad view, component editing, selection, zoom and converged Render. The private desktop receives Win32 messages at DPR 1. Timings refer to the tested process and exclude screenshot readbacks.
+
+The hardware suite passed 60 assertions. In a single 90-frame moving Solid run with 500,000 objects, GPU time averaged 1.085 ms before and 0.858 ms after. CPU submission averaged 1.135 and 0.910 ms respectively.
+
 ## 2026-12-28 · Windows editor idle GPU use
 
 The Win32 loop previously submitted and presented a full DX12 frame on every iteration with a non-minimized window. It now waits for messages between edits. The Hub and Scene Control wake the GUI thread when they queue work. Unchanged file polls and ordinary inspection calls do not submit frames. The editor finishes delayed picking, timed notices, playback and each visible pane's sample budget before sleeping. Benchmarks and explicit captures keep their frame counts. The shared core, PWA and file format are unchanged.

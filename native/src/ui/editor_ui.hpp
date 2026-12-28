@@ -524,8 +524,9 @@ public:
                mouseX >= lastPanelsRect_.x && mouseX <= lastPanelsRect_.z &&
                mouseY >= lastPanelsRect_.y && mouseY <= lastPanelsRect_.w;
     }
-    bool wantsMouse(const YogaUiContext& yoga) const {
-        return yoga.wantsMouse() || scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
+    bool wantsMouse(const YogaUiContext& yoga) const { return yoga.wantsMouse() || capturesMouse(); }
+    bool capturesMouse() const {
+        return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
                timelineDragging_ || panelPanning_ || browserPanning_ ||

@@ -94,20 +94,45 @@ def exercise():
             assert reply['ok'], reply
             return reply
 
-        def idle(label, seconds=5):
+        def idle(label, seconds=5, motion=None, detached=False):
             before = gpu_ticks(pid)
-            time.sleep(seconds)
+            start = time.monotonic()
+            if motion:
+                route = ['detached'] if detached else []
+                assert send(driver, [*route, 'sweep', *motion, 90])
+            else:
+                time.sleep(seconds)
             after = gpu_ticks(pid)
             assert before.keys() == after.keys(), 'GPU counter set changed'
             delta = {k: after[k] - v for k, v in before.items() if v != after[k]}
-            print(f'{label} over {seconds}s, GPU {sum(delta.values()) / 10000:.4f} ms', flush=True)
+            print(f'{label} over {time.monotonic() - start:.2f}s, GPU {sum(delta.values()) / 10000:.4f} ms', flush=True)
             assert not delta, delta
+
+        def hover(label, x, y):
+            before = gpu_ticks(pid)
+            start = time.monotonic()
+            assert send(driver, ['move', x, y])
+            delta = sum(gpu_ticks(pid).values()) - sum(before.values())
+            assert time.monotonic() - start < .5 and delta > 0, f'{label} failed to paint within 500 ms'
+            print(f'{label}, GPU {delta / 10000:.4f} ms', flush=True)
+
+        def image():
+            # Screenshot readbacks submit GPU copies. Allow the driver to publish
+            # their accounting before starting another measurement.
+            png = rpc('frame_call', target=targets[0]['id'], tool='view.screenshot', args={})['data']
+            time.sleep(.3)
+            return png
 
         call('scene.new')
         assert call('scene.inspect')['result']['count'] == 0
         # Allow initial shader compilation and its progress label to finish.
         time.sleep(18)
         idle('Empty')
+        idle('Empty viewport', motion=(200, 330, 900, 550))
+        idle('Empty panel', motion=(1200, 140, 1390, 142))
+        hover('Enter Cube button', 1200, 685)
+        idle('Within Cube button', motion=(1193, 678, 1208, 692))
+        hover('Leave Cube button', 200, 330)
         before = gpu_ticks(pid)
         started = time.monotonic()
         call('scene.inspect')
@@ -124,6 +149,13 @@ def exercise():
         state = call('scene.inspect')['result']
         assert state['count'] == 1 and state['selected'] == 0
         idle('Cube with file watcher')
+        idle('Across cube and background', motion=(200, 330, 900, 550))
+        original = image()
+        hover('Enter Browser row', 1205, 41)
+        idle('Within Browser row', motion=(1205, 41, 1310, 41))
+        assert image() != original
+        hover('Leave Browser row', 200, 330)
+        assert image() == original
 
         before = gpu_ticks(pid)
         started = time.monotonic()
@@ -132,6 +164,50 @@ def exercise():
         assert time.monotonic() - started < 1, 'Selection missed the 1 s budget including the 260 ms test gesture'
         assert sum(gpu_ticks(pid).values()) > sum(before.values()), 'Input failed to wake the GPU'
         print(f'Hub read {latency * 1000:.1f} ms, selection woke the GPU', flush=True)
+        time.sleep(.6)
+        send(driver, ['move', 210, 200])
+        idle('Selected cube', motion=(210, 200, 420, 300))
+        selected = image()
+        hover('Enter gizmo', 593, 477)
+        assert image() != selected
+        hover('Leave gizmo', 370, 200)
+        assert image() == selected
+        call('view.set', single=False)
+        time.sleep(.7)
+        idle('Quad view', motion=(100, 90, 400, 150))
+        call('view.set', single=True)
+        time.sleep(.5)
+        # Make the solid editable via Patch, then mesh. Test real component hits.
+        for _ in range(2):
+            send(driver, ['editable'])
+            time.sleep(.4)
+        assert call('scene.inspect')['result']['objects'][0]['type'] == 'mesh'
+        call('view.set', mode='polygon')
+        time.sleep(.8)
+        mesh = image()
+        hover('Enter polygon', 715, 400)
+        idle('Within triangle', motion=(725, 410, 736, 418))
+        assert image() != mesh
+        send(driver, ['leave'])
+        assert image() == mesh
+        call('view.set', mode='object')
+        call('scene.select', ids=[])
+        time.sleep(.6)
+        send(driver, ['move', 715, 400])
+        send(driver, ['click', 715, 400])
+        assert call('scene.inspect')['result']['selected'] == 1
+        time.sleep(.6)
+
+        def eye():
+            return call('scene.inspect')['result']['view']['camera'][8:11]
+
+        original_eye = eye()
+        send(driver, ['move', 742, 402])
+        send(driver, ['wheel', 1])
+        assert eye() != original_eye
+        send(driver, ['wheel', -1])
+        assert max(abs(a - b) for a, b in zip(eye(), original_eye)) < .05
+        print('Mouse leave, viewport selection and wheel reversal passed', flush=True)
         call('animation.play')
         time.sleep(.4)
         call('animation.pause')
@@ -142,6 +218,18 @@ def exercise():
         call('view.set', shading='render')
         time.sleep(5)
         idle('Render', 3)
+        idle('Converged Render', motion=(210, 200, 420, 300))
+        call('scene.new')
+        call('view.set', index=0, single=True, shading='solid')
+        time.sleep(.6)
+        send(driver, ['click', 1175, 8])  # Open Perspective on the private desktop.
+        time.sleep(.6)
+        send(driver, ['leave'])
+        idle('Detached viewport', motion=(100, 150, 610, 280), detached=True)
+        send(driver, ['detached', 'leave'])
+        call('scene.create', type='cube', name='Detached')
+        time.sleep(1.5)
+        idle('Detached after selection flash', motion=(160, 130, 620, 181), detached=True)
     finally:
         driver.stdin.close()
         driver.wait(timeout=12)

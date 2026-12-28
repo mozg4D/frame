@@ -20,6 +20,7 @@ void YogaUiContext::resetNodes() {
         if (n.yg) YGNodeFree(n.yg);
     }
     nodes_.clear();
+    hitRects_.clear();
     stack_.clear();
 }
 
@@ -225,6 +226,12 @@ void YogaUiContext::endLayoutAndEmit() {
     emitRecursive(0, 0.0f, 0.0f, fullClip);
 }
 
+bool YogaUiContext::blocksViewportAt(f32 x, f32 y) const {
+    for (const auto& r : hitRects_)
+        if (x >= r.x && x <= r.z && y >= r.y && y <= r.w) return true;
+    return false;
+}
+
 void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipPx) {
     Node& n = nodes_[idx];
     const f32 x = parentX + YGNodeLayoutGetLeft(n.yg);
@@ -243,8 +250,10 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
                          mouseX_ >= clipPx.x && mouseX_ <= clipPx.z && mouseY_ >= clipPx.y && mouseY_ <= clipPx.w);
     n.hovered = inside;
 
-    if (inside && (n.style.blocksViewportInput || n.style.interactive)) {
-        mouseOverUi_ = true;
+    if (n.style.blocksViewportInput || n.style.interactive) {
+        hitRects_.push_back({std::max(rect.x, clipPx.x), std::max(rect.y, clipPx.y),
+                             std::min(rect.z, clipPx.z), std::min(rect.w, clipPx.w)});
+        mouseOverUi_ |= inside;
     }
 
     u32 bg = n.style.bgColor;

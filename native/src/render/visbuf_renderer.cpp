@@ -376,6 +376,9 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(zero48Buf_);
     ctx_->destroyBuffer(pickResultBuf_);
     ctx_->destroyBuffer(syncPickReadback_);
+    ctx_->destroyBuffer(componentReadback_);
+    componentPixels_ = {};
+    componentFence_ = 0;
     ctx_->destroyBuffer(colorReadbackBuf_);
     ctx_->destroyBuffer(marqueeBitsBuf_);
     ctx_->destroyBuffer(marqueeOutBuf_);
@@ -1303,6 +1306,8 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
                                    const MaterialSystem* materials) {
     const u32 count = static_cast<u32>(cpuInstances.size());
     navigation_[frameIdx] = {};
+    componentPixels_ = {};
+    componentFence_ = 0;
     if (fullUpload || !dirtySlots.empty() || count != uploadedInstanceCount_) ++pickGeometryRevision_;
     uploadedInstanceCount_ = count;
     if (count == 0) {
@@ -2717,6 +2722,91 @@ VisBufRenderer::NavigationView VisBufRenderer::navigationView(
 
 void VisBufRenderer::notePickSubmission(u32 frameIdx, u64 fence) {
     navigation_[frameIdx].fence = fence;
+    componentFence_ = fence;
+}
+
+void VisBufRenderer::stageComponentPicks(ID3D12GraphicsCommandList7* cmd,
+                                        const std::array<ViewportTargets*, 4>& panes) {
+    // One readback shared by the visible tiles. No allocation for object mode,
+    // no frame ring of images, and no copying while the view is changing.
+    componentPixels_ = {};
+    componentFence_ = 0;
+    u64 bytes = 0;
+    auto layout = [&](const gpu::GpuTexture& tex, D3D12_PLACED_SUBRESOURCE_FOOTPRINT& dst) {
+        const auto desc = tex.resource->GetDesc();
+        constexpr u64 mask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1;
+        const u64 offset = (bytes + mask) & ~mask;
+        ctx_->device()->GetCopyableFootprints(&desc, 0, 1, offset, &dst, nullptr, nullptr, nullptr);
+        bytes = dst.Offset + u64(dst.Footprint.RowPitch) * dst.Footprint.Height;
+    };
+    for (size_t i = 0; i < panes.size(); ++i) {
+        if (!panes[i] || !panes[i]->visBufValid) continue;
+        layout(panes[i]->visBuf, componentPixels_[i].ids);
+        layout(panes[i]->depthBuf, componentPixels_[i].depth);
+    }
+    // At most one 4K view of IDs and reverse Z. Larger views retain pixel picking.
+    if (!bytes || bytes > 96ull * 1024 * 1024) {
+        componentPixels_ = {};
+        ctx_->destroyBuffer(componentReadback_);
+        return;
+    }
+    if (componentReadback_.sizeBytes < bytes) {
+        ctx_->destroyBuffer(componentReadback_);
+        componentReadback_ = ctx_->createBuffer(bytes, D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE, L"ComponentPicking");
+    }
+    auto copy = [&](const gpu::GpuTexture& tex, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                    D3D12_BARRIER_LAYOUT state, D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access) {
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = tex.resource.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = componentReadback_.resource.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = footprint;
+        auto before = gpu::Dx12Context::makeTextureBarrier(src.pResource, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, state, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
+        gpu::Dx12Context::emitBarriers(cmd, {}, {&before, 1});
+        cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        auto after = gpu::Dx12Context::makeTextureBarrier(src.pResource, D3D12_BARRIER_SYNC_COPY, sync,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE, access, D3D12_BARRIER_LAYOUT_COPY_SOURCE, state);
+        gpu::Dx12Context::emitBarriers(cmd, {}, {&after, 1});
+    };
+    for (size_t i = 0; i < panes.size(); ++i) {
+        if (!componentPixels_[i].ids.Footprint.Width) continue;
+        copy(panes[i]->visBuf, componentPixels_[i].ids, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+             D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET);
+        copy(panes[i]->depthBuf, componentPixels_[i].depth, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+             D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE);
+    }
+}
+
+bool VisBufRenderer::componentPick(const ViewportTargets& targets, u32 pane, u32 x, u32 y, PickResultCpu& out) const {
+    out = {};
+    if (pane >= componentPixels_.size() || !componentReadback_.mapped || !componentFence_ ||
+        !targets.visBufValid || !targets.visBufCamPoseValid) return false;
+    const auto& p = componentPixels_[pane];
+    if (p.ids.Footprint.Width != targets.width || p.ids.Footprint.Height != targets.height ||
+        x >= targets.width || y >= targets.height) return false;
+    const u64 done = ctx_->directFence()->GetCompletedValue();
+    if (done < componentFence_ || done == UINT64_MAX) return false;
+
+    // Match csPick, including the visibility flag bit and the pixel center.
+    const auto* data = static_cast<const u8*>(componentReadback_.mapped);
+    u32 ids[2];
+    std::memcpy(ids, data + p.ids.Offset + y * p.ids.Footprint.RowPitch + x * sizeof(ids), sizeof(ids));
+    const u32 slot = (ids[0] & 0x7fffffffu) - 1u;
+    if (slot >= cachedCpuInstances_.size()) return true;
+    std::memcpy(&out.depth, data + p.depth.Offset + y * p.depth.Footprint.RowPitch + x * sizeof(f32), sizeof(f32));
+    const auto h = targets.visBufInvViewProjCameraRel.mulVec4({
+        (f32(x) + 0.5f) * 2.0f / targets.width - 1.0f, 1.0f - (f32(y) + 0.5f) * 2.0f / targets.height,
+        out.depth, 1.0f});
+    const f32 inv = 1.0f / std::max(std::abs(h.w), 1e-12f);
+    out.hitPosCamRel = {h.x * inv, h.y * inv, h.z * inv};
+    out.instanceIdx = slot;
+    out.entityRaw = cachedCpuInstances_[slot].entityRaw;
+    out.meshletAndTri = ids[1];
+    out.hitValid = 1;
+    return true;
 }
 
 bool VisBufRenderer::navigationPick(const SceneStore& scene, const ViewportCamera& camera,

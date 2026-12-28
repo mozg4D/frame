@@ -9485,8 +9485,11 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             opts.pickPaneTag = 3;
             renderer.renderViewport(cmd, fi, detached, nullptr, view, sc.gpuOrigin(), u32(gpuInst.size()), mode,
                                     true, x, y, 0.1f, false, &materials, false, false, opts);
-            if (checkBeforeSubmit)
+            if (checkBeforeSubmit) {
                 CHECK(!read(view, 17, 3, kW, x), "Unsubmitted pick cannot read a recycled frame slot");
+                renderer.stageComponentPicks(cmd, {&targets, nullptr, nullptr, &detached});
+                CHECK(!renderer.componentPick(targets, 0, x, y, nav), "Pending component pixels are never read");
+            }
             const u64 fence = dx12.submitFrameCommands(fi);
             renderer.notePickSubmission(fi, fence);
             return fence;
@@ -9494,6 +9497,15 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         auto view = cam;
         dx12.waitForFenceValue(submit(0, view, true, true));
         renderer.readCompletedReadbacks(0);
+        CHECK(renderer.componentPick(targets, 0, kW / 2, kH / 2, nav) && nav.hitValid &&
+              nav.entityRaw == heroId.raw && nav.meshletAndTri == pkCenter.meshletAndTri && nav.depth == pkCenter.depth,
+              "Component map resolves center owner, triangle and depth without another draw");
+        CHECK(renderer.componentPick(detached, 3, x, y, nav) && nav.hitValid && nav.entityRaw == heroId.raw &&
+              nav.meshletAndTri == pkLobe.meshletAndTri && nav.depth == pkLobe.depth &&
+              length(nav.hitPosCamRel - pkLobe.hitPosCamRel) < 1e-3f,
+              "Second tile offsets and unprojection match the off-center shader pick");
+        CHECK(!renderer.componentPick(targets, 1, x, y, nav) && !renderer.componentPick(targets, 0, kW, y, nav),
+              "Component map excludes absent panes and out-of-range pixels");
         CHECK(renderer.lastPickPaneTag() == 0 && renderer.lastPickCursorX() == kW / 2 &&
               renderer.lastPick().meshletAndTri == pkCenter.meshletAndTri &&
               renderer.lastCullStats().totalInstances == gpuInst.size(),
@@ -9526,6 +9538,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
               "Projection, window, pane, size, mode and cursor must all match the sampled view");
         view.setTargetAndAngles({0.0, 1000.0, 0.0}, 0.65, 0.0, 19.5);
         dx12.waitForFenceValue(submit(1, view, true, false));
+        CHECK(!renderer.componentPick(targets, 0, x, y, nav), "The next scene frame invalidates old component pixels");
         CHECK(read(view, 17, 3, kW, x) && !nav.hitValid && !read(cam, 17, 3, kW, x),
               "A completed background sample prevents reuse of the previous surface");
         dx12.waitForFenceValue(submit(0, cam, false, false));

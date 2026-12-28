@@ -120,6 +120,7 @@ public:
     u32   rightClickedAction() const { return rightClickedAction_; }
     u32   hoveredAction() const { return hoveredAction_; }
     bool  wantsMouse() const { return mouseOverUi_; }
+    bool  blocksViewportAt(f32 x, f32 y) const;
     f32   scale() const { return scale_; }
 
     Vec4f nodeRectPx(u32 nodeIdx) const { return nodeIdx < nodes_.size() ? nodes_[nodeIdx].resolvedRect : Vec4f{}; }
@@ -146,6 +147,7 @@ private:
     YGConfigRef        ygConfig_ = nullptr;
     UiRenderer*        renderer_ = nullptr;
     std::vector<Node>  nodes_;
+    std::vector<Vec4f> hitRects_;
     std::vector<u32>   stack_;
 
     u32  viewW_         = 1;
