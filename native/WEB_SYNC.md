@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bd Protect complete inverse transactions
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/a47eb2f153b482213492c8d499c62e6480e4cb2f) · [Evidence](evidence/U3bd.json) · Source `83bb0a5e` · Version `2026 28 dec 17:05` · Core `8f8f592bd13ea4f091f5bfda715c431c6a182fcb00151383155ee1fddd597167`
+
+One C++ decision now protects the complete inverse and selects any older prefixes that can be released under step and byte limits. Each host charges its own storage. Desktop projects growth from author data, selection and mesh material snapshots before replay. Protection follows the destination branch across vector compaction. Web keeps the original records and GPU buffers until a group fits. On refusal it restores any transferred prefix before reporting `HISTORY_BUDGET`. The separate stack dispatchers remain open.
+
+Previously, a grouped web exchange one byte short could report success with both histories gone. The regression covers 25 rejections and 12 exact transfers, including mixed position and copy records, a cold mesh readback, file revisions, notifications and original buffer identity. Loaded Atomic retained its water state. At the 256 MiB desktop boundary two failures now reject before callbacks. Exact transfers retain the inverse. Tests simulate pressure through the byte counters and use real payloads. The paired run covers prior Redo, partial failures, both HASH directions and 500 steps in each web journal.
+
+Among 10,000 groups, one parent change and a separate position update took median 162.35 ms to undo and 160.31 ms to redo on web, down from 174.14 and 171.56 ms. Desktop measured 0.330 and 0.329 ms, previously 0.341 and 0.351 ms. The web Redo maximum rose from 209.81 to 220.55 ms. These are 24 API round trips per operation and build, including local transport. Recorded history sizes stayed at 1,169 and 1,153 bytes on web and 7,952 and 7,936 bytes on desktop. Web script grew by 3,559 bytes. EXE shrank by 1,141 bytes. WASM and standalone HTML grew by 250 and 1,887 bytes.
+
+The inventory tracks 57 shared decisions, 36 partial routes, two separate implementations, seven adapters and 167 retired paths. Hardware coverage used headless WebGPU at DPR 1 and offscreen DX12. Physical Windows input remains open.
+
 ## U3bc Lossless Scene Doc editing
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/cddb72537e1e7d851c7824d769e4723bc3f5bfde) · [Evidence](evidence/U3bc.json) · Source `a18ff143` · Version `2026 28 dec 16:42` · Core `13d9684d3ae4b9d49727cec7eafb612cd79d087470db5a562c55308daf2c14e2`
