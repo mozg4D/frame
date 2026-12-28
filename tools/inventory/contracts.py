@@ -192,6 +192,20 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    add('measure.gap', 'portable mesh clearance',
+        locate(sources, 'geometry/clearance_kernel.cpp', 'ClosestPointsResult computeClosestPoints(',
+               'SweptClearanceResult computeSweptClearance(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_closest(', 'frame_wasm_clearance_swept(',
+               'frame::clearance::computeClosestPoints(', 'frame::clearance::computeSweptClearance(') +
+        locate(sources, WEB, 'const [c, sw] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
+               'ex.frame_wasm_clearance_swept('),
+        'Evaluate triangle proximity and swept contact with pair exclusions on the supplied meshes.', 'U4', 'shared')
+    add('measure.gap', 'host mesh collection and directional projection',
+        locate(sources, 'editor/frame_ai_views.cpp', 'appendFallback(appendFallback', 'if (!closest.valid && closestChecked == 0u',
+               'const f64 signedGap = minB - maxA;') +
+        locate(sources, WEB, 'const packMeshes = async (list) =>', 'const gap = second.min - first.max;'),
+        'Hosts collect occurrences and project intervals. Desktop can also fall back to points when no triangles qualify.', 'U4')
     add('transform.set', 'portable single-root position',
         locate(sources, 'editor/position.cpp', 'PositionResult placePosition(', 'bool writePosition(') +
         locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::setObjectPositionMm(', 'HistoryPositionOp::capture(', 'bool HistoryPositionOp::apply(', 'editor::writePosition(') +

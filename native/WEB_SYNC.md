@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ai mesh readback and camera geometry
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/bd5bfdd6b3c03683967531ed4fbdfcc79528bad5) · [Evidence](evidence/U3ai.json) · Source `e77cfc46` · Version `2026 28 dec 05:16` · Core `1d978a80fc961b00d161790dcb7de0b931cc4f220f50706c6d3ac944bf2c66b4`
+
+WebGPU now retains the paged texture owner during camera reads. U3ah produced a blank image for a 4,096-triangle paged mesh. The PWA and offline editor now match the buffer mesh at all seven sampled pixels. Both worker and editor use the same WASM BLAS builder. TLAS packing uses a single allocation. The old JavaScript BVH and HDR algorithms remain only as test references. DXR uses driver acceleration structures.
+
+On an RTX 2080 Ti at DPR 1, median WebGPU readback of 405,000 triangles fell from 1,235.9 to 13.9 ms over 14 samples per build. Three copies replaced 446 with at most 4 MiB per staging buffer. All vertex and index values survived HASH reopen. On a separate 73,728-triangle grid, the full in-page `measure.gap` call fell from 236.9 to 29.85 ms over ten samples per build. Both queries reuse one packed input. These timings exclude presentation.
+
+The inventory now verifies the existing C++ mesh clearance kernel on both hosts. Collection and projection still differ. Both editors passed the bidirectional clearance, exclusion, replay and save checks, 153 live tools, 187 authoring routes and offline Player checks. The 29 inventory tests cover 39 shared decisions, 28 partial routes, six independent implementations, seven platform exceptions and 88 retired paths. JavaScript shrank by 34,259 bytes, standalone HTML by 8,075 and EXE by 6,017. WASM and executable code matched U3ah. The native package embeds the updated exporter. No physical input, DPR 2 or full suite.
+
 ## U3ah field responses and author references
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/482542f4651f36055a8580f8a9548246c122d7ab) · [Evidence](evidence/U3ah.json) · Source `a88e17d4` · Version `2026 28 dec 04:43` · Core `1d978a80fc961b00d161790dcb7de0b931cc4f220f50706c6d3ac944bf2c66b4`

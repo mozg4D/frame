@@ -366,6 +366,16 @@ def require_crease_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=impl in pc, wasmStandalone=impl in web)
 
 
+def require_clearance_links(pc, web, objects, functions, exports, refs):
+    impl = {'frame::clearance::computeClosestPoints', 'frame::clearance::computeSweptClearance'}
+    abi = {'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
+    # LTO may inline the closest-point query into the WASM export.
+    if ({'clearance_kernel.cpp', 'frame_ai_views.cpp'} - objects or impl - pc or
+            abi - (functions & set(exports) & refs)):
+        raise ValueError('Missing mesh clearance implementation or consumer')
+    return dict(implementations=sorted(impl), wasmExports=sorted(abi), wasmStandalone=sorted(impl & web))
+
+
 def require_curve_bounds_links(pc, web, objects, functions, exports, refs):
     impl = 'frame::anim::extendAxisValueBounds'
     consumer = 'frame::AnimationTrack::extendValueBounds'
@@ -699,6 +709,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
+                   meshClearance=require_clearance_links(pc, web, objects, functions, exports, refs),
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),

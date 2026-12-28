@@ -39,6 +39,7 @@ DECISIONS = {
     'portable polygon crease cosine': 'creaseCosine',
     'portable Curves dependency plot': 'curvePlot',
     'portable Curves value bounds': 'curveBounds',
+    'portable mesh clearance': 'meshClearance',
     'portable fields contract': 'fieldsContract',
     'portable field response budget': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
@@ -52,6 +53,7 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'measure.gap': 'host mesh collection and directional projection',
     'curves.inspect': 'host axis choices, Time mode and rendering',
     'api.batch': 'host result traversal, command execution and journal replay',
     'Cursor zoom': 'host input, depth sampling and publication',
@@ -83,6 +85,16 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ai', WEB, 'function buildChildPairBLAS(', 'JavaScript BLAS builder'),
+    ('U3ai', WEB, 'function buildTLAS(', 'JavaScript TLAS builder'),
+    ('U3ai', WEB, 'function f32ToF16(', 'HDR JavaScript half conversion'),
+    ('U3ai', WEB, 'half[at] = f32ToF16(r);', 'JavaScript HDR pixel decoder'),
+    ('U3ai', WEB, 'const p5=n?allocCopy(maxZ.length===n?', 'Separate TLAS allocations for each bound'),
+    ('U3ai', WEB, 'clearanceClosest(ex,mem,err,alloc,takeBytes', 'Repack geometry for closest points'),
+    ('U3ai', WEB, 'clearanceSwept(ex,mem,err,alloc,takeBytes', 'Repack geometry for swept clearance'),
+    ('U3ai', WEB, 'function buildWasm(positions, packedNormals,', 'Private BLAS worker ABI packing'),
+    ('U3ai', WEB, "label: 'bounded HASH readback'", 'Dedicated HASH texture staging'),
+    ('U3ai', WEB, "const g=res?.kind==='texture'?res.texture:res;", 'Borrow raw textures outside their tracked wrapper'),
     ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'std::string descriptorJson;', 'Temporary descriptor JSON for field preflight and inspection'),
     ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'serializeMiniJsonValue(out.rawValue, out.valueJson)', 'Intermediate scalar serialization for field reads'),
     ('U3ah', 'native/src/editor/frame_ai_collaboration.cpp', 'return jsonText.size() <= fields::kMaxResponseBytes', 'Desktop byte-only field admission'),
@@ -245,6 +257,10 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::undo()'),
     }
     adapters = {
+        'WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures':
+            locate(sources, WEB, 'function buildWasmBLAS(', 'globalThis.frameWasm.buildTLAS(', 'function makeBVHWorker(')
+            + locate(sources, 'render/dxr_accel.cpp', 'BuildRaytracingAccelerationStructure(',
+                     'D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL'),
         'Browser WheelEvent units and Win32 wheel detents enter different event queues':
             locate(sources, WEB, "onNavigation('wheel',event=>{", 'const unit=event.deltaMode===1?16:')
             + locate(sources, 'gpu/win32_window.cpp', 'GET_WHEEL_DELTA_WPARAM(wp)'),
