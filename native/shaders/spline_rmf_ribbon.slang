@@ -25,6 +25,7 @@ struct RmfPush {
     uint cellCount;
     uint aliasCount;
     float posScale;       // Unit scale (e.g. 0.001 for mm -> meters, or 1.0)
+    uint previewBase;     // 0xffffffff for a complete, sequential evaluation
 };
 ConstantBuffer<RmfPush> gPush : register(b0);
 
@@ -975,6 +976,28 @@ inline float3 evalCellPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
     return evalDigonPos(edgeTables, cellDefs, cellPackets, ci, base, u, v);
 }
 
+inline void writeAlias(uint i, uint4 task, float3 pos, float3 norm) {
+    StructuredBuffer<float4> aliasMeta = ResourceDescriptorHeap[gPush.aliasMetaSrv];
+    RWStructuredBuffer<GpuVertex> outVerts = ResourceDescriptorHeap[gPush.outVerticesUav];
+    if (gPush.previewBase != 0xffffffffu) {
+        // Each alias has one writer. Keep UVs, edge markers and selection weights.
+        uint dst = gPush.previewBase + task.y;
+        uint boundary = task.x >> 8u;
+        if (boundary != 0u) pos = aliasMeta[boundary - 1u].xyz;
+        outVerts[dst].pos = pos * gPush.posScale;
+        outVerts[dst].octNormal = framePackOctNormal16(norm);
+        return;
+    }
+    float4 meta = aliasMeta[i];
+    GpuVertex gv;
+    gv.pos       = pos * gPush.posScale;
+    gv.octNormal = framePackOctNormal16(norm);
+    gv.uv        = meta.xy;
+    gv.edgeFlags = asuint(meta.z);
+    gv.pad       = 0u;
+    outVerts[i] = gv;
+}
+
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
@@ -985,12 +1008,9 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
     StructuredBuffer<uint4>       cellDefs    = ResourceDescriptorHeap[gPush.cellDefsSrv];
     StructuredBuffer<float4>      cellPackets = ResourceDescriptorHeap[gPush.cellPacketsBuf];
     StructuredBuffer<uint4>       aliasTasks  = ResourceDescriptorHeap[gPush.aliasTasksSrv];
-    StructuredBuffer<float4>      aliasMeta   = ResourceDescriptorHeap[gPush.aliasMetaSrv];
-    RWStructuredBuffer<GpuVertex> outVerts    = ResourceDescriptorHeap[gPush.outVerticesUav];
 
     uint4 task = aliasTasks[i];
-    uint  ci   = task.x & 0x7FFFFFFFu;
-    // DX12 stores one GPU vertex per shading alias. task.y is the shared PWA position ID.
+    uint  ci   = task.x & (gPush.previewBase == 0xffffffffu ? 0x7fffffffu : 255u);
     float u    = asfloat(task.z);
     float v    = asfloat(task.w);
     uint4 def0 = cellDefs[ci * 2u];
@@ -1116,14 +1136,7 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
         norm = safeNorm(rawN) * flipSign;
     }
 
-    float4 meta = aliasMeta[i];
-    GpuVertex gv;
-    gv.pos       = pos * gPush.posScale;
-    gv.octNormal = framePackOctNormal16(norm);
-    gv.uv        = meta.xy;
-    gv.edgeFlags = asuint(meta.z);
-    gv.pad       = 0u;
-    outVerts[i] = gv;
+    writeAlias(i, task, pos, norm);
 }
 
 // =============================================================================
@@ -1406,11 +1419,9 @@ void csOrganicEval(uint3 dtid : SV_DispatchThreadID) {
     StructuredBuffer<float4>      cageEdges  = ResourceDescriptorHeap[gPush.cageEdgesSrv];
     StructuredBuffer<uint4>       cellDefs   = ResourceDescriptorHeap[gPush.cellDefsSrv];
     StructuredBuffer<uint4>       aliasTasks = ResourceDescriptorHeap[gPush.aliasTasksSrv];
-    StructuredBuffer<float4>      aliasMeta  = ResourceDescriptorHeap[gPush.aliasMetaSrv];
-    RWStructuredBuffer<GpuVertex> outVerts   = ResourceDescriptorHeap[gPush.outVerticesUav];
 
     uint4 task = aliasTasks[i];
-    uint  ci   = task.x & 0x7FFFFFFFu;
+    uint  ci   = task.x & (gPush.previewBase == 0xffffffffu ? 0x7fffffffu : 255u);
     float u    = asfloat(task.z);
     float v    = asfloat(task.w);
     uint4 d0   = cellDefs[ci * 2u];
@@ -1463,12 +1474,5 @@ void csOrganicEval(uint3 dtid : SV_DispatchThreadID) {
         norm = s.norm * flipSign;
     }
 
-    float4 meta = aliasMeta[i];
-    GpuVertex gv;
-    gv.pos       = pos * gPush.posScale;
-    gv.octNormal = framePackOctNormal16(norm);
-    gv.uv        = meta.xy;
-    gv.edgeFlags = asuint(meta.z);
-    gv.pad       = 0u;
-    outVerts[i] = gv;
+    writeAlias(i, task, pos, norm);
 }

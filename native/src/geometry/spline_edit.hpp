@@ -124,19 +124,26 @@ bool computeSplineSelectionFrame(const SplineCageData& cage,
 // Interactive Cage Editing Operations (Exact Float64, preserves sequences & sourceCells)
 // =============================================================================
 
-struct HandlePair {
-    Vec3d ha{};
-    Vec3d hb{};
-};
+// Capture the selected points and their incident endpoints once per gesture.
+// All subsequent deltas are absolute relative to this baseline (or the most
+// recent tangent break), including a return to the starting point.
+struct ControlDrag {
+    struct End { u32 edge, anchor; bool start; Vec3d value; };
+    std::vector<u32> vertices;
+    std::vector<Vec3d> positions;
+    std::vector<End> ends;
+    std::vector<std::pair<size_t, SplineFreeHandle>> free;
+    SplineHandleRef handle;
 
-// Transforms selected vertices (or active handle / tangent-bearing lone vertex) by `localDelta`.
-// When `breakHandle` is true (Ctrl/Shift held during handle drag), opposite handle mirroring is suppressed!
-void applySplineTransformDelta(SplineCageData& cage,
-                               const SplineSelection& sel,
-                               std::span<const Vec3d> beforeVertPositions,
-                               std::span<const HandlePair> beforeSegHandles,
-                               const Mat4d& localDelta,
-                               bool breakHandle = false);
+    bool bind(const SplineCageData& cage, const SplineSelection& selection);
+    bool relatch(const SplineCageData& cage);
+    bool apply(SplineCageData& cage, const Mat4d& localDelta, bool breakHandle = false) const;
+    bool setHandle(SplineCageData& cage, Vec3d value, bool breakHandle) const;
+    bool unchanged(const SplineCageData& cage, const SplineCageData& original) const;
+
+private:
+    bool valid(const SplineCageData& cage) const;
+};
 
 // Optionally rotate and scale siblings at the edited endpoint, preserving branch angles.
 bool moveSplineHandle(SplineCageData& cage,

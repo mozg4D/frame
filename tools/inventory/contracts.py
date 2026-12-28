@@ -528,8 +528,7 @@ def public_rows(scan, sources, registry):
     add('Spline handle drag', 'portable tangent transport',
         locate(sources, spline, 'TangentCarry::TangentCarry(', 'Vec3d TangentCarry::apply(') +
         locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +
-        locate(sources, 'editor/transform_gizmo.cpp', 'splineHandleLatchFree_.emplace_back(',
-               'spline_edit::applySplineTransformDelta(') +
+        locate(sources, 'editor/transform_gizmo.cpp', 'splineControls_.relatch(', 'splineControls_.apply(') +
         locate(sources, wire, 'frame_wasm_spline_carry_handles(', 'frame::spline_authoring::TangentCarry carry(') +
         locate(sources, WEB, 'applyTangentCarry(d, tangents, t.plan', 'applyTangentCarry(d, tangents, g.plan',
                'ex.frame_wasm_spline_carry_handles('),
@@ -542,6 +541,34 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements(', 'ex.frame_wasm_spline_set_sequence('),
         'Check directed continuity before WASM topology edits and native replacement, import and export. '
         'The standalone Web codec still checks its own edge records.', 'U4', 'shared')
+    patch_file = 'geometry/fast_patch_topology.cpp'
+    ribbon = 'geometry/rmf_ribbon_plan.cpp'
+    add('Spline control drag', 'portable patch incident ranges',
+        locate(sources, patch_file, 'bool IncidentJobs::addEdge(', 'bool IncidentJobs::addCell(') +
+        locate(sources, ribbon, 'bool RmfRibbonDrag::begin(', 'jobs.addCell(', 'jobs.partial(') +
+        locate(sources, wire, 'frame_wasm_fast_patch_jobs_v1(', 'jobs.addCell(', 'jobs.partial(') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_jobs_v1(', 'FrameWasmCore.fastPatchJobs(fp,lod,changedSegments)'),
+        'Deduplicate control endpoints and affected cells, tile alias and corner writes and reject complete or excessive work.',
+        'U3', 'shared')
+    add('Spline control drag', 'portable patch edge sampling',
+        locate(sources, patch_file, 'void cadEdgeKnots(Vec3d', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
+        locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
+        locate(sources, wire, 'frame_wasm_fast_patch_edge_v1(', 'cadEdgeSamples(pts[0]', 'organicEdgeSamples(pts[0]') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_edge_v1(', 'FrameWasmCore.fastPatchEdge(data,id,n)',
+               'FrameWasmCore.fastPatchEdge(data,id,count,organic?2:1)'),
+        'Resample CAD knots during held edits and provide the displayed CAD and Organic boundaries.', 'U3', 'shared')
+    add('Spline control drag', 'portable patch control origin',
+        locate(sources, patch_file, 'bool controlOrigin(') +
+        locate(sources, 'scene/scene_evaluation.cpp', 'fast_patch::controlOrigin(') +
+        locate(sources, 'geometry/spline_generators.cpp', 'fast_patch::controlOrigin(minMm', 'fast_patch::controlOrigin(wMin') +
+        locate(sources, wire, 'frame_wasm_fast_patch_origin_v1(', 'frame::fast_patch::controlOrigin(') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_origin_v1(', 'FrameWasmCore.fastPatchOrigin(min,max)'),
+        'Choose a local origin before packing Float32 vertices for small features and large distant parts.', 'U3', 'shared')
+    add('Spline control drag', 'host input, mesh updates and settlement',
+        locate(sources, APP, 'splinePreview.hold(', 'splinePreview.draw(') +
+        locate(sources, 'render/gpu_spline_patch.cpp', 'Dx12SplinePatchGenerator::recordPreview(') +
+        locate(sources, WEB, 'function packIncidentControls(', 'function dispatchFastPatchLod(', 'function finishTransform('),
+        'Hosts own gesture latching, eligibility, GPU dispatch, normal updates and history.', 'U3')
     add('view.set', 'portable patch detail',
         locate(sources, 'geometry/patch_lod.hpp', 'inline u32 tier(', 'inline u32 select(', 'f64 averageSize(') +
         locate(sources, 'geometry/fast_patch_topology.cpp', 'patch_lod::organic(', 'patch_lod::averageSize(') +

@@ -278,6 +278,26 @@ def require_patch_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=decision in pc, wasmStandalone=decision in web)
 
 
+def require_patch_drag_links(pc, web, objects, functions, exports, refs):
+    """Incident lists can inline. Check the retained planners, both dispatches and every export."""
+    linked = functions & set(exports) & refs
+    namespace = 'frame::fast_patch::'
+    edges = {namespace + name for name in ('cadEdgeSamples', 'organicEdgeSamples')}
+    origin = namespace + 'controlOrigin'
+    begin, update = 'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update'
+    dispatch = 'frame::render::Dx12SplinePatchGenerator::recordPreview'
+    names = ['frame_wasm_fast_patch_' + op + '_v1' for op in ('jobs', 'edge', 'origin')]
+    if ({'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp'} - objects
+            or {begin, update, dispatch, origin} - pc or origin not in web
+            or edges - (web & pc) or set(names) - linked):
+        raise ValueError('Missing patch control link evidence')
+    jobs = namespace + 'IncidentJobs::addCell'
+    return dict(patchIncidence=dict(implementation=jobs, desktop=begin, dispatch=dispatch, wasmExport=names[0],
+                                    desktopStandalone=jobs in pc, wasmStandalone=jobs in web),
+                patchSampling=dict(implementation=sorted(edges), desktop=update, wasmExport=names[1]),
+                patchOrigin=dict(implementation=origin, wasmExport=names[2]))
+
+
 def require_spline_links(pc, web, objects, functions, exports, refs):
     """Require both the desktop caller and the live WASM consumer of each spline operation."""
     linked = functions & set(exports) & refs
@@ -287,7 +307,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
         'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
-        'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
+        'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
                          ['carry_handles']),
         'splineBoundary': ('validSplineBoundaries', 'decodeSplineBlob', ['delete_elements', 'set_sequence']),
     }
@@ -748,6 +768,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
+                   **require_patch_drag_links(pc, web, objects, functions, exports, refs),
                    **require_spline_links(pc, web, objects, functions, exports, refs),
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),

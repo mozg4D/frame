@@ -17,6 +17,9 @@ DECISIONS = {
     'portable navigation plane': 'navigationPlane',
     'portable projected chord parameter': 'chordParameter',
     'portable patch detail': 'patchDetail',
+    'portable patch incident ranges': 'patchIncidence',
+    'portable patch edge sampling': 'patchSampling',
+    'portable patch control origin': 'patchOrigin',
     'portable cubic subdivision': 'splineSplit',
     'portable spline copy plan': 'splineCopy',
     'portable projected spline cut': 'splineCut',
@@ -55,6 +58,7 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
+    'Spline control drag': 'host input, mesh updates and settlement',
     'animation.seek': 'host timeline mutation and evaluation order',
     'animation.trajectory': 'host motion path assembly and key selection',
     'animation.sampleTransforms': 'host timed constraints and reply shape',
@@ -92,6 +96,13 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3an', WEB, 'function fastPatchJobs(', 'Web incident cell and range tiling'),
+    ('U3an', WEB, 'function cadEdgeKnots(', 'Web held CAD knot interpolation'),
+    ('U3an', WEB, 'function cadEdgeSamples(', 'Web CAD cage display sampler'),
+    ('U3an', WEB, 'function organicEdgeSamples(', 'Web Organic cage display sampler'),
+    ('U3an', WEB, 'function fastPatchComputeOrigin(', 'Separate Web control origin decision'),
+    ('U3an', 'native/src/geometry/spline_patch.cpp', 'bool evaluateSplinePatchIncidentCells(', 'Desktop whole-mesh incident splice'),
+    ('U3an', 'native/src/geometry/spline_edit.cpp', 'void applySplineTransformDelta(', 'Desktop whole-cage tangent loop'),
     ('U3al', 'native/src/scene/animation.cpp', 'f64 segmentFraction(', 'Desktop interval fraction'),
     ('U3al', 'native/src/scene/animation.cpp', 'const auto mode = k0.segmentModeTo(k1);', 'Desktop scalar segment mode branch'),
     ('U3al', 'native/src/scene/animation_eval.cpp', 'solveBezierTime(ctrl[0], ctrl[2], ctrl[4], ctrl[6], frame)', 'Packed track absolute time solve'),

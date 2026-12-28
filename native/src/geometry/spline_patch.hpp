@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -196,6 +197,8 @@ enum class SplinePatchMode : u8 {
     Organic = 1, // Single-pass Ferguson/Farin/Charrot-Gregory analytic-normal smooth subdivision
 };
 
+struct RmfRibbonLayout;
+
 struct SplinePatchOptions {
     SplinePatchMode     mode        = SplinePatchMode::Cad;
     u32                 subdiv      = 6;      // 1..256 (used directly in Organic mode, or upper cap in CAD)
@@ -204,6 +207,7 @@ struct SplinePatchOptions {
     bool                autoLod     = true;
     const PatchUvTable* patchUV     = nullptr;
     f64                 coordScale  = 1.0;
+    std::weak_ptr<const RmfRibbonLayout>* outLayout = nullptr;
     patch_lod::Profile* outLodProfile = nullptr; // Optional synchronous full-plan output in mm.
 };
 
@@ -230,13 +234,6 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                          const SplinePatchOptions& options,
                          CanonicalMesh& outMesh,
                          std::string* outError = nullptr);
-
-// Held-control partial cell update: re-evaluates ONLY cells incident to `changedVerts` (when cell membership
-// is unchanged) and splices them into `inOutMesh`, preserving unchanged cells & per-cell material masks.
-bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
-                                      const SplinePatchOptions& options,
-                                      std::span<const u32> changedVerts,
-                                      CanonicalMesh& inOutMesh);
 
 // Pure data-only Generator implementation for SYNC-001 (AuthoringBlob -> CanonicalMesh).
 // Accepts either a raw SPL1 SplineAuthoringBlob (type Spline or SplinePatch) in `input.payload`.

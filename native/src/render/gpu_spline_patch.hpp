@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 
@@ -46,13 +47,27 @@ public:
                            CanonicalMesh& outMesh,
                            f64* outGpuMs = nullptr);
 
+    void recordPreview(ID3D12GraphicsCommandList7* cmd, u32 frame, const RmfRibbonDrag& drag,
+                       const gpu::GpuBuffer& target, u32 base, bool first);
+
     const gpu::GpuBuffer& outputVertexBuffer() const { return outVerticesBuf_; }
     u64                   readbackBufferCapacityBytes() const { return readbackStagingCap_; }
     u64                   lastComputeFenceValue() const { return lastComputeFenceVal_; }
 
 private:
-    void ensureBuffer(gpu::GpuBuffer& buf, u32& cap, u32 needed, u32 stride,
-                      D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name);
+    // Independent workspaces keep a queued Direct preview separate from a
+    // canonical compute evaluation (save, release, Undo or a new scene).
+    struct Workspace {
+        gpu::GpuBuffer points, edges, cells, tasks, meta, edgeTables, cellPackets;
+    } full_, preview_;
+    std::deque<std::shared_ptr<const RmfRibbonLayout>> layouts_;
+    size_t layoutBytes_ = 0;
+    gpu::GpuBuffer outVerticesBuf_;
+    void ensureBuffer(gpu::GpuBuffer& buf, u32 needed, const wchar_t* name,
+                      bool uav = false, u32 stride = 16);
+    void recordPlan(ID3D12GraphicsCommandList7* cmd, const RmfRibbonPlan& plan, f32 posScale,
+                    std::span<const Vec4f> meta, const gpu::GpuBuffer& output,
+                    u32 vertexBase = kInvalidU32, u32 frameIndex = 0, bool first = true);
     void ensureReadbackBuffer(u64 neededBytes);
     void waitComputeIdle();
 
@@ -71,14 +86,6 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoOrganicEval_;
 
     // Persistent reusable GPU compute & readback buffers (grown monotonically to avoid per-edit churn)
-    gpu::GpuBuffer cageVertsBuf_;    u32 cageVertsCap_      = 0;
-    gpu::GpuBuffer cageEdgesBuf_;    u32 cageEdgesCap_      = 0;
-    gpu::GpuBuffer edgeTablesBuf_;   u32 edgeTablesCap_     = 0;
-    gpu::GpuBuffer cellDefsBuf_;     u32 cellDefsCap_       = 0;
-    gpu::GpuBuffer cellPacketsBuf_;  u32 cellPacketsCap_    = 0;
-    gpu::GpuBuffer aliasTasksBuf_;   u32 aliasTasksCap_     = 0;
-    gpu::GpuBuffer aliasMetaBuf_;    u32 aliasMetaCap_      = 0;
-    gpu::GpuBuffer outVerticesBuf_;  u32 outVerticesCap_    = 0;
     gpu::GpuBuffer uploadStaging_;   u64 uploadStagingCap_  = 0;
     gpu::GpuBuffer readbackStaging_; u64 readbackStagingCap_ = 0;
 

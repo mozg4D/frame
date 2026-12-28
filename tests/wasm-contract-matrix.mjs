@@ -100,6 +100,37 @@ export async function wasmContractMatrix() {
       assert.equal(call(...args),0);
   });
 
+  await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
+    const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_origin_v1:origin,
+      frame_wasm_fast_patch_edge_v1:edge}=api.exports;
+    const raw=api.exports.frame_wasm_alloc(384);
+    try{
+      const p=(raw+7)&~7,end=api.memory.buffer.byteLength;
+      const words=new Uint32Array(api.memory.buffer,p,64);
+      words.fill(0xdeadbeef);
+      words.set([2,9,10,1,1,8,12,14,24]);
+      const initial=words.slice();
+      for(const args of [[p,9,8,2],[p,8,64,2],[p,9,64,1],[p,9,10,2],[p+1,9,64,2],[end-4,9,64,2]]){
+        assert.equal(jobs(...args),0);assert.deepEqual(words,initial);
+      }
+      assert.equal(jobs(p,9,64,2),12);
+      assert.deepEqual(Array.from(words.slice(0,12)),[1,2,1,6,2,9,10,1,8,6,12,12]);
+      assert.deepEqual(words.slice(12),initial.slice(12));
+      const controls=new Float64Array(api.memory.buffer,p,12),out=p+128;
+      controls.fill(0);controls[3]=5;
+      const untouched=words.slice(32);
+      assert.equal(origin(end-8),0);
+      assert.equal(origin(p+1),0);
+      assert.equal(edge(p,10,1,4,out,16),5);
+      for(const args of [[end-8,10,1,1,out,16],[p,10,2,0,out,16],[p,10,3,1,out,16],[p,10,0,1,end-8,16]])
+        assert.equal(edge(...args),0);
+      controls[1]=NaN;
+      assert.equal(origin(p),0);
+      assert.equal(edge(p,10,1,1,out,16),0);
+      assert.deepEqual(words.slice(32),untouched);
+    }finally{api.exports.frame_wasm_free(raw);}
+  });
+
   await check('HASH owners preserve exact GUID order and bytes across multiple windows',async()=>{
     const core=await loadActualBrowserFrameWasmCore(),base='fedcba987654321001234567';
     const all=Array.from({length:100003},(_,i)=>base+(100003-i).toString(16).padStart(8,'0'));

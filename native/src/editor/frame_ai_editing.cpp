@@ -1454,14 +1454,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                             const SplineNodeData beforeSd = *curSd;
                             SplineNodeData nextSd = beforeSd;
-                            std::vector<Vec3d> beforeVerts;
-                            beforeVerts.reserve(nextSd.cage.vertices.size());
-                            for (const auto& v : nextSd.cage.vertices) beforeVerts.push_back(v.pos);
-                            std::vector<spline_edit::HandlePair> beforeHandles;
-                            beforeHandles.reserve(nextSd.cage.segments.size());
-                            for (const auto& s : nextSd.cage.segments) beforeHandles.push_back({s.ha, s.hb});
-
-                            spline_edit::applySplineTransformDelta(nextSd.cage, ssel, beforeVerts, beforeHandles, localDelta, false);
+                            spline_edit::ControlDrag controls;
+                            if (!controls.bind(nextSd.cage, ssel) || !controls.apply(nextSd.cage, localDelta))
+                                return {false, "Invalid spline component selection", {}, "INVALID_ARGUMENT"};
                             for (const auto& sv : nextSd.cage.vertices) {
                                 if (!std::isfinite(sv.pos.x) || !std::isfinite(sv.pos.y) || !std::isfinite(sv.pos.z)) {
                                     return {false, "Spline component transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};

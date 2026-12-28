@@ -1,4 +1,5 @@
 #include "render/visbuf_renderer.hpp"
+#include "render/gpu_spline_patch.hpp"
 
 #include <d3dx12/d3dx12_pipeline_state_stream.h>
 #include <wincodec.h>
@@ -822,6 +823,8 @@ void VisBufRenderer::ensureLightsBuffer(u32 minCapacity) {
 }
 
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask) {
+    previewMesh_ = kInvalidU32;
+    previewMeshlets_.clear();
     ++pickGeometryRevision_;
     ctx_->waitIdle();
     ctx_->destroyBuffer(meshesBuf_);
@@ -906,7 +909,10 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
 
     auto makeAndUpload = [&]<typename T>(gpu::GpuBuffer& buf, const std::vector<T>& vec, const wchar_t* name) {
         const u32 count = std::max<u32>(static_cast<u32>(vec.size()), 1u);
-        buf = ctx_->createBuffer(static_cast<u64>(count) * sizeof(T), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, name);
+        constexpr bool vertices = std::is_same_v<T, GpuVertex>;
+        buf = ctx_->createBuffer(static_cast<u64>(count) * sizeof(T), D3D12_HEAP_TYPE_DEFAULT,
+                                 vertices ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, name);
+        if constexpr (vertices) ctx_->createBufferUav(buf, count, sizeof(T));
         if (!vec.empty()) {
             ctx_->uploadBufferDataSync(buf, 0, vec.data(), vec.size() * sizeof(T));
         }
@@ -931,6 +937,70 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
                                  allMeshlets.size() * sizeof(GpuMeshlet) +
                                  allMlVerts.size() * sizeof(u32) +
                                  allMlTris.size() * sizeof(u32)) / (1024.0 * 1024.0));
+}
+
+// Only meshlets using a changed alias lack a trustworthy cone and sphere.
+// Mark those headers once for the gesture. CPU meshlets remain canonical.
+bool VisBufRenderer::beginSplinePreview(u32 mi, const RmfRibbonDrag& drag, const MeshletizedMesh& mesh) {
+    if (!ctx_ || previewMesh_ != kInvalidU32 || !drag.ready || drag.ranges.empty() ||
+        mi >= meshVertexCounts_.size() || mi >= uploadedMeshDescs_.size() || !meshResidentMask_[mi] ||
+        meshVertexCounts_[mi] != drag.aliasLimit || verticesBuf_.uavIndex == kInvalidU32 ||
+        mesh.vertices.size() != drag.aliasLimit || mesh.lod0MeshletCount != uploadedMeshDescs_[mi].meshletCount ||
+        !mesh.lod0MeshletCount || mesh.meshlets.size() < mesh.lod0MeshletCount) return false;
+    std::vector<u64> changed((mesh.vertices.size() + 63) / 64);
+    for (const auto& [first, count] : drag.ranges) {
+        if (u64(first) + count > mesh.vertices.size()) return false;
+        for (u32 i = first; i < first + count; ++i) changed[i / 64] |= 1ull << (i % 64);
+    }
+    previewMeshlets_.clear();
+    for (u32 id = 0; id < mesh.lod0MeshletCount; ++id) {
+        const GpuMeshlet& m = mesh.meshlets[id];
+        if (u64(m.vertexOffset) + m.vertexCount > mesh.meshletVertices.size()) return false;
+        for (u32 k = 0; k < m.vertexCount; ++k) {
+            const u32 v = mesh.meshletVertices[m.vertexOffset + k];
+            if (v >= drag.aliasLimit) return false;
+            if (changed[v / 64] & (1ull << (v % 64))) {
+                previewMeshlets_.push_back(id);
+                break;
+            }
+        }
+    }
+    if (previewMeshlets_.empty()) return false;
+    previewMesh_ = mi;
+    const f32 skip = -1.0f;
+    for (const u32 id : previewMeshlets_) {
+        const u64 offset = u64(uploadedMeshDescs_[mi].meshletBase + id) * sizeof(GpuMeshlet);
+        ctx_->queueBufferUpload(meshletsBuf_, offset + offsetof(GpuMeshlet, boundRadius), &skip, sizeof(skip));
+    }
+    return true;
+}
+
+void VisBufRenderer::drawSplinePreview(ID3D12GraphicsCommandList7* cmd, u32 frame,
+                                        Dx12SplinePatchGenerator& generator, const RmfRibbonDrag& drag, bool first) {
+    if (previewMesh_ == kInvalidU32) return;
+    ++pickGeometryRevision_;
+    generator.recordPreview(cmd, frame, drag, verticesBuf_, meshVertexBases_[previewMesh_], first);
+}
+
+bool VisBufRenderer::endSplinePreview(const RmfRibbonDrag& drag, std::span<const MeshletizedMesh> meshes) {
+    const u32 mi = previewMesh_;
+    previewMesh_ = kInvalidU32;
+    if (mi == kInvalidU32) return true; // A complete upload already replaced the preview.
+    ++pickGeometryRevision_;
+    if (mi >= meshes.size() || meshes[mi].vertices.size() != drag.aliasLimit ||
+        meshes[mi].meshlets.size() < uploadedMeshDescs_[mi].meshletCount) return false;
+    const auto& mesh = meshes[mi];
+    for (const auto& [first, count] : drag.ranges) {
+        const u64 offset = u64(meshVertexBases_[mi] + first) * sizeof(GpuVertex);
+        ctx_->queueBufferUpload(verticesBuf_, offset, mesh.vertices.data() + first, u64(count) * sizeof(GpuVertex));
+    }
+    for (const u32 id : previewMeshlets_) {
+        const u64 offset = u64(uploadedMeshDescs_[mi].meshletBase + id) * sizeof(GpuMeshlet);
+        ctx_->queueBufferUpload(meshletsBuf_, offset + offsetof(GpuMeshlet, boundRadius),
+                                &mesh.meshlets[id].boundRadius, sizeof(f32));
+    }
+    previewMeshlets_.clear();
+    return true;
 }
 
 bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag, bool updateMeshletBounds) {
@@ -1878,7 +1948,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 
     auto dispatchPageInstances = [&](const WorklistPage& pg, u32 lodFlags) {
         cullPush.passIndex    = 0u;
-        cullPush.stageIndex   = 0u;
+        cullPush.stageIndex   = previewMesh_;
         cullPush.lodFlags     = lodFlags;
         cullPush.instStart    = pg.instStart;
         cullPush.instEnd      = pg.instEnd;
@@ -2172,7 +2242,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     gpu::Dx12Context::emitBarriers(cmd, bPreP2, {});
 
                     cullPush.passIndex    = 1u;
-                    cullPush.stageIndex   = 0u;
+                    cullPush.stageIndex   = previewMesh_;
                     cullPush.lodFlags     = basePrimaryLodFlags;
                     cullPush.instStart    = pg.instStart;
                     cullPush.instEnd      = pg.instEnd;

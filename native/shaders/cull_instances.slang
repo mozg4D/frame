@@ -24,7 +24,7 @@ struct CullPush {
     uint occludedListSrv;   // StructuredBuffer<uint>
     uint indirectArgsUav;   // RWByteAddressBuffer
     uint passIndex;         // 0 = Pass 1, 1 = Pass 2
-    uint stageIndex;        // csFinalizeIndirect: 0 = after InstanceCull, 1 = after LargeMeshletCull, 2 = accumulate page counters
+    uint stageIndex;        // csCullInstances: live preview mesh or invalid. csFinalizeIndirect: 0 = after InstanceCull, 1 = after LargeMeshletCull, 2 = accumulate page counters
     uint maxOccluded;
     uint maxLargeItems;
     uint lodFlags;          // bit0=autoLod, bit1=skipHiZ, bit2=onlyMoving, bit3=onlyStationary, bit4=onlyTrans, bit5=noBackfaceCull, bit6=useCurrentFrameHiZ
@@ -44,6 +44,7 @@ inline bool isMeshletVisible(GpuInstanceData inst,
                              bool closedSolid,
                              uint passIndex,
                              bool testHiZ) {
+    if (ml.boundRadius < 0.0f) return true; // Incident meshlet in an active spline preview.
     float3 centerGpu  = transformPointGpuOrigin(inst, ml.boundCenter);
     float3 centerRel  = centerGpu - gFrame.cameraOffsetGpuOrigin.xyz;
     float  worldRad   = ml.boundRadius * maxScale;
@@ -132,10 +133,11 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     float  radius       = inst.sphereGpuOrigin.w;
 
     // 1. Frustum cull against current camera
-    if (!frustumTestSphere(centerCamRel, radius)) return;
+    bool preview = inst.meshIndex == gPush.stageIndex;
+    if (!preview && !frustumTestSphere(centerCamRel, radius)) return;
 
     // 2. Hi-Z occlusion cull (skipped when lodFlags bit 1 = skipHiZ, e.g. transparent composite pass)
-    bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
+    bool skipHiZ = preview || (gPush.lodFlags & 2u) != 0u;
     bool useCurrHiZ = (gPush.lodFlags & 64u) != 0u;
     if (!skipHiZ) {
         if (gPush.passIndex == 0u && !useCurrHiZ) {
@@ -173,7 +175,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         if (mlCount == 0u) return;
     } else {
         uint lod1Count = mesh.lod1CountAndFlags & 0xFFFFu;
-        if (!isOrthoCamera() && (gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
+        if (!preview && !isOrthoCamera() && (gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
             float3 viewPos = mul((float3x3)gFrame.viewCameraRel, centerCamRel);
             float  zDist   = max(-viewPos.z, gFrame.cameraOffsetGpuOrigin.w);
             float  pxDiam  = (radius * gFrame.projParams.y * gFrame.viewportSize.y) / zDist;

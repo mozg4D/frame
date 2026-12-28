@@ -10,6 +10,20 @@
 
 namespace frame {
 
+// Retain only incidence and evaluator rows, never polygon data. A weak
+// reference from the published summary expires on eviction or replacement.
+struct RmfRibbonLayout {
+    u32 boundaryVertCount = 0, aliasCount = 0, baseEdgeCount = 0, gpuCellCount = 0;
+    std::vector<u32> incidenceStarts, incidenceCells, jobOffsets, edgeSubdivs, edgeVertOffset;
+    std::vector<u32> cellDefs, aliasTasks;
+
+    size_t bytes() const {
+        return sizeof(*this) + sizeof(u32) * (incidenceStarts.capacity() + incidenceCells.capacity() +
+            jobOffsets.capacity() + edgeSubdivs.capacity() + edgeVertOffset.capacity() +
+            cellDefs.capacity() + aliasTasks.capacity());
+    }
+};
+
 // Pure-data CPU-built topology plan consumed directly by GPU Compute RMF-Ribbon shaders
 // (`shaders/shared/spline_rmf_ribbon.slang`: csPrepEdges -> csPrepCells -> csEvalAliases).
 // Matches index.html commit 47481f3 (`#frame-fast-patch-wgsl`) data layout 1:1.
@@ -55,6 +69,32 @@ struct RmfRibbonPlan {
 bool buildRmfRibbonPlan(const SplineCageData& cage,
                         const SplinePatchOptions& options,
                         RmfRibbonPlan& outPlan,
-                        std::string* outError = nullptr);
+                        std::string* outError = nullptr, RmfRibbonLayout* retain = nullptr);
+
+
+// Gesture-local subset. A compact alias record names a global shading
+// vertex. Its low 8 bits select the cell and the remaining bits select
+// an exact boundary point (zero for an interior sample).
+struct RmfRibbonDrag {
+    struct Edge { u32 source, a, b, start, count; bool changed; };
+    struct Range { u32 first, count; };
+    RmfRibbonPlan plan;
+    std::vector<Range> ranges;
+    std::vector<Vec4f> boundary;
+    std::vector<u32> vertices;
+    std::vector<Edge> edges;
+    std::vector<Vec3d> points;
+    Mat4d relative = Mat4d::identity();
+    Vec3d origin{};
+    u32 aliasLimit = 0;
+    u32 sourceVertices = 0, sourceEdges = 0;
+    u32 changedEdges = 0;
+    bool ready = false;
+
+    bool begin(const SplineCageData& before, std::span<const u32> affected,
+               const Mat4d& toPatch, const SplinePatchOptions& options,
+               const CanonicalMesh& mesh, const RmfRibbonLayout* layout = nullptr);
+    bool update(const SplineCageData& current);
+};
 
 } // namespace frame

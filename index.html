@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-yorkljkPJ4QmBN+O2DrKeRwBp1mrSxXA17YTlDQZ5q8=">
-<meta name="frame-version" content="2026 28 dec 08:22">
+<meta name="frame-wasm" content="sha256-mQ+Y+LpoEhoNxhzYzQH9pK++BNOtMYzbWfoxfyP1DcI=">
+<meta name="frame-version" content="2026 28 dec 08:46">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -11351,13 +11351,18 @@ const FrameViewWindows=(()=>{
     }
   }
   function cancelFrame(id){const job=frames.get(id);if(!job)return;frames.delete(id);clearTimeout(job.timer);for(const [w,raf]of job.jobs)try{w.cancelAnimationFrame(raf);}catch{}}
-  function frame(fn) {
+  // A coalesced pointer sample already runs at paint time. Let a draw
+  // requested synchronously by that sample use the same frame.
+  let inPointerFrame=false;
+  function frame(fn,pointer=false) {
     const id = ++frameSerial, job = { jobs: [], timer: null };
     frames.set(id, job);
     const run = () => {
       if (!frames.has(id)) return;
       cancelFrame(id);
-      fn(performance.now());
+      if(!pointer){fn(performance.now());return;}
+      inPointerFrame=true;
+      try{fn(performance.now());}finally{inPointerFrame=false;}
     };
     for (const w of [
         window,
@@ -11812,6 +11817,7 @@ const FrameViewWindows=(()=>{
     find,
     frame,
     cancelFrame,
+    get inPointerFrame(){return inPointerFrame;},
     allHidden,
     hovered,
     placeUI,
@@ -29073,7 +29079,7 @@ if (drawing) {
     const g = edit?.drag;
     if (!g || e.pointerId !== g.id) return false;
     g.lastEvent = {
-      pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey,
+      pointerId: e.pointerId, pointerType:e.pointerType, clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey,
       metaKey: e.metaKey, shiftKey: e.shiftKey
     };
     const distance = Math.hypot(e.clientX - g.x, e.clientY - g.y);
@@ -29433,7 +29439,7 @@ if (drawing) {
       }
       if (drawDrag || edit?.drag) {
         pendingMove = {
-          pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey,
+          pointerId: e.pointerId, pointerType:e.pointerType, clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey,
           metaKey: e.metaKey, shiftKey: e.shiftKey
         };
         if (!moveFrame)
@@ -29442,7 +29448,7 @@ if (drawing) {
             const p = pendingMove;
             pendingMove = null;
             if (p) move(p);
-          });
+          },!!edit?.drag);
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -39487,6 +39493,55 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
       if(count)flush();
     },
+    fastPatchOrigin(min,max){
+      requireReady();ensureSplineScratch(6);
+      const p=spCpPtr>>>3;
+      memF64.set(min,p);memF64.set(max,p+3);
+      return ex.frame_wasm_fast_patch_origin_v1(spCpPtr)?[memF64[p],memF64[p+1],memF64[p+2]]:null;
+    },
+    fastPatchEdge(data,id,count=0,kind=0){
+      requireReady();stats.splineSamples++;
+      const e=data.segments[id],p=data.vertices[e.a],q=data.vertices[e.b],stride=kind?8:1;
+      let capacity=Math.max(512,(count+1)*stride);
+      for(;;){
+        ensureSplineScratch(capacity);
+        const a=spCpPtr>>>3;
+        memF64.set(p,a);memF64.set(q,a+3);
+        memF64.set(e.ha||[0,0,0],a+6);memF64.set(e.hb||[0,0,0],a+9);
+        const n=ex.frame_wasm_fast_patch_edge_v1(spCpPtr,+e.approximation?.angle||+data.approximation?.angle||10,kind,count,spTPtr,spCap);
+        if(!n)throw Error('Invalid patch edge');
+        if(n*stride>spCap){capacity=n*stride;continue;}
+        syncMemViews();
+        let j=spTPtr>>>3;
+        const v=memF64;
+        if(!kind)return v.subarray(j,j+n);
+        const samples=new Array(n);
+        for(let i=0;i<n;i++,j+=8)samples[i]={t:v[j],bezierT:v[j+1],position:[v[j+2],v[j+3],v[j+4]],exactTangent:[v[j+5],v[j+6],v[j+7]]};
+        return samples;
+      }
+    },
+    fastPatchJobs(fp,lod,segments,relocating=false){
+      if(!lod?.incidence||(!relocating&&lod.controlStamp!==fp.controlStamp)||!segments||fp.flatControls)return null;
+      // Each eligible cell has at most five sides. Each incidence takes
+      // a cell ID and two pairs of alias/corner offsets.
+      const cap=256*(4+5*5),{starts,cells,offsets}=lod.incidence;
+      requireReady();ensureSplineScratch(cap/2);
+      const p=spTPtr>>>2,w=memU32;
+      let k=p;
+      for(const id of new Set(segments)){
+        const e=fp.edgeMap.get(id);
+        if(e==null||e+1>=starts.length||k+4+5*(starts[e+1]-starts[e])>p+cap)return null;
+        w[k++]=e;w[k++]=fp.edgeEndpoints[2*e];w[k++]=fp.edgeEndpoints[2*e+1];w[k++]=starts[e+1]-starts[e];
+        for(let j=starts[e];j<starts[e+1];j++){
+          const ci=cells[j],i=ci*2;
+          w[k++]=ci;w[k++]=offsets[i];w[k++]=offsets[i+1];w[k++]=offsets[i+2];w[k++]=offsets[i+3];
+        }
+      }
+      const n=ex.frame_wasm_fast_patch_jobs_v1(spTPtr,k-p,cap,lod.gpuCellCount);
+      if(!n)return null;
+      const a=p+4,b=a+w[p],c=b+w[p+1],d=c+w[p+2];
+      return {edges:w.slice(a,b),verts:w.slice(b,c),cells:Array.from(w.subarray(c,d)),ranges:w.slice(d,p+n),aliases:w[p+3]};
+    },
     compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
       requireReady();stats.fastPatchPlans++;stats.fastPatchPacks++;
       const opts=typeof optsOrN==='object'&&optsOrN!==null?optsOrN:{subdiv:optsOrN,lodScale:1,patchUV:patchUVArg};
@@ -41194,7 +41249,9 @@ window.frameEngine=(()=>{
             resolve();
           }catch(error){reject(error);fileOperationError(error);}
         }
-        if(frame)frame.then(present);else FrameViewWindows.frame(present);
+        if(frame)frame.then(present);
+        else if(FrameViewWindows.inPointerFrame)queueMicrotask(present);
+        else FrameViewWindows.frame(present);
       });
       return pendingFrame;
     }
@@ -60462,7 +60519,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       // the current frame. Coalesce any later positions before the next paint.
       const local=(g.scope==='spline'||g.scope==='objects')&&!g.ctrl&&!g.shift&&!g.editPivot&&!snapping;
       if(local)applyGizmoEvent(g,event);
-      gizmoRAF=FrameViewWindows.frame(()=>{gizmoRAF=0;if(gizmoSession===g&&(!local||g.event!==event))applyGizmoEvent(g,g.event);});
+      gizmoRAF=FrameViewWindows.frame(()=>{gizmoRAF=0;if(gizmoSession===g&&(!local||g.event!==event))applyGizmoEvent(g,g.event);},!local&&g.scope==='spline');
     }
     async function finishGizmo(event,cancel=false){
       const g=gizmoSession;if(!g||event.pointerId!==g.id)return;
@@ -61758,7 +61815,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           gizmoRAF = FrameViewWindows.frame(() => {
             gizmoRAF = 0;
             if (gizmoSession === g) applyGizmoEvent(g, g.event);
-          });
+          },g.scope==='spline');
       }
     );
     if (!globalThis.frameHTMLPlayer)
@@ -68399,26 +68456,6 @@ state.pending = false; }
     // CAD consumes the very same angular breakpoints as the drawn spline.
     // A transient live deformation can still own the previous index buffer.
     // Keep its vertex count only until the replacement topology is published.
-    function cadEdgeKnots(data,id,count=0){
-      const breaks=FrameSpline.K().splineBreaks(data,id);
-      if(!count||count===breaks.length-1)return breaks;
-      const result=[breaks[0]],last=breaks.length-1;
-      for(let k=1;k<count;k++){
-        const at=k*last/count,j=Math.floor(at);
-        result.push({t:breaks[j].t+(breaks[j+1].t-breaks[j].t)*(at-j)});
-      }
-      result.push(breaks[last]);
-      return result;
-    }
-    function fastPatchEdgeSubdiv(data,edge){
-      return cadEdgeKnots(data,edge.id).length-1;
-    }
-    function cadEdgeSamples(data,id,count=0){
-      const K=FrameSpline.K(),cp=K.segmentPoints(data,id);
-      return cadEdgeKnots(data,id,count).map(({t})=>({
-        t,bezierT:t,position:K.cubicPoint(cp,t),exactTangent:K.cubicDerivative(cp,t)
-      }));
-    }
     function cadRefreshKnots(gpu,fp,lod,edges=null){
       const all=edges?null:new Float32Array(lod.knotCount);
       const start=lod.aliasCount*16+lod.edgeSubdivs.length*8;
@@ -68433,10 +68470,10 @@ state.pending = false; }
           data={approximation:data.approximation,vertices:{[e.a]:point(fp.edgeEndpoints[2*i]),[e.b]:point(fp.edgeEndpoints[2*i+1])},
             segments:{[id]:{...e,ha:Array.from(h.subarray(i*8,i*8+3)),hb:Array.from(h.subarray(i*8+4,i*8+7))}}};
         }
-        const row=cadEdgeKnots(data,id,n),knots=all?all.subarray(offset,offset+n-1):new Float32Array(n-1);
+        const row=FrameWasmCore.fastPatchEdge(data,id,n),knots=all?all.subarray(offset,offset+n-1):new Float32Array(n-1);
         for(let k=1;k<n;k++){
-          knots[k-1]=row[k].t;
-          if(lod.parameters)lod.parameters[offset+k-1]=row[k].t;
+          knots[k-1]=row[k];
+          if(lod.parameters)lod.parameters[offset+k-1]=row[k];
         }
         if(!all)gpu.device.queue.writeBuffer(lod.aliasTasks,start+offset*4,knots);
       }
@@ -68446,34 +68483,6 @@ state.pending = false; }
     // Each span owns a normalized density integral computed by shared C++23 WASM.
     function packOrganicDensity(verts,edges,count,start=0,end=count){
       FrameWasmCore.packOrganicDensity(verts,edges,count,start,end);
-    }
-    function organicEdgeSamples(p0,p3,ha,hb,n){
-      const ch=Math.hypot(p3[0]-p0[0],p3[1]-p0[1],p3[2]-p0[2]);
-      const straight=ch>1e-12&&Math.hypot(ha[0],ha[1],ha[2])<=1e-6*ch&&Math.hypot(hb[0],hb[1],hb[2])<=1e-6*ch;
-      const p1=straight?[p0[0]+(p3[0]-p0[0])/3,p0[1]+(p3[1]-p0[1])/3,p0[2]+(p3[2]-p0[2])/3]:[p0[0]+ha[0],p0[1]+ha[1],p0[2]+ha[2]];
-      const p2=straight?[p0[0]+2*(p3[0]-p0[0])/3,p0[1]+2*(p3[1]-p0[1])/3,p0[2]+2*(p3[2]-p0[2])/3]:[p3[0]+hb[0],p3[1]+hb[1],p3[2]+hb[2]];
-      const out=[];
-      if(straight||n<=1){
-        for(let i=0;i<=n;i++){
-          const s=i/n;
-          out.push({t:s,bezierT:s,position:fastPatchBezEval(p0,p1,p2,p3,s),exactTangent:fastPatchBezDeriv(p0,p1,p2,p3,s)});
-        }
-        return out;
-      }
-      const cum=new Float64Array(FAST_RMF_N+1);
-      FrameWasmCore.organicEdgeDensityOne(p3[0]-p0[0],p3[1]-p0[1],p3[2]-p0[2],ha[0],ha[1],ha[2],hb[0],hb[1],hb[2],cum,1);
-      for(let i=0;i<=n;i++){
-        const s=i/n;let tBez;
-        if(i===0)tBez=0;else if(i===n)tBez=1;
-        else{
-          let lo=0,hi=FAST_RMF_N;
-          for(let step=0;step<4;step++){const mid=(lo+hi)>>1;if(cum[mid]<=s)lo=mid;else hi=mid;}
-          const k0=cum[lo],k1=cum[hi],frac=k1>k0+1e-12?(s-k0)/(k1-k0):0;
-          tBez=(lo+frac)/FAST_RMF_N;
-        }
-        out.push({t:s,bezierT:tBez,position:fastPatchBezEval(p0,p1,p2,p3,tBez),exactTangent:fastPatchBezDeriv(p0,p1,p2,p3,tBez)});
-      }
-      return out;
     }
     function fastPatchSubdivKey(data,fills,modeOrSubdiv,subdivOrUV=null,patchUVArg=null){
       const mode=typeof modeOrSubdiv==='string'?modeOrSubdiv:(modeOrSubdiv>0?'organic':'cad');
@@ -68521,23 +68530,7 @@ state.pending = false; }
       const verts=Object.keys(data.vertices),segs=Object.entries(data.segments).map(([id,e])=>[id,e.a,e.b,e.sequence,!!e.boundary]);
       return mode==='cad'?frameValueKey([verts,segs,data.sequences]):frameValueKey(['fast-patch-v3',mode,subdiv,verts,segs,data.sequences]);
     }
-    function fastPatchComputeOrigin(data,cageVertIds){
-      if(!cageVertIds?.length)return null;
-      let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
-      for(let i=0;i<cageVertIds.length;i++){
-        const p=data.vertices[cageVertIds[i]];if(!p)continue;
-        if(p[0]<minX)minX=p[0];if(p[0]>maxX)maxX=p[0];
-        if(p[1]<minY)minY=p[1];if(p[1]>maxY)maxY=p[1];
-        if(p[2]<minZ)minZ=p[2];if(p[2]>maxZ)maxZ=p[2];
-      }
-      if(!Number.isFinite(minX))return null;
-      const maxAbs=Math.max(Math.abs(minX),Math.abs(minY),Math.abs(minZ),Math.abs(maxX),Math.abs(maxY),Math.abs(maxZ));
-      const ext=Math.max(maxX-minX,maxY-minY,maxZ-minZ);
-      return maxAbs*1.1920928955078125e-7>Math.max(ext,1e-3)*1e-4
-        ?[0.5*(minX+maxX),0.5*(minY+maxY),0.5*(minZ+maxZ)]
-        :null;
-    }
-    function packFastPatchControls(data,cageVertIds,cageEdgeIds,vertArr,edgeArr,cachedVertMap=null,localOrigin=null){
+    function packFastPatchControls(data,cageVertIds,cageEdgeIds,vertArr,edgeArr,cachedVertMap=null,localOrigin=null,chooseOrigin=false){
       const ox=localOrigin?localOrigin[0]:0,oy=localOrigin?localOrigin[1]:0,oz=localOrigin?localOrigin[2]:0;
       const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
       const inc=(x,y,z)=>{if(x<min[0])min[0]=x;if(y<min[1])min[1]=y;if(z<min[2])min[2]=z;if(x>max[0])max[0]=x;if(y>max[1])max[1]=y;if(z>max[2])max[2]=z;};
@@ -68546,7 +68539,7 @@ state.pending = false; }
         const id=cageVertIds[i],p=data.vertices[id];if(!cachedVertMap)vertMap.set(id,i);
         const rx=p[0]-ox,ry=p[1]-oy,rz=p[2]-oz;
         vertArr[i*4]=rx;vertArr[i*4+1]=ry;vertArr[i*4+2]=rz;vertArr[i*4+3]=0;
-        inc(rx,ry,rz);
+        inc(p[0],p[1],p[2]);
       }
       const uView=new Uint32Array(edgeArr.buffer,edgeArr.byteOffset,edgeArr.length);
       for(let i=0;i<cageEdgeIds.length;i++){
@@ -68561,11 +68554,24 @@ state.pending = false; }
         const va=data.vertices[e.a],vb=data.vertices[e.b],ha=e.ha||[0,0,0],hb=e.hb||[0,0,0];
         edgeArr[o]=ha[0];edgeArr[o+1]=ha[1];edgeArr[o+2]=ha[2];uView[o+3]=ai;
         edgeArr[o+4]=hb[0];edgeArr[o+5]=hb[1];edgeArr[o+6]=hb[2];uView[o+7]=bi;
-        inc(va[0]-ox+ha[0],va[1]-oy+ha[1],va[2]-oz+ha[2]);
-        inc(vb[0]-ox+hb[0],vb[1]-oy+hb[1],vb[2]-oz+hb[2]);
+        inc(va[0]+ha[0],va[1]+ha[1],va[2]+ha[2]);
+        inc(vb[0]+hb[0],vb[1]+hb[1],vb[2]+hb[2]);
       }
-      if(!Number.isFinite(min[0]))return {min:[0,0,0],max:[0,0,0]};
-      return {min,max};
+      if(!Number.isFinite(min[0]))return {min:[0,0,0],max:[0,0,0],origin:null};
+      // Decide from the same control hull as the native solver. Repack
+      // positions from Float64 only when the previous origin no longer fits.
+      if(chooseOrigin){
+        const origin=FrameWasmCore.fastPatchOrigin(min,max);
+        if(!!origin!==!!localOrigin||origin&&origin.some((v,k)=>Math.abs(v-localOrigin[k])>1e-3)){
+          localOrigin=origin;
+          for(let i=0;i<cageVertIds.length;i++){
+            const p=data.vertices[cageVertIds[i]];
+            for(let k=0;k<3;k++)vertArr[i*4+k]=p[k]-(origin?origin[k]:0);
+          }
+        }
+      }
+      if(localOrigin)for(let k=0;k<3;k++){min[k]-=localOrigin[k];max[k]-=localOrigin[k];}
+      return {min,max,origin:localOrigin};
     }
     function fastPatchPackFlat(positionsFlat,handlesFlat,edgeEndpoints,vertArr,edgeArr,localOrigin=null){
       const ox=localOrigin?localOrigin[0]:0,oy=localOrigin?localOrigin[1]:0,oz=localOrigin?localOrigin[2]:0;
@@ -68791,29 +68797,6 @@ state.pending = false; }
     // Jobs share the uniform header with full dispatches. One evaluation
     // workgroup covers up to 128 alias writers and 128 triangle corners.
     const FAST_JOB_BYTES=16*(1+256);
-    function fastPatchJobs(fp,lod,segments,relocating=false){
-      if(!lod?.incidence||(!relocating&&lod.controlStamp!==fp.controlStamp)||!segments||fp.flatControls)return null;
-      const {starts,cells,offsets}=lod.incidence,edges=[],affected=new Set(),verts=new Set();
-      for(const id of new Set(segments)){
-        const e=fp.edgeMap.get(id);
-        if(e==null||edges.length===256)return null;
-        edges.push(e);
-        verts.add(fp.edgeEndpoints[2*e]);verts.add(fp.edgeEndpoints[2*e+1]);
-        for(let j=starts[e];j<starts[e+1];j++)affected.add(cells[j]);
-      }
-      if(!edges.length||!affected.size||affected.size===lod.gpuCellCount)return null;
-      const ranges=[];
-      let aliases=0;
-      for(const ci of affected){
-        const a=offsets[2*ci],c=offsets[2*ci+1],na=offsets[2*ci+2]-a,nc=offsets[2*ci+3]-c;
-        aliases+=na;
-        for(let j=0;j<Math.max(na,nc);j+=128){
-          if(ranges.length>=1024)return null;
-          ranges.push(a+j,Math.max(0,Math.min(128,na-j)),c+j,Math.max(0,Math.min(128,nc-j)));
-        }
-      }
-      return {edges,verts,cells:[...affected],ranges,aliases};
-    }
     // A new angular count shifts the packed vertex ranges. Copy untouched
     // runs on the device and evaluate only writers incident on the edit.
     function relocatePatchCells(gpu,prior,fp,lod,changed){
@@ -68824,7 +68807,7 @@ state.pending = false; }
           prior.edgeStamp!==prior.controlStamp||prior.resolvedCells!==fp.resolvedCells||
           prior.topoKey!==fp.topoKey||old.gpuCellCount!==lod.gpuCellCount||
           !prior.edgeTablesBuf||!fp.edgeTablesBuf||prior.edgeTablesBuf.size!==fp.edgeTablesBuf.size)return null;
-      const jobs=fastPatchJobs(fp,lod,changed,true);
+      const jobs=FrameWasmCore.fastPatchJobs(fp,lod,changed,true);
       if(!jobs)return null;
       const edges=new Set(jobs.edges),cells=new Set(jobs.cells),runs=[];
       const copy=(from,to,n)=>{
@@ -69104,17 +69087,17 @@ state.pending = false; }
       const prior=changedSegments&&space.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix)?.fastPatch;
       const oldLod=prior?.lods.get(prior.fullLod);
       const incident=patchMode==='cad'&&prior&&prior.topoKey===topoKey&&prior.resolvedCells===resolvedCells&&
-        fastPatchJobs(prior,oldLod,changedSegments);
+        FrameWasmCore.fastPatchJobs(prior,oldLod,changedSegments);
       const reuse=incident?{jobs:incident,lod:oldLod}:null;
       const compiled=compileFastPatchTopology(data,resolvedCells,{mode:patchMode,subdiv:reqSubdiv,lodScale:1,patchUV,
         cacheParameters:n.type==='spline_patch'&&resolvedCells.fills.length>256,reuse,
         ringEdges:resolvedCells.ringHardEdges});
       delete resolvedCells.ringHardEdges;
       const d=gpu.device;
-      const localOrigin=fastPatchComputeOrigin(data,compiled.cageVertIds);
       const cageVerts=new Float32Array(compiled.cageVertIds.length*4);
       const cageEdges=new Float32Array(compiled.cageEdgeIds.length*(patchMode==='organic'?8+FAST_RMF_N:8));
-      const bounds=packFastPatchControls(data,compiled.cageVertIds,compiled.cageEdgeIds,cageVerts,cageEdges,null,localOrigin);
+      const bounds=packFastPatchControls(data,compiled.cageVertIds,compiled.cageEdgeIds,cageVerts,cageEdges,null,null,true);
+      const localOrigin=bounds.origin;
       if(patchMode==='organic')packOrganicDensity(cageVerts,cageEdges,compiled.cageEdgeIds.length);
       const cageVertsBuf=makeGPUBuffer(d,{label:'fast patch cage verts',size:Math.max(16,cageVerts.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
       const cageEdgesBuf=makeGPUBuffer(d,{label:'fast patch cage edges',size:Math.max(16,cageEdges.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
@@ -69395,22 +69378,13 @@ state.pending = false; }
       if(data)fp.data=data;
       if(!fp.vertIndexMap&&fp.cageVertIds){fp.vertIndexMap=new Map();for(let i=0;i<fp.cageVertIds.length;i++)fp.vertIndexMap.set(fp.cageVertIds[i],i);}
       const lod=fp.lods.get(fp.activeLod);
-      const jobs=!flatPositions&&changedSegments?fastPatchJobs(fp,lod,changedSegments):null;
+      const jobs=!flatPositions&&changedSegments?FrameWasmCore.fastPatchJobs(fp,lod,changedSegments):null;
       fp.flatControls=!!(flatPositions&&flatHandles);
-      let nextOrigin=fp.localOrigin||null,originChanged=false;
-      if(!jobs&&!flatPositions){
-        nextOrigin=fastPatchComputeOrigin(fp.data,fp.cageVertIds);
-        const curLo=fp.localOrigin||null;
-        originChanged=(nextOrigin==null)!==(curLo==null)||
-          (nextOrigin&&curLo&&(Math.abs(nextOrigin[0]-curLo[0])>1e-3||Math.abs(nextOrigin[1]-curLo[1])>1e-3||Math.abs(nextOrigin[2]-curLo[2])>1e-3));
-        if(originChanged){
-          mesh.localOrigin=nextOrigin?[...nextOrigin]:null;
-          fp.localOrigin=mesh.localOrigin;
-        }
-      }
       const bounds=jobs?packIncidentControls(gpu,fp,jobs):flatPositions&&flatHandles
         ?fastPatchPackFlat(flatPositions,flatHandles,fp.edgeEndpoints,fp.cageVerts,fp.cageEdges,fp.localOrigin)
-        :packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap,fp.localOrigin);
+        :packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap,fp.localOrigin,true);
+      const originChanged=!jobs&&!fp.flatControls&&bounds.origin!==(fp.localOrigin||null);
+      if(originChanged)mesh.localOrigin=fp.localOrigin=bounds.origin;
       if(!jobs){
         if(fp.mode==='organic')packOrganicDensity(fp.cageVerts,fp.cageEdges,fp.cageEdgeIds.length);
         writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
@@ -69763,14 +69737,14 @@ return splinePipelinePromise;
             const fresh=new Uint32Array(fp.cageEdgeIds.length);
             for(let eid=0;eid<fp.cageEdgeIds.length;eid++){
               const seg=liveData.segments[fp.cageEdgeIds[eid]];
-              fresh[eid]=seg?fastPatchEdgeSubdiv(liveData,seg,0,1):1;
+              fresh[eid]=seg?FrameSpline.K().splineBreaks(liveData,seg.id).length-1:1;
             }
             edgeSubdivs=fresh;
           }else{
             const fresh=new Uint32Array(lod.edgeSubdivs);
             for(const sid of (liveSegments||fp.cageEdgeIds||[])){
               const eid=edgeMap.get(sid),seg=liveData.segments[sid];
-              if(eid!==undefined&&seg)fresh[eid]=fastPatchEdgeSubdiv(liveData,seg,0,1);
+              if(eid!==undefined&&seg)fresh[eid]=FrameSpline.K().splineBreaks(liveData,sid).length-1;
             }
             edgeSubdivs=fresh;
           }
@@ -69797,14 +69771,10 @@ return splinePipelinePromise;
       const old=key!=null&&splineSampleCache.get(key);if(old)return old.samples;
       let samples;
       if(patchInfo!==null&&patchInfo!==undefined){
-        const e=data.segments[id];
-        if(patchInfo.mode==='organic'){
-          const n=Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,patchInfo.subdiv||6));
-          samples=organicEdgeSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
-        }else{
-          const count=FrameSpline.isEditing()?patchInfo.edgeSubdivs?.[patchInfo.edgeMap?.get(id)]:0;
-          samples=cadEdgeSamples(data,id,count);
-        }
+        const organic=patchInfo.mode==='organic';
+        const count=organic?Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,patchInfo.subdiv||6)):
+          FrameSpline.isEditing()?patchInfo.edgeSubdivs?.[patchInfo.edgeMap?.get(id)]:0;
+        samples=FrameWasmCore.fastPatchEdge(data,id,count,organic?2:1);
       }else{
         samples=FrameSpline.K().sampleSplineSegment(data,id);
       }

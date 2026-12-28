@@ -2015,7 +2015,7 @@ int main(int argc, char** argv) {
     render::ShadingMode bgDragCacheMode      = render::ShadingMode::Solid;
     u32                bgDragCachePane       = 0;
     Mat4f              bgDragCacheViewProj{};
-    bool               splinePartialDragActive = false;
+    SplineDragPreview  splinePreview;
     struct MeshLineCutPoint {
         Vec2f screenPx{};
         bool  hasSurface = false;
@@ -2066,7 +2066,7 @@ int main(int argc, char** argv) {
     bool               splineDirectDragActive   = false;
     bool               splineDirectDragIsHandle = false;
     EntityId           splineDirectDragEntity   = EntityId::invalid();
-    spline_edit::SplineHandleRef splineDirectDragHandle{};
+    spline_edit::ControlDrag splineDirectControls;
     u32                splineDirectDragVert     = kInvalidU32;
     SplineNodeData     splineDirectDragBefore{};
     EntityKind         splineDirectDragBeforeKind = EntityKind::Spline;
@@ -2099,8 +2099,7 @@ int main(int argc, char** argv) {
     EntityKind         splineDrawUndoBeforeKind = EntityKind::Spline;
     std::optional<parametric::ParamSplineDesc> splineDrawUndoBeforeDesc;
     bool               splineDirectDragWasBroken = false;
-    SplineNodeData     splineDirectDragLatch{};
-    Vec3d              splineDirectDragLatchVec{};
+    Vec3d              splineDirectDragLast{};
     // Interactive 3D Motion Path keyframe & spatial Bezier handle dragging + PointDeform evaluation cache
     bool                         motionKeyDragging   = false;
     bool                         motionKeyDragMoved  = false;
@@ -6542,7 +6541,6 @@ int main(int argc, char** argv) {
         splineDrawHasPendingOut = false;
         if (gizmo.isSplineDragging()) {
             gizmo.cancelSplineDrag(scene, &splineSel);
-            if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
             gizmoOwnerWindowId = 0u;
         } else if (gizmo.isComponentDragging()) {
             EntityId ow{}; u32 mi = kInvalidU32;
@@ -7198,10 +7196,6 @@ int main(int argc, char** argv) {
                         morphSolveDragActive = false;
                         morphSolveDragOwner  = EntityId::invalid();
                     }
-                    if (splinePartialDragActive) {
-                        splinePartialDragActive = false;
-                        scene.markCadDirty();
-                    }
                     gizmoOwnerWindowId     = 0u;
                     mainViewportPressOwned = false;
                 } else if (gizmo.isComponentDragging()) {
@@ -7275,6 +7269,7 @@ int main(int argc, char** argv) {
     }
 
     while (mainWin.isOpen()) {
+        std::optional<u64> splineStep;
         mainWin.input().beginFrame();
         for (auto& dw : detachedWindows) {
             if (dw.win) dw.win->input().beginFrame();
@@ -7365,7 +7360,6 @@ int main(int argc, char** argv) {
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isSplineDragging()) {
                         gizmo.cancelSplineDrag(scene, &splineSel);
-                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
                     } else if (gizmo.isComponentDragging()) {
                         EntityId ow{}; u32 mi = kInvalidU32;
                         if (ensureComponentTopology(ow, mi)) {
@@ -7491,7 +7485,6 @@ int main(int argc, char** argv) {
                         morphSolveDragActive = false;
                         morphSolveDragOwner  = EntityId::invalid();
                     }
-                    if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
                 } else if (gizmo.isComponentDragging()) {
                     EntityId ow{}; u32 mi = kInvalidU32;
                     if (ensureComponentTopology(ow, mi)) {
@@ -9569,7 +9562,6 @@ int main(int argc, char** argv) {
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isSplineDragging()) {
                         gizmo.cancelSplineDrag(scene, &splineSel);
-                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
                     } else if (gizmo.isComponentDragging()) {
                         EntityId ow{}; u32 mi = kInvalidU32;
                         if (ensureComponentTopology(ow, mi)) {
@@ -9978,7 +9970,7 @@ int main(int argc, char** argv) {
                 // W3.4: Direct interactive Bezier handle drag (preserving ratios, valence >= 3 stars, and mid-drag Ctrl/Shift latch!)
                 // & ortho first-press vertex drag (with single-vertex Auto-Weld on release!)
                 if (in.leftDown) {
-                    if (splineDirectDragIsHandle || in.dragged) {
+                    if (splineDirectDragIsHandle || splineDirectDragModified || in.dragged) {
                         const Mat4d& sw = scene.worldTransforms()[scene.toDense(splineDirectDragEntity)];
                         const Mat4d invSw = Mat4d::inverseAffine(sw);
                         Vec3d rayO{}, rayD{};
@@ -9987,51 +9979,51 @@ int main(int argc, char** argv) {
                         if (std::abs(den) > 1e-8) {
                             const Vec3d hitW = rayO + rayD * (dot(splineDirectDragAnchorW - rayO, splineDirectDragPlaneN) / den);
                             const Vec3d hitL = invSw.transformPoint(hitW);
-                            if (splineDirectDragIsHandle) {
-                                const auto hRef = splineDirectDragHandle;
-                                const bool breakTan = in.ctrlDown || in.shiftDown;
-                                if (!splineDirectDragModified) {
-                                    splineDirectDragWasBroken = breakTan;
-                                    splineDirectDragLatch     = splineDirectDragBefore;
-                                } else if (breakTan != splineDirectDragWasBroken) {
-                                    // Latch current live handle configuration so toggling Ctrl/Shift mid-drag NEVER jumps!
-                                    splineDirectDragWasBroken = breakTan;
-                                    if (const auto* curLive = scene.splineData(splineDirectDragEntity)) {
-                                        splineDirectDragLatch = *curLive;
+                            const Vec3d delta = hitL - splineDirectDragStartHitL;
+                            const bool breakTan = splineDirectDragIsHandle && (in.ctrlDown || in.shiftDown);
+                            const bool relatch = splineDirectDragModified && breakTan != splineDirectDragWasBroken;
+                            const Vec3d motion = delta - splineDirectDragLast;
+                            if (relatch || (splineDirectDragModified ? dot(motion, motion) > 0 :
+                                    length(delta) > (splineDirectDragIsHandle ? 0.0 : 1e-6))) {
+                                const auto edit = [&](SplineCageData& cage) {
+                                    if (!splineDirectDragIsHandle)
+                                        return splineDirectControls.apply(cage, Mat4d::translation(delta));
+                                    if (relatch && !splineDirectControls.relatch(cage)) return false;
+                                    const auto h = splineDirectControls.handle;
+                                    const auto& ref = splineDirectDragBefore.cage.segments[h.segIdx];
+                                    if (!splineDirectControls.setHandle(cage, (h.isStart ? ref.ha : ref.hb) + delta, breakTan))
+                                        return false;
+                                    auto& segment = cage.segments[h.segIdx];
+                                    segment.hasSoft = true;
+                                    segment.soft = !breakTan;
+                                    return true;
+                                };
+                                bool changed = false;
+                                if (splineDirectDragBeforeKind == EntityKind::ParamSpline ||
+                                    scene.resolveMorphOwner(splineDirectDragEntity).isValid()) {
+                                    if (const auto* cur = scene.splineData(splineDirectDragEntity)) {
+                                        SplineNodeData next = *cur;
+                                        if ((changed = edit(next.cage)))
+                                            scene.setSplineData(splineDirectDragEntity, std::move(next), false);
                                     }
+                                } else {
+                                    splineStep = scene.cadGeneratorRevision();
+                                    if (auto* sd = scene.splineDataMut(splineDirectDragEntity)) changed = edit(sd->cage);
                                 }
-                                SplineNodeData next = splineDirectDragLatch;
-                                if (hRef.isValid() && hRef.segIdx < next.cage.segments.size()) {
-                                    const auto& seg = next.cage.segments[hRef.segIdx];
-                                    const u32 anchorV = hRef.isStart ? seg.a : seg.b;
-                                    if (anchorV < next.cage.vertices.size()) {
-                                        const Vec3d hVec = hitL - next.cage.vertices[anchorV].pos;
-                                        spline_edit::moveSplineHandle(next.cage, hRef.segIdx, hRef.isStart, hVec, !breakTan);
-                                        next.cage.segments[hRef.segIdx].hasSoft = true;
-                                        next.cage.segments[hRef.segIdx].soft    = !breakTan;
-                                        splineDirectDragModified = true;
-                                        scene.setSplineData(splineDirectDragEntity, next, false);
-                                    }
-                                }
-                            } else {
-                                SplineNodeData next = splineDirectDragBefore;
-                                const Vec3d deltaL = hitL - splineDirectDragStartHitL;
-                                if (length(deltaL) > 1e-6) {
-                                    const auto aff = splineSel.affectedVertices(next.cage);
-                                    for (u32 vi : aff) {
-                                        if (vi < next.cage.vertices.size()) {
-                                            next.cage.vertices[vi].pos = next.cage.vertices[vi].pos + deltaL;
-                                        }
-                                    }
+                                if (changed) {
+                                    splineDirectDragLast = delta;
+                                    splineDirectDragWasBroken = breakTan;
                                     splineDirectDragModified = true;
-                                    scene.setSplineData(splineDirectDragEntity, next, false);
                                 }
                             }
                         }
                     }
                 } else {
                     if (splineDirectDragModified) {
-                        if (const auto* cur = scene.splineData(splineDirectDragEntity)) {
+                        if (const auto* cur = scene.splineData(splineDirectDragEntity);
+                            cur && splineDirectControls.unchanged(cur->cage, splineDirectDragBefore.cage)) {
+                            scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
+                        } else if (cur) {
                             SplineNodeData after = *cur;
                             // Single-vertex Move Auto-Weld on direct vertex drag release (OP-09.06!)
                             if (!splineDirectDragIsHandle && splineSel.vertices.size() == 1 && splineSel.segments.empty()) {
@@ -10043,9 +10035,9 @@ int main(int argc, char** argv) {
                                 }
                             }
                             scene.restoreSplineDataNoUndo(splineDirectDragEntity, splineDirectDragBefore, splineDirectDragBeforeKind, splineDirectDragBeforeDesc);
-                            scene.setSplineData(splineDirectDragEntity, after, true);
+                            scene.setSplineData(splineDirectDragEntity, std::move(after), true);
+                            statusBanner = splineDirectDragIsHandle ? "Edited spline tangent" : "Moved spline vertex";
                         }
-                        statusBanner = splineDirectDragIsHandle ? "Edited spline tangent" : "Moved spline vertex";
                     } else if (!splineDirectDragIsHandle && splineDirectDragVert != kInvalidU32 &&
                                (in.shiftDown || in.ctrlDown)) {
                         // Un-dragged Shift/Ctrl click on an ortho spline vertex toggles/adds cleanly!
@@ -10170,27 +10162,11 @@ int main(int argc, char** argv) {
             } else if (gizmo.isSplineDragging() && gizmoOwnerWindowId == 0u) {
                 if (in.leftDown) {
                     const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
+                    splineStep = scene.cadGeneratorRevision();
                     gizmo.updateSplineDrag(scene, splineSel, activeCam, pw, ph, lx, ly, false, assets.canonical,
                                            in.ctrlDown || in.shiftDown, pickSurfDepth, mainSnapOcc);
                     const EntityId spOwn = syncSplineSelOwner();
                     if (spOwn.isValid() && scene.isAlive(spOwn)) {
-                        // Held-control partial cell update on multi-cell SplinePatch (evaluates ONLY incident cells during drag!)
-                        const EntityId patchSurf = resolveSplinePatchSurfaceOwner(spOwn);
-                        const SplineNodeData* sdDrag = scene.splineData(spOwn);
-                        if (sdDrag && patchSurf.isValid() && scene.isAlive(patchSurf) &&
-                            (sdDrag->isSurfacePatch || scene.kinds()[scene.toDense(patchSurf)] == EntityKind::SplinePatch) &&
-                            sdDrag->cage.sourceCells.size() > 1 && !splineSel.vertices.empty()) {
-                            const u32 slotD = scene.toDense(patchSurf);
-                            const u32 miD   = (slotD < scene.count()) ? scene.meshIndices()[slotD] : kInvalidU32;
-                            if (miD < assets.canonical.size()) {
-                                const auto pOpts = scene.splinePatchOptions(patchSurf);
-                                if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
-                                    const u32 rebMi = miD;
-                                    updateDeformedMeshesFast({&rebMi, 1});
-                                    splinePartialDragActive = true;
-                                }
-                            }
-                        }
                         const EntityId mOwn = scene.resolveMorphOwner(spOwn);
                         if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
                             mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
@@ -10266,15 +10242,6 @@ int main(int argc, char** argv) {
                     }
                     morphSolveDragActive = false;
                     morphSolveDragOwner  = EntityId::invalid();
-                    if (splinePartialDragActive) {
-                        // Final canonical rebuild after held-control partial cell drag!
-                        splinePartialDragActive = false;
-                        if (spOwn.isValid() && scene.isAlive(spOwn)) {
-                            if (const auto* sdFin = scene.splineData(spOwn)) {
-                                scene.setSplineData(spOwn, *sdFin, false);
-                            }
-                        }
-                    }
                     // In MorphMode::Edit, user explicitly commits via "Commit Pose" button (no silent overwrite on drag!).
                 }
             } else if (gizmo.isComponentDragging() && gizmoOwnerWindowId == 0u) {
@@ -11006,21 +10973,21 @@ int main(int argc, char** argv) {
                                         const u32 av = spHit.handleIsStart ? seg.a : seg.b;
                                         if (av < sd->cage.vertices.size()) anchorW = sw.transformPoint(sd->cage.vertices[av].pos);
                                         splineSel.selectHandle({spHit.index, spHit.handleIsStart});
-                                        splineDirectDragHandle = {spHit.index, spHit.handleIsStart};
                                         splineDirectDragVert   = kInvalidU32;
                                     } else if (spHit.index < sd->cage.vertices.size()) {
                                         anchorW = sw.transformPoint(sd->cage.vertices[spHit.index].pos);
                                         if (!hasSpVert(spHit.index) && !in.shiftDown && !in.ctrlDown) {
                                             splineSel.selectVertex(spHit.index, false, false);
                                         }
-                                        splineDirectDragHandle = {};
+                                        splineSel.activeHandle.clear();
                                         splineDirectDragVert   = spHit.index;
                                     }
                                     Vec3d rO{}, rD{};
                                     activeCam.screenToWorldRay(lx, ly, pw, ph, rO, rD);
                                     const f64 den = dot(rD, pN);
                                     const Vec3d startW = (std::abs(den) > 1e-8) ? (rO + rD * (dot(anchorW - rO, pN) / den)) : anchorW;
-                                    splineDirectDragActive    = true;
+                                    splineDirectDragActive    = splineDirectControls.bind(sd->cage, splineSel);
+                                    splineDirectDragLast      = {};
                                     splineDirectDragIsHandle  = hitHandle;
                                     splineDirectDragEntity    = activeSplineId;
                                     splineDirectDragBefore    = *sd;
@@ -11906,7 +11873,6 @@ int main(int argc, char** argv) {
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isSplineDragging()) {
                         gizmo.cancelSplineDrag(scene, &splineSel);
-                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
                     } else if (gizmo.isComponentDragging()) {
                         EntityId ow{}; u32 mi = kInvalidU32;
                         if (ensureComponentTopology(ow, mi)) {
@@ -12000,26 +11966,11 @@ int main(int argc, char** argv) {
             bool dCaptured = false;
             if (gizmo.isSplineDragging() && gizmoOwnerWindowId == dw.windowId) {
                 if (din.leftDown) {
+                    splineStep = scene.cadGeneratorRevision();
                     gizmo.updateSplineDrag(scene, splineSel, dCam, paneW, paneH, dlx, dly, false, assets.canonical,
                                            din.ctrlDown || din.shiftDown, -1.0f, dSnapOcc);
                     const EntityId spOwn = syncSplineSelOwner();
                     if (spOwn.isValid() && scene.isAlive(spOwn)) {
-                        const EntityId patchSurf = resolveSplinePatchSurfaceOwner(spOwn);
-                        const SplineNodeData* sdDrag = scene.splineData(spOwn);
-                        if (sdDrag && patchSurf.isValid() && scene.isAlive(patchSurf) &&
-                            (sdDrag->isSurfacePatch || scene.kinds()[scene.toDense(patchSurf)] == EntityKind::SplinePatch) &&
-                            sdDrag->cage.sourceCells.size() > 1 && !splineSel.vertices.empty()) {
-                            const u32 slotD = scene.toDense(patchSurf);
-                            const u32 miD   = (slotD < scene.count()) ? scene.meshIndices()[slotD] : kInvalidU32;
-                            if (miD < assets.canonical.size()) {
-                                const auto pOpts = scene.splinePatchOptions(patchSurf);
-                                if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
-                                    const u32 rebMi = miD;
-                                    updateDeformedMeshesFast({&rebMi, 1});
-                                    splinePartialDragActive = true;
-                                }
-                            }
-                        }
                         const EntityId mOwn = scene.resolveMorphOwner(spOwn);
                         if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
                             mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
@@ -12095,14 +12046,6 @@ int main(int argc, char** argv) {
                     }
                     morphSolveDragActive = false;
                     morphSolveDragOwner  = EntityId::invalid();
-                    if (splinePartialDragActive) {
-                        splinePartialDragActive = false;
-                        if (spOwn.isValid() && scene.isAlive(spOwn)) {
-                            if (const auto* sdFin = scene.splineData(spOwn)) {
-                                scene.setSplineData(spOwn, *sdFin, false);
-                            }
-                        }
-                    }
                     gizmoOwnerWindowId = 0u;
                 }
                 dCaptured = true;
@@ -13276,6 +13219,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        scene.setInteractiveTransformActive(gizmo.isDragging() || splineDirectDragActive);
+        const bool splinePartialDragActive = splinePreview.hold(scene, assets, renderer,
+            splineDirectDragActive ? splineDirectDragEntity : gizmo.splineDragSource(),
+            splineDirectDragActive ? splineDirectDragBefore.cage : gizmo.splineDragOriginal(),
+            splineDirectDragActive ? std::span<const u32>(splineDirectControls.vertices) : gizmo.splineDragVertices(),
+            splineStep, gpuSplineReady && !anyPaneWantsDxr && !benchmarkMode, gpuMeshesDirty);
         // P1-20: Dynamic SplinePatch Auto-LOD driven by the finest requirement across ALL visible main, quad & detached views!
         // Keep full tessellation locked while DXR realtime render is active so settling never causes BLAS rebuilds or resets.
         if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
@@ -13310,7 +13259,6 @@ int main(int argc, char** argv) {
                 if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews, componentEdit);
             }
         }
-        scene.setInteractiveTransformActive(gizmo.isDragging() || splineDirectDragActive);
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
             if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
@@ -13543,6 +13491,7 @@ int main(int argc, char** argv) {
         const u32 frameIdx = static_cast<u32>(frameCounter % gpu::kFramesInFlight);
         auto* cmd = dx12.beginFrameCommands(frameIdx);
         renderer.readCompletedReadbacks(frameIdx);
+        splinePreview.draw(cmd, frameIdx, renderer, gpuSplineGen);
 
         if (!mainMin && !benchmarkMode && !exePlayerMode) {
             if (in.mouseInside && !editorUi.wantsMouse(yogaUi) && !mainViewportPressOwned && !gizmo.isDragging()) {

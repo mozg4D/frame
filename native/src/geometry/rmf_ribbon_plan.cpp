@@ -11,11 +11,9 @@
 
 namespace frame {
 
-bool buildRmfRibbonPlan(const SplineCageData& cage,
-                        const SplinePatchOptions& options,
-                        RmfRibbonPlan& outPlan,
-                        std::string* outError) {
-    outPlan = RmfRibbonPlan{};
+static bool compileRibbonTopology(const SplineCageData& cage, const SplinePatchOptions& options,
+                                  fast_patch::FastPatchCageInput& input, fast_patch::FastPatchTopologyResult& result,
+                                  bool boundaries, std::string* outError) {
     if (cage.vertices.empty() || cage.segments.empty()) {
         if (outError) *outError = "Spline cage has no vertices or segments";
         return false;
@@ -38,7 +36,6 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         return false;
     }
 
-    fast_patch::FastPatchCageInput input;
     input.approxAngle = cage.approxAngle;
     input.vertices.reserve(cage.vertices.size());
     for (const auto& v : cage.vertices) {
@@ -100,7 +97,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     fpOpts.cacheParameters = false;
     fpOpts.rewriteBoundaryKnotTasks = false;
     fpOpts.writeAllFlatCapTasks = true;
-    fpOpts.computeBoundaryPositions = true;
+    fpOpts.computeBoundaryPositions = boundaries;
     fpOpts.computeWirePack = false;
     fpOpts.computeHardEdges = false;
 
@@ -122,10 +119,32 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         }
     }
 
+    return fast_patch::compileFastPatchTopology(input, fpOpts, result, outError);
+}
+
+static bool takeIncidence(fast_patch::FastPatchTopologyResult& result, size_t cells, RmfRibbonLayout& layout) {
+    if (!result.hasIncidence || result.gpuCellCount < 2 || result.gpuCellCount != cells ||
+        !result.virtualEdgeEndpoints.empty()) return false;
+    layout.boundaryVertCount = result.boundaryVertCount;
+    layout.aliasCount = result.aliasCount;
+    layout.baseEdgeCount = result.baseEdgeCount;
+    layout.gpuCellCount = result.gpuCellCount;
+    layout.incidenceStarts = std::move(result.incidenceStarts);
+    layout.incidenceCells = std::move(result.incidenceCells);
+    layout.jobOffsets = std::move(result.jobOffsets);
+    layout.edgeSubdivs = std::move(result.edgeSubdivs);
+    layout.edgeVertOffset = std::move(result.edgeVertOffset);
+    return true;
+}
+
+bool buildRmfRibbonPlan(const SplineCageData& cage,
+                        const SplinePatchOptions& options,
+                        RmfRibbonPlan& outPlan,
+                        std::string* outError, RmfRibbonLayout* retain) {
+    outPlan = RmfRibbonPlan{};
+    fast_patch::FastPatchCageInput input;
     fast_patch::FastPatchTopologyResult result;
-    if (!fast_patch::compileFastPatchTopology(input, fpOpts, result, outError)) {
-        return false;
-    }
+    if (!compileRibbonTopology(cage, options, input, result, true, outError)) return false;
 
     const u32 totalEdgeCount = result.baseEdgeCount + static_cast<u32>(result.virtualEdgeEndpoints.size() / 2);
     outPlan.mode = options.mode;
@@ -177,6 +196,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         }
     }
 
+    const bool keepSource = retain && takeIncidence(result, input.fills.size(), *retain);
     outPlan.cellDefs = std::move(result.cellDefs);
     outPlan.aliasTasks = std::move(result.aliasTasks);
 
@@ -200,8 +220,9 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         if (!outPlan.hasAuthoredUv && outPlan.cellDefs[static_cast<size_t>(cell) * 8u] != 6u) {
             outPlan.aliasUvs[i] = {std::bit_cast<f32>(task[2]), std::bit_cast<f32>(task[3])};
         }
-        // Assign unique alias destination so csEvalAliases/csOrganicEval/analytic validation agree 1:1.
-        task[1] = i;
+        // Full DX12 writes by dispatch index. Preserve the source ID for
+        // held boundaries. Standalone analytic plans use explicit destinations.
+        if (!keepSource) task[1] = i;
     }
 
     if (outPlan.hasAuthoredUv && result.uv.size() == result.renderIndices.size() * 2u) {
@@ -214,7 +235,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     }
 
     outPlan.triCellIds.assign(outPlan.triCount, 0u);
-    for (size_t fi = 0; fi < resolvedCells.size(); ++fi) {
+    for (size_t fi = 0; fi < input.fills.size(); ++fi) {
         const u32 first = result.faceRanges[fi * 2u];
         const u32 count = result.faceRanges[fi * 2u + 1u];
         if (static_cast<u64>(first) + count > outPlan.triCount) {
@@ -249,6 +270,181 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     }
 
     outPlan.indices = std::move(result.renderIndices);
+    return true;
+}
+
+
+// Compile once from the pre-drag cage. Reject an ambiguous source, a
+// different published tier or a topology that cannot use bounded jobs.
+bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> affected,
+                          const Mat4d& toPatch, const SplinePatchOptions& options,
+                          const CanonicalMesh& mesh, const RmfRibbonLayout* layout) {
+    *this = {};
+    if (affected.empty() || mesh.positions.empty() || mesh.indices.empty() ||
+        mesh.vertexEdgeFlags.size() != mesh.positions.size() || options.lodScale != 1.0f) return false;
+    RmfRibbonLayout rebuilt;
+    if (!layout) {
+        // A non-resident or CPU-generated mesh needs an exact topology check.
+        SplineCageData shifted = before;
+        for (auto& v : shifted.vertices) v.pos = toPatch.transformPoint(v.pos) - mesh.localOrigin;
+        for (auto& e : shifted.segments) {
+            e.ha = toPatch.transformVector(e.ha);
+            e.hb = toPatch.transformVector(e.hb);
+        }
+        auto opts = options;
+        opts.coordScale = 1000.0;
+        opts.patchUV = nullptr;
+        fast_patch::FastPatchCageInput input;
+        fast_patch::FastPatchTopologyResult result;
+        if (!compileRibbonTopology(shifted, opts, input, result, false, nullptr) ||
+            result.renderIndices != mesh.indices || !takeIncidence(result, input.fills.size(), rebuilt)) return false;
+        rebuilt.cellDefs = std::move(result.cellDefs);
+        rebuilt.aliasTasks = std::move(result.aliasTasks);
+        layout = &rebuilt;
+    }
+    const auto& full = *layout;
+    if (full.baseEdgeCount != before.segments.size() || full.aliasCount != mesh.positions.size()) return false;
+
+    fast_patch::IncidentJobs jobs;
+    std::unordered_set<u32> changed(affected.begin(), affected.end());
+    for (u32 e = 0; e < full.baseEdgeCount; ++e) {
+        const auto& seg = before.segments[e];
+        if (!changed.contains(seg.a) && !changed.contains(seg.b)) continue;
+        if (!jobs.addEdge(e, seg.a, seg.b)) return false;
+        for (u32 j = full.incidenceStarts[e]; j < full.incidenceStarts[e+1]; ++j) {
+            const u32 ci = full.incidenceCells[j];
+            const u32* offsets = full.jobOffsets.data() + 2u * ci;
+            if (!jobs.addCell(ci, offsets[0], offsets[1], offsets[2], offsets[3])) return false;
+        }
+    }
+    if (!jobs.partial(full.gpuCellCount)) return false;
+
+    relative = toPatch;
+    origin = mesh.localOrigin;
+    aliasLimit = full.aliasCount;
+    sourceVertices = static_cast<u32>(before.vertices.size());
+    sourceEdges = full.baseEdgeCount;
+    plan.mode = options.mode;
+    plan.cellCount = jobs.cellCount;
+    plan.aliasCount = jobs.aliasCount;
+    plan.cellDefs.reserve(plan.cellCount * 8u);
+    plan.aliasTasks.reserve(plan.aliasCount * 4u);
+
+    // Affected cells also read stationary rails. Remap all their controls,
+    // keeping the original orientation and boundary sample counts.
+    std::unordered_map<u32, u32> localVertex, localEdge;
+    auto vertex = [&](u32 vi) {
+        auto [it, added] = localVertex.emplace(vi, static_cast<u32>(vertices.size()));
+        if (added) vertices.push_back(vi);
+        return it->second;
+    };
+    std::sort(jobs.cells, jobs.cells + jobs.cellCount);
+    for (u32 c = 0; c < jobs.cellCount; ++c) {
+        const auto* row = full.cellDefs.data() + 8u * jobs.cells[c];
+        if (row[0] < 2 || row[0] > 5) return false;
+        plan.cellDefs.insert(plan.cellDefs.end(), row, row + 8);
+        for (u32 j = 0; j < row[0]; ++j) {
+            auto& pack = plan.cellDefs[8u * c + 2u + j];
+            const u32 id = pack >> 1;
+            if (id >= full.baseEdgeCount) return false;
+            auto [it, added] = localEdge.emplace(id, static_cast<u32>(edges.size()));
+            if (added) {
+                const auto& e = before.segments[id];
+                const bool moved = changed.contains(e.a) || changed.contains(e.b);
+                edges.push_back({id, vertex(e.a), vertex(e.b), 0u, full.edgeSubdivs[id], moved});
+                if (moved) ++changedEdges;
+            }
+            pack = 2u * it->second + (pack & 1u);
+        }
+    }
+
+    plan.edgeCount = static_cast<u32>(edges.size());
+    plan.cageVerts.resize(vertices.size());
+    plan.cageEdges.resize(edges.size() * (plan.mode == SplinePatchMode::Organic ? 6u : 2u));
+    points.resize(vertices.size());
+    u32 size = static_cast<u32>(vertices.size());
+    for (auto& e : edges) {
+        e.start = size;
+        if (e.count < 1u || e.count > 0x00ffffffu - size) return false;
+        size += e.count - 1;
+    }
+    boundary.resize(size);
+    for (u32 c = 0; c < jobs.cellCount; ++c) {
+        const u32 ci = jobs.cells[c], first = full.jobOffsets[2u * ci], end = full.jobOffsets[2u * ci + 2u];
+        if (end <= first || end > full.aliasCount) return false;
+        if (!ranges.empty() && ranges.back().first + ranges.back().count == first) ranges.back().count += end - first;
+        else ranges.push_back({first, end - first});
+        for (u32 i = first; i < end; ++i) {
+            const u32* src = full.aliasTasks.data() + 4u * i;
+            if ((src[0] & 0x7fffffffu) != ci) return false;
+            u32 point = 0;
+            const u32 v = src[1];
+            if (v < sourceVertices) {
+                const auto it = localVertex.find(v);
+                if (it == localVertex.end()) return false;
+                point = 1u + it->second;
+            } else if (v < full.boundaryVertCount) {
+                const auto it = std::upper_bound(full.edgeVertOffset.begin(), full.edgeVertOffset.end(), v);
+                if (it == full.edgeVertOffset.begin()) return false;
+                const u32 id = static_cast<u32>(it - full.edgeVertOffset.begin() - 1);
+                const auto found = localEdge.find(id);
+                if (found == localEdge.end()) return false;
+                const auto& e = edges[found->second];
+                const u32 offset = v - full.edgeVertOffset[id];
+                if (offset >= e.count - 1u) return false;
+                point = 1u + e.start + offset;
+            }
+            plan.aliasTasks.insert(plan.aliasTasks.end(), {c | (point << 8), i, src[2], src[3]});
+        }
+    }
+    if (plan.aliasTasks.size() != 4u * plan.aliasCount) return false;
+    if (plan.mode == SplinePatchMode::Cad) {
+        const u32 tail = 4u * plan.aliasCount, start = tail + 2u * plan.edgeCount;
+        plan.aliasTasks.resize((start + size - vertices.size() + 3u) & ~size_t(3));
+        for (u32 i = 0; i < edges.size(); ++i) {
+            plan.aliasTasks[tail + 2*i] = start + edges[i].start - static_cast<u32>(vertices.size());
+            plan.aliasTasks[tail + 2*i + 1] = edges[i].count;
+        }
+    }
+    return true;
+}
+
+bool RmfRibbonDrag::update(const SplineCageData& current) {
+    if (current.vertices.size() != sourceVertices || current.segments.size() != sourceEdges ||
+        plan.cellCount == 0 || plan.edgeCount == 0) return false;
+    auto pack = [](Vec3d v, u32 i = 0u) -> Vec4f {
+        return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z), std::bit_cast<f32>(i)};
+    };
+    for (u32 i = 0; i < vertices.size(); ++i) {
+        points[i] = (relative.transformPoint(current.vertices[vertices[i]].pos) - origin) * 1000.0;
+        boundary[i] = plan.cageVerts[i] = pack(points[i]);
+    }
+    std::vector<fast_patch::EdgeArcSample> samples;
+    for (u32 i = 0; i < edges.size(); ++i) {
+        const Edge& e = edges[i];
+        if (ready && !e.changed) continue;
+        const auto& seg = current.segments[e.source];
+        if (vertices[e.a] != seg.a || vertices[e.b] != seg.b) return false;
+        const Vec3d ha = relative.transformVector(seg.ha) * 1000.0;
+        const Vec3d hb = relative.transformVector(seg.hb) * 1000.0;
+        plan.cageEdges[2u*i] = pack(ha, e.a);
+        plan.cageEdges[2u*i + 1u] = pack(hb, e.b);
+        if (plan.mode == SplinePatchMode::Organic) {
+            if (!spline_sampling::packOrganicEdgeDensities(&plan.cageVerts[0].x, static_cast<u32>(vertices.size()),
+                                                           &plan.cageEdges[0].x, plan.edgeCount, i, i + 1u)) return false;
+            if (e.count < 2) continue;
+            fast_patch::organicEdgeSamples(points[e.a], points[e.b], ha, hb, e.count, samples);
+        } else {
+            if (e.count < 2) continue;
+            const f64 angle = seg.approxAngle.value_or(0.0) != 0.0 ? *seg.approxAngle : current.approxAngle;
+            fast_patch::cadEdgeSamples(points[e.a], points[e.b], ha, hb, angle, e.count, samples);
+            const u32 start = plan.aliasTasks[4u * plan.aliasCount + 2u * i];
+            for (u32 j = 1; j < e.count; ++j)
+                plan.aliasTasks[start + j - 1] = std::bit_cast<u32>(static_cast<f32>(samples[j].t));
+        }
+        for (u32 j = 1; j < e.count; ++j) boundary[e.start + j - 1] = pack(samples[j].position);
+    }
+    ready = true;
     return true;
 }
 

@@ -2380,7 +2380,8 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
 
     Vec3d pivotWorld{};
     bool allowRotScale = false;
-    if (!spline_edit::computeSplineSelectionFrame(sd->cage, sel, ownerWorld, pivotWorld, allowRotScale)) return false;
+    if (!spline_edit::computeSplineSelectionFrame(sd->cage, sel, ownerWorld, pivotWorld, allowRotScale) ||
+        !splineControls_.bind(sd->cage, sel)) return false;
 
     Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();
     if (hasTempCompPivot_) {
@@ -2429,14 +2430,7 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     splineBeforeSel_   = sel;
     splineTopologyMutated_ = false;
 
-    splineBeforePos_.resize(sd->cage.vertices.size());
-    for (size_t i = 0; i < sd->cage.vertices.size(); ++i) splineBeforePos_[i] = sd->cage.vertices[i].pos;
-    splineBeforeHandles_.resize(sd->cage.segments.size());
-    for (size_t i = 0; i < sd->cage.segments.size(); ++i) {
-        splineBeforeHandles_[i] = {sd->cage.segments[i].ha, sd->cage.segments[i].hb};
-    }
-
-    const auto affVerts = sel.affectedVertices(sd->cage);
+    const auto& affVerts = splineControls_.vertices;
     splineSingleVertex_  = !sel.activeHandle.isValid() && affVerts.size() == 1;
     splineSingleVertIdx_ = splineSingleVertex_ ? affVerts[0] : kInvalidU32;
     splineExcludedVerts_.clear();
@@ -2536,7 +2530,6 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     splineHandleHasLatch_      = false;
     splineHandleLastDelta_     = Mat4d::identity();
     splineHandleLatchDeltaInv_ = Mat4d::identity();
-    splineHandleLatchHandles_.clear();
     return true;
 }
 
@@ -2553,6 +2546,8 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
                                        bool shiftAction,
                                        GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty()) return false;
+    if ((!ctrlAction && !shiftAction) || pivotEdit_ || sel.activeHandle.isValid())
+        return beginSplineDrag(scene, ownerId, sel, cam, viewW, viewH, uiScale, mouseX, mouseY, forcedPart);
     SplineNodeData* sd = scene.splineDataMut(ownerId);
     if (!sd || sd->cage.vertices.empty()) return false;
 
@@ -2637,8 +2632,7 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
                                       f32 visibleSurfaceDepth,
                                       bool checkSnapOcclusion) {
     if (!dragging_ || !splineDrag_ || !scene.isAlive(compOwnerId_)) return false;
-    SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
-    if (!sd) return false;
+    const Mat4d previous = lastValidWorldDelta_;
 
     const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
     const bool useS = snapEnabled_ && !useQ;
@@ -2657,43 +2651,27 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
         return valid;
     }
 
-    const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
+    const auto same = [&](const Mat4d& d) { return std::equal(worldDelta.m, worldDelta.m + 16, d.m); };
+    if (same(previous) && (!sel.activeHandle.isValid() || !splineHandleHasLatch_ ||
+                           breakHandle == splineHandleBreakLatch_)) return valid;
+    auto* sd = scene.splineDataMut(compOwnerId_);
+    if (!sd) return false;
+    const Mat4d localDelta = same(Mat4d::identity()) ? Mat4d::identity() :
+        Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
     if (sel.activeHandle.isValid()) {
-        // Latch current handle configuration on mid-drag Ctrl/Shift modifier changes so siblings never jump!
-        if (splineHandleHasLatch_)
-            for (const auto& [k, free] : splineHandleLatchFree_)
-                if (k >= sd->cage.freeHandles.size() || sd->cage.freeHandles[k].vertex != free.vertex)
-                    return false;
         if (!splineHandleHasLatch_) {
-            splineHandleHasLatch_      = true;
-            splineHandleBreakLatch_    = breakHandle;
-            splineHandleLatchHandles_  = splineBeforeHandles_;
-            splineHandleLatchDeltaInv_ = Mat4d::identity();
-            splineHandleLatchFree_.clear();
-            if (sel.activeHandle.segIdx < sd->cage.segments.size()) {
-                const auto& edge = sd->cage.segments[sel.activeHandle.segIdx];
-                const u32 v = sel.activeHandle.isStart ? edge.a : edge.b;
-                for (size_t k = 0; k < sd->cage.freeHandles.size(); ++k)
-                    if (sd->cage.freeHandles[k].vertex == v)
-                        splineHandleLatchFree_.emplace_back(k, sd->cage.freeHandles[k]);
-            }
-        } else if (breakHandle != splineHandleBreakLatch_) {
+            splineHandleHasLatch_ = true;
             splineHandleBreakLatch_ = breakHandle;
-            splineHandleLatchHandles_.resize(sd->cage.segments.size());
-            for (size_t k = 0; k < sd->cage.segments.size(); ++k) {
-                splineHandleLatchHandles_[k] = {sd->cage.segments[k].ha, sd->cage.segments[k].hb};
-            }
-            for (auto& [k, free] : splineHandleLatchFree_) free = sd->cage.freeHandles[k];
+        } else if (breakHandle != splineHandleBreakLatch_) {
+            if (!splineControls_.relatch(sd->cage)) return false;
+            splineHandleBreakLatch_ = breakHandle;
             splineHandleLatchDeltaInv_ = Mat4d::inverseAffine(splineHandleLastDelta_);
         }
-        // The delta is absolute since the last latch. Replaying it on the
-        // previous preview would repeatedly scale and rotate the free handles.
-        for (const auto& [k, free] : splineHandleLatchFree_) sd->cage.freeHandles[k] = free;
-        const Mat4d effDelta = Mat4d::mulAffine(localDelta, splineHandleLatchDeltaInv_);
-        spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineHandleLatchHandles_, effDelta, breakHandle);
+        const Mat4d delta = Mat4d::mulAffine(localDelta, splineHandleLatchDeltaInv_);
+        if (!splineControls_.apply(sd->cage, delta, breakHandle)) return false;
         splineHandleLastDelta_ = localDelta;
-    } else {
-        spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta, breakHandle);
+    } else if (!splineControls_.apply(sd->cage, localDelta)) {
+        return false;
     }
     return valid;
 }
@@ -2712,13 +2690,14 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     dragPivotEdit_ = false;
     activePart_    = GizmoPart::None;
 
-    if (wasPivotEdit || !moved_ || !scene.isAlive(compOwnerId_)) {
+    const auto* current = scene.isAlive(compOwnerId_) ? scene.splineData(compOwnerId_) : nullptr;
+    if (wasPivotEdit || !moved_ || !current ||
+        (!splineTopologyMutated_ && splineControls_.unchanged(current->cage, splineBeforeData_.cage))) {
         if (!wasPivotEdit && splineTopologyMutated_ && scene.isAlive(compOwnerId_)) {
             scene.restoreSplineDataNoUndo(compOwnerId_, splineBeforeData_, splineBeforeKind_, splineBeforeParamDesc_);
             sel = splineBeforeSel_;
         }
-        splineBeforePos_.clear();
-        splineBeforeHandles_.clear();
+        splineControls_ = {};
         splineBeforeSel_.clear();
         splineBeforeParamDesc_.reset();
         splineTopologyMutated_ = false;
@@ -2756,8 +2735,7 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     scene.restoreSplineDataNoUndo(compOwnerId_, splineBeforeData_, splineBeforeKind_, splineBeforeParamDesc_);
     scene.setSplineData(compOwnerId_, afterData, true);
 
-    splineBeforePos_.clear();
-    splineBeforeHandles_.clear();
+    splineControls_ = {};
     splineBeforeSel_.clear();
     splineBeforeParamDesc_.reset();
     splineTopologyMutated_ = false;
@@ -2779,11 +2757,9 @@ void TransformGizmo::cancelSplineDrag(SceneStore& scene, spline_edit::SplineSele
         tempCompPivotWorld_ = beforeTempCompPivotWorld_;
         tempCompBasis_      = beforeTempCompBasis_;
     }
-    splineBeforePos_.clear();
-    splineBeforeHandles_.clear();
+    splineControls_ = {};
     splineBeforeSel_.clear();
     splineBeforeParamDesc_.reset();
-    splineHandleLatchHandles_.clear();
     splineHandleHasLatch_  = false;
     splineTopologyMutated_ = false;
     hasStartCam_   = false;

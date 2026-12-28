@@ -199,6 +199,7 @@ struct ResolvedSplineSummary {
     u32 cells    = 0;
     u32 activeLod = 0; // Zero means full detail.
     patch_lod::Profile lod{};
+    std::weak_ptr<const RmfRibbonLayout> layout;
     u32 requestedLod = activeLod; // The displayed tier changes only after successful evaluation.
     f32 lodScale() const { return requestedLod ? static_cast<f32>(requestedLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
@@ -1090,6 +1091,7 @@ public:
         }
     }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
+    EntityId splinePreviewOwner(EntityId source, u64 evaluatedRevision) const;
     void setInteractiveTransformActive(bool active) {
         if (interactiveTransformActive_ == active) return;
         interactiveTransformActive_ = active;

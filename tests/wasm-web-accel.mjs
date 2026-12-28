@@ -1876,6 +1876,43 @@ async function main() {
                 const coldExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
                 const coldGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
                 assertFastPatchExact(coldGot, coldExp, 'FastPatch 2-quad cold');
+                assert.equal(core.fastPatchOrigin([-1000, -4, -3], [29000, 4, 3]), null);
+                assert.deepEqual(Array.from(core.fastPatchOrigin([9999000, -1000, -1000], [10029000, 29000, 1000])),
+                    [10014000, 14000, 0], 'Large distant assemblies retain sub-millimetre positions');
+                assert.deepEqual(Array.from(core.fastPatchOrigin([21000, 0, 0], [21000.1, 0, 0])),
+                    [21000.05, 0, 0], 'Near tiny parts retain the relative precision bound');
+                const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position, ...s.exactTangent]);
+                for (const count of [0, 1, 4, 23, 256]) {
+                    const expected = fpOracle.cadEdgeSamples(d2, e0, count);
+                    assertCloseArray(core.fastPatchEdge(d2, e0, count), expected.map(s => s.t), 1e-10, 'Held CAD knots');
+                    assertCloseArray(samples(core.fastPatchEdge(d2, e0, count, 1)), samples(expected), 1e-9, 'CAD cage line');
+                    if (!count) continue;
+                    const edge = d2.segments[e0];
+                    const ref = splineRef.organicEdgeSamples(d2.vertices[edge.a], d2.vertices[edge.b], edge.ha, edge.hb, count);
+                    assertCloseArray(samples(core.fastPatchEdge(d2, e0, count, 2)), samples(ref), 1e-9, 'Organic cage line');
+                }
+                const fp = {edgeMap: coldGot.edgeMap, edgeEndpoints: coldGot.edgeEndpoints, controlStamp: 3};
+                const lod = {...coldGot, controlStamp: 3};
+                const selected = core.fastPatchJobs(fp, lod, [e0, e2, e0]);
+                assert.deepEqual(Array.from(selected.edges), [0, 2]);
+                assert.deepEqual(Array.from(selected.cells), [0]);
+                assert.equal(selected.verts.length, 4);
+                assert.equal(selected.aliases, lod.incidence.offsets[2]);
+                const row = [0, Math.min(128, selected.aliases), 0, Math.min(128, lod.incidence.offsets[3])];
+                assert.deepEqual(Array.from(selected.ranges.slice(0, 4)), row);
+                assert.equal(core.fastPatchJobs(fp, lod, [e1]), null, 'Both cells need a complete pass');
+                assert.equal(core.fastPatchJobs(fp, lod, ['missing']), null);
+                const dirty = {...lod, controlStamp: 4};
+                assert.equal(core.fastPatchJobs(fp, dirty, [e0]), null);
+                assert.ok(core.fastPatchJobs(fp, dirty, [e0], true));
+                const offsets = Uint32Array.of(7, 3, 136, 260, 140, 264);
+                const spread = {...lod, incidence: {...lod.incidence, offsets}};
+                assert.deepEqual(Array.from(core.fastPatchJobs(fp, spread, [e0]).ranges),
+                    [7,128,3,128,135,1,131,128,263,0,259,1], 'One writer per alias and corner');
+                offsets[3] = 3 + 256 * 128;
+                assert.equal(core.fastPatchJobs(fp, spread, [e0]).ranges.length, 1024);
+                offsets[3]++;
+                assert.equal(core.fastPatchJobs(fp, spread, [e0]), null, 'Oversized uniform lists use a full pass');
                 const reuseArg = { jobs: { edges: [0, 2], cells: [0] }, lod: coldGot };
                 const reuseExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
                 const reuseGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
@@ -1916,6 +1953,7 @@ async function main() {
 
             // Source hygiene: deleted JS helpers and retired QuickJS cad-plan must stay absent
             for (const sym of [
+                'function fastPatchJobs(', 'fastPatchEdgeSubdiv', 'cadEdgeKnots', 'cadEdgeSamples', 'organicEdgeSamples',
                 'fastPatchIsCanonical', 'fastPatchEdgeIsStraight', 'fastPatchBezTangent',
                 'fastPatchOrganicEffectiveSubdiv', 'fastPatchCellIsPlanar',
                 'fastPatchCollapseCollinearSides', 'fastPatchUseFlatCap',

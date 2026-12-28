@@ -3470,11 +3470,8 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
         minMm.y = std::min({minMm.y, y0, y1}); maxMm.y = std::max({maxMm.y, y0, y1});
         minMm.z = std::min({minMm.z, z0, z1}); maxMm.z = std::max({maxMm.z, z0, z1});
     }
-    const f64 maxAbsMm = std::max({std::abs(minMm.x), std::abs(minMm.y), std::abs(minMm.z),
-                                   std::abs(maxMm.x), std::abs(maxMm.y), std::abs(maxMm.z)});
-    const f64 extMm = std::max({maxMm.x - minMm.x, maxMm.y - minMm.y, maxMm.z - minMm.z});
-    const bool rebase = (maxAbsMm * 1.1920928955078125e-7 > std::max(extMm, 1e-3) * 1e-4);
-    const Vec3d originMm = rebase ? ((minMm + maxMm) * 0.5) : Vec3d{0.0, 0.0, 0.0};
+    Vec3d originMm{};
+    const bool rebase = fast_patch::controlOrigin(minMm, maxMm, originMm);
     const f64 oArr[3] = {originMm.x, originMm.y, originMm.z};
     outSurface.hasLocalOrigin = rebase;
     outSurface.localOriginMm = originMm;
@@ -4061,11 +4058,8 @@ bool generateSplineCage(const GeneratorParams& params,
                 cells += p.surface.cells;
                 if (!p.surface.profileReused) allReused = false;
             }
-            const f64 mMaxAbs = std::max({std::abs(wMin.x), std::abs(wMin.y), std::abs(wMin.z),
-                                          std::abs(wMax.x), std::abs(wMax.y), std::abs(wMax.z)});
-            const f64 mExt = std::max({wMax.x - wMin.x, wMax.y - wMin.y, wMax.z - wMin.z});
-            const bool mergedHasLo = (mMaxAbs * 1.1920928955078125e-7 > std::max(mExt, 1e-3) * 1e-4);
-            const Vec3d mergedLo = mergedHasLo ? ((wMin + wMax) * 0.5) : Vec3d{0.0, 0.0, 0.0};
+            Vec3d mergedLo{};
+            const bool mergedHasLo = fast_patch::controlOrigin(wMin, wMax, mergedLo);
             out.directSurface.hasLocalOrigin = mergedHasLo;
             out.directSurface.localOriginMm = mergedLo;
             out.directSurface.vertices.reserve(totalV);

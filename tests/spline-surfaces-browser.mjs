@@ -2773,6 +2773,35 @@ async function incidentPatchChecks(page) {
     const patch=(await call('scene.inspect')).objects.find(n=>n.type==='spline_patch'),source=patch.sources[0];
     await call('view.set',{index:2,single:true,mode:'vertex',shading:'solid-isoparms',coordinates:'world',focus:patch.hash});
     const cage=await call('spline.inspect',{id:patch.hash}),key=Object.keys(cage.data.vertices)[1200];
+    await call('scene.select',{ids:[source],mode:'vertex',components:[key]});
+    const [px,py]=(await call('view.project',{id:source,point:cage.data.vertices[key]})).screen;
+    await page.mouse.move(px,py);
+    await page.mouse.down();
+    // Count browser frames between the incident GPU write and its geometry
+    // submission. A wall-clock threshold cannot identify a redundant rAF.
+    await page.evaluate(()=>{
+      window.patchPresent=new Promise(resolve=>{
+        const el=document.querySelector('#frame-engine-canvas');
+        let tick=0,raf=0,updated=null;
+        const count=()=>{tick++;raf=requestAnimationFrame(count);};
+        const finish=result=>{clearTimeout(limit);cancelAnimationFrame(raf);observer.disconnect();resolve(result);};
+        const observer=new MutationObserver(rows=>{
+          if(rows.some(r=>r.attributeName==='data-spline-build')&&JSON.parse(el.dataset.splineBuild).updatedCells===4)
+            updated??=tick;
+          if(updated!==null&&rows.some(r=>r.attributeName==='data-hover')&&JSON.parse(el.dataset.gpuPasses).geometry)
+            finish(tick-updated);
+        });
+        const limit=setTimeout(()=>finish(null),2000);
+        observer.observe(el,{attributeFilter:['data-hover','data-spline-build']});count();
+      });
+    });
+    await page.mouse.move(px+3,py);
+    const missed=await page.evaluate(async()=>{const frames=await window.patchPresent;delete window.patchPresent;return frames;});
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    check('A 3 px mouse drag submits the held surface without another animation frame',missed===0,{missed});
+    const reverted=(await call('spline.inspect',{id:patch.hash})).data.vertices[key];
+    check('Escape restores the pressed control',reverted.every((v,i)=>v===cage.data.vertices[key][i]),{reverted});
     const inspect=id=>call('diagnostics.mesh',{id,geometry:true});
     const move=async delta=>{
       await call('scene.select',{ids:[source],mode:'vertex',components:[key]});
@@ -2824,6 +2853,24 @@ async function incidentPatchChecks(page) {
     const cold=await inspect(fresh.hash);
     check('Relocated seam pairs match a cold build',seams===await seamDigest(fresh.hash),{seams});
     check('Relocated CAD vertices and triangles match an independent cold build',cold.positionsSHA256===large.mesh.positionsSHA256&&cold.indicesSHA256===large.mesh.indicesSHA256,{cold,actual:large.mesh});
+    const extent=Object.values(data.vertices).reduce((b,p)=>b.map((r,k)=>[Math.min(r[0],p[k]),Math.max(r[1],p[k])]),
+      [[Infinity,-Infinity],[Infinity,-Infinity],[Infinity,-Infinity]]);
+    const scale=30000/Math.max(...extent.map(([lo,hi])=>hi-lo));
+    for(const p of Object.values(data.vertices))for(let j=0;j<3;j++)p[j]=(p[j]-extent[j][0])*scale+(j?0:1e7);
+    for(const e of Object.values(data.segments))for(const h of [e.ha,e.hb])if(h)for(let j=0;j<3;j++)h[j]*=scale;
+    await call('spline.replace',{id:fresh.hash,data});
+    const far=await page.evaluate(id=>{
+      const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch;
+      const origin=m.localOrigin||[0,0,0];
+      let maxError=0;
+      fp.cageVertIds.forEach((k,i)=>{
+        const p=fp.data.vertices[k];
+        for(let j=0;j<3;j++)maxError=Math.max(maxError,Math.abs(fp.cageVerts[4*i+j]+origin[j]-p[j]));
+      });
+      return {origin,maxError,count:fp.cageVertIds.length};
+    },fresh.hash);
+    check('A 30 m cage at 10 km retains millimetre fractions on the GPU',
+      far.count>2000&&far.origin[0]>9e6&&far.maxError<0.002,far);
     return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }

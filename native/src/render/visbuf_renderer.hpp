@@ -14,7 +14,11 @@
 #include <mutex>
 #include <vector>
 
+namespace frame { struct RmfRibbonDrag; }
+
 namespace frame::render {
+
+class Dx12SplinePatchGenerator;
 
 enum class ShadingMode : u32 {
     Solid          = 0,
@@ -181,6 +185,12 @@ public:
         for (u8 r : meshResidentMask_) if (r != 0u) ++n;
         return n;
     }
+
+    bool beginSplinePreview(u32 mi, const RmfRibbonDrag& drag, const MeshletizedMesh& mesh);
+    void drawSplinePreview(ID3D12GraphicsCommandList7* cmd, u32 frame,
+                           Dx12SplinePatchGenerator& generator, const RmfRibbonDrag& drag, bool first);
+    bool endSplinePreview(const RmfRibbonDrag& drag, std::span<const MeshletizedMesh> meshes);
+    u32 previewMesh() const { return previewMesh_; }
 
     // P1-14 / P1-22: Updates a single mesh's resident vertices (and optional soft-weight flag / meshlet bounds)
     // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
@@ -353,6 +363,8 @@ private:
     gpu::ComPtr<ID3D12CommandSignature> cmdSigDispatchCompute_;
 
     // Unified bindless geometry mega-buffers
+    u32 previewMesh_ = kInvalidU32;
+    std::vector<u32> previewMeshlets_;
     gpu::GpuBuffer meshesBuf_;
     gpu::GpuBuffer verticesBuf_;
     gpu::GpuBuffer meshletsBuf_;

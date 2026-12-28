@@ -9,7 +9,7 @@ from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
-                   require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
+                   require_patch_links, require_patch_drag_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
@@ -27,7 +27,7 @@ def scan_text(text, lang='js'):
 class InventoryTests(unittest.TestCase):
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
-              'spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
+              'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
               'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
               'spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies',
               'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
@@ -272,6 +272,19 @@ class InventoryTests(unittest.TestCase):
             for name in names:
                 with self.assertRaises(ValueError):
                     require_patch_links(*args[:i], names - {name}, *args[i+1:])
+
+    def test_patch_control_owners(self):
+        calculators = {'frame::fast_patch::' + name for name in ('cadEdgeSamples', 'organicEdgeSamples', 'controlOrigin')}
+        pc = calculators | {'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update',
+                            'frame::render::Dx12SplinePatchGenerator::recordPreview'}
+        objects = {'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp'}
+        abi = {'frame_wasm_fast_patch_' + name + '_v1' for name in ('jobs', 'edge', 'origin')}
+        args = [pc, calculators, objects, abi, abi, abi]
+        self.assertEqual(set(require_patch_drag_links(*args)), {'patchIncidence', 'patchSampling', 'patchOrigin'})
+        for i, names in enumerate(args):
+            for name in names:
+                with self.assertRaisesRegex(ValueError, 'patch control'):
+                    require_patch_drag_links(*args[:i], names - {name}, *args[i+1:])
 
     def test_batch_link_evidence(self):
         validator = 'frame::editor::BatchSymbols::validate'

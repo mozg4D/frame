@@ -538,11 +538,19 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
     std::vector<GpuInstanceData> gpuInst;
     std::vector<u32> dirty;
 
-    // Render 6 frames (Frame 0 builds initial Hi-Z, Frames 1..5 run full 2-Pass Hi-Z!)
-    f64 frameStartMs = 0;
-    for (u32 f = 0; f < 6; ++f) {
-        if (f == 5) frameStartMs = Clock::nowMs();
-        cam.orbit(0.015, 0.0);
+    // Warm the two-pass depth pyramid, orbit and return to the reference view.
+    // Attribute each GPU result to its completed slot. No per-frame fence waits
+    // outside the ordinary frame ring.
+    constexpr u32 warmup = 6, samples = 40, frames = warmup + samples;
+    std::array<f64, samples> cpuMs{}, gpuMs{}, secondPyramid{};
+    const auto completed = [&](u32 f) {
+        gpuMs[f - warmup] = dx12.profiler().totalGpuMs();
+        for (const auto& pass : dx12.profiler().timings())
+            if (std::string_view(pass.name) == "HiZBuild2") secondPyramid[f - warmup] = pass.ms;
+    };
+    for (u32 f = 0; f < frames; ++f) {
+        const auto startMs = Clock::nowMs();
+        cam.orbit(f < warmup + samples / 2 ? 0.015 : -0.015, 0.0);
         const bool fullUp = scene.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
         cam.updateMatrices(1280.0f / 720.0f, scene.gpuOrigin());
 
@@ -554,10 +562,24 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
                                 scene.count(), render::ShadingMode::SolidWire, true,
                                 640, 360, static_cast<f32>(f) * 0.016f);
         dx12.submitFrameCommands(fi);
+        if (f >= warmup) cpuMs[f - warmup] = Clock::nowMs() - startMs;
+        if (f >= warmup + gpu::kFramesInFlight) completed(f - gpu::kFramesInFlight);
     }
-    std::printf("  500k final camera frame CPU through submission (including waits): %.3f ms\n", Clock::nowMs() - frameStartMs);
     dx12.waitIdle();
-    renderer.readCompletedReadbacks(5 % gpu::kFramesInFlight);
+    for (u32 f = frames - gpu::kFramesInFlight; f < frames; ++f) {
+        dx12.profiler().readCompleted(f % gpu::kFramesInFlight);
+        completed(f);
+    }
+    renderer.readCompletedReadbacks((frames - 1) % gpu::kFramesInFlight);
+    std::printf("  500k final camera frame CPU through submission (including waits): %.3f ms\n", cpuMs.back());
+    const auto report = [](const char* stage, auto times) {
+        std::sort(times.begin(), times.end());
+        std::printf("  500k orbit %s (%zu frames) median=%.3f p95=%.3f max=%.3f ms\n", stage, times.size(),
+                    (times[samples/2 - 1] + times[samples/2]) / 2.0, times[(samples*95+99)/100-1], times.back());
+        return times.front() > 0 && std::isfinite(times.back());
+    };
+    CHECK(report("CPU", cpuMs) && report("GPU", gpuMs) && report("HiZBuild2", secondPyramid),
+          "Every warmed camera frame has CPU, GPU and depth timings");
 
     const auto& stats = renderer.lastCullStats();
     const auto& pick  = renderer.lastPick();
@@ -1833,6 +1855,209 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
 }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
+// Exercise the host gesture and Direct queue. Read back only at the checkpoints.
+// A release may retessellate. The held gesture must keep distant cells intact.
+static void testResidentSplineDrag(JobSystem& jobs, gpu::Dx12Context& dx12, const std::filesystem::path& shaders,
+                                   render::Dx12SplinePatchGenerator& gpuSpline, render::MaterialSystem& materials) {
+    using namespace frame::app;
+    render::VisBufRenderer renderer;
+    CHECK(renderer.init(dx12, shaders), "Initialize patch preview renderer");
+    render::ViewportTargets target;
+    constexpr u32 w = 640, h = 360;
+    target.resize(dx12, w, h);
+    const SceneStore::GpuSplinePatchFn evaluate = [&](const auto& cage, const auto& opts, auto& mesh) {
+        return gpuSpline.evaluateCageOnGpu(cage, opts, 1.0f, mesh);
+    };
+
+    SplineCageData cluster;
+    for (u32 i = 0; i < 64; ++i) {
+        auto cube = makeTestCurvedCubeCage(1.f, .25f);
+        const u32 vi = static_cast<u32>(cluster.vertices.size()), ei = static_cast<u32>(cluster.segments.size());
+        const auto prefix = std::to_string(i) + "_";
+        for (auto& v : cube.vertices) {
+            v.id = prefix + v.id;
+            v.pos.x += 10000.0 + 4.0 * (i % 8);
+            v.pos.y += 4.0 * (i / 8);
+            cluster.vertices.push_back(v);
+        }
+        for (auto& e : cube.segments) {
+            e.id = prefix + e.id;
+            e.a += vi;
+            e.b += vi;
+            cluster.segments.push_back(e);
+        }
+        for (auto& c : cube.sourceCells) {
+            for (auto& loop : c.loops) for (auto& ref : loop) ref.edge += ei;
+            cluster.sourceCells.push_back(c);
+        }
+    }
+    u32 tick = 0;
+    for (const auto mode : {SplinePatchMode::Cad, SplinePatchMode::Organic}) {
+        SceneStore scene;
+        EntityCreateDesc desc{};
+        desc.name = "Resident";
+        desc.kind = EntityKind::Spline;
+        desc.splineData.cage = cluster;
+        desc.splineData.isSurfacePatch = true;
+        desc.splineData.subdiv = 8;
+        desc.splineData.patchMode = mode;
+        const auto id = scene.createEntity(desc);
+        SceneAssets assets;
+        std::vector<u32> rebuilt;
+        scene.evaluateHierarchy(jobs);
+        CHECK(scene.evaluateCadGenerators(assets.canonical, rebuilt, evaluate) && rebuilt.size() == 1,
+              "Generate a full resident reference");
+        if (rebuilt.empty()) continue;
+        const auto mi = rebuilt.front();
+        const auto origin = assets.canonical[mi].localOrigin;
+        CHECK(origin.x > 9000.0, "The patch keeps an independent local origin");
+        for (const auto& mesh : assets.canonical) assets.meshlets.push_back(buildMeshlets(mesh));
+        auto& resident = assets.meshlets[mi];
+        for (size_t i = 0; i < resident.vertices.size(); ++i) {
+            resident.vertices[i].uv = {0.3f, 0.75f};
+            resident.vertices[i].pad = 123u;
+        }
+        renderer.uploadMeshes(assets.meshlets);
+        materials.syncFromScene(scene, {});
+        const auto size = resident.vertices.size() * sizeof(GpuVertex);
+        const auto byteOffset = u64(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
+        auto rb = dx12.createBuffer(size, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"Check resident patch");
+        auto read = [&]() {
+            auto* cmd = dx12.beginUtilityCommands();
+            cmd->CopyBufferRegion(rb.resource.Get(), 0, renderer.verticesBuf().resource.Get(), byteOffset, size);
+            dx12.submitUtilityCommandsSync();
+            return static_cast<const GpuVertex*>(rb.mapped);
+        };
+        const auto initial = cluster.vertices.front().pos;
+        ViewportCamera cam(ViewKind::Right);
+        cam.setOrthoCenterAndHalfHeight({10000, 0, 0}, 2.0);
+        std::vector<GpuInstanceData> instances;
+        std::vector<u32> dirty;
+        SplineDragPreview preview;
+        bool meshesDirty = false;
+        const auto frame = [&]() {
+            const bool full = scene.syncGpuInstances(cam.positionWorld(), jobs, instances, dirty);
+            cam.updateMatrices(f32(w)/h, scene.gpuOrigin());
+            const u32 slot = tick++ % gpu::kFramesInFlight;
+            auto* cmd = dx12.beginFrameCommands(slot);
+            renderer.readCompletedReadbacks(slot);
+            preview.draw(cmd, slot, renderer, gpuSpline);
+            renderer.syncInstances(cmd, slot, instances, full, dirty);
+            renderer.renderViewport(cmd, slot, target, nullptr, cam, scene.gpuOrigin(), scene.count(),
+                                    render::ShadingMode::Solid, false, 0, 0, 0.0f, false, &materials);
+            dx12.submitFrameCommands(slot);
+        };
+        frame();
+        const auto image = renderer.readbackColorRgbaSync(target);
+        CHECK(std::memcmp(read(), resident.vertices.data(), size) == 0, "Uploaded reference vertices");
+        editor::TransformGizmo gizmo;
+        spline_edit::SplineSelection sel;
+        sel.selectVertex(0, false, false);
+        Vec2f p{};
+        const auto start = [&]() {
+            return cam.projectWorldToScreen(initial, w, h, p) &&
+                gizmo.beginSplineDragEx(scene, id, sel, cam, w, h, 1.f, p.x, p.y, false, false, editor::GizmoPart::MoveScreen);
+        };
+        auto hold = [&](std::optional<u64> step = {}) {
+            return preview.hold(scene, assets, renderer, gizmo.splineDragSource(), gizmo.splineDragOriginal(),
+                                gizmo.splineDragVertices(), step, true, meshesDirty);
+        };
+        auto move = [&](f32 offset) {
+            const u64 step = scene.cadGeneratorRevision();
+            gizmo.updateSplineDrag(scene, sel, cam, w, h, p.x + offset, p.y - offset, false, assets.canonical);
+            return hold(step);
+        };
+        const auto depth = scene.undoDepth();
+        const f64 cold = Clock::nowMs();
+        CHECK(start() && move(0.125f), "A single control starts a resident drag");
+        if (!preview.active) {
+            dx12.destroyBuffer(rb);
+            continue;
+        }
+        frame();
+        const f64 firstMs = Clock::nowMs() - cold;
+        auto retained = scene.resolvedSplineSummary(id)->layout.lock();
+        CHECK(retained && retained->bytes() < (1u<<20), "Published incidence fits the layout cache");
+        const auto stationary = scene.cadGeneratorRevision();
+        CHECK(move(0.125f) && stationary == scene.cadGeneratorRevision() && !preview.submit,
+              "A stationary pointer leaves the cage revision and GPU jobs alone");
+        CHECK(hold() && !preview.submit && preview.drag.plan.cellCount == 3 && preview.drag.changedEdges == 3 &&
+              preview.drag.plan.aliasCount < resident.vertices.size()/50 && !meshesDirty, "Three incident cells, no stationary dispatch");
+        const auto* result = read();
+        SplineCageData shifted = scene.splineData(id)->cage;
+        for (auto& v : shifted.vertices) v.pos = v.pos - origin;
+        CanonicalMesh reference;
+        const bool exact = evaluate(shifted, scene.splinePatchOptions(id), reference) &&
+            reference.indices == assets.canonical[mi].indices && reference.positions.size() == resident.vertices.size();
+        CHECK(exact, "Small motion preserves the reference plan");
+        f32 error = 0;
+        u32 modified = 0, unrelated = 0, metadata = 0;
+        for (u32 i = 0; i < resident.vertices.size(); ++i) {
+            const auto& prev = resident.vertices[i];
+            bool writer = false;
+            for (const auto& r : preview.drag.ranges) writer |= i >= r.first && i < r.first + r.count;
+            if (exact && writer) {
+                const f32 d = length(result[i].pos - reference.positions[i]);
+                error = !std::isfinite(d) ? 1.0f : std::max(error, d);
+            }
+            if (std::memcmp(&result[i], &prev, sizeof(GpuVertex))) {
+                if (!writer) ++unrelated;
+                ++modified;
+            }
+            if (std::memcmp(&result[i].uv, &prev.uv, sizeof(GpuVertex) - offsetof(GpuVertex, uv))) ++metadata;
+        }
+        CHECK(modified && !unrelated && !metadata && error < 0.00001f,
+              "Held vertices agree with a full GPU solve while unrelated bytes and metadata stay exact");
+        std::vector<f64> times;
+        bool live = true;
+        for (u32 i = 1; i <= 24; ++i) {
+            const f64 t = Clock::nowMs();
+            live &= move(static_cast<f32>(i));
+            frame();
+            times.push_back(Clock::nowMs() - t);
+        }
+        std::sort(times.begin(), times.end());
+        CHECK(live && image != renderer.readbackColorRgbaSync(target), "Repeated resident solves change visible pixels");
+        std::printf("  Resident %s 384 cells: %u/%zu aliases, changed=%u other=%u metadata=%u error=%.9g m, first=%.3f ms, 24 moves to submit median=%.3f p95=%.3f ms\n",
+                    mode == SplinePatchMode::Cad ? "CAD" : "Organic", preview.drag.plan.aliasCount, resident.vertices.size(),
+                    modified, unrelated, metadata, error, firstMs, times[12], times[22]);
+        if (retained) std::printf("  Incidence and evaluator rows %zu bytes\n", retained->bytes());
+        retained.reset();
+        gizmo.cancelSplineDrag(scene, &sel);
+        CHECK(!hold() && !meshesDirty && scene.undoDepth() == depth, "Cancel drops preview without history");
+        // The editor settles generators before packing the next instance.
+        // This also restores the mesh-local sphere in the rebased frame.
+        CHECK(scene.evaluateCadGenerators(assets.canonical, rebuilt, evaluate), "Settle after cancellation");
+        frame();
+        CHECK(!std::memcmp(read(), resident.vertices.data(), size), "Cancel restores the exact resident buffer");
+        CHECK(image == renderer.readbackColorRgbaSync(target), "Cancel restores the original image");
+        CHECK(start() && move(9) && move(0) && !gizmo.endSplineDrag(scene, sel) && !hold() &&
+              scene.undoDepth() == depth, "Returning to the starting point skips weld and history");
+        CHECK(scene.evaluateCadGenerators(assets.canonical, rebuilt, evaluate), "Settle return to start");
+        CHECK(start() && move(10), "Restart after cancel");
+        frame();
+        scene.markCadDirty();
+        CHECK(!hold() && !preview.active && !move(11), "An unrelated edit hands the gesture back to full evaluation");
+        const auto moved = scene.splineData(id)->cage.vertices.front().pos;
+        CHECK(gizmo.endSplineDrag(scene, sel) && !hold() && scene.undoDepth() == depth + 1 &&
+              scene.evaluateCadGenerators(assets.canonical, rebuilt, evaluate), "Commit with one history entry and a full solve");
+        frame();
+        dx12.waitIdle();
+        dx12.destroyBuffer(rb);
+        CHECK(scene.undo() && length(scene.splineData(id)->cage.vertices.front().pos - initial) < 1e-12 &&
+              scene.redo() && length(scene.splineData(id)->cage.vertices.front().pos - moved) < 1e-12,
+              "History restores authored control positions");
+        std::vector<u8> bytes;
+        hash::HashDocument doc{};
+        CHECK(hash::exportSceneToHash(scene, assets.canonical, bytes) && hash::decodeHashBytes(bytes, doc) &&
+              doc.objects.size() == 1 && doc.objects[0].spline && doc.objects[0].spline->data &&
+              length(doc.objects[0].spline->data->vertices.front().pos - moved * 1000.0) < 1e-6,
+              "Reopen keeps the authored position in millimetres");
+    }
+    target.destroy(dx12);
+    renderer.shutdown();
+}
+
 static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                                                     const std::filesystem::path& shaderDir,
                                                     const std::filesystem::path& repoRoot) {
@@ -2058,6 +2283,8 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
         }
     }
 
+    testResidentSplineDrag(jobs, dx12, shaderDir, gpuSpline, matSys);
+
     // 2b. Real heavy SplinePatch fixture (unique-patches.hash: 2,304 curved cells!) on DX12 Compute Queue
     const auto uniquePath = repoRoot / "tests/scenes/unique-patches.hash";
     if (requireFixture(uniquePath)) {
@@ -2073,6 +2300,55 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                       "DX12 ComputeQueue evaluated 2304 RMF-Ribbon cells directly into VRAM");
                 std::printf("  GPU RMF-Ribbon unique-patches.hash: %u cells -> %u verts, %u tris in %.3f ms (ComputeQueue, zero readback!)\n",
                             ref.cellCount, ref.vertexCount, ref.triangleCount, ref.lastGpuMs);
+                SceneStore scene;
+                EntityCreateDesc patch{};
+                patch.kind = EntityKind::SplinePatch;
+                const auto owner = scene.createEntity(patch);
+                EntityCreateDesc source{};
+                source.kind = EntityKind::Spline;
+                source.parent = owner;
+                source.local = Mat4d::translation({1.0, 0.25, -0.5});
+                source.splineData.cage = *obj.spline->data;
+                rescaleSplineCage(source.splineData.cage, 0.001);
+                const auto id = scene.createEntity(source);
+                scene.evaluateHierarchy(jobs);
+                std::vector<CanonicalMesh> meshes;
+                std::vector<u32> rebuilt;
+                const SceneStore::GpuSplinePatchFn solve = [&](const auto& cage, const auto& opts, auto& mesh) {
+                    return gpuSpline.evaluateCageOnGpu(cage, opts, 1.0f, mesh);
+                };
+                CHECK(scene.evaluateCadGenerators(meshes, rebuilt, solve) && rebuilt.size() == 1 &&
+                      scene.splinePreviewOwner(id, scene.cadGeneratorRevision()) == owner,
+                      "A translated direct source can use its parent's resident plan");
+                const auto* summary = scene.resolvedSplineSummary(owner);
+                const auto layout = summary ? summary->layout.lock() : nullptr;
+                CHECK(layout && layout->gpuCellCount == 2304, "Cache the actual 2304-cell layout");
+                if (layout && !rebuilt.empty()) {
+                    RmfRibbonDrag cold, warm;
+                    const auto& cage = source.splineData.cage;
+                    const auto toPatch = scene.objectRelativeFrame(id, owner);
+                    auto prepare = [&](RmfRibbonDrag& drag, const RmfRibbonLayout* saved) {
+                        return drag.begin(cage, std::array<u32, 1>{1200u}, toPatch, scene.splinePatchOptions(owner),
+                                          meshes[rebuilt[0]], saved) && drag.update(cage);
+                    };
+                    const f64 t0 = Clock::nowMs();
+                    CHECK(prepare(cold, nullptr), "Reconstruct the published layout after cache eviction");
+                    const f64 t1 = Clock::nowMs();
+                    CHECK(prepare(warm, layout.get()), "Prepare an incident solve using the published layout");
+                    const f64 t2 = Clock::nowMs();
+                    CHECK(warm.plan.cellCount == 4 && warm.plan.cellDefs == cold.plan.cellDefs &&
+                          warm.plan.aliasTasks == cold.plan.aliasTasks && warm.boundary.size() == cold.boundary.size() &&
+                          !std::memcmp(warm.boundary.data(), cold.boundary.data(), warm.boundary.size()*sizeof(Vec4f)),
+                          "Cached and reconstructed four-cell rows are identical");
+                    std::printf("  2304-cell gesture preparation cold=%.3f ms retained=%.3f ms bytes=%zu aliases=%u\n",
+                                t1 - t0, t2 - t1, layout->bytes(), warm.plan.aliasCount);
+                }
+                source.splineData.cage = makeTestCurvedCubeCage(.1f, .02f);
+                scene.createEntity(source);
+                scene.evaluateHierarchy(jobs);
+                CHECK(scene.evaluateCadGenerators(meshes, rebuilt, solve) &&
+                      !scene.splinePreviewOwner(id, scene.cadGeneratorRevision()).isValid(),
+                      "A multi-source surface must not be overwritten with one source's aliases");
                 break;
             }
         }
@@ -5376,6 +5652,9 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
         cSc.evaluateHierarchy(jobs);
         std::vector<u32> creb;
         CHECK(cSc.evaluateCadGenerators(cMeshes, creb), "Initial CAD eval builds SplinePatch and Boolean");
+        CHECK(cSc.splinePreviewOwner(spId, cSc.cadGeneratorRevision()) == spId &&
+              !cSc.splinePreviewOwner(spId, cSc.cadGeneratorRevision() - 1u).isValid(),
+              "Only a settled generator revision may lend its vertex ranges");
         const u32 boolMeshIdx = cSc.meshIndices()[cSc.toDense(boolId)];
         const u32 spMeshIdx   = cSc.meshIndices()[cSc.toDense(spId)];
         CHECK(boolMeshIdx != kInvalidU32 && spMeshIdx != kInvalidU32 && boolMeshIdx != spMeshIdx,
@@ -5395,6 +5674,8 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
               "Far camera lowers SplinePatch Auto-LOD scale");
         CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
               "Auto-LOD fast path rebuilds only the SplinePatch");
+        CHECK(!cSc.splinePreviewOwner(spId, cSc.cadGeneratorRevision()).isValid(),
+              "Reduced LOD does not lend full-detail ranges");
         cSc.updateLocalSphere(spId, cMeshes[spMeshIdx].sphere);
         CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
               "Subsequent evaluateCadGenerators after updateLocalSphere is a no-op (no infinite loop)");
@@ -10293,7 +10574,7 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             (void)targetId;
         }
 
-        // 8c. Multi-cell SplinePatch incident-cell update produces finite geometry and updated bounding sphere
+        // 8c. Settling a moved corner must recompute finite canonical geometry and exact bounds.
         {
             SplineCageData cage = makeTestCurvedCubeCage(1.0f, 0.25f);
             SplinePatchOptions opts{};
@@ -10304,15 +10585,13 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                   "Evaluate curved cube SplinePatch with triCellIds");
             const f32 origRadius = patchMesh.sphere.r;
             cage.vertices[0].pos = cage.vertices[0].pos + Vec3d{-3.0, -3.0, -3.0};
-            const u32 movedVert = 0u;
-            CHECK(evaluateSplinePatchIncidentCells(cage, opts, {&movedVert, 1}, patchMesh),
-                  "evaluateSplinePatchIncidentCells updates incident cells cleanly");
+            CHECK(evaluateSplinePatch(cage, opts, patchMesh), "Rebuild the committed patch from the moved cage");
             bool allFinite = !patchMesh.positions.empty();
             for (const Vec3f& p : patchMesh.positions) {
                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) { allFinite = false; break; }
             }
             CHECK(allFinite && patchMesh.sphere.r > origRadius + 1.0f,
-                  "Incident-cell update stays finite and expands bounding sphere for moved corner");
+                  "Canonical settlement stays finite and expands bounding sphere for moved corner");
         }
     }
 
@@ -27565,13 +27844,21 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                 SplineCageData pc3e = makeTestCurvedCubeCage(1.0f, 0.2f);
                                 SplinePatchOptions po3e{}; po3e.mode = SplinePatchMode::Organic; po3e.subdiv = 4u;
                                 CanonicalMesh pm3e{};
-                                const bool peOk3e = evaluateSplinePatch(pc3e, po3e, pm3e);
+                                RmfRibbonPlan full3e;
+                                po3e.coordScale = 1000.0;
+                                CHECK(buildRmfRibbonPlan(pc3e, po3e, full3e), "C-243 prepare Organic topology");
+                                pm3e.indices = full3e.indices;
+                                pm3e.positions.resize(full3e.aliasCount);
+                                pm3e.vertexEdgeFlags = full3e.aliasEdgeFlags;
                                 pm3e.triCurvatureMask.assign(pm3e.indices.size() / 3u, 1u);
-                                pc3e.vertices[0].pos.x -= 0.1;
+                                const auto masks3e = pm3e.triCurvatureMask;
                                 const u32 ch3e[1] = {0u};
-                                const bool piOk3e = peOk3e && evaluateSplinePatchIncidentCells(pc3e, po3e, ch3e, pm3e);
-                                CHECK(piOk3e && pm3e.triCurvatureMask.size() == pm3e.indices.size() / 3u,
-                                      "C-243 evaluateSplinePatchIncidentCells preserves triCurvatureMask");
+                                RmfRibbonDrag drag3e;
+                                const bool started3e = drag3e.begin(pc3e, ch3e, Mat4d::identity(), po3e, pm3e);
+                                pc3e.vertices[0].pos.x -= 0.1;
+                                CHECK(started3e && drag3e.update(pc3e) && pm3e.triCurvatureMask == masks3e &&
+                                      pm3e.indices == full3e.indices && drag3e.plan.cellCount == 3u,
+                                      "C-243 incident jobs keep triangle order and curvature masks");
 
                                 SceneStore vSc3e{};
                                 std::vector<CanonicalMesh> vMs3e;

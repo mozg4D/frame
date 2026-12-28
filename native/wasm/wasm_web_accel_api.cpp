@@ -2426,6 +2426,77 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_levels_v1(double* data, uint32_
     return rows;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_origin_v1(double* bounds) {
+    if (!readableRange(bounds, 6u, sizeof(double), alignof(double))) return 0;
+    for (int i = 0; i < 3; ++i)
+        if (!std::isfinite(bounds[i]) || !std::isfinite(bounds[i+3]) || bounds[i] > bounds[i+3]) return 0;
+    frame::Vec3d origin{};
+    if (!frame::fast_patch::controlOrigin({bounds[0], bounds[1], bounds[2]},
+                                          {bounds[3], bounds[4], bounds[5]}, origin)) return 0;
+    bounds[0] = origin.x;
+    bounds[1] = origin.y;
+    bounds[2] = origin.z;
+    return 1;
+}
+
+// Only touched rows cross the boundary. Read every row before reusing the
+// caller's scratch for edge/vertex/cell lists and vec4 evaluation ranges.
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t words,
+                                                        uint32_t capacity, uint32_t totalCells) {
+    using frame::fast_patch::IncidentJobs;
+    if (!words || words > capacity || words > IncidentJobs::capacity * (4u + 5u * 5u) ||
+        !readableRange(p, capacity, sizeof(uint32_t), alignof(uint32_t))) return 0;
+    IncidentJobs jobs;
+    for (uint32_t k = 0; k < words;) {
+        if (words - k < 4 || !jobs.addEdge(p[k], p[k+1], p[k+2])) return 0;
+        const uint32_t n = p[k+3];
+        k += 4;
+        if (n > (words - k) / 5u) return 0;
+        for (uint32_t j = 0; j < n; ++j, k += 5)
+            if (p[k] >= totalCells || !jobs.addCell(p[k], p[k+1], p[k+2], p[k+3], p[k+4])) return 0;
+    }
+    if (!jobs.partial(totalCells)) return 0;
+    const uint32_t size = 4 + jobs.edgeCount + jobs.vertexCount + jobs.cellCount + jobs.rangeCount * 4;
+    if (size > capacity) return 0;
+    p[0] = jobs.edgeCount;
+    p[1] = jobs.vertexCount;
+    p[2] = jobs.cellCount;
+    p[3] = jobs.aliasCount;
+    auto* q = std::copy_n(jobs.edges, jobs.edgeCount, p + 4);
+    q = std::copy_n(jobs.vertices, jobs.vertexCount, q);
+    q = std::copy_n(jobs.cells, jobs.cellCount, q);
+    std::copy_n(jobs.ranges, jobs.rangeCount * 4, q);
+    return size;
+}
+
+// p0, p3 and the two relative handles. kind 0 returns only the CAD
+// parameters for a live knot update, 1 and 2 return complete display samples.
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v1(const double* controls, double angle,
+                                                        uint32_t kind, uint32_t count,
+                                                        double* output, uint32_t capacity) {
+    using namespace frame::fast_patch;
+    static_assert(sizeof(EdgeArcSample) == 8 * sizeof(double));
+    const uint32_t stride = kind == 0 ? 1 : 8;
+    if (kind > 2 || (kind == 2 && count == 0) || !std::isfinite(angle) ||
+        !readableRange(controls, 12u, sizeof(double), alignof(double)) ||
+        !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
+    if (count && count >= capacity / stride) return count == UINT32_MAX ? 0 : count + 1;
+    const auto* pts = reinterpret_cast<const frame::Vec3d*>(controls);
+    for (uint32_t i = 0; i < 12; ++i) if (!std::isfinite(controls[i])) return 0;
+    if (!kind) {
+        std::vector<double> knots;
+        cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], angle, count, knots);
+        if (knots.size() <= capacity) std::copy(knots.begin(), knots.end(), output);
+        return static_cast<uint32_t>(knots.size());
+    }
+    std::vector<EdgeArcSample> samples;
+    if (kind == 1) cadEdgeSamples(pts[0], pts[1], pts[2], pts[3], angle, count, samples);
+    else organicEdgeSamples(pts[0], pts[1], pts[2], pts[3], count, samples);
+    if (samples.size() <= capacity / stride)
+        std::memcpy(output, samples.data(), samples.size() * sizeof(EdgeArcSample));
+    return static_cast<uint32_t>(samples.size());
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen) {
     setLastError("");
     frame::fast_patch::FastPatchCageInput cage;

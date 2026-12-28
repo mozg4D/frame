@@ -732,84 +732,121 @@ bool computeSplineSelectionFrame(const SplineCageData& cage,
 // Interactive Cage Mutations
 // =============================================================================
 
-void applySplineTransformDelta(SplineCageData& cage,
-                               const SplineSelection& sel,
-                               std::span<const Vec3d> beforeVertPositions,
-                               std::span<const HandlePair> beforeSegHandles,
-                               const Mat4d& localDelta,
-                               bool breakHandle) {
-    if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < cage.segments.size() &&
-        sel.activeHandle.segIdx < beforeSegHandles.size()) {
-        const u32 si = sel.activeHandle.segIdx;
-        const auto& s = cage.segments[si];
-        const u32 vi = sel.activeHandle.isStart ? s.a : s.b;
-        if (vi < cage.vertices.size() && vi < beforeVertPositions.size()) {
-            const Vec3d oldRel = sel.activeHandle.isStart ? beforeSegHandles[si].ha : beforeSegHandles[si].hb;
-            const Vec3d oldAbs = beforeVertPositions[vi] + oldRel;
-            const Vec3d newAbs = localDelta.transformPoint(oldAbs);
-            const Vec3d newRel = newAbs - cage.vertices[vi].pos;
-            if (breakHandle) {
-                // Mid-drag Ctrl/Shift break: keep sibling handles frozen at their CURRENT dragged state (never snap back!)
-                if (sel.activeHandle.isStart) cage.segments[si].ha = newRel;
-                else                          cage.segments[si].hb = newRel;
-            } else {
-                // Smooth coupled drag: restore from pre-drag baseline and apply coherent mirror / multi-branch star rotation!
-                for (size_t k = 0; k < std::min(cage.segments.size(), beforeSegHandles.size()); ++k) {
-                    cage.segments[k].ha = beforeSegHandles[k].ha;
-                    cage.segments[k].hb = beforeSegHandles[k].hb;
-                }
-                moveSplineHandle(cage, si, sel.activeHandle.isStart, newRel, true);
-            }
-        }
-        return;
+bool ControlDrag::bind(const SplineCageData& cage, const SplineSelection& sel) {
+    vertices.clear();
+    positions.clear();
+    ends.clear();
+    free.clear();
+    handle = sel.activeHandle;
+    if (handle.isValid()) {
+        if (handle.segIdx >= cage.segments.size()) return false;
+        const auto& e = cage.segments[handle.segIdx];
+        vertices.push_back(handle.isStart ? e.a : e.b);
+        for (size_t k = 0; k < cage.freeHandles.size(); ++k)
+            if (cage.freeHandles[k].vertex == vertices.front()) free.emplace_back(k, cage.freeHandles[k]);
+    } else {
+        vertices = sel.affectedVertices(cage);
     }
-
-    const auto verts = sel.affectedVertices(cage);
-    if (verts.empty()) return;
-
-    std::unordered_set<u32> vertSet(verts.begin(), verts.end());
-    for (u32 vi : verts) {
-        if (vi < cage.vertices.size() && vi < beforeVertPositions.size()) {
-            cage.vertices[vi].pos = localDelta.transformPoint(beforeVertPositions[vi]);
-        }
+    if (vertices.empty()) return false;
+    for (const u32 v : vertices) {
+        if (v >= cage.vertices.size()) return false;
+        positions.push_back(cage.vertices[v].pos);
     }
-    // Transform incident tangent handles by the linear 3x3 part of `localDelta`
-    for (size_t si = 0; si < std::min(cage.segments.size(), beforeSegHandles.size()); ++si) {
-        if (vertSet.contains(cage.segments[si].a)) {
-            cage.segments[si].ha = localDelta.transformVector(beforeSegHandles[si].ha);
-        }
-        if (vertSet.contains(cage.segments[si].b)) {
-            cage.segments[si].hb = localDelta.transformVector(beforeSegHandles[si].hb);
-        }
+    const auto selected = [&](u32 v) { return std::binary_search(vertices.begin(), vertices.end(), v); };
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        const auto& e = cage.segments[i];
+        if (selected(e.a)) ends.push_back({i, e.a, true, e.ha});
+        if (selected(e.b)) ends.push_back({i, e.b, false, e.hb});
     }
+    if (handle.isValid()) {
+        auto active = std::find_if(ends.begin(), ends.end(), [&](const End& e) {
+            return e.edge == handle.segIdx && e.start == handle.isStart;
+        });
+        if (active == ends.end()) return false;
+        std::iter_swap(active, ends.begin());
+    }
+    return true;
 }
 
-bool moveSplineHandle(SplineCageData& cage,
-                      u32 segIdx,
-                      bool isStart,
-                      Vec3d newRelHandle,
-                      bool mirrorOpposite) {
-    if (segIdx >= cage.segments.size()) return false;
-    auto& seg = cage.segments[segIdx];
-    const u32 vIdx = isStart ? seg.a : seg.b;
-    const Vec3d oldRelHandle = isStart ? seg.ha : seg.hb;
-    if (isStart) seg.ha = newRelHandle;
-    else         seg.hb = newRelHandle;
+bool ControlDrag::valid(const SplineCageData& cage) const {
+    if (vertices.empty() || positions.size() != vertices.size() || (handle.isValid() && ends.empty())) return false;
+    for (const u32 v : vertices) if (v >= cage.vertices.size()) return false;
+    for (const auto& e : ends) {
+        if (e.edge >= cage.segments.size()) return false;
+        const auto& seg = cage.segments[e.edge];
+        if ((e.start ? seg.a : seg.b) != e.anchor) return false;
+    }
+    for (const auto& [k, f] : free)
+        if (k >= cage.freeHandles.size() || cage.freeHandles[k].vertex != f.vertex) return false;
+    return true;
+}
 
-    if (mirrorOpposite) {
-        const spline_authoring::TangentCarry carry(oldRelHandle, newRelHandle, 0.001);
-        for (auto& edge : cage.segments) {
-            if (&edge == &seg) continue;
-            if (edge.a == vIdx) edge.ha = carry.apply(edge.ha);
-            if (edge.b == vIdx) edge.hb = carry.apply(edge.hb);
+bool ControlDrag::relatch(const SplineCageData& cage) {
+    if (!handle.isValid() || !valid(cage)) return false;
+    for (auto& e : ends) e.value = e.start ? cage.segments[e.edge].ha : cage.segments[e.edge].hb;
+    for (auto& [k, f] : free) f = cage.freeHandles[k];
+    return true;
+}
+
+bool ControlDrag::setHandle(SplineCageData& cage, Vec3d value, bool breakHandle) const {
+    if (!handle.isValid() || !valid(cage)) return false;
+    auto& seg = cage.segments[handle.segIdx];
+    (handle.isStart ? seg.ha : seg.hb) = value;
+    if (!breakHandle) {
+        const spline_authoring::TangentCarry carry(ends.front().value, value, 0.001);
+        for (const auto& e : ends) {
+            if (e.edge == handle.segIdx) continue;
+            auto& sibling = cage.segments[e.edge];
+            (e.start ? sibling.ha : sibling.hb) = carry.apply(e.value);
         }
-        for (auto& free : cage.freeHandles) {
-            if (free.vertex != vIdx) continue;
-            free.in = carry.apply(free.in);
-            free.out = carry.apply(free.out);
+        for (const auto& [k, f] : free) {
+            cage.freeHandles[k].in = carry.apply(f.in);
+            cage.freeHandles[k].out = carry.apply(f.out);
         }
     }
     return true;
+}
+
+bool ControlDrag::apply(SplineCageData& cage, const Mat4d& delta, bool breakHandle) const {
+    if (handle.isValid()) {
+        if (ends.empty() || positions.empty()) return false;
+        const Vec3d offset = delta.transformPoint(positions.front()) - positions.front();
+        return setHandle(cage, delta.transformVector(ends.front().value) + offset, breakHandle);
+    }
+    if (!valid(cage)) return false;
+    for (size_t i = 0; i < vertices.size(); ++i)
+        cage.vertices[vertices[i]].pos = delta.transformPoint(positions[i]);
+    for (const auto& e : ends) {
+        auto& seg = cage.segments[e.edge];
+        (e.start ? seg.ha : seg.hb) = delta.transformVector(e.value);
+    }
+    return true;
+}
+
+bool ControlDrag::unchanged(const SplineCageData& cage, const SplineCageData& original) const {
+    if (!valid(cage) || !valid(original)) return false;
+    const auto same = [](Vec3d a, Vec3d b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    for (const u32 v : vertices)
+        if (!same(cage.vertices[v].pos, original.vertices[v].pos)) return false;
+    for (const auto& e : ends) {
+        const auto& a = cage.segments[e.edge];
+        const auto& b = original.segments[e.edge];
+        if (!same(e.start ? a.ha : a.hb, e.start ? b.ha : b.hb) ||
+            a.hasSoft != b.hasSoft || a.soft != b.soft) return false;
+    }
+    for (const auto& [k, f] : free) {
+        const auto& a = cage.freeHandles[k];
+        const auto& b = original.freeHandles[k];
+        if (!same(a.in, b.in) || !same(a.out, b.out)) return false;
+    }
+    return true;
+}
+
+bool moveSplineHandle(SplineCageData& cage, u32 segIdx, bool isStart, Vec3d value, bool mirrorOpposite) {
+    SplineSelection sel;
+    sel.activeHandle = {segIdx, isStart};
+    ControlDrag drag;
+    return drag.bind(cage, sel) && drag.setHandle(cage, value, !mirrorOpposite);
 }
 
 bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx) {

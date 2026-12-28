@@ -231,7 +231,28 @@ bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositio
                               PlanarTriangulationStats* outStats = nullptr,
                               std::vector<Vec2d>* outFlatUv = nullptr);
 
+// Return an offset in the same unit as the Float64 control bounds.
+bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm = 1.0);
+
+// The first four arrays are the bounded uniform lists consumed by WebGPU.
+// DX12 compacts the same cell list into existing RMF/Organic inputs.
+struct IncidentJobs {
+    static constexpr u32 capacity = 256;
+    static constexpr u32 groupSize = 128;
+
+    u32 edgeCount = 0, vertexCount = 0, cellCount = 0, rangeCount = 0, aliasCount = 0;
+    u32 edges[capacity], vertices[capacity * 2], cells[capacity], ranges[capacity * 4];
+
+    bool addEdge(u32 edge, u32 a, u32 b);
+    bool addCell(u32 cell, u32 firstAlias, u32 firstCorner, u32 endAlias, u32 endCorner);
+    bool partial(u32 totalCells) const {
+        return edgeCount && cellCount && cellCount < totalCells && rangeCount && aliasCount;
+    }
+};
+
 void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT);
+void cadEdgeKnots(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<f64>& out);
+void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out);
 void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out);
 void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb, u32 n, std::vector<EdgeArcSample>& out);
 

@@ -171,6 +171,72 @@ struct SceneAssets {
     }
 };
 
+// The authoring cage belongs to the gesture. Only the resident vertex ranges
+// are temporary. Never skip another author's edit along with a preview step.
+struct SplineDragPreview {
+    RmfRibbonDrag drag;
+    EntityId source{}, owner{};
+    u32 mesh = kInvalidU32;
+    u64 revision = 0, structure = 0, transform = 0;
+    bool active = false, blocked = false, first = false, submit = false;
+
+    bool hold(SceneStore& scene, const SceneAssets& assets, render::VisBufRenderer& renderer,
+              EntityId current, const SplineCageData& before, std::span<const u32> affected,
+              std::optional<u64> step, bool allowed, bool& meshesDirty) {
+        const auto finish = [&]() {
+            if (active) {
+                if (!renderer.endSplinePreview(drag, assets.meshlets)) meshesDirty = true;
+                scene.markCadDirty();
+            }
+            *this = {};
+            blocked = current.isValid();
+            return false;
+        };
+        if (!current.isValid()) {
+            if (active || blocked) return finish();
+            return false;
+        }
+        const u64 next = scene.cadGeneratorRevision();
+        if (step && next == *step) step.reset();
+        if (blocked || (!active && !step)) return false;
+        if (!allowed || meshesDirty || !scene.isAlive(current) || (step && *step + 1 != next)) return finish();
+        if (active) {
+            if (source != current || !scene.isAlive(owner) || renderer.previewMesh() != mesh ||
+                scene.meshIndices()[scene.toDense(owner)] != mesh || structure != scene.structureRevision() ||
+                transform != scene.transformRevision() || revision != step.value_or(next)) return finish();
+            if (!step) return true;
+        } else {
+            owner = scene.splinePreviewOwner(current, *step);
+            if (!owner.isValid()) return finish();
+            source = current;
+            structure = scene.structureRevision();
+            transform = scene.transformRevision();
+            mesh = scene.meshIndices()[scene.toDense(owner)];
+            const auto relative = source == owner ? Mat4d::identity() : scene.objectRelativeFrame(source, owner);
+            const auto layout = scene.resolvedSplineSummary(owner)->layout.lock();
+            if (mesh >= assets.canonical.size() || mesh >= assets.meshlets.size() ||
+                !drag.begin(before, affected, relative, scene.splinePatchOptions(owner), assets.canonical[mesh], layout.get()))
+                return finish();
+        }
+        const auto* sd = scene.splineData(source);
+        if (!sd || !drag.update(sd->cage)) return finish();
+        if (!active) {
+            if (!renderer.beginSplinePreview(mesh, drag, assets.meshlets[mesh])) return finish();
+            first = active = true;
+        }
+        revision = next;
+        submit = true;
+        return true;
+    }
+
+    void draw(ID3D12GraphicsCommandList7* cmd, u32 frame, render::VisBufRenderer& renderer,
+              render::Dx12SplinePatchGenerator& generator) {
+        if (!submit) return;
+        renderer.drawSplinePreview(cmd, frame, generator, drag, first);
+        submit = first = false;
+    }
+};
+
 // Detached targets split at an integer pixel. The right and lower tiles
 // receive the remainder, including for pointer routing before a wheel tick.
 struct ViewportTile {

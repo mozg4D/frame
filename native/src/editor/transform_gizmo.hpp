@@ -159,6 +159,11 @@ public:
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
     bool      isSplineDragging() const { return dragging_ && splineDrag_; }
+    EntityId splineDragSource() const {
+        return isSplineDragging() && !dragPivotEdit_ && !splineTopologyMutated_ ? compOwnerId_ : EntityId::invalid();
+    }
+    const SplineCageData& splineDragOriginal() const { return splineBeforeData_.cage; }
+    std::span<const u32> splineDragVertices() const { return splineControls_.vertices; }
     bool      isUvProjectionDragging() const { return dragging_ && uvProjDrag_; }
     GizmoPart hoveredPart() const { return hoveredPart_; }
     GizmoPart activePart() const { return activePart_; }
@@ -590,8 +595,7 @@ private:
     EntityKind                           splineBeforeKind_ = EntityKind::Spline;
     std::optional<parametric::ParamSplineDesc> splineBeforeParamDesc_;
     spline_edit::SplineSelection         splineBeforeSel_{};
-    std::vector<Vec3d>                   splineBeforePos_;
-    std::vector<spline_edit::HandlePair> splineBeforeHandles_;
+    spline_edit::ControlDrag             splineControls_;
     std::unordered_set<u32>              splineExcludedVerts_;
     bool                                 splineTopologyMutated_ = false;
     bool                                 splineSingleVertex_    = false;
@@ -600,8 +604,6 @@ private:
     bool                                 splineHandleHasLatch_   = false;
     Mat4d                                splineHandleLastDelta_  = Mat4d::identity();
     Mat4d                                splineHandleLatchDeltaInv_ = Mat4d::identity();
-    std::vector<spline_edit::HandlePair> splineHandleLatchHandles_;
-    std::vector<std::pair<size_t, SplineFreeHandle>> splineHandleLatchFree_;
 
     // Interactive 3D Cubic UV Projection Box drag state
     bool  uvProjDrag_           = false;

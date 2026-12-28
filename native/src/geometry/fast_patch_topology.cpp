@@ -243,22 +243,68 @@ inline void edgeControlPoints(const FastPatchCageInput& cage, u32 eid, bool rev,
 
 } // temporary namespace close for public edge samplers
 
+bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm) {
+    offset = {};
+    const f64 magnitude = std::max({std::abs(lo.x), std::abs(lo.y), std::abs(lo.z),
+                                    std::abs(hi.x), std::abs(hi.y), std::abs(hi.z)});
+    const f64 span = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
+    // Preserve the relative accuracy of tiny parts. A wide assembly can pass
+    // that test while losing a millimetre at 10 km. Shift distant clusters
+    // outside the 128 m sector when this at least halves the largest coordinate.
+    if (magnitude * std::numeric_limits<f32>::epsilon() <= std::max(span, unitsPerMm * 1e-3) * 1e-4 &&
+        (magnitude <= 128000.0 * unitsPerMm || span >= magnitude)) return false;
+    offset = lo * 0.5 + hi * 0.5;
+    return true;
+}
+
+bool IncidentJobs::addEdge(u32 edge, u32 a, u32 b) {
+    if (std::find(edges, edges + edgeCount, edge) != edges + edgeCount) return true;
+    if (edgeCount == capacity) return false;
+    edges[edgeCount++] = edge;
+    for (const auto v : {a, b}) {
+        if (std::find(vertices, vertices + vertexCount, v) == vertices + vertexCount)
+            vertices[vertexCount++] = v;
+    }
+    return true;
+}
+
+bool IncidentJobs::addCell(u32 cell, u32 firstAlias, u32 firstCorner, u32 endAlias, u32 endCorner) {
+    if (std::find(cells, cells + cellCount, cell) != cells + cellCount) return true;
+    if (cellCount == capacity || endAlias < firstAlias || endCorner < firstCorner) return false;
+    const u32 aliases = endAlias - firstAlias, corners = endCorner - firstCorner;
+    const u32 size = std::max(aliases, corners);
+    if (!size || size > (capacity - rangeCount) * groupSize) return false;
+    cells[cellCount++] = cell;
+    aliasCount += aliases;
+    for (u32 j = 0; j < size; j += groupSize) {
+        auto* range = ranges + 4u * rangeCount++;
+        range[0] = firstAlias + j;
+        range[1] = j < aliases ? std::min(groupSize, aliases - j) : 0u;
+        range[2] = firstCorner + j;
+        range[3] = j < corners ? std::min(groupSize, corners - j) : 0u;
+    }
+    return true;
+}
+
+static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e) {
+    return e.hasApproxAngle && e.approxAngle != 0.0 ? e.approxAngle : cage.approxAngle;
+}
+
 void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT) {
+    const auto& e = cage.edges[eid];
+    cadEdgeKnots(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, outT);
+}
+
+void cadEdgeKnots(Vec3d pa, Vec3d pb, Vec3d ha, Vec3d hb, f64 rawAngle, u32 count, std::vector<f64>& outT) {
     outT.clear();
-    const FastPatchEdgeInput& e = cage.edges[eid];
-    const Vec3d& pa = cage.vertices[e.a];
-    const Vec3d& pb = cage.vertices[e.b];
     std::vector<spline_sampling::AdaptiveBreak> breaks;
-    if (spline_sampling::isStraightCubic(pa, pb, e.ha, e.hb)) {
+    if (spline_sampling::isStraightCubic(pa, pb, ha, hb)) {
         breaks.push_back({0.0, 0u});
         breaks.push_back({1.0, 0u});
     } else {
-        const f64 rawAngle = (e.hasApproxAngle && e.approxAngle != 0.0)
-                                 ? e.approxAngle
-                                 : (cage.approxAngle != 0.0 ? cage.approxAngle : 10.0);
-        const f64 angle = std::max(1.0, jsRoundPos(rawAngle));
+        const f64 angle = std::max(1.0, jsRoundPos(rawAngle != 0.0 ? rawAngle : 10.0));
         const Vec3d d = vsub(pb, pa);
-        const Vec3d rel[4] = {{0.0, 0.0, 0.0}, e.ha, vadd(d, e.hb), d};
+        const Vec3d rel[4] = {{0.0, 0.0, 0.0}, ha, vadd(d, hb), d};
         spline_sampling::adaptiveCubicBreaks(rel, angle, breaks);
         if (breaks.size() < 2) {
             breaks.clear();
@@ -286,11 +332,15 @@ void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vecto
 }
 
 void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out) {
+    const auto& e = cage.edges[eid];
+    cadEdgeSamples(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, out);
+}
+
+void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out) {
     out.clear();
-    Vec3d cp[4];
-    segmentPointsRaw(cage, eid, cp);
+    const Vec3d cp[4] = {a, vadd(a, ha), vadd(b, hb), b};
     std::vector<f64> knots;
-    cadEdgeKnots(cage, eid, count, knots);
+    cadEdgeKnots(a, b, ha, hb, angle, count, knots);
     out.reserve(knots.size());
     for (f64 t : knots) {
         out.push_back({t, t, spline_sampling::cubicPoint(cp, t), spline_sampling::cubicDerivative(cp, t)});
