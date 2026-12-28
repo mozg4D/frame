@@ -2123,6 +2123,15 @@ int main(int argc, char** argv) {
     bool                         morphSolveDragActive = false;
     EntityId                     morphSolveDragOwner  = EntityId::invalid();
     MorphTag                     morphSolveDragBefore{};
+    auto solveDraggedPolygon = [&](EntityId owner, u32 meshIndex) {
+        const EntityId id = scene.resolveMorphOwner(owner);
+        auto* tag = id.isValid() ? scene.morphTag(id) : nullptr;
+        if (tag && gizmo.solveComponentDrag(assets.canonical[meshIndex], compTopo, *tag,
+                                            morphSolveDragActive ? nullptr : &morphSolveDragBefore)) {
+            morphSolveDragActive = true;
+            morphSolveDragOwner = id;
+        }
+    };
     // Bridge pre-selection & Line Cut polyline coalescing
     mesh_edit::ComponentSelection meshBridgePreSel{};
     bool                          meshBridgeHasPreSel       = false;
@@ -9815,26 +9824,8 @@ int main(int argc, char** argv) {
                 if (outPkOpt) *outPkOpt = tmpPk;
                 if (outMeshWorldOpt) *outMeshWorldOpt = meshW;
                 if (outHasMeshHitOpt) *outHasMeshHitOpt = hasMesh;
-
-                Vec3d splineW{};
-                f32   splineD = 1e30f;
-                const bool hasSpline = pickVisibleSplineWorldPoint(
-                    scene, panes[paneIdx].cam, pwP, phP, lxP, lyP, uiState.effUiScale, splineW, &splineD);
-
-                const Vec3d* bestHit = nullptr;
-                Vec3d chosenHit{};
-                if (hasMesh && hasSpline) {
-                    chosenHit = (meshD > 0.0f && meshD <= splineD) ? meshW : splineW;
-                    bestHit   = &chosenHit;
-                } else if (hasMesh) {
-                    chosenHit = meshW;
-                    bestHit   = &chosenHit;
-                } else if (hasSpline) {
-                    chosenHit = splineW;
-                    bestHit   = &chosenHit;
-                }
-                return panes[paneIdx].cam.resolveNavigationAnchor(
-                    lxP, lyP, pwP, phP, bestHit, scene.count() > 0u, &outFromSurface);
+                return panes[paneIdx].cam.resolveSceneAnchor(scene, lxP, lyP, pwP, phP, uiState.effUiScale,
+                                                             hasMesh ? &meshW : nullptr, outFromSurface);
             };
 
             // Non-blocking async surface hit for live gizmo snap / hover (zero stalls!)
@@ -10299,31 +10290,7 @@ int main(int argc, char** argv) {
                     if (in.leftDown) {
                         const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
                         if (gizmo.updateComponentDrag(scene, assets.canonical[mi], compTopo, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc)) {
-                            const EntityId mOwn = scene.resolveMorphOwner(ow);
-                            if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
-                                mt && mt->enabled && !mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
-                                if (!morphSolveDragActive) {
-                                    morphSolveDragActive = true;
-                                    morphSolveDragOwner  = mOwn;
-                                    morphSolveDragBefore = *mt;
-                                }
-                                std::vector<std::pair<u32, Vec3f>> tgts;
-                                const auto aff = compSel.affectedLogicalVertices(assets.canonical[mi], compTopo, editMode);
-                                for (u32 lv : aff) {
-                                    if (lv < compTopo.logicalToAliases.size()) {
-                                        for (u32 vi : compTopo.logicalToAliases[lv]) {
-                                            if (vi < assets.canonical[mi].positions.size()) {
-                                                tgts.push_back({vi, assets.canonical[mi].positions[vi]});
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!tgts.empty() && mt->solveWeightsFromTargets(tgts)) {
-                                    mt->evaluatePolygon(assets.canonical[mi]);
-                                    assets.canonical[mi].computeCreaseNormals();
-                                    assets.canonical[mi].recomputeBounds();
-                                }
-                            }
+                            solveDraggedPolygon(ow, mi);
                             const u32 rebMi = mi;
                             updateDeformedMeshesFast({&rebMi, 1});
                             compTopoDirty = true;
@@ -11840,7 +11807,7 @@ int main(int argc, char** argv) {
                             f32 spDepth = 1e30f;
                             EntityId spEntity = EntityId::invalid();
                             const bool hasSpHit = pickVisibleSplineWorldPoint(
-                                scene, activeCam, pw, ph, lx, ly, uiState.effUiScale, spW, &spDepth, &spEntity);
+                                scene, activeCam, pw, ph, lx, ly, uiState.effUiScale, SplinePick::Object, spW, &spDepth, &spEntity);
                             EntityId resolved = EntityId::invalid();
                             ActiveSymmetryOccurrence resolvedSymOcc{};
                             const u32 spSlot = spEntity.isValid() ? scene.toDense(spEntity) : kInvalidU32;
@@ -12001,7 +11968,6 @@ int main(int argc, char** argv) {
                 render::PickResultCpu dPk{};
                 bool hasMesh = false;
                 Vec3d meshW{};
-                f32   meshD = -1.0f;
                 auto& dTargets = dw.panes[dw.activePaneIdx].targets;
                 if (allowSync && dTargets.visBufValid && dTargets.width > 0 && dTargets.height > 0 && renderer.uploadedInstanceCount() > 0u) {
                     const u32 dcx = static_cast<u32>(std::clamp(dlx, 0.0f, static_cast<f32>(dTargets.width - 1u)));
@@ -12009,28 +11975,11 @@ int main(int argc, char** argv) {
                     if (renderer.pickPixelSync(dTargets, dCam, renderer.uploadedInstanceCount(), dcx, dcy, dPk) && dPk.hitValid != 0u) {
                         const Vec3d pickCamPos = dTargets.visBufCamPoseValid ? dTargets.visBufCamPosWorld : dCam.positionWorld();
                         meshW   = pickCamPos + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
-                        Vec2f tmpPx{};
-                        if (!dCam.projectWorldToScreen(meshW, paneW, paneH, tmpPx, &meshD)) meshD = -1.0f;
                         hasMesh = true;
                     }
                 }
                 if (outPkOpt) *outPkOpt = dPk;
-                Vec3d splineW{};
-                f32   splineD = 1e30f;
-                const bool hasSpline = pickVisibleSplineWorldPoint(scene, dCam, paneW, paneH, dlx, dly, dUiScale, splineW, &splineD);
-                const Vec3d* bestHit = nullptr;
-                Vec3d chosen{};
-                if (hasMesh && hasSpline) {
-                    chosen  = (meshD > 0.0f && meshD <= splineD) ? meshW : splineW;
-                    bestHit = &chosen;
-                } else if (hasMesh) {
-                    chosen  = meshW;
-                    bestHit = &chosen;
-                } else if (hasSpline) {
-                    chosen  = splineW;
-                    bestHit = &chosen;
-                }
-                return dCam.resolveNavigationAnchor(dlx, dly, paneW, paneH, bestHit, scene.count() > 0u, &outFromSurf);
+                return dCam.resolveSceneAnchor(scene, dlx, dly, paneW, paneH, dUiScale, hasMesh ? &meshW : nullptr, outFromSurf);
             };
 
             if (din.middleJustPressed) {
@@ -12165,31 +12114,7 @@ int main(int argc, char** argv) {
                 if (dHasCompTarget) {
                     if (din.leftDown) {
                         if (gizmo.updateComponentDrag(scene, assets.canonical[dCompMeshIdx], compTopo, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc)) {
-                            const EntityId mOwn = scene.resolveMorphOwner(dCompOwner);
-                            if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
-                                mt && mt->enabled && !mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
-                                if (!morphSolveDragActive) {
-                                    morphSolveDragActive = true;
-                                    morphSolveDragOwner  = mOwn;
-                                    morphSolveDragBefore = *mt;
-                                }
-                                std::vector<std::pair<u32, Vec3f>> tgts;
-                                const auto aff = compSel.affectedLogicalVertices(assets.canonical[dCompMeshIdx], compTopo, editMode);
-                                for (u32 lv : aff) {
-                                    if (lv < compTopo.logicalToAliases.size()) {
-                                        for (u32 vi : compTopo.logicalToAliases[lv]) {
-                                            if (vi < assets.canonical[dCompMeshIdx].positions.size()) {
-                                                tgts.push_back({vi, assets.canonical[dCompMeshIdx].positions[vi]});
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!tgts.empty() && mt->solveWeightsFromTargets(tgts)) {
-                                    mt->evaluatePolygon(assets.canonical[dCompMeshIdx]);
-                                    assets.canonical[dCompMeshIdx].computeCreaseNormals();
-                                    assets.canonical[dCompMeshIdx].recomputeBounds();
-                                }
-                            }
+                            solveDraggedPolygon(dCompOwner, dCompMeshIdx);
                             const u32 rebMi = dCompMeshIdx;
                             updateDeformedMeshesFast({&rebMi, 1});
                             compTopoDirty = true;
@@ -12929,7 +12854,7 @@ int main(int argc, char** argv) {
                         f32 dSpDepth = 1e30f;
                         EntityId dSpEntity = EntityId::invalid();
                         const bool hasDSpHit = pickVisibleSplineWorldPoint(
-                            scene, dCam, paneW, paneH, dlx, dly, dUiScale, dSpW, &dSpDepth, &dSpEntity);
+                            scene, dCam, paneW, paneH, dlx, dly, dUiScale, SplinePick::Object, dSpW, &dSpDepth, &dSpEntity);
                         EntityId resolved = EntityId::invalid();
                         ActiveSymmetryOccurrence dResolvedSymOcc{};
                         const u32 dSpSlot = dSpEntity.isValid() ? scene.toDense(dSpEntity) : kInvalidU32;

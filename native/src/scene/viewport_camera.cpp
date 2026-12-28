@@ -1,4 +1,6 @@
 #include "scene/viewport_camera.hpp"
+#include "scene/scene_store.hpp"
+#include "geometry/spline_edit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -302,6 +304,133 @@ void ViewportCamera::resetSurfaceMemory() {
     hasRememberedSurface_ = false;
     rememberedSurface_    = {0.0, 0.0, 0.0};
     rememberedDepth_      = distance_;
+}
+
+// Detects whether a Spline/ParamSpline is a direct child consumed by an enabled CAD generator
+// (SplinePatch/Extrude/Lathe/Sweep) that currently has a built mesh.
+bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected) {
+    const auto& kinds   = scene.kinds();
+    const auto& flags   = scene.flags();
+    const auto& parents = scene.parentSlots();
+    const u32 p = parents[slot];
+    if (p == kInvalidU32) return false;
+    const EntityKind pk = kinds[p];
+    if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+        pk == EntityKind::Lathe || pk == EntityKind::Sweep) {
+        if ((flags[p] & kEntityEnabled) != 0u && scene.meshIndices()[p] != kInvalidU32) {
+            if (allowWhenGeneratorSelected && (flags[p] & kEntitySelected) != 0u) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pickVisibleSplineWorldPoint(const SceneStore& scene,
+                                 const ViewportCamera& cam,
+                                 u32 viewW,
+                                 u32 viewH,
+                                 f32 lx,
+                                 f32 ly,
+                                 f32 uiScale,
+                                 SplinePick purpose,
+                                 Vec3d& outWorldPos,
+                                 f32* outViewDepth,
+                                 EntityId* outEntity) {
+    const bool navigation = purpose == SplinePick::Navigation;
+    const f32 maxDistPx = (navigation ? 8.0f : 12.0f) * std::max(uiScale, 1.0f);
+    f32 bestDistPx = maxDistPx;
+    f32 bestDepth  = 1e30f;
+    bool found     = false;
+    Vec3d bestW{};
+    EntityId bestEntity = EntityId::invalid();
+
+    // Navigation chooses the frontmost curve within the aperture. Selection
+    // keeps the existing distance preference and its larger hit radius.
+    const auto accept = [&](f32 d, f32 depth) {
+        if (navigation) return d <= maxDistPx && depth > 0 && (!found || depth < bestDepth);
+        return d <= bestDistPx && (!found || depth < bestDepth - 1e-4f || d < bestDistPx - 0.5f);
+    };
+    const auto& kinds = scene.kinds();
+    const auto& ids   = scene.entityIds();
+    const auto& ws    = scene.worldTransforms();
+    for (u32 i : scene.splineSlots()) {
+        if (!scene.isSlotVisibleEffective(i)) continue;
+        const EntityKind k = kinds[i];
+        const SplineNodeData* sd = scene.splineData(ids[i]);
+        if (!sd || sd->cage.vertices.empty()) continue;
+        const bool isPatch = (k == EntityKind::SplinePatch) || sd->isSurfacePatch;
+        if (!isPatch && (scene.flags()[i] & kEntitySelected) == 0u && isConsumedGeneratorChildSpline(scene, i, false)) {
+            continue;
+        }
+        const Mat4d& w = ws[i];
+
+        for (const auto& v : sd->cage.vertices) {
+            const Vec3d wp = w.transformPoint(v.pos);
+            Vec2f px{}; f32 depth = 0.0f;
+            if (!cam.projectWorldToScreen(wp, viewW, viewH, px, &depth)) continue;
+            const f32 d = std::hypot(px.x - lx, px.y - ly);
+            if (accept(d, depth)) {
+                bestDistPx = d;
+                bestDepth  = depth;
+                bestW      = wp;
+                bestEntity = ids[i];
+                found      = true;
+            }
+        }
+        constexpr int kSteps = 12;
+        for (const auto& seg : sd->cage.segments) {
+            if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
+            const Vec3d& pa = sd->cage.vertices[seg.a].pos;
+            const Vec3d& pb = sd->cage.vertices[seg.b].pos;
+            Vec3d prevW = w.transformPoint(pa);
+            Vec2f prevPx{}; f32 prevD = 0.0f;
+            bool prevOk = cam.projectWorldToScreen(prevW, viewW, viewH, prevPx, &prevD);
+            for (int s = 1; s <= kSteps; ++s) {
+                const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
+                const Vec3d curW = w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t));
+                Vec2f curPx{}; f32 curD = 0.0f;
+                const bool curOk = cam.projectWorldToScreen(curW, viewW, viewH, curPx, &curD);
+                if (prevOk && curOk) {
+                    const f32 abx = curPx.x - prevPx.x;
+                    const f32 aby = curPx.y - prevPx.y;
+                    const f32 l2  = abx * abx + aby * aby;
+                    const f32 u   = l2 > 1e-6f ? std::clamp(((lx - prevPx.x) * abx + (ly - prevPx.y) * aby) / l2, 0.0f, 1.0f) : 0.0f;
+                    const f32 qx  = prevPx.x + abx * u;
+                    const f32 qy  = prevPx.y + aby * u;
+                    const f32 d   = std::hypot(lx - qx, ly - qy);
+                    if (d <= (navigation ? maxDistPx : bestDistPx)) {
+                        const f64 local = cam.isOrtho() ? u : projectedChordParameter(u, prevD, curD);
+                        const f32 depth = static_cast<f32>(std::lerp(f64(prevD), f64(curD), local));
+                        if (local >= 0.0 && accept(d, depth)) {
+                            bestDistPx = d;
+                            bestDepth  = depth;
+                            bestW      = prevW + (curW - prevW) * local;
+                            bestEntity = ids[i];
+                            found      = true;
+                        }
+                    }
+                }
+                prevW = curW; prevPx = curPx; prevD = curD; prevOk = curOk;
+            }
+        }
+    }
+    if (found) {
+        outWorldPos = bestW;
+        if (outViewDepth) *outViewDepth = bestDepth;
+        if (outEntity) *outEntity = bestEntity;
+    }
+    return found;
+}
+
+Vec3d ViewportCamera::resolveSceneAnchor(const SceneStore& scene, f32 px, f32 py, u32 viewW, u32 viewH,
+                                         f32 uiScale, const Vec3d* meshHit, bool& fromSurface) const {
+    Vec3d curve{};
+    f32 depth{};
+    if (pickVisibleSplineWorldPoint(scene, *this, viewW, viewH, px, py, uiScale, SplinePick::Navigation, curve, &depth)) {
+        const f64 meshDepth = meshHit ? dot(*meshHit - positionWorld_, forward_) : -1.0;
+        if (!(meshDepth > 0.0 && meshDepth < depth)) meshHit = &curve;
+    }
+    return resolveNavigationAnchor(px, py, viewW, viewH, meshHit, scene.count() > 0u, &fromSurface);
 }
 
 Vec3d ViewportCamera::resolveNavigationAnchor(f32 px,

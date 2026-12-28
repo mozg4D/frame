@@ -1204,77 +1204,10 @@ void importAuthorDataEnvelope(const FrameValue& value, Guid128 owner, SceneStore
     }
 }
 
-// Transient import layout lives beside opaque authoring, never in exported
-// HASH. It records only shading-alias provenance, not another polygon scene.
+// Owner-specific tag and material identities live beside opaque authoring.
+// Polygon row identity travels with the mesh, including through Undo.
 constexpr std::string_view kImportLayout = "__frameHashImportLayout";
 constexpr std::string_view kOpaqueAuthoring = "__frameHashOpaqueAuthoring";
-
-u64 meshTopologySignature(size_t vertexCount, std::span<const u32> indices) {
-    u64 h = 1469598103934665603ull;
-    auto mix = [&](u64 value) { h ^= value; h *= 1099511628211ull; };
-    mix(vertexCount);
-    mix(indices.size());
-    for (u32 index : indices) mix(index);
-    return h;
-}
-
-u64 meshTopologySignature(const CanonicalMesh& mesh) {
-    return meshTopologySignature(mesh.positions.size(), mesh.indices);
-}
-
-// Keep one row per authored index, including unreferenced vertices. Only
-// extra shading rows need a source ID in the returned list.
-std::vector<u32> restoreImportedMeshRows(CanonicalMesh& cm,
-                                         const std::vector<u32>& authoredIndices,
-                                         std::vector<Vec3f> orderedPositions) {
-    const size_t vc = orderedPositions.size();
-    if (cm.positions.size() == vc && cm.indices == authoredIndices) return {};
-    std::vector<u32> splitSources;
-    // Visit corners in authored order for each source. A high-valence
-    // vertex can have a separate shading row at every incident face.
-    std::vector<u32> first(vc, kInvalidU32), next(cm.indices.size());
-    for (size_t i = cm.indices.size(); i-- > 0;) {
-        auto& head = first[authoredIndices[i]];
-        next[i] = head;
-        head = static_cast<u32>(i);
-    }
-    std::vector<u32> remap(cm.positions.size(), kInvalidU32);
-    const size_t rowCount = std::max(vc, cm.positions.size());
-    orderedPositions.reserve(rowCount);
-    std::vector<Vec3f> orderedNormals;
-    orderedNormals.reserve(rowCount);
-    orderedNormals.resize(vc, Vec3f{0.0f, 1.0f, 0.0f});
-    std::vector<Vec2f> orderedUvs;
-    if (!cm.uvs.empty()) {
-        orderedUvs.reserve(rowCount);
-        orderedUvs.resize(vc);
-    }
-    splitSources.reserve(rowCount - vc);
-    for (u32 source = 0; source < vc; ++source) {
-        for (u32 i = first[source]; i != kInvalidU32; i = next[i]) {
-            const u32 old = cm.indices[i];
-            u32& mapped = remap[old];
-            // The mapping itself identifies rows already seen for this source.
-            if (mapped != kInvalidU32 && (mapped < vc ? mapped : splitSources[mapped - vc]) == source) continue;
-            if (i == first[source]) {
-                mapped = source;
-                orderedNormals[source] = cm.normals[old];
-                if (!orderedUvs.empty()) orderedUvs[source] = cm.uvs[old];
-            } else {
-                mapped = static_cast<u32>(orderedPositions.size());
-                orderedPositions.push_back(cm.positions[old]);
-                orderedNormals.push_back(cm.normals[old]);
-                if (!orderedUvs.empty()) orderedUvs.push_back(cm.uvs[old]);
-                splitSources.push_back(source);
-            }
-        }
-    }
-    for (u32& index : cm.indices) index = remap[index];
-    cm.positions = std::move(orderedPositions);
-    cm.normals = std::move(orderedNormals);
-    if (!orderedUvs.empty()) cm.uvs = std::move(orderedUvs);
-    return splitSources;
-}
 
 FrameValue* unwrapOpaqueAuthoring(FrameValue& value) {
     for (auto& [key, child] : value.objectVal) {
@@ -1729,12 +1662,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
 
-    struct ImportedAliasRecord {
-        u32              meshIndex = kInvalidU32;
-        size_t           sourceCount = 0;
-        std::vector<u32> aliasToSource;
-    };
-    std::unordered_map<Guid128, ImportedAliasRecord, Guid128Hash> importedMeshAliasesByEntityGuid;
+    std::unordered_map<Guid128, u32, Guid128Hash> importedPointMeshes;
     const auto* pointTracks = doc.globalParameters ? doc.globalParameters->findKey("pointTracks") : nullptr;
     const bool needPointAliases = !scene.animation().pointTracks().empty() ||
                                   (pointTracks && pointTracks->kind == FrameValue::Kind::Array && !pointTracks->arrayVal.empty());
@@ -1746,15 +1674,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
         u32 meshIdx = kInvalidU32;
         u32 baseMatId = kInvalidU32;
         BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 0.0f};
-        // Authored rows, including isolated ones, stay at their own indices.
-        // Only additional shading rows need an explicit source.
-        size_t importedVertexCount = 0;
-        std::vector<u32> splitSources;
-        const auto forEachImportedAlias = [&](auto&& emit) {
-            for (u32 source = 0; source < importedVertexCount; ++source) emit(source, source);
-            for (size_t i = 0; i < splitSources.size(); ++i)
-                emit(splitSources[i], static_cast<u32>(importedVertexCount + i));
-        };
         bool hasQuadPatch = false;
         if (obj.parameters) {
             if (const auto* tags = obj.parameters->findKey("tags"); tags && tags->kind == FrameValue::Kind::Array) {
@@ -1784,26 +1703,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
             }
 
-            std::vector<Vec2f> cornerUvs;
-            const size_t triCount = cm.indices.size() / 3;
-            if (obj.uv.size() == triCount * 6 && triCount > 0) {
-                cornerUvs.resize(triCount * 3);
-                for (size_t c = 0; c < triCount * 3; ++c) {
-                    cornerUvs[c] = {obj.uv[c * 2 + 0], obj.uv[c * 2 + 1]};
-                }
-            }
-
             applyMaterialMasksToMesh(cm, effTags, baseMatId);
             // QuadPatch consumes authored topology. Splitting it for shading
             // before the non-destructive generator changes its source mesh.
-            importedVertexCount = vc;
-            if (hasQuadPatch && cornerUvs.empty()) {
+            cm.captureSourceRows();
+            if (hasQuadPatch && obj.uv.size() != (cm.indices.size() / 3) * 6) {
                 cm.computeSmoothNormals();
             } else {
-                // Reuse this snapshot for the ordered output, including unreferenced vertices.
-                std::vector<Vec3f> orderedPositions = cm.positions;
-                cm.computeCreaseNormals(cornerUvs);
-                splitSources = restoreImportedMeshRows(cm, obj.indices, std::move(orderedPositions));
+                cm.computeCreaseNormalsPreservingRows(obj.uv);
             }
             // Canonical web K::projection (12 Float64s in mm): local Cubic UV projection box matrix!
             // Keep hasAuthoredUv untouched so non-unwrapped meshes stay in GPU cubic projection mode.
@@ -2457,10 +2364,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             mt.restCage = std::move(rc);
                         } else if (!mt.isSplineDomain && meshIdx < outMeshes.size()) {
                             mt.capturePolygonRest(outMeshes[meshIdx]);
-                            mt.polygonLogicalAliases.assign(importedVertexCount, {});
-                            forEachImportedAlias([&](u32 source, u32 alias) {
-                                mt.polygonLogicalAliases[source].push_back(alias);
-                            });
+                            const auto& rows = outMeshes[meshIdx].sourceRows;
+                            mt.polygonLogicalAliases.resize(rows.count);
+                            for (u32 v = 0; v < rows.count + rows.extra.size(); ++v)
+                                mt.polygonLogicalAliases[rows.source(v)].push_back(v);
                         } else if (mt.isSplineDomain) {
                             if (const auto* sd = scene.splineData(eid)) mt.captureSplineRest(sd->cage);
                         }
@@ -3201,31 +3108,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 FrameValue value{}; value.kind = FrameValue::Kind::String; value.strVal = std::to_string(appearance);
                 layout.objectVal.emplace_back("unboundAppearance", std::move(value));
             }
-            if (importedVertexCount && meshIdx < outMeshes.size()) {
-                const auto& mesh = outMeshes[meshIdx];
-                FrameValue count{}; count.kind = FrameValue::Kind::Int; count.intVal = static_cast<i64>(importedVertexCount);
-                FrameValue signature{}; signature.kind = FrameValue::Kind::String; signature.strVal = std::to_string(meshTopologySignature(mesh));
-                FrameValue map{}; map.kind = FrameValue::Kind::TypedBytes; map.typedVal.arrayKind = 4u;
-                // Fill the layout bytes directly. Only point animation needs a second
-                // typed view after all owners have been created and remapped.
-                auto& bytes = map.typedVal.bytes;
-                bytes.assign(mesh.positions.size() * sizeof(u32), 0xffu);
-                forEachImportedAlias([&](u32 source, u32 alias) {
-                    if (alias < mesh.positions.size()) std::memcpy(bytes.data() + alias * sizeof(u32), &source, sizeof(source));
-                });
-                if (needPointAliases) {
-                    auto& binding = importedMeshAliasesByEntityGuid[desc.guid];
-                    binding.meshIndex = meshIdx;
-                    binding.sourceCount = importedVertexCount;
-                    binding.aliasToSource.resize(mesh.positions.size());
-                    if (!bytes.empty()) std::memcpy(binding.aliasToSource.data(), bytes.data(), bytes.size());
-                }
-                layout.objectVal.emplace_back("count", std::move(count));
-                layout.objectVal.emplace_back("topology", std::move(signature));
-                layout.objectVal.emplace_back("aliases", std::move(map));
-            }
-            // Avoid adding an allocation to owners with neither opaque data nor
-            // imported polygon aliases.
+            if (needPointAliases && meshIdx < outMeshes.size() && outMeshes[meshIdx].sourceRows.count)
+                importedPointMeshes.emplace(desc.guid, meshIdx);
             if (!layout.objectVal.empty() || !opaque.objectVal.empty()) {
                 wrapper.objectVal.emplace_back(std::string(kImportLayout), std::move(layout));
                 wrapper.objectVal.emplace_back(std::string(kOpaqueAuthoring), std::move(opaque));
@@ -3719,17 +3603,18 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
     // Restore exact shading-alias -> logical-vertex provenance for creased PLA meshes (C20-02b)
     // without proximity welding.
-    if (!importedMeshAliasesByEntityGuid.empty() && !scene.animation().pointTracks().empty()) {
+    if (!importedPointMeshes.empty()) {
         for (const auto& pt : scene.animation().pointTracks()) {
             if (pt.isSpline || pt.keys.empty()) continue;
-            auto it = importedMeshAliasesByEntityGuid.find(pt.targetGuid);
-            if (it == importedMeshAliasesByEntityGuid.end()) continue;
-            const auto& rec = it->second;
-            if (rec.meshIndex >= outMeshes.size() || rec.sourceCount != pt.keys.front().positions.size()) continue;
-            const auto& cm = outMeshes[rec.meshIndex];
-            if (rec.aliasToSource.size() != cm.positions.size()) continue;
-            scene.animation().bindPointDeformAliases(pt.targetGuid, rec.meshIndex, rec.sourceCount,
-                                                     rec.aliasToSource, cm.indices, cm.provenanceId);
+            const auto it = importedPointMeshes.find(pt.targetGuid);
+            if (it == importedPointMeshes.end()) continue;
+            const auto& cm = outMeshes[it->second];
+            const auto& rows = cm.sourceRows;
+            if (rows.count != pt.keys.front().positions.size() || rows.count + rows.extra.size() != cm.positions.size()) continue;
+            std::vector<u32> aliases(cm.positions.size());
+            for (u32 v = 0; v < aliases.size(); ++v) aliases[v] = rows.source(v);
+            scene.animation().bindPointDeformAliases(pt.targetGuid, it->second, rows.count,
+                                                     std::move(aliases), cm.indices, cm.provenanceId);
         }
     }
     if (scene.animation().hasTracks()) {
@@ -3867,49 +3752,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
 }
 
 } // namespace
-
-void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
-                               size_t beforeVertexCount, std::span<const u32> beforeIndices,
-                               const CanonicalMesh& after, std::span<const u32> afterVertexToBefore) {
-    const auto* bytes = scene.opaqueObjectParams(owner);
-    if (!bytes || beforeVertexCount == 0 || after.positions.size() < beforeVertexCount ||
-        afterVertexToBefore.size() != after.positions.size() || beforeIndices.size() != after.indices.size()) return;
-    FrameValue state;
-    if (!decodeFrameValue(*bytes, state)) return;
-    FrameValue* layout = nullptr;
-    for (auto& [key, value] : state.objectVal) if (key == kImportLayout) layout = &value;
-    if (!layout || layout->kind != FrameValue::Kind::Object) return;
-    const auto* count = layout->findKey("count");
-    FrameValue* topology = nullptr;
-    FrameValue* aliases = nullptr;
-    for (auto& [key, value] : layout->objectVal) {
-        if (key == "topology") topology = &value;
-        if (key == "aliases") aliases = &value;
-    }
-    if (!count || count->kind != FrameValue::Kind::Int || count->intVal <= 0 || static_cast<u64>(count->intVal) > beforeVertexCount ||
-        !topology || topology->kind != FrameValue::Kind::String || topology->strVal != std::to_string(meshTopologySignature(beforeVertexCount, beforeIndices)) ||
-        !aliases || aliases->kind != FrameValue::Kind::TypedBytes || aliases->typedVal.arrayKind != 4u ||
-        aliases->typedVal.bytes.size() != beforeVertexCount * sizeof(u32)) return;
-    std::vector<u32> oldMap(beforeVertexCount), nextMap(afterVertexToBefore.size());
-    std::memcpy(oldMap.data(), aliases->typedVal.bytes.data(), aliases->typedVal.bytes.size());
-    const size_t originalCount = static_cast<size_t>(count->intVal);
-    for (size_t v = 0; v < beforeVertexCount; ++v) {
-        if (oldMap[v] >= originalCount || (v < originalCount && oldMap[v] != v) || afterVertexToBefore[v] != v) return;
-    }
-    for (size_t v = 0; v < nextMap.size(); ++v) {
-        const u32 parent = afterVertexToBefore[v];
-        if (parent >= beforeVertexCount) return;
-        nextMap[v] = oldMap[parent];
-    }
-    for (size_t c = 0; c < beforeIndices.size(); ++c) {
-        if (after.indices[c] >= afterVertexToBefore.size() || afterVertexToBefore[after.indices[c]] != beforeIndices[c]) return;
-    }
-    topology->strVal = std::to_string(meshTopologySignature(after));
-    aliases->typedVal.bytes.resize(nextMap.size() * sizeof(u32));
-    std::memcpy(aliases->typedVal.bytes.data(), nextMap.data(), aliases->typedVal.bytes.size());
-    std::vector<u8> encoded;
-    if (encodeFrameValue(state, encoded)) scene.setOpaqueObjectParams(owner, std::move(encoded));
-}
 
 bool importHashToScene(const HashDocument& doc,
                        SceneStore& scene,
@@ -4607,51 +4449,41 @@ bool exportSceneToHash(const SceneStore& scene,
         }
         const bool hasMesh = sourceMesh && !sourceMesh->positions.empty() && !sourceMesh->indices.empty();
         Guid128 authoredUvTag{};
-        std::vector<u32> sourceVertexMap;
-        size_t sourceVertexCount = hasMesh ? sourceMesh->positions.size() : 0u;
+        const CanonicalMesh::SourceRows* rows = nullptr;
         if (hasMesh) {
             FrameValue stored;
             const auto* bytes = scene.opaqueObjectParams(eids[i]);
             if (bytes && decodeFrameValue(*bytes, stored)) {
                 const auto* layout = stored.findKey(kImportLayout);
-                if (const auto* uvTag = layout ? layout->findKey("uvTag") : nullptr; uvTag && uvTag->kind == FrameValue::Kind::String) {
+                if (const auto* uvTag = layout ? layout->findKey("uvTag") : nullptr; uvTag && uvTag->kind == FrameValue::Kind::String)
                     authoredUvTag = Guid128::fromHex(uvTag->strVal).value_or(Guid128{});
-                }
-                const auto* count = layout ? layout->findKey("count") : nullptr;
-                const auto* topology = layout ? layout->findKey("topology") : nullptr;
-                const auto* aliases = layout ? layout->findKey("aliases") : nullptr;
-                if (count && count->kind == FrameValue::Kind::Int && count->intVal > 0 && static_cast<u64>(count->intVal) <= sourceVertexCount &&
-                    topology && topology->kind == FrameValue::Kind::String && topology->strVal == std::to_string(meshTopologySignature(*sourceMesh)) &&
-                    aliases && aliases->kind == FrameValue::Kind::TypedBytes && aliases->typedVal.arrayKind == 4u && aliases->typedVal.bytes.size() == sourceVertexCount * sizeof(u32)) {
-                    std::vector<u32> mapping(sourceVertexCount);
-                    std::memcpy(mapping.data(), aliases->typedVal.bytes.data(), aliases->typedVal.bytes.size());
-                    const size_t originalCount = static_cast<size_t>(count->intVal);
-                    const auto* morph = scene.morphTag(eids[i]);
-                    const auto& positions = morph && !morph->isSplineDomain && morph->restPositions.size() == sourceVertexCount ? morph->restPositions : sourceMesh->positions;
-                    auto same = [](Vec3f a, Vec3f b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
-                    bool valid = true;
-                    for (size_t v = 0; v < mapping.size(); ++v) {
-                        if (mapping[v] >= originalCount || (v < originalCount && mapping[v] != v) || !same(positions[v], positions[mapping[v]])) { valid = false; break; }
-                    }
-                    if (valid && morph && !morph->isSplineDomain) {
-                        // A later edit may intentionally split former aliases in
-                        // a pose even while their rest coordinates still match.
-                        for (const auto& pose : morph->poses) {
-                            std::unordered_map<u32, Vec3f> deltas;
-                            for (const auto& [vertex, delta] : pose.deltas) deltas[vertex] = delta;
-                            for (size_t v = originalCount; v < mapping.size(); ++v) {
-                                const auto a = deltas.find(static_cast<u32>(v)), b = deltas.find(mapping[v]);
-                                const Vec3f da = a == deltas.end() ? Vec3f{} : a->second;
-                                const Vec3f db = b == deltas.end() ? Vec3f{} : b->second;
-                                if (!same(da, db)) { valid = false; break; }
-                            }
-                            if (!valid) break;
-                        }
-                    }
-                    if (valid) { sourceVertexCount = originalCount; sourceVertexMap = std::move(mapping); }
+            }
+            if (sourceMesh->hasSourceRows()) rows = &sourceMesh->sourceRows;
+            // A later edit can separate an alias in a pose even when the
+            // current positions match. Only merge rows that still agree.
+            const auto* morph = scene.morphTag(eids[i]);
+            if (rows && !rows->extra.empty() && morph && !morph->isSplineDomain) {
+                const auto same = [](Vec3f a, Vec3f b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+                const auto matches = [&](auto point) {
+                    for (size_t v = 0; v < rows->extra.size(); ++v)
+                        if (!same(point(static_cast<u32>(rows->count + v)), point(rows->extra[v]))) return false;
+                    return true;
+                };
+                if (morph->restPositions.size() != sourceMesh->positions.size() ||
+                    !matches([&](u32 v) { return morph->restPositions[v]; })) rows = nullptr;
+                for (const auto& pose : morph->poses) {
+                    if (!rows) break;
+                    if (pose.deltas.empty()) continue;
+                    std::unordered_map<u32, Vec3f> deltas;
+                    for (const auto& [v, delta] : pose.deltas) deltas[v] = delta;
+                    if (!matches([&](u32 v) {
+                        const auto it = deltas.find(v);
+                        return it == deltas.end() ? Vec3f{} : it->second;
+                    })) rows = nullptr;
                 }
             }
         }
+        const size_t sourceVertexCount = rows ? rows->count : hasMesh ? sourceMesh->positions.size() : 0u;
         const bool isLight = (kinds[i] == EntityKind::Light);
         const bool isPlant = (kinds[i] == EntityKind::Plant);
         const bool isPolygonOwner = (kinds[i] == EntityKind::Mesh);
@@ -5311,7 +5143,7 @@ bool exportSceneToHash(const SceneStore& scene,
                             } else if (mt->isSplineDomain) {
                                 keyStr = "v:v" + std::to_string(vi);
                             } else {
-                                const u32 srcVi = vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi;
+                                const u32 srcVi = rows && vi < sourceMesh->positions.size() ? rows->source(vi) : vi;
                                 keyStr = (srcVi < mt->polygonVertexIds.size() && !mt->polygonVertexIds[srcVi].empty())
                                              ? mt->polygonVertexIds[srcVi]
                                              : std::to_string(srcVi);
@@ -5915,6 +5747,7 @@ bool exportSceneToHash(const SceneStore& scene,
                                        plaBind->publishedIndices == cm.indices;
             const std::vector<Vec3f>* authoringPositions = hasPolyMorph ? &morph->restPositions : &cm.positions;
             std::vector<Vec3f> logicalPositions;
+            std::vector<u32> sourceVertexMap;
             if (usePlaBinding) {
                 logicalPositions.assign(plaBind->keyCount, Vec3f{0.0f, 0.0f, 0.0f});
                 for (const auto& pt : scene.animation().pointTracks()) {
@@ -5928,7 +5761,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     const u32 key = plaBind->aliasToKey[alias];
                     if (key < logicalPositions.size()) logicalPositions[key] = cm.positions[alias];
                 }
-            } else if (sourceVertexMap.empty() && !hasPolyMorph) {
+            } else if (!rows && !hasPolyMorph) {
                 auto topo = mesh_edit::LogicalMeshTopology::build(cm);
                 // A topology tolerance cannot establish shading provenance. Decline
                 // the entire proposed remap if it would move an authored corner.
@@ -5962,7 +5795,8 @@ bool exportSceneToHash(const SceneStore& scene,
             for (size_t corner = 0; corner < cm.indices.size(); ++corner) {
                 const u32 index = usePlaBinding
                                       ? plaBind->aliasToKey[cm.indices[corner]]
-                                      : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]);
+                                      : rows ? rows->source(cm.indices[corner])
+                                             : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]);
                 std::memcpy(idxRec.payload.data() + corner * sizeof(u32), &index, sizeof(u32));
             }
             emitOwned(std::move(idxRec));

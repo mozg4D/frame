@@ -335,7 +335,10 @@ public:
                              f32 visibleSurfaceDepth = -1.0f,
                              bool checkSnapOcclusion = true);
 
-    // Returns true if geometry changed; fills `outBeforeMesh`, `outAutoWeldedVert`, `outBeforeSel`, and `outNeedGpuRebuild`!
+    // Extend the press snapshot when solving creates new shading rows.
+    bool solveComponentDrag(CanonicalMesh& mesh, const mesh_edit::LogicalMeshTopology& topo,
+                            MorphTag& tag, MorphTag* initialTag);
+    // Return the pre-drag mesh and selection only for a committed edit.
     bool endComponentDrag(CanonicalMesh& mesh,
                           mesh_edit::ComponentSelection& sel,
                           mesh_edit::EditMode mode,
@@ -555,6 +558,7 @@ private:
     CanonicalMesh                   compBeforeMesh_{};
     mesh_edit::ComponentSelection   compBeforeSel_{};
     std::vector<Vec3f>              compStartPositions_;
+    bool                            compMorphSolved_ = false;
     std::vector<u32>                compAffectedLogVerts_;
     std::vector<u32>                compDirectVertIndices_;
     std::vector<std::pair<u32, u32>> compExtrudeEdgeAliasPairs_;

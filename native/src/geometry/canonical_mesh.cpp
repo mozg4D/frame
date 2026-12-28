@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <numeric>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -234,6 +234,35 @@ void CanonicalMesh::recomputeBounds() {
     sphere = {c.x, c.y, c.z, std::sqrt(maxR2)};
 }
 
+// Hash the authored corner sequence, independent of shading row allocation.
+static u64 sourceTopology(const CanonicalMesh& mesh) {
+    u64 h = 1469598103934665603ull;
+    auto mix = [&](u64 value) { h ^= value; h *= 1099511628211ull; };
+    mix(mesh.sourceRows.count);
+    mix(mesh.indices.size());
+    for (u32 v : mesh.indices) {
+        if (v >= mesh.positions.size()) return 0;
+        mix(mesh.sourceRows.source(v));
+    }
+    return h;
+}
+
+void CanonicalMesh::captureSourceRows() {
+    sourceRows = {positions.size(), 0, {}};
+    sourceRows.topology = sourceTopology(*this);
+}
+
+bool CanonicalMesh::hasSourceRows() const {
+    const auto& rows = sourceRows;
+    if (!rows.count || !rows.topology || rows.count + rows.extra.size() != positions.size()) return false;
+    for (size_t i = 0; i < rows.extra.size(); ++i) {
+        if (rows.extra[i] >= rows.count) return false;
+        const auto a = positions[rows.count + i], b = positions[rows.extra[i]];
+        if (a.x != b.x || a.y != b.y || a.z != b.z) return false;
+    }
+    return sourceTopology(*this) == rows.topology;
+}
+
 void CanonicalMesh::computeSmoothNormals() {
     const size_t nv = positions.size();
     if (nv == 0) {
@@ -266,11 +295,11 @@ f32 polygonCreaseCos(f64 degrees) noexcept {
 namespace {
 
 void computeShadingNormalsImpl(CanonicalMesh& mesh,
-                               std::span<const Vec2f> cornerUvs,
+                               std::span<const std::byte> cornerUvs,
                                bool useHardEdgePairs,
                                std::span<const u32> hardEdgePairs,
                                bool preserveRows = false,
-                               CanonicalMesh::ShadingSplit* split = nullptr) {
+                               std::vector<u32>* splitSources = nullptr) {
     auto& positions       = mesh.positions;
     auto& normals         = mesh.normals;
     auto& uvs             = mesh.uvs;
@@ -291,7 +320,14 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     }
 
     const size_t cornerCount  = triCount * 3;
-    const bool   useCornerUvs = (cornerUvs.size() == cornerCount);
+    // Packed HASH pairs and Vec2f arrays share a byte view without type punning.
+    static_assert(sizeof(Vec2f) == 2 * sizeof(f32));
+    const bool   useCornerUvs = (cornerUvs.size() == cornerCount * sizeof(Vec2f));
+    const auto readUv = [&](size_t c) {
+        Vec2f uv;
+        std::memcpy(&uv, cornerUvs.data() + c * sizeof(uv), sizeof(uv));
+        return uv;
+    };
     const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
     const bool   keepWeights  = preserveRows && mesh.vertexSoftWeights.size() == origVCount;
@@ -444,35 +480,50 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     };
 
     if (preserveRows) {
-        // Equal positions need not have the same source ID. Share the smooth
-        // normal, retain all existing rows and split only a newly hard fan.
-        // Reuse the expired coordinate map for the first fan of each row.
+        // Coincident rows may share a smooth normal, never an authored ID.
+        // Reuse the coordinate map for the first fan. Only extra rows need
+        // a lookup, keyed by source, smooth component and exact corner UV.
         std::fill(coords.begin(), coords.end(), kInvalidU32);
         normals.resize(origVCount, Vec3f{0.f, 1.f, 0.f});
-        std::unordered_map<u64, u32> splits;
+        if (useCornerUvs) {
+            uvs.resize(origVCount);
+            mesh.hasAuthoredUv = true;
+        }
+        struct SplitKey {
+            u64 fan, uv;
+            bool operator==(const SplitKey&) const = default;
+        };
+        struct SplitHash {
+            size_t operator()(SplitKey k) const noexcept {
+                u64 h = (k.fan * 0x9e3779b97f4a7c15ull) ^ std::rotl(k.uv, 17);
+                h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+                return static_cast<size_t>(h ^ (h >> 31));
+            }
+        };
+        std::unordered_map<SplitKey, u32, SplitHash> splits;
+        auto& rows = mesh.sourceRows;
+        const bool tracked = rows.count && rows.count + rows.extra.size() == origVCount;
         for (size_t c = 0; c < cornerCount; ++c) {
             const size_t face = c / 3u;
-            if (!faceValid[face]) continue;
-            const u32 v = indices[c], comp = parent[c];
+            if (!faceValid[face] && !useCornerUvs) continue;
+            const u32 v = indices[c];
+            const Vec2f uv = useCornerUvs ? readUv(c) : Vec2f{};
+            // Collapsed faces still carry UVs but impose no hard edge.
+            const u32 comp = !faceValid[face] && coords[v] != kInvalidU32 ? coords[v] : parent[c];
             if (coords[v] == kInvalidU32) {
                 coords[v] = comp;
                 normals[v] = smoothNormal(comp, face);
-            } else if (coords[v] != comp) {
-                const u64 key = (static_cast<u64>(v) << 32u) | comp;
+                if (useCornerUvs) uvs[v] = uv;
+            } else if (coords[v] != comp || (useCornerUvs && std::bit_cast<u64>(uvs[v]) != std::bit_cast<u64>(uv))) {
+                const SplitKey key{(static_cast<u64>(v) << 32u) | comp, std::bit_cast<u64>(uv)};
                 const auto [it, added] = splits.try_emplace(key, static_cast<u32>(positions.size()));
                 if (added) {
-                    if (split) {
-                        if (split->afterVertexToBefore.empty()) {
-                            // No corner index has changed before the first split.
-                            split->beforeIndices = indices;
-                            split->afterVertexToBefore.resize(origVCount);
-                            std::iota(split->afterVertexToBefore.begin(), split->afterVertexToBefore.end(), 0u);
-                        }
-                        split->afterVertexToBefore.push_back(v);
-                    }
+                    if (splitSources) splitSources->push_back(v);
+                    if (tracked) rows.extra.push_back(rows.source(v));
                     positions.push_back(positions[v]);
                     normals.push_back(smoothNormal(comp, face));
-                    if (keepOrigUvs) uvs.push_back(uvs[v]);
+                    if (useCornerUvs) uvs.push_back(uv);
+                    else if (keepOrigUvs) uvs.push_back(uvs[v]);
                     if (keepEdgeFlg) vertexEdgeFlags.push_back(vertexEdgeFlags[v]);
                     if (keepWeights) mesh.vertexSoftWeights.push_back(mesh.vertexSoftWeights[v]);
                 }
@@ -511,7 +562,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
             const u32 v = indices[ci];
             if (v >= origVCount) continue;
             const u32 comp = parent[ci];
-            const Vec2f cornerUv = useCornerUvs ? cornerUvs[ci] : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
+            const Vec2f cornerUv = useCornerUvs ? readUv(ci) : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
             const u32 cornerEdgeFlg = keepEdgeFlg ? vertexEdgeFlags[v] : 0u;
 
             u32 matchedIdx = kInvalidU32;
@@ -601,12 +652,10 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
 
 } // namespace
 
-void CanonicalMesh::computeCreaseNormalsPreservingRows(ShadingSplit* split) {
-    if (split) {
-        split->beforeIndices.clear();
-        split->afterVertexToBefore.clear();
-    }
-    computeShadingNormalsImpl(*this, {}, false, {}, true, split);
+void CanonicalMesh::computeCreaseNormalsPreservingRows(std::span<const f32> cornerUvPairs,
+                                                       std::vector<u32>* splitSources) {
+    if (splitSources) splitSources->clear();
+    computeShadingNormalsImpl(*this, std::as_bytes(cornerUvPairs), false, {}, true, splitSources);
 }
 
 void CanonicalMesh::setPolygonCreaseAngle(f64 degrees) {
@@ -615,11 +664,11 @@ void CanonicalMesh::setPolygonCreaseAngle(f64 degrees) {
 }
 
 void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
-    computeShadingNormalsImpl(*this, cornerUvs, false, {});
+    computeShadingNormalsImpl(*this, std::as_bytes(cornerUvs), false, {});
 }
 
 void CanonicalMesh::computePatchHardNormals(std::span<const u32> hardEdgePairs, std::span<const Vec2f> cornerUvs) {
-    computeShadingNormalsImpl(*this, cornerUvs, true, hardEdgePairs);
+    computeShadingNormalsImpl(*this, std::as_bytes(cornerUvs), true, hardEdgePairs);
 }
 
 void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHash, u64& outTriMetaHash) {

@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-LJ7qxZmeTb6hsRMm4mn7TDU2mERq7NmqzZWGOFBqiIg=">
-<meta name="frame-version" content="2026 28 dec 02:50">
+<meta name="frame-version" content="2026 28 dec 04:05">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -40379,6 +40379,7 @@ const FrameWasmCore=(()=>{
       if(!ex.frame_wasm_target_orient(paWorldPtr,pivot16?paPivotPtr:0,goal3?1:0,goal3?+goal3[0]:0,goal3?+goal3[1]:0,goal3?+goal3[2]:0,isCamera?1:0,paOutMatPtr))throw Error('orientTargetWorldFrame failed');
       return new Float64Array(mem.buffer,paOutMatPtr,16).slice();
     },
+    chordParameter(t,wa,wb){return ex.frame_wasm_chord_parameter_v1(t,wa,wb);},
     cursorZoom(ortho,x,y,w,h,zoom,requested,focal,depth){
       requireReady();stats.pureAnimOps++;ensurePureAnimScratch(0,0,0);
       if(!ex.frame_wasm_cursor_zoom_v1(ortho?1:0,x,y,w,h,zoom,requested,focal,depth,paCtrlPtr))return null;
@@ -72210,12 +72211,8 @@ return splinePipelinePromise;
               t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1))),
               distance = Math.hypot(x - ax - t * dx, y - ay - t * dy);
             if (distance > 8) continue;
-            let u = t;
-            if (!frameViewKind(viewIndex)) {
-              const za = p[i - 1], zb = p[i + 2];
-              if (za <= 0 || zb <= 0) continue;
-              u = t * za / ((1 - t) * zb + t * za);
-            }
+            const u = cache.ortho ? t : FrameWasmCore.chordParameter(t, p[i - 1], p[i + 2]);
+            if (u < 0) continue;
             const a = FM.point(m, samples[i / 3 - 1].position), b =
               FM.point(m, samples[i / 3].position), point = a.map((v, k) => v + (b[k] - v) * u),
               normalized = point.map((v, k) => (v - scene.center[k]) * scene.scale),

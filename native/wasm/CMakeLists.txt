@@ -363,6 +363,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_decode_gltf
     _frame_wasm_eval_expr
     _frame_wasm_target_orient
+    _frame_wasm_chord_parameter_v1
     _frame_wasm_cursor_zoom_v1
     _frame_wasm_navigation_plane_v1
     _frame_wasm_project_point_v1

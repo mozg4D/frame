@@ -3122,9 +3122,9 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                 // Entering Edit bends the hinge past the crease angle. Solve
                 // restores the rest pose while retaining both shading aliases.
                 {
-                    SceneStore scene;
+                    SceneStore hingeScene;
                     std::vector<CanonicalMesh> meshes(1);
-                    scene.setCanonicalMeshesRef(&meshes);
+                    hingeScene.setCanonicalMeshesRef(&meshes);
                     auto& source = meshes[0];
                     source.positions = {{0,0,0},{1,0,0},{0,1,0},{0,-1,0},{8,9,10}};
                     source.indices = {0,1,2,1,0,3};
@@ -3132,46 +3132,60 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     source.hasAuthoredUv = true;
                     source.vertexEdgeFlags = {5,6,7,8,9};
                     source.vertexSoftWeights = {.2f,.3f,.4f,.5f,.9f};
+                    source.captureSourceRows();
                     source.computeCreaseNormalsPreservingRows();
                     source.recomputeBounds();
                     EntityCreateDesc desc{};
                     desc.kind = EntityKind::Mesh;
                     desc.meshIndex = 0;
                     desc.localSphere = source.sphere;
-                    const auto owner = scene.createEntity(desc);
-                    const auto sibling = scene.createEntity(desc);
-                    scene.setSelection({&owner, 1u});
-                    auto& tag = scene.ensureMorphTag(owner);
+                    const auto owner = hingeScene.createEntity(desc);
+                    const auto sibling = hingeScene.createEntity(desc);
+                    hingeScene.setSelection({&owner, 1u});
+                    auto& tag = hingeScene.ensureMorphTag(owner);
                     tag.capturePolygonRest(source);
                     tag.mode = MorphMode::Solve;
                     tag.polygonLogicalAliases = {{0},{1},{2},{3},{4}};
                     auto& pose = tag.poses.emplace_back();
                     pose.id = pose.name = "Bend";
                     pose.deltas.emplace_back(3, Vec3f{0,1,1});
-                    editor::CommandBus bus;
-                    editor::registerCoreSceneCommands(bus, scene, nullptr, &meshes);
+                    editor::CommandBus hingeBus;
+                    editor::registerCoreSceneCommands(hingeBus, hingeScene, nullptr, &meshes);
                     const auto mode = [&](const std::string& value) {
-                        return bus.dispatch("morph.edit", {{"id", owner}, {"action", std::string("mode")}, {"mode", value}}).ok;
+                        return hingeBus.dispatch("morph.edit", {{"id", owner}, {"action", std::string("mode")}, {"mode", value}}).ok;
+                    };
+                    const auto savedHinge = [&]() {
+                        std::vector<u8> bytes;
+                        hash::HashDocument saved{};
+                        if (!hash::exportSceneToHash(hingeScene, meshes, bytes, 1000., false) ||
+                            !hash::decodeHashBytes(bytes, saved)) return false;
+                        const auto ownerId = hingeScene.guids()[hingeScene.toDense(owner)];
+                        for (const auto& item : saved.objects) {
+                            if (item.id == ownerId)
+                                return item.indices == meshes[0].indices && item.positions.size() == 15 &&
+                                       item.positions[14] == 10000.f && item.uv.size() == 12 && item.uv[8] == .2f;
+                        }
+                        return false;
                     };
                     const auto checkPose = [&](bool edit) {
-                        const auto* current = scene.morphTag(owner);
-                        const auto mi = scene.meshIndices()[scene.toDense(owner)];
+                        const auto* current = hingeScene.morphTag(owner);
+                        const auto mi = hingeScene.meshIndices()[hingeScene.toDense(owner)];
                         if (!current || mi >= meshes.size() || current->editSession.active != edit ||
                             current->restPositions.size() != 7 || current->polygonLogicalAliases.size() != 5) return false;
                         const auto& m = meshes[mi];
                         if (m.positions.size() != 7 || m.indices != current->restIndices || m.indices.size() != 6 ||
                             m.uvs.size() != 7 || m.vertexEdgeFlags.size() != 7 || m.vertexSoftWeights.size() != 7) return false;
                         const auto alias = m.indices[4];
-                        return alias >= 5 && alias < 7 && m.positions[4].z == 10.f &&
+                        return savedHinge() && m.hasSourceRows() && alias >= 5 && alias < 7 && m.positions[4].z == 10.f &&
                                m.vertexEdgeFlags[alias] == 5 && m.vertexSoftWeights[alias] == .2f && m.uvs[alias].x == .2f &&
                                m.positions[3].z == (edit ? 1.f : 0.f) && current->polygonLogicalAliases[0].size() == 2 &&
-                               scene.meshIndices()[scene.toDense(sibling)] == 0 && meshes[0].positions[3].z == 0.f &&
-                               scene.selectedEntities() == std::vector<EntityId>{owner};
+                               hingeScene.meshIndices()[hingeScene.toDense(sibling)] == 0 && meshes[0].positions[3].z == 0.f &&
+                               hingeScene.selectedEntities() == std::vector<EntityId>{owner};
                     };
                     CHECK(mode("Edit") && checkPose(true) && mode("Solve") && checkPose(false),
                           "C-97 Morph Edit and Solve keep a shared hinge aligned with its expanded rest pose");
-                    CHECK(scene.undo() && checkPose(true) && scene.undo() && scene.reclaimUnreferencedMeshes(meshes) == 0 &&
-                          scene.redo() && checkPose(true) && scene.redo() && checkPose(false),
+                    CHECK(hingeScene.undo() && checkPose(true) && hingeScene.undo() && savedHinge() && hingeScene.reclaimUnreferencedMeshes(meshes) == 0 &&
+                          hingeScene.redo() && checkPose(true) && hingeScene.redo() && checkPose(false),
                           "C-97 Morph session replay restores split rows, attributes and selection");
                 }
 
@@ -4649,6 +4663,59 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
         cam.screenToWorldRay(640, 360, 1280, 720, origin, direction);
         CHECK(length(origin + direction * 10000.0 - cam.targetWorld()) < 1e-8,
               "Cursor ray through pane center reaches the target at 10 km without Float32 drift");
+        Vec3d r{}, up{}, forward{};
+        cam.basisFloat64(r, up, forward);
+        const auto a = origin + forward - r * 0.4;
+        const auto b = origin + forward * 9.0 + r * 3.6;
+        Vec2f pa{}, pb{}, hit{};
+        f32 za{}, zb{}, depth{};
+        CHECK(cam.projectWorldToScreen(a, 1280, 720, pa, &za) &&
+              cam.projectWorldToScreen(b, 1280, 720, pb, &zb),
+              "Both endpoints of the sloped spline chord project at 10 km");
+        const f64 t = projectedChordParameter(0.5, za, zb);
+        CHECK(cam.projectWorldToScreen(a + (b - a) * t, 1280, 720, hit, &depth) &&
+              std::abs(hit.x - (pa.x + pb.x) * 0.5f) < 0.001f &&
+              std::abs(hit.y - (pa.y + pb.y) * 0.5f) < 0.001f &&
+              std::abs(depth - 1.8f) < 1e-5f,
+              "Screen midpoint lies in front of a 2 m surface and behind a 1 m surface");
+        CHECK(std::abs(projectedChordParameter(0.5, zb, za) + t - 1.0) < 1e-12 &&
+              projectedChordParameter(0.25, 1, 1) == 0.25 &&
+              projectedChordParameter(0.5, -1, 1) < 0.0,
+              "Reversing a projected chord, equal weights and eye clipping preserve the hit rules");
+        for (bool reverse : {false, true}) {
+            SceneStore curves;
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Spline;
+            auto& cage = desc.splineData.cage;
+            cage.vertices = {{"A", a}, {"B", b}};
+            if (reverse) std::swap(cage.vertices[0], cage.vertices[1]);
+            const Vec3d handle = (cage.vertices[1].pos - cage.vertices[0].pos) * (1.0 / 3.0);
+            cage.segments = {{"AB", 0, 1, handle, -handle}};
+            const EntityId curve = curves.createEntity(desc);
+            const auto slot = curves.toDense(curve);
+            CHECK(curves.splineSlots() == std::vector<u32>{slot}, "A dense curve scene visits the authored curve once");
+            for (int k = 0; k < 64; ++k) curves.createEntity(EntityCreateDesc{});
+            const EntityId other = curves.createEntity(desc);
+            curves.setVisible(other, false);
+            curves.evaluateHierarchy(jobs);
+            const std::vector<u32> expectedSlots{slot, curves.toDense(other)};
+            CHECK(curves.splineSlots() == expectedSlots, "Sparse curve traversal retains dense tie order");
+            const Vec3d behind = origin + forward * 2.0, ahead = origin + forward;
+            bool fromSurface = false;
+            const auto hitAt = [&](const Vec3d& mesh) {
+                return cam.resolveSceneAnchor(curves, 640, 360, 1280, 720, 1, &mesh, fromSurface);
+            };
+            CHECK(length(hitAt(behind) - (origin + forward * 1.8)) < 1e-5 && fromSurface &&
+                  length(hitAt(ahead) - ahead) < 1e-8 && fromSurface,
+                  "Pane navigation compares a sloped spline against opaque hits on both sides");
+            Vec3d picked{};
+            CHECK(!pickVisibleSplineWorldPoint(curves, cam, 1280, 720, 640, 370, 1, SplinePick::Navigation, picked) &&
+                  pickVisibleSplineWorldPoint(curves, cam, 1280, 720, 640, 370, 1, SplinePick::Object, picked),
+                  "The 8 px navigation aperture is independent of the 12 px selection radius");
+            curves.destroyEntity(curve);
+            CHECK(curves.splineSlots() == std::vector<u32>{curves.toDense(other)} &&
+                  length(hitAt(behind) - behind) < 1e-8, "Slot compaction and hidden splines keep the underlying hit");
+        }
         cam.setTargetAndAngles({2.0, 0.3, 0}, 0.0, kPiD/4, 2.0);
         const auto outside = cam.resolveNavigationAnchor(640, 360, 1280, 720, nullptr, false);
         CHECK(length(outside - cam.targetWorld()) < 1e-5 && !cam.hasRememberedSurface(),
@@ -19006,6 +19073,37 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   saved.objects[0].indices == source.indices, "HASH preserves source rows with and without shading splits");
         }
 
+        // Equal coordinates are allowed to have distinct IDs. Conversely,
+        // one ID may carry UVs that differ by far less than a texel.
+        for (const bool independent : {true, false}) {
+            hash::HashDocument model{};
+            auto& source = model.objects.emplace_back();
+            source.id = Guid128{0x3b, 0x5d};
+            source.name = "Two triangles";
+            source.positions = {0,0,0, 1000,0,0, 0,1000,0};
+            if (independent) source.positions.insert(source.positions.end(), {1000,0,0, 0,0,0});
+            source.positions.insert(source.positions.end(), {0,-1000,0});
+            source.indices = independent ? std::vector<u32>{0,1,2, 3,4,5} : std::vector<u32>{0,1,2, 1,0,3};
+            source.uvTagUid = Guid128{0x3c, 0x5e};
+            source.uv = {0,0, 1,0, 0,1, 1,0, independent ? 0.f : 1e-6f,0, 0,-1};
+            SceneStore loaded;
+            std::vector<CanonicalMesh> meshes;
+            hash::HashImportResult report{};
+            const bool opened = hash::importHashToScene(model, loaded, meshes, jobs, report, .001);
+            CHECK(opened && meshes.size() == 1u &&
+                  mesh_edit::LogicalMeshTopology::build(meshes[0]).logicalVertexCount() == source.positions.size() / 3u &&
+                  meshes[0].positions.size() == (independent ? 6u : 5u) &&
+                  meshes[0].indices == (independent ? source.indices : std::vector<u32>{0,1,2, 1,4,3}),
+                  "HASH keeps independent coincident edges and splits only the narrow UV seam");
+            std::vector<u8> bytes;
+            hash::HashDocument saved{};
+            CHECK(opened && hash::exportSceneToHash(loaded, meshes, bytes, 1000., false) &&
+                  hash::decodeHashBytes(bytes, saved) && saved.objects.size() == 1u &&
+                  saved.objects[0].positions == source.positions && saved.objects[0].indices == source.indices &&
+                  saved.objects[0].uv == source.uv && saved.objects[0].uvTagUid == source.uvTagUid,
+                  "HASH round trip preserves exact authored indices, face-varying UVs and the UV tag");
+        }
+
         // Each pair of triangles shares the hub twice, with one alias per fan.
         {
             hash::HashDocument model{};
@@ -19030,6 +19128,60 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 ordered = meshes[0].indices[6 * f] == alias && meshes[0].indices[6 * f + 3] == alias;
             }
             CHECK(ordered, "HASH retains each hub alias once in first-corner order");
+        }
+
+        // Solve a hinge across the crease threshold, then reverse direction
+        // without releasing. Every sample uses the original press positions.
+        for (bool cancel : {true, false}) {
+            SceneStore dragScene;
+            CanonicalMesh hinge{};
+            hinge.positions = {{0,0,0},{1,0,0},{0,0,.25f},{0,0,-.25f}};
+            hinge.indices = {0,1,2,1,0,3};
+            hinge.captureSourceRows();
+            hinge.computeCreaseNormalsPreservingRows();
+            hinge.recomputeBounds();
+            EntityCreateDesc desc{};
+            desc.meshIndex = 0;
+            desc.localSphere = hinge.sphere;
+            const auto hingeId = dragScene.createEntity(desc);
+            dragScene.evaluateHierarchy(jobs);
+            MorphTag tag{}, initial{};
+            tag.capturePolygonRest(hinge);
+            tag.mode = MorphMode::Solve;
+            tag.polygonLogicalAliases = {{0},{1},{2},{3}};
+            auto& flex = tag.poses.emplace_back();
+            flex.id = flex.name = "Flex";
+            flex.deltas.emplace_back(3, Vec3f{0,1,0});
+            editor::TransformGizmo drag;
+            ViewportCamera view(ViewKind::Right);
+            view.setOrthoCenterAndHalfHeight({}, 1.0);
+            mesh_edit::ComponentSelection vertices;
+            vertices.meshIndex = 0;
+            vertices.vertices = {3};
+            auto topo = mesh_edit::LogicalMeshTopology::build(hinge);
+            CHECK(drag.beginComponentDrag(dragScene, hingeId, hinge, topo, vertices, mesh_edit::EditMode::Vertex,
+                                          view, 800, 600, 1, 400, 300, false, .1f, editor::GizmoPart::MoveY) &&
+                  drag.updateComponentDrag(dragScene, hinge, topo, view, 800, 600, 400, 90) &&
+                  drag.solveComponentDrag(hinge, topo, tag, &initial) && hinge.positions.size() == 6 &&
+                  hinge.positions[3].y > .5f, "Morph Solve splits the hinge during the first pointer sample");
+            topo = mesh_edit::LogicalMeshTopology::build(hinge);
+            CHECK(drag.updateComponentDrag(dragScene, hinge, topo, view, 800, 600, 400, 270) &&
+                  drag.solveComponentDrag(hinge, topo, tag, nullptr) && hinge.positions[3].y > .05f &&
+                  hinge.positions[3].y < .2f && hinge.hasSourceRows(),
+                  "Morph Solve keeps responding after a split and a direction reversal");
+            if (cancel) {
+                drag.cancelComponentDrag(hinge, &vertices);
+                tag = std::move(initial);
+                CHECK(hinge.hasSourceRows() && hinge.positions.size() == 4 && hinge.positions[3].y == 0 &&
+                      tag.restPositions.size() == 4 && tag.poses.size() == 1 && tag.poses[0].weight == 0,
+                      "Cancelling Morph Solve restores the original press domain");
+            } else {
+                CanonicalMesh prior;
+                CHECK(drag.endComponentDrag(hinge, vertices, mesh_edit::EditMode::Vertex, prior) &&
+                      prior.positions.size() == 4 && hinge.positions.size() == 6 && hinge.hasSourceRows() &&
+                      tag.restIndices == hinge.indices && tag.restPositions.size() == hinge.positions.size(),
+                      "Committing Morph Solve retains matching shading rows and the original Undo mesh");
+            }
         }
 
         // 2. HASH export welds crease-split shading aliases back to logical vertices while keeping corner UVs intact.
@@ -23227,28 +23379,28 @@ static void testPortableUngroup(JobSystem& jobs) {
         const auto root = doc.createEntity(d), outside = doc.createEntity(d);
         d.parent = root;
         const auto child = doc.createEntity(d);
-        auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        auto targetGuidOf = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
         auto create = [&](std::string mode, EntityId target) {
             return api.dispatch("scene.create", {{"type", std::string("cloner")}, {"inputs", std::vector{root}},
-                {"params", std::string(R"({"type":")") + mode + R"(","object":")" + guid(target).toHex() + R"("})"}});
+                {"params", std::string(R"({"type":")") + mode + R"(","object":")" + targetGuidOf(target).toHex() + R"("})"}});
         };
         CHECK(!create("object", root).ok && !create("object", child).ok &&
               doc.count() == 3 && !doc.undoDepth() && doc.parentOf(child) == root && !doc.parentOf(root).isValid(),
               "F27 active object placement rejects its own input subtree before creation");
-        const auto owner = create("matrix", child).affectedEntity;
+        const auto gridOwner = create("matrix", child).affectedEntity;
         auto binding = [&](ClonerMode mode, Guid128 target) {
-            const auto* params = doc.clonerParams(owner);
+            const auto* params = doc.clonerParams(gridOwner);
             return params && params->mode == mode && params->targetGuid == target;
         };
         auto update = [&](std::string params) {
-            return api.dispatch("scene.update", {{"id", owner}, {"params", std::move(params)}});
+            return api.dispatch("scene.update", {{"id", gridOwner}, {"params", std::move(params)}});
         };
-        CHECK(binding(ClonerMode::Grid, guid(child)) &&
-              update(std::string(R"({"type":"object","object":")") + guid(outside).toHex() + R"("})").ok &&
-              binding(ClonerMode::Surface, guid(outside)) && doc.undo(), "F27 repair dormant target while activating");
+        CHECK(binding(ClonerMode::Grid, targetGuidOf(child)) &&
+              update(std::string(R"({"type":"object","object":")") + targetGuidOf(outside).toHex() + R"("})").ok &&
+              binding(ClonerMode::Surface, targetGuidOf(outside)) && doc.undo(), "F27 repair dormant target while activating");
         CHECK(!update(R"({"type":"object"})").ok && !update(R"({"mode":"surface"})").ok &&
-              binding(ClonerMode::Grid, guid(child)) && doc.redo() && binding(ClonerMode::Surface, guid(outside)) &&
-              !doc.reparentEntity(outside, owner) && doc.undo() && update(R"({"type":"object","object":""})").ok &&
+              binding(ClonerMode::Grid, targetGuidOf(child)) && doc.redo() && binding(ClonerMode::Surface, targetGuidOf(outside)) &&
+              !doc.reparentEntity(outside, gridOwner) && doc.undo() && update(R"({"type":"object","object":""})").ok &&
               binding(ClonerMode::Surface, {}), "F27 refuse dormant child activation, retain Redo and permit clearing");
     }
 

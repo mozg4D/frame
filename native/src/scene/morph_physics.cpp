@@ -831,24 +831,63 @@ bool MorphTag::evaluatePolygonPositions(std::vector<Vec3f>& positions) const {
     return true;
 }
 
-bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
-    const size_t vertexCount = mesh.positions.size();
-    const bool restoreIndices = !restIndices.empty() && !mesh.indices.empty();
-    if (restoreIndices ? mesh.indices.size() != restIndices.size() : vertexCount != restPositions.size()) return false;
+bool MorphTag::evaluatePolygon(CanonicalMesh& mesh, std::vector<u32>* splitSources) const {
+    const size_t n = restPositions.size();
+    const size_t previous = mesh.positions.size();
+    if (previous < n || (restIndices.empty() ? previous != n : restIndices.size() != mesh.indices.size())) return false;
     if (!evaluatePolygonPositions(mesh.positions)) return false;
-
-    std::vector<Vec2f> cornerUvs;
-    if (mesh.hasAuthoredUv && mesh.uvs.size() == vertexCount && !mesh.indices.empty()) {
-        cornerUvs.resize(mesh.indices.size());
-        for (size_t i = 0; i < mesh.indices.size(); ++i) {
-            const u32 idx = mesh.indices[i];
-            if (idx < mesh.uvs.size()) cornerUvs[i] = mesh.uvs[idx];
-        }
+    // A caller can evaluate a standalone output repeatedly with the same
+    // immutable tag. Discard only the rows appended to that output.
+    if (previous != n) {
+        mesh.indices = restIndices;
+        if (mesh.uvs.size() == previous) mesh.uvs.resize(n);
+        if (mesh.vertexEdgeFlags.size() == previous) mesh.vertexEdgeFlags.resize(n);
+        if (mesh.vertexSoftWeights.size() == previous) mesh.vertexSoftWeights.resize(n);
+        auto& rows = mesh.sourceRows;
+        if (rows.count && n >= rows.count && rows.count + rows.extra.size() == previous)
+            rows.extra.resize(n - rows.count);
     }
-
-    if (restoreIndices) mesh.indices = restIndices;
-    mesh.computeCreaseNormals(cornerUvs);
+    mesh.computeCreaseNormalsPreservingRows({}, splitSources);
     mesh.recomputeBounds();
+    return true;
+}
+
+bool MorphTag::applyPolygon(CanonicalMesh& mesh, std::vector<u32>* appended) {
+    const size_t beforeCount = mesh.positions.size();
+    std::vector<u32> splitSources;
+    if (beforeCount != restPositions.size() || !evaluatePolygon(mesh, &splitSources)) return false;
+    if (!splitSources.empty()) {
+        // Only new shading rows need a rest value and sparse pose deltas.
+        // Link them in corner order, using the same lists for logical IDs.
+        std::vector<u32> first(beforeCount, kInvalidU32), next(splitSources.size());
+        for (size_t i = splitSources.size(); i-- > 0;) {
+            const u32 source = splitSources[i];
+            next[i] = first[source];
+            first[source] = static_cast<u32>(i);
+        }
+        restPositions.reserve(mesh.positions.size());
+        for (u32 source : splitSources) restPositions.push_back(restPositions[source]);
+        for (auto& pose : poses) {
+            const size_t authoredDeltas = pose.deltas.size();
+            for (size_t d = 0; d < authoredDeltas; ++d) {
+                const auto [vertex, delta] = pose.deltas[d];
+                if (vertex >= beforeCount) continue;
+                for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
+                    pose.deltas.emplace_back(static_cast<u32>(beforeCount + a), delta);
+            }
+        }
+        for (auto& aliases : polygonLogicalAliases) {
+            const size_t existing = aliases.size();
+            for (size_t j = 0; j < existing; ++j) {
+                const u32 vertex = aliases[j];
+                if (vertex >= beforeCount) continue;
+                for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
+                    aliases.push_back(static_cast<u32>(beforeCount + a));
+            }
+        }
+        restIndices = mesh.indices;
+    }
+    if (appended) *appended = std::move(splitSources);
     return true;
 }
 

@@ -226,6 +226,11 @@ export async function wasmContractMatrix() {
       }
       assert.deepEqual(core.navigationPlane([5,100,25],[0,-1,0],[0,1,0],[0,50,0],.001),[5,50,25]);
       assert.equal(core.navigationPlane([5,100,25],[1,0,0],null,null,.001),null);
+      assert.equal(core.chordParameter(.5,1,9),.1);
+      assert.equal(core.chordParameter(.5,9,1),.9);
+      assert.equal(core.chordParameter(.25,1,1),.25);
+      for(const bad of [0,-1,Infinity,NaN])assert.equal(core.chordParameter(.5,bad,1),-1);
+      for(const bad of [-.1,1.1,NaN])assert.equal(core.chordParameter(bad,1,1),-1);
       assert.equal(core.cursorZoom(false,0,0,100,100,1,2,2,-1),null);
       assert.deepEqual(core.cursorZoom(false,75,25,100,100,1,2,2,4),[-.5,-.5,.5,.5,2]);
       assert.deepEqual(core.cursorZoom(true,75,25,100,100,1,2,1,0),[-.25,-.25,0,0,0]);

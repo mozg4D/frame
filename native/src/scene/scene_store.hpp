@@ -1375,6 +1375,7 @@ public:
         return !lightParams_.empty() || !cameraParams_.empty() || !targetParams_.empty();
     }
     void                  collectHelperSlots(std::vector<u32>& outSlots) const;
+    std::vector<u32>      splineSlots() const;
 
     // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
     const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }

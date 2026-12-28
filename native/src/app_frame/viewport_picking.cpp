@@ -528,118 +528,6 @@ void buildComponentOverlay(const SceneStore& scene,
     }
 }
 
-// Fast screen-space pick on visible Spline / ParamSpline / SplinePatch cages for navigation anchors
-// (O(1) early-out when scene has no CAD/spline generators — zero overhead on 500k polygon scenes!)
-// Detects whether a Spline/ParamSpline is a direct child consumed by an enabled CAD generator
-// (SplinePatch/Extrude/Lathe/Sweep) that currently has a built mesh.
-bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected) {
-    const auto& kinds   = scene.kinds();
-    const auto& flags   = scene.flags();
-    const auto& parents = scene.parentSlots();
-    const u32 p = parents[slot];
-    if (p == kInvalidU32) return false;
-    const EntityKind pk = kinds[p];
-    if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
-        pk == EntityKind::Lathe || pk == EntityKind::Sweep) {
-        if ((flags[p] & kEntityEnabled) != 0u && scene.meshIndices()[p] != kInvalidU32) {
-            if (allowWhenGeneratorSelected && (flags[p] & kEntitySelected) != 0u) return false;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Projects visible standalone/editable spline vertices and curves in screen space so camera navigation
-// (orbit/zoom/pan) anchors directly on visible spline curves when VisBuf depth buffer misses.
-bool pickVisibleSplineWorldPoint(const SceneStore& scene,
-                                        const ViewportCamera& cam,
-                                        u32 viewW,
-                                        u32 viewH,
-                                        f32 lx,
-                                        f32 ly,
-                                        f32 uiScale,
-                                        Vec3d& outWorldPos,
-                                        f32* outViewDepth,
-                                        EntityId* outEntity) {
-    if (!scene.hasCadGenerators()) return false;
-    const f32 maxDistPx = 12.0f * std::max(uiScale, 1.0f);
-    f32 bestDistPx = maxDistPx;
-    f32 bestDepth  = 1e30f;
-    bool found     = false;
-    Vec3d bestW{};
-    EntityId bestEntity = EntityId::invalid();
-
-    const u32 count = scene.count();
-    const auto& kinds = scene.kinds();
-    const auto& ids   = scene.entityIds();
-    const auto& ws    = scene.worldTransforms();
-    for (u32 i = 0; i < count; ++i) {
-        if (!scene.isSlotVisibleEffective(i)) continue;
-        const EntityKind k = kinds[i];
-        if (k != EntityKind::Spline && k != EntityKind::ParamSpline && k != EntityKind::SplinePatch) continue;
-        const SplineNodeData* sd = scene.splineData(ids[i]);
-        if (!sd || sd->cage.vertices.empty()) continue;
-        const bool isPatch = (k == EntityKind::SplinePatch) || sd->isSurfacePatch;
-        if (!isPatch && (scene.flags()[i] & kEntitySelected) == 0u && isConsumedGeneratorChildSpline(scene, i, false)) {
-            continue;
-        }
-        const Mat4d& w = ws[i];
-
-        for (const auto& v : sd->cage.vertices) {
-            const Vec3d wp = w.transformPoint(v.pos);
-            Vec2f px{}; f32 depth = 0.0f;
-            if (!cam.projectWorldToScreen(wp, viewW, viewH, px, &depth)) continue;
-            const f32 d = std::hypot(px.x - lx, px.y - ly);
-            if (d <= bestDistPx && (!found || depth < bestDepth - 1e-4f || d < bestDistPx - 0.5f)) {
-                bestDistPx = d;
-                bestDepth  = depth;
-                bestW      = wp;
-                bestEntity = ids[i];
-                found      = true;
-            }
-        }
-        constexpr int kSteps = 12;
-        for (const auto& seg : sd->cage.segments) {
-            if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
-            const Vec3d& pa = sd->cage.vertices[seg.a].pos;
-            const Vec3d& pb = sd->cage.vertices[seg.b].pos;
-            Vec3d prevW = w.transformPoint(pa);
-            Vec2f prevPx{}; f32 prevD = 0.0f;
-            bool prevOk = cam.projectWorldToScreen(prevW, viewW, viewH, prevPx, &prevD);
-            for (int s = 1; s <= kSteps; ++s) {
-                const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
-                const Vec3d curW = w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t));
-                Vec2f curPx{}; f32 curD = 0.0f;
-                const bool curOk = cam.projectWorldToScreen(curW, viewW, viewH, curPx, &curD);
-                if (prevOk && curOk) {
-                    const f32 abx = curPx.x - prevPx.x;
-                    const f32 aby = curPx.y - prevPx.y;
-                    const f32 l2  = abx * abx + aby * aby;
-                    const f32 u   = l2 > 1e-6f ? std::clamp(((lx - prevPx.x) * abx + (ly - prevPx.y) * aby) / l2, 0.0f, 1.0f) : 0.0f;
-                    const f32 qx  = prevPx.x + abx * u;
-                    const f32 qy  = prevPx.y + aby * u;
-                    const f32 d   = std::hypot(lx - qx, ly - qy);
-                    const f32 qd  = prevD + (curD - prevD) * u;
-                    if (d <= bestDistPx && (!found || qd < bestDepth - 1e-4f || d < bestDistPx - 0.5f)) {
-                        bestDistPx = d;
-                        bestDepth  = qd;
-                        bestW      = prevW + (curW - prevW) * static_cast<f64>(u);
-                        bestEntity = ids[i];
-                        found      = true;
-                    }
-                }
-                prevW = curW; prevPx = curPx; prevD = curD; prevOk = curOk;
-            }
-        }
-    }
-    if (found) {
-        outWorldPos = bestW;
-        if (outViewDepth) *outViewDepth = bestDepth;
-        if (outEntity) *outEntity = bestEntity;
-    }
-    return found;
-}
-
 void collectMarqueeVisibleSplines(const SceneStore& scene,
                                   const ViewportCamera& cam,
                                   u32 viewW,
@@ -649,15 +537,11 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
                                   f32 rx1,
                                   f32 ry1,
                                   std::vector<EntityId>& ioHits) {
-    if (!scene.hasCadGenerators()) return;
-    const u32 count   = scene.count();
-    const auto& kinds = scene.kinds();
-    const auto& ids   = scene.entityIds();
-    const auto& ws    = scene.worldTransforms();
-    for (u32 i = 0; i < count; ++i) {
+    const auto& ids = scene.entityIds();
+    const auto& ws = scene.worldTransforms();
+    for (u32 i : scene.splineSlots()) {
         if (!scene.isSlotVisibleEffective(i)) continue;
-        const EntityKind k = kinds[i];
-        if (k != EntityKind::Spline && k != EntityKind::ParamSpline && k != EntityKind::SplinePatch) continue;
+        const EntityKind k = scene.kinds()[i];
         const SplineNodeData* sd = scene.splineData(ids[i]);
         if (!sd || sd->cage.vertices.empty()) continue;
         const bool isPatch = (k == EntityKind::SplinePatch) || sd->isSurfacePatch;
@@ -708,13 +592,10 @@ void collectWorldSplineLines(const SceneStore& scene,
                              const spline_edit::SplineSelection& splineSel,
                              std::vector<render::WorldLineVertex>& outLines) {
     outLines.clear();
-    if (!scene.hasCadGenerators()) return;
     if (mode == render::ShadingMode::Off) return;
-    const u32 n = scene.count();
     std::vector<Vec3d> pts;
-    for (u32 slot = 0; slot < n; ++slot) {
+    for (u32 slot : scene.splineSlots()) {
         const EntityKind ek = scene.kinds()[slot];
-        if (ek != EntityKind::Spline && ek != EntityKind::ParamSpline && ek != EntityKind::SplinePatch) continue;
         if (!scene.isSlotVisibleEffective(slot)) continue;
         const EntityId eid = scene.entityIds()[slot];
         const SplineNodeData* sd = scene.splineData(eid);
@@ -724,7 +605,7 @@ void collectWorldSplineLines(const SceneStore& scene,
         const bool isActiveOwner = (eid == splineSelOwner);
         const bool isSelected    = (scene.flags()[slot] & kEntitySelected) != 0;
 
-        // Skip child splines consumed by an enabled CAD generator (including through Group containers) unless directly selected/edited
+        // A directly selected source remains visible under an enabled generator.
         if (!isPatch && !isSelected && !isActiveOwner && isConsumedGeneratorChildSpline(scene, slot, true)) {
             continue;
         }

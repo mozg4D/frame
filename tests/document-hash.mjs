@@ -652,6 +652,35 @@ async function orderedUnits(web,desktop,dir){
   return out;
 }
 
+// Read the binary records directly. A second proximity weld in an inspector
+// could otherwise hide a change to the mesh's independently authored IDs.
+async function polygonRows(from,to) {
+  const vertices=[0,0,0, 1000,0,0, 0,1000,0, 1000,0,0, 0,0,0, 0,-1000,0,
+    2000,0,0, 3000,0,0, 2000,1000,0, 2000,-1000,0, 8000,9000,10000];
+  const indices=[0,1,2,3,4,5, 6,7,8,7,6,9];
+  const uv=[0,0,1,0,0,1,1,0,0,0,0,-1, 0,0,1,0,0,1,1,0,1e-6,0,0,-1];
+  await from('scene.new');
+  const {hash}=await from('mesh.create',{vertices,indices});
+  await from('mesh.replace',{id:hash,vertices,indices,uv});
+  let uvId;
+  for(const [writer,reader] of [[from,to],[to,from]]) {
+    const saved=await writer('scene.export',{includeData:true});
+    if(saved.transfer)await writer('scene.export.release',{id:saved.transfer.id});
+    const blob=new Blob([Buffer.from(saved.base64,'base64')]),records=await H.index(blob);
+    const read=(owner,key)=>H.read(blob,records.get(H.address(owner,key)));
+    assert.deepEqual(await read(hash,'positions'),new Float32Array(vertices));
+    assert.deepEqual(await read(hash,'indices'),new Uint32Array(indices));
+    const tag=(await read(hash,'tags')).find(id=>records.has(H.address(id,'uv')));
+    assert.ok(tag,'Face-varying UV tag');
+    uvId??=tag;
+    assert.equal(tag,uvId,'Preserve the UV tag ID');
+    assert.deepEqual(await read(tag,'uv'),new Float32Array(uv));
+    await reader('scene.open',{name:'polygon-rows.hash',base64:saved.base64});
+    assert.equal((await reader('mesh.inspect',{id:hash,topology:true})).vertexCount,vertices.length/3);
+  }
+  return {vertices:vertices.length/3,corners:indices.length,roundTrip:true};
+}
+
 export async function documentHash(web,desktop,page) {
   const results=join(repoRoot,'tests/results/unified-core');
   await mkdir(results,{recursive:true});
@@ -663,6 +692,8 @@ export async function documentHash(web,desktop,page) {
     forward.flags=await branchFlags(page,web,desktop,dir);
     forward.libraries=await materialRoundTrip(web,desktop,dir);
     forward.units=await orderedUnits(web,desktop,dir);
+    forward.polygonRows=await polygonRows(web,desktop);
+    back.polygonRows=await polygonRows(desktop,web);
     forward.targets=await targetRecords(web,desktop,dir,'PWA');
     back.targets=await targetRecords(desktop,web,dir,'EXE');
     return [forward,back];

@@ -2149,14 +2149,13 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 cm.indices.push_back(static_cast<u32>(v));
             }
+            cm.captureSourceRows();
             cm.setPolygonCreaseAngle(creaseDeg);
             cm.recomputeBounds();
             const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
             if (!canonicalMeshMetricsFinite(cm) || !mat4dAllFinite(meshPivot)) {
                 return {false, "Mesh bounds or normals exceed Float32 finite range"};
             }
-            const u32 vc = static_cast<u32>(cm.positions.size());
-            const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             EntityCreateDesc d{};
             d.name = nm;
             d.kind = EntityKind::Mesh;
@@ -2173,7 +2172,6 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                        toLowerCopy(*CommandBus::getArg<std::string>(args, "storage")) == "texture")
                                           ? "texture" : "buffer";
             state->meshStorageHints[hx] = stOut;
-            (void)vc; (void)tc;
             return {true, formatCanonicalEntityJson(scene, meshes, id, false, &stOut), id};
         });
 
@@ -2361,18 +2359,15 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 cm.indices.push_back(static_cast<u32>(v));
             }
-            std::vector<Vec2f> cornerUvs;
+            std::vector<f32> cornerUvs;
             if (const auto* uvStr = CommandBus::getArg<std::string>(args, "uv"); uvStr && !uvStr->empty()) {
                 const auto uNums = parseFlatNumbers(*uvStr);
                 if (uNums.size() == static_cast<size_t>(newTriCount) * 6u) {
-                    cornerUvs.resize(static_cast<size_t>(newTriCount) * 3u);
-                    for (size_t c = 0; c < cornerUvs.size(); ++c) {
-                        const f32 u = static_cast<f32>(uNums[c * 2u]);
-                        const f32 v = static_cast<f32>(uNums[c * 2u + 1u]);
-                        if (!std::isfinite(u) || !std::isfinite(v)) {
-                            return {false, "Provide finite UVs for every new triangle corner"};
-                        }
-                        cornerUvs[c] = {u, v};
+                    cornerUvs.reserve(uNums.size());
+                    for (f64 value : uNums) {
+                        const f32 uv = static_cast<f32>(value);
+                        if (!std::isfinite(uv)) return {false, "Provide finite UVs for every new triangle corner"};
+                        cornerUvs.push_back(uv);
                     }
                     cm.hasAuthoredUv = true;
                 } else if (uNums.size() == cm.positions.size() * 2u) {
@@ -2400,12 +2395,13 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                 }
             }
-            cm.computeCreaseNormals(cornerUvs);
+            cm.captureSourceRows();
+            cm.computeCreaseNormalsPreservingRows(cornerUvs);
             cm.recomputeBounds();
             if (!canonicalMeshMetricsFinite(cm)) {
                 return {false, "Mesh bounds or normals exceed Float32 finite range"};
             }
-            const u32 outLogVerts = mesh_edit::LogicalMeshTopology::build(cm).logicalVertexCount();
+            const u32 outLogVerts = static_cast<u32>(cm.sourceRows.count);
             std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
             if (const auto* curTags = scene.materialTags(id); curTags && !curTags->empty()) {
                 beforeMatTags = *curTags;

@@ -1121,7 +1121,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                     applyMaterialTagsToMesh(id, mesh);
                 }
-                if (evaluatePolygonMorphPreservingVertices(*this, id, *mt, mesh)) {
+                if (mt->applyPolygon(mesh)) {
                     // The following passes must capture this pose's source and
                     // rebuild their cached output rather than reuse an old pose.
                     if (curvature) {
@@ -1900,7 +1900,7 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
                 ++structureRevision_; ++cadStructureRevision_;
                 fullGpuUploadPending_ = true;
             }
-            evaluatePolygonMorphPreservingVertices(*this, id, *mt, (*canonicalMeshesMut_)[targetMi]);
+            mt->applyPolygon((*canonicalMeshesMut_)[targetMi]);
             localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
         }
     }

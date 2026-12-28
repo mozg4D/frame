@@ -543,6 +543,14 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
     return constrainedW;
 }
 
+f64 projectedChordParameter(f64 t, f64 wa, f64 wb) {
+    if (!(t >= 0.0 && t <= 1.0 && wa > 0.0 && wb > 0.0) ||
+        !std::isfinite(wa) || !std::isfinite(wb)) return -1.0;
+    if (wa == wb || t == 0.0 || t == 1.0) return t;
+    const f64 a = t * wa, b = (1.0 - t) * wb;
+    return a / (b + a);
+}
+
 bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
                      f64 focal, f64 depth, CursorZoom& result) {
     if (!(size.x > 0 && size.y > 0 && zoom > 0 && requested > 0) ||

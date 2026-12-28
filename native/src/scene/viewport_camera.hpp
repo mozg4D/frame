@@ -3,11 +3,14 @@
 #include "core/math.hpp"
 #include "core/pure_math.hpp"
 #include "core/types.hpp"
+#include "core/slot_map.hpp"
 
 #include <array>
 #include <span>
 
 namespace frame {
+
+class SceneStore;
 
 // Canonical Frame viewport projections (all right-handed with det = +1 matching DX12 CCW winding)
 // Matches Frame AGENTS.md / index.html: Top looks -Y (+X right), Right looks -Z (+X right, +Y up), Front looks +X (+Z right, +Y up)!
@@ -119,6 +122,8 @@ public:
     bool  hasRememberedSurface() const { return hasRememberedSurface_; }
     Vec3d rememberedSurfacePoint() const { return rememberedSurface_; }
     void  resetSurfaceMemory();
+    Vec3d resolveSceneAnchor(const SceneStore& scene, f32 px, f32 py, u32 viewW, u32 viewH,
+                             f32 uiScale, const Vec3d* meshHit, bool& fromSurface) const;
     Vec3d resolveNavigationAnchor(f32 px,
                                   f32 py,
                                   u32 viewW,
@@ -235,4 +240,17 @@ private:
     std::array<Vec4f, 6> frustumPlanes_{};
 };
 
+bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected);
+enum class SplinePick { Navigation, Object };
+bool pickVisibleSplineWorldPoint(const SceneStore& scene,
+                                 const ViewportCamera& cam,
+                                 u32 viewW,
+                                 u32 viewH,
+                                 f32 lx,
+                                 f32 ly,
+                                 f32 uiScale,
+                                 SplinePick purpose,
+                                 Vec3d& outWorldPos,
+                                 f32* outViewDepth = nullptr,
+                                 EntityId* outEntity = nullptr);
 } // namespace frame

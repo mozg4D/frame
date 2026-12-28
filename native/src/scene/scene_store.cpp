@@ -7,6 +7,7 @@ using namespace store_detail;
 
 u64 canonicalMeshHeapBytes(const CanonicalMesh& mesh) {
     return stringHeapBytes(mesh.name) +
+           vectorHeapBytes(mesh.sourceRows.extra) +
            vectorHeapBytes(mesh.positions) +
            vectorHeapBytes(mesh.normals) +
            vectorHeapBytes(mesh.uvs) +

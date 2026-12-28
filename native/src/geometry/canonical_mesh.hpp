@@ -156,6 +156,14 @@ struct CanonicalMesh {
     BoundingSphere4f sphere{};
     Vec3d            localOrigin{0.0, 0.0, 0.0}; // Optional Float64 local-space offset (scene metres)
     u64              provenanceId = nextCanonicalMeshProvenanceId();
+    // Authored polygon IDs survive shading splits, mesh copies and history.
+    // The first count rows are implicit. This map never enters HASH.
+    struct SourceRows {
+        size_t count = 0;
+        u64 topology = 0;
+        std::vector<u32> extra;
+        u32 source(u32 v) const { return v < count ? v : extra[v - count]; }
+    } sourceRows;
 
     bool hasLocalOrigin() const noexcept {
         return localOrigin.x != 0.0 || localOrigin.y != 0.0 || localOrigin.z != 0.0;
@@ -180,17 +188,16 @@ struct CanonicalMesh {
     }
 
     void recomputeBounds();
+    void captureSourceRows();
+    bool hasSourceRows() const;
     void computeSmoothNormals();
     // Computes shading normals respecting `creaseAngleDeg` (edges strictly above angle are hard)
     // and optionally splits face-varying corner UVs (`3 * triCount`) into per-vertex `uvs`.
     void computeCreaseNormals(std::span<const Vec2f> cornerUvs = {});
-    // Keep authored indices and per-vertex attributes when a pose or angle
-    // changes. Both arrays stay empty unless a new shading row is appended.
-    struct ShadingSplit {
-        std::vector<u32> beforeIndices;
-        std::vector<u32> afterVertexToBefore;
-    };
-    void computeCreaseNormalsPreservingRows(ShadingSplit* split = nullptr);
+    // HASH supplies packed (u,v) per corner. Morph can request the immediate
+    // parent of each new row to extend the rest shape and pose deltas.
+    void computeCreaseNormalsPreservingRows(std::span<const f32> cornerUvPairs = {},
+                                           std::vector<u32>* splitSources = nullptr);
     void setPolygonCreaseAngle(f64 degrees);
     // Computes shading normals splitting strictly along the given logical hard edge pairs (flat [a0,b0,...])
     // instead of a dihedral angle threshold (exact parity with Web PATCH_HARD_WGSL).

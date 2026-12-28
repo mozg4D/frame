@@ -598,9 +598,9 @@ const {splineNavigationBoundsChecks} = await (async () => {
 
 
 
-function runtime(html){
+function runtime(html,FrameWasmCore){
  const FM=Function('return ('+extractValue(html,'const FM=')+')')();
- const env={scene:{center:[0,0,0],scale:1},splineDisplays:new Map(),viewIndex:0,shadingMode:'isoparms',elementMode:'object',selected:new Set(),projectionCalls:0,reference:false,navigationScene:null,FM,
+ const env={FrameWasmCore,scene:{center:[0,0,0],scale:1},splineDisplays:new Map(),viewIndex:0,shadingMode:'isoparms',elementMode:'object',selected:new Set(),projectionCalls:0,reference:false,navigationScene:null,FM,
   frameNodeByHash:hash=>({id:hash}),splineShown:d=>d.visible!==false,FrameSpline:{isEditable:()=>true},objectWorld:hash=>env.splineDisplays.get(hash).world,splineProjectionKey:()=>'',splineProjection:d=>d.cache,frameViewKind:()=>env.ortho?2:0,
   cameraRay:(x,y)=>env.ortho?{origin:[x,-y,3.2],direction:[0,0,-1]}:{origin:[0,0,3.2],direction:[x,-y,-1]}};
  let source=extractBetween(html,'function projectSplineCached(','function curveReplicaDisplays(')+'\n'+extractBetween(html,'const splineNavigationSampleBoxes=','function splineSnapPoint(');
@@ -614,7 +614,19 @@ function runtime(html){
 }
 
 async function splineNavigationBoundsChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),f=runtime(html),checks=[],details={},check=(name,fn)=>{fn();checks.push({name,pass:true});};
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),f=runtime(html,await loadActualBrowserFrameWasmCore()),checks=[],details={},check=(name,fn)=>{fn();checks.push({name,pass:true});};
+ check('A sloped chord crosses the ray in front of the middle plane in either traversal direction',()=>{
+  const a=[-1,0,2.2], b=[9,0,-5.8];
+  for(const points of [[a,b],[b,a]]){
+   const chord=f.display('slope',points,f.cache(f.FM.I(),{ortho:false}));
+   const hit=f.parity([chord],0,0).original;
+   assert.ok(Math.abs(hit.depth-1.8)<1e-12&&Math.abs(hit.point[0])<1e-12);
+   for(const z of [1,2]){
+    const plane=f.display('plane',[[-1,0,3.2-z],[1,0,3.2-z]],f.cache(f.FM.I(),{ortho:false}));
+    assert.equal(f.parity([plane,chord],0,0).original.hash,z===1?'plane':'slope');
+   }
+  }
+ });
  check('Median partitions retain authored hit order, tied boxes and conservative nonfinite leaves',()=>{
   const points=Array.from({length:8193},(_,i)=>[i%7===0?0:i%53,i%3===0?0:i%17,0]);points.at(-1)[0]=NaN;
   const rows=points.map((p,order)=>({min:p,max:p,order,value:order})),leaves=[];

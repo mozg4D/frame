@@ -285,17 +285,6 @@ void buildComponentOverlay(const SceneStore& scene,
                            editor::GizmoDrawList& out,
                            const MeshComponentHover* hover = nullptr,
                            std::span<const mesh_edit::EdgeKey> toolHighlightEdges = {});
-bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected);
-bool pickVisibleSplineWorldPoint(const SceneStore& scene,
-                                        const ViewportCamera& cam,
-                                        u32 viewW,
-                                        u32 viewH,
-                                        f32 lx,
-                                        f32 ly,
-                                        f32 uiScale,
-                                        Vec3d& outWorldPos,
-                                        f32* outViewDepth = nullptr,
-                                        EntityId* outEntity = nullptr);
 void collectMarqueeVisibleSplines(const SceneStore& scene,
                                   const ViewportCamera& cam,
                                   u32 viewW,

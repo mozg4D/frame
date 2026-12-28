@@ -837,6 +837,28 @@ const LightParams* SceneStore::lightParams(EntityId id) const {
     auto it = lightParams_.find(id.raw);
     return it != lightParams_.end() ? &it->second : nullptr;
 }
+std::vector<u32> SceneStore::splineSlots() const {
+    std::vector<u32> slots;
+    if (splineData_.empty()) return slots;
+    slots.reserve(splineData_.size());
+    const auto splineKind = [](EntityKind k) {
+        return k == EntityKind::Spline || k == EntityKind::ParamSpline || k == EntityKind::SplinePatch;
+    };
+    // Preserve dense order for hit ties and drawing. Assemblies typically
+    // have few curves. In curve-heavy scenes a linear scan avoids sorting.
+    if (splineData_.size() < count() / 8u) {
+        for (const auto& [raw, data] : splineData_) {
+            const u32 slot = handles_.toDense(EntityId{raw});
+            if (slot != kInvalidU32 && splineKind(kinds_[slot])) slots.push_back(slot);
+        }
+        std::sort(slots.begin(), slots.end());
+    } else {
+        for (u32 i = 0; i < count(); ++i)
+            if (splineKind(kinds_[i]) && splineData_.contains(entityIds_[i].raw)) slots.push_back(i);
+    }
+    return slots;
+}
+
 const SplineNodeData* SceneStore::splineData(EntityId id) const {
     auto it = splineData_.find(id.raw);
     return it != splineData_.end() ? &it->second : nullptr;

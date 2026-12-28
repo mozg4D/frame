@@ -44,56 +44,6 @@ Mat4d makeMirrorMatrix(u8 axis, f64 offset) {
     return Mat4d::mulAffine(Mat4d::translation(t), Mat4d::mulAffine(Mat4d::scale(s), Mat4d::translation(-t)));
 }
 
-bool evaluatePolygonMorphPreservingVertices(SceneStore& scene, EntityId id, MorphTag& morph, CanonicalMesh& mesh) {
-    const size_t beforeCount = mesh.positions.size();
-    if (beforeCount != morph.restPositions.size() || !morph.evaluatePolygonPositions(mesh.positions)) return false;
-    CanonicalMesh::ShadingSplit split;
-    mesh.computeCreaseNormalsPreservingRows(&split);
-    const auto& [beforeIndices, afterVertexToBefore] = split;
-    if (!afterVertexToBefore.empty()) {
-        // A pose can create a genuinely hard edge. Keep its extra shading
-        // vertices, and let every new alias follow the same rest/pose domain.
-        std::vector<u32> offsets(beforeCount + 1u, 0u);
-        for (size_t alias = beforeCount; alias < afterVertexToBefore.size(); ++alias) {
-            const u32 original = afterVertexToBefore[alias];
-            morph.restPositions.push_back(morph.restPositions[original]);
-            ++offsets[original + 1u];
-        }
-        for (size_t v = 0; v < beforeCount; ++v) offsets[v + 1u] += offsets[v];
-        std::vector<u32> cursor = offsets;
-        std::vector<u32> aliases(afterVertexToBefore.size() - beforeCount);
-        for (u32 alias = static_cast<u32>(beforeCount); alias < afterVertexToBefore.size(); ++alias) {
-            aliases[cursor[afterVertexToBefore[alias]]++] = alias;
-        }
-        for (auto& pose : morph.poses) {
-            const size_t authoredDeltas = pose.deltas.size();
-            for (size_t d = 0; d < authoredDeltas; ++d) {
-                const auto [vertex, delta] = pose.deltas[d];
-                if (vertex >= beforeCount) continue;
-                for (u32 a = offsets[vertex]; a < offsets[vertex + 1u]; ++a) pose.deltas.emplace_back(aliases[a], delta);
-            }
-        }
-        if (!morph.polygonLogicalAliases.empty()) {
-            std::vector<u32> meshToLogical(beforeCount, kInvalidU32);
-            for (u32 li = 0; li < morph.polygonLogicalAliases.size(); ++li) {
-                for (u32 a : morph.polygonLogicalAliases[li]) {
-                    if (a < beforeCount) meshToLogical[a] = li;
-                }
-            }
-            for (size_t alias = beforeCount; alias < afterVertexToBefore.size(); ++alias) {
-                const u32 orig = afterVertexToBefore[alias];
-                if (orig < beforeCount && meshToLogical[orig] < morph.polygonLogicalAliases.size()) {
-                    morph.polygonLogicalAliases[meshToLogical[orig]].push_back(static_cast<u32>(alias));
-                }
-            }
-        }
-        morph.restIndices = mesh.indices;
-        hash::extendImportedMeshAliases(scene, id, beforeCount, beforeIndices, mesh, afterVertexToBefore);
-    }
-    mesh.recomputeBounds();
-    return true;
-}
-
 u64 stringHeapBytes(const std::string& value) {
     const auto data = reinterpret_cast<std::uintptr_t>(value.data());
     const auto object = reinterpret_cast<std::uintptr_t>(&value);

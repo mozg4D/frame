@@ -2185,21 +2185,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             for (const auto& lp : cell.loops) bytes += lp.capacity() * sizeof(SplineCellEdgeRef);
                         }
                     }
-                    if (b.stockMesh) {
-                        const auto& m = *b.stockMesh;
-                        bytes += m.name.capacity()
-                              + m.positions.capacity() * sizeof(Vec3f)
-                              + m.normals.capacity() * sizeof(Vec3f)
-                              + m.uvs.capacity() * sizeof(Vec2f)
-                              + m.indices.capacity() * sizeof(u32)
-                              + m.vertexEdgeFlags.capacity() * sizeof(u32)
-                              + m.vertexSoftWeights.capacity() * sizeof(f32)
-                              + m.triEdgeFlags.capacity() * sizeof(u8)
-                              + m.triCurvatureMask.capacity() * sizeof(u8)
-                              + m.triCellIds.capacity() * sizeof(u32)
-                              + m.triMaterialIds.capacity() * sizeof(u16)
-                              + m.materialPalette.capacity() * sizeof(u32);
-                    }
+                    if (b.stockMesh) bytes += canonicalMeshHeapBytes(*b.stockMesh);
                     bytes += b.carMaterials.capacity() * sizeof(std::pair<Guid128, MaterialRecord>);
                     bytes += b.carSubtreeTags.capacity() * sizeof(std::pair<Guid128, std::vector<MaterialFaceTag>>);
                     for (const auto& [_, tags] : b.carSubtreeTags) {

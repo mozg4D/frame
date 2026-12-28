@@ -1,4 +1,5 @@
 #include "geometry/mesh_edit.hpp"
+#include "core/pure_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -55,59 +56,70 @@ LogicalMeshTopology LogicalMeshTopology::build(const CanonicalMesh& mesh) {
     if (vc == 0) return topo;
 
     topo.vertToLogical.resize(vc, 0u);
-    const f32 eps = calcPosWeldEps(mesh);
-    const f32 weldRadius = eps * 2.0f;
-    const f32 weldRadSq  = weldRadius * weldRadius;
-    // Cell width slightly larger than weldRadius guarantees |floor(a/C) - floor(b/C)| <= 1 for all |a - b| <= weldRadius!
-    const f64 invCell = 1.0 / (static_cast<f64>(weldRadius) * 1.01);
+    if (mesh.hasSourceRows()) {
+        const auto& rows = mesh.sourceRows;
+        topo.logicalPositions.assign(mesh.positions.begin(), mesh.positions.begin() + rows.count);
+        topo.logicalToAliases.resize(rows.count);
+        for (u32 v = 0; v < vc; ++v) {
+            const u32 logical = rows.source(v);
+            topo.vertToLogical[v] = logical;
+            topo.logicalToAliases[logical].push_back(v);
+        }
+    } else {
+        const f32 eps = calcPosWeldEps(mesh);
+        const f32 weldRadius = eps * 2.0f;
+        const f32 weldRadSq  = weldRadius * weldRadius;
+        // Cell width slightly larger than weldRadius guarantees |floor(a/C) - floor(b/C)| <= 1 for all |a - b| <= weldRadius!
+        const f64 invCell = 1.0 / (static_cast<f64>(weldRadius) * 1.01);
 
-    std::unordered_map<u64, std::vector<u32>> buckets;
-    buckets.reserve(vc);
+        std::unordered_map<u64, std::vector<u32>> buckets;
+        buckets.reserve(vc);
 
-    for (size_t v = 0; v < vc; ++v) {
-        const Vec3f& p = mesh.positions[v];
-        const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(p.x) * invCell));
-        const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(p.y) * invCell));
-        const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(p.z) * invCell));
-        const u64 centerKey = packPosCellKey(qx, qy, qz);
-        u32 foundLog = kInvalidU32;
-        if (auto it = buckets.find(centerKey); it != buckets.end()) {
-            for (u32 lid : it->second) {
-                const Vec3f d = topo.logicalPositions[lid] - p;
-                if (dot(d, d) <= weldRadSq) {
-                    foundLog = lid;
-                    break;
+        for (size_t v = 0; v < vc; ++v) {
+            const Vec3f& p = mesh.positions[v];
+            const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(p.x) * invCell));
+            const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(p.y) * invCell));
+            const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(p.z) * invCell));
+            const u64 centerKey = packPosCellKey(qx, qy, qz);
+            u32 foundLog = kInvalidU32;
+            if (auto it = buckets.find(centerKey); it != buckets.end()) {
+                for (u32 lid : it->second) {
+                    const Vec3f d = topo.logicalPositions[lid] - p;
+                    if (dot(d, d) <= weldRadSq) {
+                        foundLog = lid;
+                        break;
+                    }
                 }
             }
-        }
-        if (foundLog == kInvalidU32) {
-            f32 bestD2 = weldRadSq;
-            for (i64 dz = -1; dz <= 1; ++dz) {
-                for (i64 dy = -1; dy <= 1; ++dy) {
-                    for (i64 dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0 && dz == 0) continue;
-                        auto it = buckets.find(packPosCellKey(qx + dx, qy + dy, qz + dz));
-                        if (it == buckets.end()) continue;
-                        for (u32 lid : it->second) {
-                            const Vec3f d = topo.logicalPositions[lid] - p;
-                            const f32 d2 = dot(d, d);
-                            if (d2 <= bestD2) {
-                                bestD2   = d2;
-                                foundLog = lid;
+            if (foundLog == kInvalidU32) {
+                f32 bestD2 = weldRadSq;
+                for (i64 dz = -1; dz <= 1; ++dz) {
+                    for (i64 dy = -1; dy <= 1; ++dy) {
+                        for (i64 dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue;
+                            auto it = buckets.find(packPosCellKey(qx + dx, qy + dy, qz + dz));
+                            if (it == buckets.end()) continue;
+                            for (u32 lid : it->second) {
+                                const Vec3f d = topo.logicalPositions[lid] - p;
+                                const f32 d2 = dot(d, d);
+                                if (d2 <= bestD2) {
+                                    bestD2   = d2;
+                                    foundLog = lid;
+                                }
                             }
                         }
                     }
                 }
             }
+            if (foundLog == kInvalidU32) {
+                foundLog = static_cast<u32>(topo.logicalPositions.size());
+                topo.logicalPositions.push_back(p);
+                topo.logicalToAliases.emplace_back();
+                buckets[centerKey].push_back(foundLog);
+            }
+            topo.vertToLogical[v] = foundLog;
+            topo.logicalToAliases[foundLog].push_back(static_cast<u32>(v));
         }
-        if (foundLog == kInvalidU32) {
-            foundLog = static_cast<u32>(topo.logicalPositions.size());
-            topo.logicalPositions.push_back(p);
-            topo.logicalToAliases.emplace_back();
-            buckets[centerKey].push_back(foundLog);
-        }
-        topo.vertToLogical[v] = foundLog;
-        topo.logicalToAliases[foundLog].push_back(static_cast<u32>(v));
     }
 
     // Build unique logical edges & incident triangle list
@@ -248,6 +260,11 @@ bool computeComponentFrame(const CanonicalMesh& mesh,
 }
 
 void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh) {
+    if (mesh.hasSourceRows()) {
+        mesh.computeCreaseNormalsPreservingRows();
+        mesh.recomputeBounds();
+        return;
+    }
     const size_t triCount = mesh.indices.size() / 3;
     const bool hadAuthoredUv = mesh.hasAuthoredUv;
     std::vector<Vec2f> cornerUvs;
@@ -326,7 +343,20 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
 
     u32 movedVertId = kInvalidU32;
     u32 vertCount   = 0u;
-    if (!movedAliasIndices.empty()) {
+    if (mesh.hasSourceRows()) {
+        const auto& rows = mesh.sourceRows;
+        if (movedLogicalVert >= rows.count) return kInvalidU32;
+        movedVertId = movedLogicalVert;
+        vertCount = static_cast<u32>(rows.count);
+        packedPos.resize(rows.count * 3u);
+        for (size_t v = 0; v < rows.count; ++v) {
+            const auto p = mesh.positions[v];
+            packedPos[3 * v] = p.x;
+            packedPos[3 * v + 1] = p.y;
+            packedPos[3 * v + 2] = p.z;
+        }
+        for (size_t c = 0; c < packedIdx.size(); ++c) packedIdx[c] = rows.source(mesh.indices[c]);
+    } else if (!movedAliasIndices.empty()) {
         std::unordered_set<u32> movedAliasSet;
         for (u32 vi : movedAliasIndices) {
             if (vi < mesh.positions.size()) movedAliasSet.insert(vi);
@@ -512,14 +542,8 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     }
     mesh.indices = out.indices;
 
-    std::vector<Vec2f> cornerUvs;
-    if (hasUv && out.uv.size() == static_cast<size_t>(out.triCount) * 6u) {
-        cornerUvs.resize(static_cast<size_t>(out.triCount) * 3u);
-        for (size_t c = 0; c < cornerUvs.size(); ++c) {
-            cornerUvs[c] = {out.uv[c * 2u], out.uv[c * 2u + 1u]};
-        }
-    }
-    mesh.computeCreaseNormals(cornerUvs);
+    mesh.captureSourceRows();
+    mesh.computeCreaseNormalsPreservingRows(hasUv ? std::span<const f32>(out.uv) : std::span<const f32>{});
     mesh.hasAuthoredUv = hadAuthoredUv;
     mesh.recomputeBounds();
 
@@ -704,14 +728,8 @@ void applyWebPolyEditOutput(CanonicalMesh& mesh,
     }
     mesh.indices = out.indices;
 
-    std::vector<Vec2f> cornerUvs;
-    if (hadAuthoredUv && out.uv.size() == newTriCount * 6u) {
-        cornerUvs.resize(newTriCount * 3u);
-        for (size_t c = 0; c < cornerUvs.size(); ++c) {
-            cornerUvs[c] = {out.uv[c * 2u], out.uv[c * 2u + 1u]};
-        }
-    }
-    mesh.computeCreaseNormals(cornerUvs);
+    mesh.captureSourceRows();
+    mesh.computeCreaseNormalsPreservingRows(hadAuthoredUv ? std::span<const f32>(out.uv) : std::span<const f32>{});
     mesh.hasAuthoredUv = hadAuthoredUv;
     mesh.recomputeBounds();
     if (outSourceFaces) *outSourceFaces = out.sourceFaces;
@@ -1227,15 +1245,9 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
     if (conn.hasAnyEdgeFlags) outMesh.triEdgeFlags = std::move(conn.triEdgeFlags);
     if (conn.hasAnyCellIds)   outMesh.triCellIds   = std::move(conn.triCellIds);
 
-    std::vector<Vec2f> cornerUvs;
-    if (conn.hasAnyUv && conn.mesh.uv.size() == static_cast<size_t>(conn.mesh.triCount) * 6u) {
-        cornerUvs.resize(static_cast<size_t>(conn.mesh.triCount) * 3u);
-        for (size_t c = 0; c < cornerUvs.size(); ++c) {
-            cornerUvs[c] = {conn.mesh.uv[c * 2u], conn.mesh.uv[c * 2u + 1u]};
-        }
-    }
-    outMesh.hasAuthoredUv = conn.hasAnyUv && !cornerUvs.empty();
-    outMesh.computeCreaseNormals(outMesh.hasAuthoredUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
+    outMesh.captureSourceRows();
+    outMesh.hasAuthoredUv = conn.hasAnyUv && conn.mesh.uv.size() == static_cast<size_t>(conn.mesh.triCount) * 6u;
+    outMesh.computeCreaseNormalsPreservingRows(outMesh.hasAuthoredUv ? std::span<const f32>(conn.mesh.uv) : std::span<const f32>{});
     outMesh.recomputeBounds();
     return true;
 }
@@ -3948,7 +3960,8 @@ bool lineCut(const f32* posPtr, u32 vertCount,
             for (f64 u : parameters) {
                 if (u <= 1e-7 || u >= 1.0 - 1e-7 || u - previous < 1e-7) continue;
                 previous = u;
-                const f64 local = (u * wa) / ((1.0 - u) * wb + u * wa);
+                const f64 local = projectedChordParameter(u, wa, wb);
+                if (local < 0.0) continue;
                 const size_t ea3 = static_cast<size_t>(e.a) * 3u;
                 const size_t eb3 = static_cast<size_t>(e.b) * 3u;
                 const u32 v = ws.addCoord(

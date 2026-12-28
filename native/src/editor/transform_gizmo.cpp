@@ -1908,6 +1908,7 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     compBeforeMesh_       = mesh;
     compBeforeSel_        = sel;
     compStartPositions_   = mesh.positions;
+    compMorphSolved_      = false;
     compAffectedLogVerts_ = affected;
     compDirectVertIndices_.clear();
     compExtrudeEdgeAliasPairs_.clear();
@@ -2169,6 +2170,30 @@ bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
     return valid;
 }
 
+bool TransformGizmo::solveComponentDrag(CanonicalMesh& mesh, const mesh_edit::LogicalMeshTopology& topo,
+                                         MorphTag& tag, MorphTag* initialTag) {
+    if (!isComponentDragging() || dragPivotEdit_ || compTopologyMutated_ || !tag.enabled ||
+        tag.isSplineDomain || tag.mode != MorphMode::Solve || tag.poses.empty() ||
+        mesh.positions.size() != tag.restPositions.size() || mesh.positions.size() != compStartPositions_.size()) return false;
+    std::vector<std::pair<u32, Vec3f>> targets;
+    for (u32 v : compAffectedLogVerts_) {
+        if (v >= topo.logicalToAliases.size()) continue;
+        for (u32 a : topo.logicalToAliases[v])
+            if (a < mesh.positions.size()) targets.emplace_back(a, mesh.positions[a]);
+    }
+    if (targets.empty()) return false;
+    if (initialTag) *initialTag = tag;
+    std::vector<u32> appended;
+    if (!tag.solveWeightsFromTargets(targets) || !tag.applyPolygon(mesh, &appended)) return false;
+    // The next pointer sample is relative to the press, even for new rows.
+    for (u32 parent : appended) {
+        if (compExcludedVerts_.contains(parent)) compExcludedVerts_.insert(static_cast<u32>(compStartPositions_.size()));
+        compStartPositions_.push_back(compStartPositions_[parent]);
+    }
+    compMorphSolved_ = true;
+    return true;
+}
+
 bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
                                       mesh_edit::ComponentSelection& sel,
                                       mesh_edit::EditMode mode,
@@ -2234,7 +2259,9 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
 
     // Frame contract: Only completed single-vertex Move may auto-weld within its editable owner!
     u32 weldedDest = kInvalidU32;
-    if (isMoveGizmoPart(finishedPart) && compSingleVertex_ && !compTopologyMutated_ &&
+    if (compMorphSolved_) {
+        // Solve changes weights. The pose already owns its final shading rows.
+    } else if (isMoveGizmoPart(finishedPart) && compSingleVertex_ && !compTopologyMutated_ &&
         mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
         std::vector<u32> movedAliases(compExcludedVerts_.begin(), compExcludedVerts_.end());
         weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0], -1.0f, movedAliases, &compLastWeldTriRemap_);

@@ -242,13 +242,6 @@ bool mergeHashToScene(const HashDocument& doc,
                       f64 mmToSceneScale = 0.001,
                       bool recordUndo = true);
 
-// Extend transient import provenance after a normal pass appends shading
-// aliases. The exact index correspondence is validated; authored geometry is
-// not copied or inferred from coordinates. No provenance is written to HASH.
-void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
-                               size_t beforeVertexCount, std::span<const u32> beforeIndices,
-                               const CanonicalMesh& after, std::span<const u32> afterVertexToBefore);
-
 // The public physics.inspect and HASH records use the same millimetre-based configuration.
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
 

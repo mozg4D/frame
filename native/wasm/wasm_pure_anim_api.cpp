@@ -72,6 +72,10 @@ FRAME_WASM_EXPORT int32_t frame_wasm_target_orient(const double* world16,
     return 1;
 }
 
+FRAME_WASM_EXPORT double frame_wasm_chord_parameter_v1(double t, double wa, double wb) {
+    return frame::projectedChordParameter(t, wa, wb);
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_cursor_zoom_v1(int32_t ortho, double x, double y,
                                                    double width, double height, double zoom, double requested,
                                                    double focal, double depth, double* out5) {

@@ -27,7 +27,6 @@ bool mat4dAlmostEqual(const Mat4d& a, const Mat4d& b, f64 eps = 1e-11);
 
 Mat4d makeMirrorMatrix(u8 axis, f64 offset);
 
-bool evaluatePolygonMorphPreservingVertices(SceneStore& scene, EntityId id, MorphTag& morph, CanonicalMesh& mesh);
 
 // Count allocated payload, including spare capacity, rather than the active
 // elements alone. SSO bytes are already inside the owning object/variant.

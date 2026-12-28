@@ -29,6 +29,10 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
                              Vec3d goal,
                              bool isCamera);
 
+// Recover an affine parameter from a screen-space fraction and clip weights.
+// Equal weights are orthographic. Invalid or eye-crossing chords return -1.
+f64 projectedChordParameter(f64 t, f64 wa, f64 wb);
+
 // Pixel origin is the pane top-left. Pan is the translation applied in view
 // space. The host supplies its absolute zoom scale and clipping limits.
 struct CursorZoom {
