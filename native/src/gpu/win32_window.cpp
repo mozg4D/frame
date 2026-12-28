@@ -398,6 +398,13 @@ void Win32Window::syncMouseHoverState() {
     }
 }
 
+bool Win32Window::takeRedrawRequest() {
+    const bool redraw = redrawRequested_ || input_.mouseInside != wasMouseInside_;
+    wasMouseInside_ = input_.mouseInside;
+    redrawRequested_ = false;
+    return redraw;
+}
+
 void Win32Window::updateEdgePointerLock(bool gestureHeld) {
     if (!hwnd_) return;
     if (!gestureHeld) {
@@ -655,6 +662,15 @@ LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    // Sent messages can bypass PeekMessage. Latch them here, ignoring repeated
+    // WM_MOUSEMOVE at a stationary cursor and unrelated queue traffic.
+    if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
+        (msg > WM_MOUSEMOVE && msg <= WM_MOUSELAST) ||
+        msg == WM_DROPFILES || msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+        msg == WM_CAPTURECHANGED || msg == WM_PAINT || msg == WM_DISPLAYCHANGE ||
+        msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_SHOWWINDOW || msg == WM_CLOSE) {
+        redrawRequested_ = true;
+    }
     switch (msg) {
     case WM_CLOSE:
         closed_ = true;
@@ -694,6 +710,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_INPUT: {
         if (pointerLocked_) {
+            redrawRequested_ = true;
             UINT sz = 0;
             GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
             if (sz > 0 && sz <= 256) {
@@ -736,6 +753,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         const UINT32 pid = GET_POINTERID_WPARAM(wp);
         POINTER_INPUT_TYPE ptType = PT_POINTER;
         if (!GetPointerType(pid, &ptType) || ptType != PT_TOUCH) break;
+        redrawRequested_ = true;
 
         POINT scrPt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd_, &scrPt);
@@ -854,6 +872,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         const f32 nx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ny = static_cast<f32>(GET_Y_LPARAM(lp));
+        if (nx != input_.mouseX || ny != input_.mouseY) redrawRequested_ = true;
         const bool inClient = (nx >= 0.0f && ny >= 0.0f &&
                                nx < static_cast<f32>(width_) && ny < static_cast<f32>(height_));
         input_.mouseInside = inClient;

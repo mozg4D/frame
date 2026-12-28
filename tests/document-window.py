@@ -27,7 +27,8 @@ def proto(module, name, restype, *args):
 
 class Startup(c.Structure):
     _fields_ = [('cb', w.DWORD), ('reserved', w.LPWSTR), ('desktop', w.LPWSTR), ('title', w.LPWSTR),
-              ('positionAndSize', w.DWORD * 6), ('flags', w.DWORD), ('show', w.WORD), ('reserved2', w.WORD), ('reserved3', c.c_void_p),
+              ('positionAndSize', w.DWORD * 6), ('fillAttribute', w.DWORD), ('flags', w.DWORD),
+              ('show', w.WORD), ('reserved2', w.WORD), ('reserved3', c.c_void_p),
               ('stdin', w.HANDLE), ('stdout', w.HANDLE), ('stderr', w.HANDLE)]
 
 class Process(c.Structure):
@@ -47,6 +48,8 @@ stop = proto(k, 'TerminateProcess', w.BOOL, w.HANDLE, w.UINT)
 find = proto(u, 'FindWindowW', w.HWND, w.LPCWSTR, w.LPCWSTR)
 owner = proto(u, 'GetWindowThreadProcessId', w.DWORD, w.HWND, c.POINTER(w.DWORD))
 client = proto(u, 'GetClientRect', w.BOOL, w.HWND, c.POINTER(w.RECT))
+visible = proto(u, 'IsWindowVisible', w.BOOL, w.HWND)
+iconic = proto(u, 'IsIconic', w.BOOL, w.HWND)
 dpi = proto(u, 'GetDpiForWindow', w.UINT, w.HWND)
 send = proto(u, 'SendMessageTimeoutW', c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, c.c_void_p)
 attach = proto(u, 'AttachThreadInput', w.BOOL, w.DWORD, w.DWORD, w.BOOL)
@@ -142,7 +145,8 @@ try:
     si.cb = c.sizeof(si)
     si.desktop = deskname
     si.flags = 1  # STARTF_USESHOWWINDOW
-    si.show = 0  # SW_HIDE
+    shown = '--shown' in sys.argv[2:]
+    si.show = 4 if shown else 0  # SW_SHOWNOACTIVATE on the private desktop, otherwise SW_HIDE
     check(create(str(exe), c.create_unicode_buffer(f'"{exe}"'), None, None, False,
                  subprocess.CREATE_NO_WINDOW, None, str(exe.parent), c.byref(si), c.byref(proc)))
     for _ in range(400):
@@ -156,6 +160,13 @@ try:
     tid = owner(hwnd, c.byref(pid))
     if pid.value != proc.pid:
         raise RuntimeError('Not the isolated process')
+    if shown:
+        for _ in range(200):
+            if visible(hwnd) and not iconic(hwnd):
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError('Expected a visible, non-minimized window on the private desktop')
     rect = w.RECT()
     check(client(hwnd, c.byref(rect)))
     if (rect.right, rect.bottom, dpi(hwnd)) != (1440, 860, 96):

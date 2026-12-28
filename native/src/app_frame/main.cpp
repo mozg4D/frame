@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
         std::atomic<bool>                  done{true};
         bool                               idleAllowed = false;
         bool                               stopFlag    = false;
-        f64                                doneAtSec   = -1.0;
+        f64                                hideProgressAt = -1.0;
 
         void start(std::vector<std::function<void()>> list) {
             tasks = std::move(list);
@@ -376,8 +376,8 @@ int main(int argc, char** argv) {
             const u32 pct  = std::min(100u, (comp * 100u) / tot);
             st.shaderPrecompilePct = pct;
             if (done.load(std::memory_order_acquire)) {
-                if (doneAtSec < 0.0) doneAtSec = nowSec;
-                st.shaderPrecompileActive = (nowSec - doneAtSec) < 0.65;
+                if (hideProgressAt < 0.0) hideProgressAt = nowSec + 0.65;
+                st.shaderPrecompileActive = nowSec < hideProgressAt;
             } else {
                 st.shaderPrecompileActive = running.load(std::memory_order_acquire) || (comp > 0u && idleAllowed);
             }
@@ -1349,6 +1349,9 @@ int main(int argc, char** argv) {
             }
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            // Both watchers need the final size and modification time. A buffered
+            // write otherwise looks like an external edit on the next idle poll.
+            out.close();
             if (!out.good()) { statusBanner = "Save failed: IO error"; return false; }
             currentFilePath = path;
             recordRootFileStamp(path);
@@ -6471,6 +6474,7 @@ int main(int argc, char** argv) {
     u64 lastMeshPaletteRev  = scene.meshPaletteRevision();
     u64 lastBoundsFlashSelRev = selectFirst ? 0ull : scene.selectionRevision();
     f64 boundsFlashStartSec = -1.0;
+    constexpr f64 kFlashDurSec = 0.35; // Match the browser's selection bounds fade.
     auto triggerBoundsFlash = [&]() {
         if (!benchmarkMode && editMode == mesh_edit::EditMode::Object && scene.selectedCount() > 0u) {
             boundsFlashStartSec = Clock::nowSeconds();
@@ -6480,7 +6484,6 @@ int main(int argc, char** argv) {
     };
     auto currentBoundsFlashAlpha = [&](f64 nowSec) -> u8 {
         if (boundsFlashStartSec < 0.0 || editMode != mesh_edit::EditMode::Object || scene.selectedCount() == 0u) return 0u;
-        constexpr f64 kFlashDurSec = 0.35; // Exact index.html .35s ease-out frame-bounds-flash
         const f64 t = (nowSec - boundsFlashStartSec) / kFlashDurSec;
         if (t < 0.0 || t >= 1.0) {
             boundsFlashStartSec = -1.0;
@@ -7268,6 +7271,18 @@ int main(int argc, char** argv) {
         mcpBridge.start(static_cast<std::uint64_t>(GetCurrentProcessId()), initName, initFile, GetForegroundWindow() == mainWin.hwnd());
     }
 
+    // Only rendered frames rotate the DX12 command, readback and profiler slots.
+    // A window message or a worker notification wakes the pump independently.
+    u32 pendingFrames = 0;
+    f64 nextRedrawSec = 0.0;
+    constexpr f64 kFilePollSec = 1.5;
+    constexpr f64 kLodDelaySec = 0.25;
+    auto waitForWork = [&](f64 deadline) {
+        const f64 ms = std::ceil((deadline - Clock::nowSeconds()) * 1000.0);
+        const DWORD timeout = static_cast<DWORD>(std::clamp(ms, 1.0, kFilePollSec * 1000.0));
+        MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        lastTimeMs = 0.0; // Never advance newly started playback by the time spent asleep.
+    };
     while (mainWin.isOpen()) {
         std::optional<u64> splineStep;
         mainWin.input().beginFrame();
@@ -7278,8 +7293,9 @@ int main(int argc, char** argv) {
             if (tw.win) tw.win->input().beginFrame();
         }
 
-        if (!gpu::Win32Window::pumpMessages()) break;
+        if (!gpu::Win32Window::pumpMessages() || !mainWin.isOpen()) break;
 
+        bool redraw = false;
         mainWin.syncMouseHoverState();
         for (auto& dw : detachedWindows) {
             if (dw.win) dw.win->syncMouseHoverState();
@@ -7326,7 +7342,7 @@ int main(int argc, char** argv) {
                 }
 
                 const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
-                if (reqOp == "listTools") {
+                if (reqOp == "listTools" || (reqOp == "call" && editor::isReadOnlyToolName(reqTool))) {
                     outOk = true;
                     return resp;
                 }
@@ -7388,6 +7404,7 @@ int main(int argc, char** argv) {
                 dw.compositeTargets.destroy(dx12);
                 if (dw.win) dw.win->destroy();
                 detachedWindows.erase(detachedWindows.begin() + static_cast<ptrdiff_t>(wi));
+                redraw = true;
                 continue;
             }
             dw.win->handleResizeIfNeeded();
@@ -7407,6 +7424,7 @@ int main(int argc, char** argv) {
                 }
                 if (tw.win) tw.win->destroy();
                 detachedToolWindows.erase(detachedToolWindows.begin() + static_cast<ptrdiff_t>(ti));
+                redraw = true;
                 continue;
             }
             if (tw.kind == ui::StandaloneToolKind::Doc && tw.win->input().focusLost) {
@@ -7435,23 +7453,18 @@ int main(int argc, char** argv) {
         const bool mainMin = mainWin.isMinimized() || mainWin.width() == 0 || mainWin.height() == 0;
         if (mainMin && !anyDetachedVisible) {
             if (scene.animation().timeline().playing) scene.animation().stopPlayback();
-            Sleep(16);
+            waitForWork(Clock::nowSeconds() + kFilePollSec);
             continue;
         }
 
         uiState.osDpiScale = mainWin.dpiScale();
         uiState.effUiScale = mainWin.dpiScale() * userUiScale;
         scEffUiScale       = uiState.effUiScale;
-        if (!mainMin) updatePaneRects();
-
-        const f64 frameStartMs = Clock::nowMs();
-        streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
-        const f32 dtSec = static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1));
-        lastTimeMs = frameStartMs;
 
         if (sceneControlHost.isStarted()) {
             syncSceneControlViewportMetrics();
-            sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
+            redraw |= sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
+            redraw |= uiState.sceneControlWindowOpen != isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
         }
         syncSceneControlIfNeeded(false);
         notifySceneControlLifecycleEvents();
@@ -7467,7 +7480,79 @@ int main(int argc, char** argv) {
             marqueeDragging || splineDrawActive || motionKeyDragging ||
             scene.animation().timeline().playing;
         if (userInteracting) lastUserActivitySec = nowActivitySec;
-        shaderPrecompiler.setIdle(!userInteracting && (nowActivitySec - lastUserActivitySec) >= 0.6);
+        const f64 precompileAt = lastUserActivitySec + 0.6;
+        shaderPrecompiler.setIdle(!userInteracting && nowActivitySec >= precompileAt);
+        const bool wasCompiling = uiState.shaderPrecompileActive;
+        const u32 oldProgress = uiState.shaderPrecompilePct;
+        shaderPrecompiler.fillUiState(uiState, nowActivitySec);
+        if (wasCompiling != uiState.shaderPrecompileActive ||
+            (wasCompiling && oldProgress != uiState.shaderPrecompilePct))
+            pendingFrames = std::max(pendingFrames, 1u);
+
+        // The watcher runs on its own clock. Unchanged files cost no GPU work.
+        const f64 nowSecForPoll = Clock::nowSeconds();
+        if (!benchmarkMode && !exePlayerMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= kFilePollSec)) {
+            lastFilePollSec = nowSecForPoll;
+            if (rootFileWatchValid && !currentFilePath.empty() && !in.leftDown && !in.middleDown && !in.rightDown) {
+                std::error_code wec;
+                if (std::filesystem::exists(currentFilePath, wec)) {
+                    const auto wt = std::filesystem::last_write_time(currentFilePath, wec);
+                    const u64  sz = static_cast<u64>(std::filesystem::file_size(currentFilePath, wec));
+                    if (!wec && (wt != rootFileLastWrite || sz != rootFileLastSize)) {
+                        rootFileLastWrite     = wt;
+                        rootFileLastSize      = sz;
+                        rootFileExternalDirty = true;
+                        statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
+                        editorUi.showToast("File modified on disk");
+                        redraw = true;
+                    }
+                }
+            }
+            if (scene.hasActiveGenerators()) {
+                fileInstanceMgr.setRootScenePath(currentFilePath);
+                std::vector<u32> extChanged;
+                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
+                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
+                    while (assets.meshlets.size() < assets.canonical.size()) {
+                        const u32 idx = static_cast<u32>(assets.meshlets.size());
+                        assets.spheres.push_back(assets.canonical[idx].sphere);
+                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    }
+                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                    notifyFileInstanceUpdate(changedParts);
+                }
+            }
+        }
+
+        // Collect sent input after both the Win32 and Scene Control pumps.
+        redraw |= mainWin.takeRedrawRequest();
+        for (auto& dw : detachedWindows) if (dw.win) redraw |= dw.win->takeRedrawRequest();
+        for (auto& tw : detachedToolWindows) if (tw.win) redraw |= tw.win->takeRedrawRequest();
+
+        // The UI is built before edits and the hover result is consumed when
+        // the submitted readback slot comes around, then uploaded one frame later.
+        if (redraw || gpuMeshesDirty || scene.animation().timeline().playing || nowActivitySec >= nextRedrawSec) {
+            pendingFrames = (in.mouseInside && scene.count() != 0) ? gpu::kFramesInFlight + 2u : 2u;
+        }
+        if (!pendingFrames && !benchmarkMode && !isStandaloneShot) {
+            f64 wake = nextRedrawSec;
+            if (!exePlayerMode) wake = std::min(wake, lastFilePollSec + kFilePollSec);
+            if (!userInteracting && !shaderPrecompiler.done.load(std::memory_order_acquire))
+                wake = std::min(wake, std::max(precompileAt, nowActivitySec + 0.05));
+            if (uiState.shaderPrecompileActive && shaderPrecompiler.hideProgressAt >= 0.0)
+                wake = std::min(wake, shaderPrecompiler.hideProgressAt);
+            waitForWork(wake);
+            continue;
+        }
+        if (pendingFrames) --pendingFrames;
+        if (!mainMin) updatePaneRects();
+        const f64 frameStartMs = Clock::nowMs();
+        streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
+        const f32 dtSec = lastTimeMs > 0.0
+            ? static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1)) : 0.0f;
+        lastTimeMs = frameStartMs;
 
         // Focus-loss / capture-loss cleanup (Frame contract: immediately restore authored state & release lock!)
         if (in.focusLost) {
@@ -7677,7 +7762,8 @@ int main(int argc, char** argv) {
         }
 
         // Update UI state snapshot
-        uiState.smoothedFps         = uiState.smoothedFps * 0.92f + (1.0f / std::max(dtSec, 1e-4f)) * 0.08f;
+        if (dtSec > 0.0f)
+            uiState.smoothedFps     = uiState.smoothedFps * 0.92f + (1.0f / dtSec) * 0.08f;
         uiState.osDpiScale          = mainWin.dpiScale();
         uiState.effUiScale          = mainWin.dpiScale() * userUiScale;
         uiState.hasDetached         = !detachedWindows.empty();
@@ -7740,7 +7826,6 @@ int main(int argc, char** argv) {
         uiState.ptStatus          = pathTracer.status();
         uiState.slCaps         = streamline.caps();
         uiState.statusText     = statusBanner;
-        shaderPrecompiler.fillUiState(uiState, Clock::nowSeconds());
         uiState.editMode       = editMode;
         uiState.quadView       = quadView;
         uiState.activePaneIdx  = activePaneIdx;
@@ -13062,41 +13147,7 @@ int main(int argc, char** argv) {
             mainWin.releasePointerLock();
         }
 
-        // 4. Advance Timeline playback, step XPBD Spline Physics, poll Root .hash & External File Instances (1500ms + focus gain!), evaluate dirty hierarchy, GPU SplinePatch & CAD generators!
-        const f64 nowSecForPoll = Clock::nowSeconds();
-        if (!benchmarkMode && !exePlayerMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= 1.5)) {
-            lastFilePollSec = nowSecForPoll;
-            if (rootFileWatchValid && !currentFilePath.empty() && !in.leftDown && !in.middleDown && !in.rightDown) {
-                std::error_code wec;
-                if (std::filesystem::exists(currentFilePath, wec)) {
-                    const auto wt = std::filesystem::last_write_time(currentFilePath, wec);
-                    const u64  sz = static_cast<u64>(std::filesystem::file_size(currentFilePath, wec));
-                    if (!wec && (wt != rootFileLastWrite || sz != rootFileLastSize)) {
-                        rootFileLastWrite     = wt;
-                        rootFileLastSize      = sz;
-                        rootFileExternalDirty = true;
-                        statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
-                        editorUi.showToast("File modified on disk");
-                    }
-                }
-            }
-            if (scene.hasActiveGenerators()) {
-                fileInstanceMgr.setRootScenePath(currentFilePath);
-                std::vector<u32> extChanged;
-                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    notifyFileInstanceUpdate(changedParts);
-                }
-            }
-        }
+        // 4. Advance playback, step XPBD Spline Physics and evaluate dirty generators.
         if (!benchmarkMode && scene.animation().timeline().playing) {
             scene.animation().advancePlayback(scene, static_cast<f64>(dtSec));
             if (scene.animation().lastAdvanceSteppedFrame() && scene.hasActivePhysics()) {
@@ -13167,7 +13218,7 @@ int main(int argc, char** argv) {
         const bool anyCamNavigating = mainCamNavigating || anyDetachedNavigating || lookThroughNavActive;
         const f64 nowNavCheckSec = Clock::nowSeconds();
         if (anyCamNavigating) lastViewportNavSec = nowNavCheckSec;
-        const bool navSettledForLod = !anyCamNavigating && (nowNavCheckSec - lastViewportNavSec) >= 0.25;
+        const bool navSettledForLod = !anyCamNavigating && nowNavCheckSec >= lastViewportNavSec + kLodDelaySec;
 
         const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
                                       ? activeCameraEntity
@@ -13509,6 +13560,7 @@ int main(int argc, char** argv) {
         streamline.markRenderSubmitStart();
 
         const f32 timeSec = static_cast<f32>(Clock::nowSeconds());
+        bool needsMoreSamples = false;
 
         // P0-03 + P1-15: Unified viewport render helper that handles empty-scene / skipped-DXR clear and post-DXR spline lines!
         auto renderPaneWithOptionalDxr = [&](render::ViewportTargets& dstT,
@@ -13554,6 +13606,7 @@ int main(int argc, char** argv) {
                 ptCfg.enableAtrous  = true;
                 ptCfg.envRevision   = materials.envRevision();
                 const bool produced = pathTracer.render(cmd, frameIdx, dstT, renderer, scene, rCam, ptCfg, ptViewportId);
+                needsMoreSamples |= produced && pathTracer.status().accumulatedSpp < ptCfg.maxAccumSamples;
                 if (!produced) {
                     const float clearBg[4] = {16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f, 1.0f};
                     cmd->ClearRenderTargetView(dx12.rtvHeap().cpu(dstT.colorTex.rtvIndex), clearBg, 0, nullptr);
@@ -13876,6 +13929,14 @@ int main(int argc, char** argv) {
             else if (twEv == ui::EditorHostEvent::Populate100k)           { populateStressScene(scene, assets, renderer, 100000, jobs); if (pathTracer.isSupported()) dxrBlasDirty = true; for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
             else if (twEv == ui::EditorHostEvent::Populate500k)           { populateStressScene(scene, assets, renderer, 500000, jobs); if (pathTracer.isSupported()) dxrBlasDirty = true; for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
         }
+
+        nextRedrawSec = editorUi.nextRedrawAfter(nowActivitySec);
+        if (!navSettledForLod && !anyCamNavigating && scene.hasCadGenerators())
+            nextRedrawSec = std::min(nextRedrawSec, lastViewportNavSec + kLodDelaySec);
+        // Camera progress is drawn before tracing. Refresh the label once after convergence.
+        if (needsMoreSamples) pendingFrames = std::max(pendingFrames, 2u);
+        if (boundsFlashStartSec >= 0.0 && nowActivitySec < boundsFlashStartSec + kFlashDurSec)
+            pendingFrames = std::max(pendingFrames, 1u);
 
         const f64 cpuMs = Clock::nowMs() - frameStartMs;
         if (benchmarkMode && frameCounter >= 15) {

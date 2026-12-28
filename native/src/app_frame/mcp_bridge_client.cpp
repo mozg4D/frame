@@ -174,6 +174,7 @@ struct McpBridgeClient::Impl {
     bool wsaInit = false;
     std::atomic<bool> running{false};
     std::atomic<bool> hasPending{false};
+    DWORD mainThreadId = 0;
     std::thread worker;
 
     std::mutex sockMu;
@@ -285,7 +286,9 @@ struct McpBridgeClient::Impl {
                     if (!id.empty() && p) {
                         std::lock_guard<std::mutex> qlk(queueMu);
                         queue.push_back(IncomingReq{id, mcp::dumpJson(*p)});
-                        hasPending.store(true, std::memory_order_release);
+                        if (!hasPending.exchange(true, std::memory_order_release)) {
+                            PostThreadMessageW(mainThreadId, WM_NULL, 0, 0);
+                        }
                     }
                 }
             }
@@ -325,6 +328,7 @@ void McpBridgeClient::start(std::uint64_t pid, std::string name, std::string fil
         impl_->file = std::move(file);
         impl_->focused = focused;
     }
+    impl_->mainThreadId = GetCurrentThreadId();
     impl_->running.store(true);
     impl_->worker = std::thread([this]() { impl_->runLoop(); });
 }

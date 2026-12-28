@@ -20,9 +20,11 @@
 #include "ui/ui_renderer.hpp"
 #include "ui/yoga_ui.hpp"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -479,6 +481,13 @@ public:
     i32 contextMenuFocusIndex() const { return menuFocusIdx_; }
 
     void showToast(std::string msg, f64 durationSec = 1.6);
+    f64 nextRedrawAfter(f64 paintedAt) const {
+        f64 next = std::numeric_limits<f64>::infinity();
+        if (!toastText_.empty() && toastExpireSec_ > paintedAt) next = toastExpireSec_;
+        if (menuOpen_ && hoverMenuLeaveStartSec_ >= 0.0 && hoverMenuLeaveStartSec_ + kHoverLeaveSec > paintedAt)
+            next = std::min(next, hoverMenuLeaveStartSec_ + kHoverLeaveSec);
+        return next;
+    }
 
     bool isEditingText() const {
         return editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
@@ -1042,6 +1051,7 @@ private:
     // #filebar Open/Save hover-menu state (180ms leave grace & single-gesture drag release)
     Vec4f lastOpenBtnRect_{};
     Vec4f lastSaveBtnRect_{};
+    static constexpr f64 kHoverLeaveSec = 0.180;
     f64   hoverMenuLeaveStartSec_  = -1.0;
     bool  menuDragReleaseArmed_    = false;
     u32   menuPressOriginAct_      = 0u;

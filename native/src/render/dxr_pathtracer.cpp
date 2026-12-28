@@ -381,11 +381,9 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         }
         cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
     } else {
-    if (useAccum) {
-        st.accumulatedSpp = addSampleCount(st.accumulatedSpp, spp);
-    } else {
-        st.accumulatedSpp = std::min(addSampleCount(st.accumulatedSpp, spp), 9999u);
-    }
+    // The host also uses this count to stop requesting static DLSS frames
+    // at the camera's sample target, which can exceed 9999.
+    st.accumulatedSpp = addSampleCount(st.accumulatedSpp, spp);
 
     const D3D12_BARRIER_LAYOUT prevLayout =
         ptTargets.layoutsInitialized ? D3D12_BARRIER_LAYOUT_SHADER_RESOURCE : D3D12_BARRIER_LAYOUT_COMMON;

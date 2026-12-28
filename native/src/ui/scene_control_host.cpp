@@ -3270,6 +3270,10 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         {
                             std::lock_guard<std::mutex> lk(fromWebMutex_);
                             incomingAi_.push_back(std::move(req));
+                            if (incomingAi_.size() == 1) {
+                                if (HWND owner = ownerHwnd_.load(std::memory_order_acquire))
+                                    PostMessageW(owner, WM_NULL, 0, 0);
+                            }
                         }
                         return S_OK;
                     }
@@ -3586,7 +3590,8 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
         }
 
         const std::string respJson = editor::executeFrameAiJson(bridgeReq, bus, scene);
-        mutated = true;
+        if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool)))
+            mutated = true;
         if (onToolExecuted) onToolExecuted(req.tool.empty() ? req.kind : req.tool);
 
         std::string reply = "{\"type\":\"aiResult\",\"id\":" + jsonEsc(req.id) + ",\"result\":" + respJson + "}";
