@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3at Duplicate branch planning
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/a25727883ec0746edb23159a09b3fd5ea53751aa) · [Evidence](evidence/U3at.json) · Source `d303bbac` · Version `2026 28 dec 12:11` · Core `26e01571385c29063b0077ca4d6e0037796258d9698e699dc7d5c2f9ec50a804`
+
+The previous EXE appended copies in traversal order. Web replay could change the selected row order. Both hosts now use the same nonrecursive C++ walk to resolve overlapping requests, detect cycles and issue parent-first installation indices. New branches appear first in document order. The first surviving requested root retains focus. Web clipboard capture and paste use the same walk, including partial clipboard references. Desktop Ctrl drag transfers its creation snapshots into history, with the displaced row keys and prior selection available on cancel.
+
+Eight two-host cases verified parent links, repeated IDs, unrelated focus changes, Undo and Redo, direct HASH row decoding and reopening in the other editor. Native checks passed 2,779 assertions. The portable matrix passed 232 checks. Web buffer and paged copies passed 13. An initial clipboard shortcut remapped an unselected owner and failed the reference fixture. The fix passed all 53 checks. The inventory has 48 shared decisions, 35 partial operations, 2 separate implementations and 7 host exceptions. Both hosts still install geometry and payloads separately.
+
+For 384 branches, desktop median Duplicate fell from 13.37 to 5.41 ms and retained history from 4.32 to 3.16 MB. Web took 242.61 → 246.64 ms. A single copied leaf among 10,000 groups still retained 29.55 MB on web. Desktop Undo after a full inspection rose from 0.72 to 3.20 ms over six samples. In 64 immediate Undo cycles per build, medians were 0.315 → 0.300 ms and p95 stayed at 0.348 ms. No cause is assigned to the first difference. JS grew 1,250 B, WASM 340 B, EXE 8,729 B and standalone 784 B.
+
 ## U3as Document identity admission
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/fb361be22661d7d7949e774bcdee283a9d439cdf) · [Evidence](evidence/U3as.json) · Source `d5f8375e` · Version `2026 28 dec 11:45` · Core `323ac8d331aaba848e45542555a4a73e3743153c2de3a3169dbb1c2c6c78706d`
