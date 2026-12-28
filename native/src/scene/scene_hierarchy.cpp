@@ -261,7 +261,8 @@ bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId own
                                  std::optional<Guid128> reference, const std::unordered_set<u32>* adopted) const {
     using Row = editor::TargetRow;
     if ((owner.isValid() && !isAlive(owner)) || (parent.isValid() && !isAlive(parent))) return false;
-    auto& [rows, owners] = graph;
+    auto& rows = graph.rows;
+    auto& owners = graph.owners;
     std::unordered_map<u32, u32> slots;
     auto slot = [&](EntityId id) {
         const auto [it, fresh] = slots.try_emplace(id.raw, static_cast<u32>(owners.size()));
@@ -272,6 +273,7 @@ bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId own
         }
         return it->second;
     };
+    if (graph.camera.isValid()) slot(graph.camera);
     auto bind = [&](EntityId target, EntityId object) {
         const auto i = slot(target);
         const auto j = slot(object);

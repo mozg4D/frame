@@ -626,18 +626,29 @@ export async function wasmContractMatrix() {
     }
     sequence(rows);
     assert.deepEqual(rows.map(r=>r.aim),[none,none,1,4,none]);
+    rows.camera=3;
+    sequence(rows);
+    assert.deepEqual(rows.map(r=>r.driver),[false,true,true,true,true]);
+    rows.camera=1;
+    assert.equal(core.targetLinks(rows,true),none);
+    rows.camera=5;
+    assert.equal(core.targetLinks(rows,true),none);
     assert.equal(core.targetLinks([row(1,1),row()],true),none);
     assert.equal(core.targetLinks([row(1),row(0)],true),none);
     assert.equal(core.targetLinks([],true),none);
-    sequence(Array.from({length:100003},(_,i)=>row(i?i-1:none)));
-    const order=api.exports.frame_wasm_target_order_v1,p=api.exports.frame_wasm_alloc(32);
+    const deep=Array.from({length:100003},(_,i)=>row(i?i-1:none));
+    deep.camera=deep.length-1;
+    sequence(deep);
+    assert.ok(deep.every(r=>r.driver));
+    const order=api.exports.frame_wasm_target_order_v2,p=api.exports.frame_wasm_alloc(32);
     try{
       const end=api.memory.buffer.byteLength,raw=new Uint32Array(api.memory.buffer,p,8);
       raw.fill(none);
       for(const [ptr,count]of [[0,1],[p,0],[p+1,1],[end-12,1],[p,0x10000000],[p,none]])
-        assert.equal(order(ptr,count)>>>0,none);
+        assert.equal(order(ptr,count,none)>>>0,none);
       assert.ok(raw.every(n=>n===none));
-      assert.equal(order(p,1),0);
+      assert.equal(order(p,1,1)>>>0,none);
+      assert.equal(order(p,1,none),0);
       assert.ok(raw.slice(4).every(n=>n===none));
     }finally{api.exports.frame_wasm_free(p);}
   });

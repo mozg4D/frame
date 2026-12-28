@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ws+aLfOuCtUAc3KUMUEe7pMqUyldP8fgjiKIUYd+xHI=">
-<meta name="frame-version" content="2026 28 dec 13:22">
+<meta name="frame-wasm" content="sha256-LZrn36xxXCc9J8ohj60joal6F3vk/dh7evpjLHVGWiI=">
+<meta name="frame-version" content="2026 28 dec 13:42">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -15088,6 +15088,7 @@ return entry.pending;
   }
   FrameViewWindows.onWindow('frame-engine-scene',()=>loadUsed().then(()=>window.frameEngine?.draw(true)).catch(fileOperationError));
   function drawOverlays(only = null) {
+    if (!only && !entries.size) return;
     if (!only)
       for (const n of nodes) {
       const color = dispatch('rowColor', n), el = $('row-' + n.id)?.querySelector('.ob-name');
@@ -18071,9 +18072,12 @@ function frameTargetRows(owner,parent,reference,adopted){
     }
     return i;
   }
-  for(const n of nodes)if(n.type==='target'&&n!==owner&&n.params.object&&(!evaluating||n.enabled)){
-    const ref=objectReference(n.params.object,n);
-    if(ref)rows[slot(n)].object=slot(ref);
+  for(const n of nodes){
+    if(evaluating&&n.type==='render'&&n.enabled&&rows.camera===undefined)rows.camera=slot(n);
+    if(n.type==='target'&&n!==owner&&n.params.object&&(!evaluating||n.enabled)){
+      const ref=objectReference(n.params.object,n);
+      if(ref)rows[slot(n)].object=slot(ref);
+    }
   }
   if(owner?.type==='target'){
     const ref=reference===undefined?objectReference(owner.params.object,owner):reference;
@@ -38616,8 +38620,10 @@ const {FrameWasmCore,measureClearance}=(()=>{
           data[4*i+1]=rows[i].object;
         }
         if(!order)return ex.frame_wasm_target_links_v1(ptr,count)===1;
-        const head=ex.frame_wasm_target_order_v1(ptr,count)>>>0;
+        const camera=rows.camera??0xffffffff;
+        const head=ex.frame_wasm_target_order_v2(ptr,count,camera)>>>0;
         if(head!==0xffffffff)for(let i=0;i<count;i++){
+          if(camera!==0xffffffff)rows[i].driver=data[i*4+1]===0;
           rows[i].aim=data[i*4+2];
           rows[i].next=data[i*4+3];
         }
@@ -43457,7 +43463,7 @@ window.frameEngine=(()=>{
       objectSelection = [], objectSelectionOccurrence = null, componentPivot = null,
       coordinateMode = 'object', pivotEditing = false, quantize = false, snapping = false;
     let metaUndo=[],metaRedo=[],transformSequence=0,coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
-    const poseWorlds=new Map(),poseConstraints=new Map();let poseRecordCache=null;
+    const poseWorlds=new Map(),poseConstraints=new Map();let poseRecordCache=null,cameraDrivers=null;
     function nativeValue(h,field){if(!h)return undefined;return scene?.records?.get(FrameHash.address(h,field))?.value;}
     function poseObjects(){const records=scene?.records;if(!records)return [];if(poseRecordCache?.records!==records)poseRecordCache={records,objects:nativeObjects(records)};return poseRecordCache.objects;}
     function objectLocal(h){return FM.unpack(nativeValue(h,'matrix'));}
@@ -44166,15 +44172,18 @@ window.frameEngine=(()=>{
         for (const h of owners) poseWorlds.delete(h); } else {
         poseWorlds.clear();
         poseConstraints.clear();
+        cameraDrivers=null;
         const rows=frameTargetRows();
         if(!rows)throw Error('Invalid Target hierarchy');
         if(rows.length){
           const head=FrameWasmCore.targetLinks(rows,true);
           if(head===0xffffffff)throw Error('Invalid Target dependencies');
+          if(rows.camera!==undefined)cameraDrivers={nodes,camera:rows[rows.camera].node,ids:[]};
           // Targets are resolved in the same authored order as the native
           // editor. Cache parent and locator frames before their consumers.
           for(let i=head;i!==0xffffffff;i=rows[i].next){
-            const {node:n,aim}=rows[i];
+            const {node:n,aim,driver}=rows[i];
+            if(driver)cameraDrivers.ids.push(n.id);
             if(aim!==0xffffffff)poseConstraints.set(n.nativeHash,rows[aim].node);
             objectWorld(n.nativeHash);
           }
@@ -46663,26 +46672,30 @@ window.frameEngine=(()=>{
     }
     function cameraConfig() {
       if (frameNavigation) return frameNavigation.camera;
-      if (navigationScene?.ready && (drag || touchNavigation || wheelNavigation))
-        return navigationScene.cameras.find(n => n.enabled);
+      const plan=navigationScene;
+      if (plan?.ready && plan.scene===scene && plan.nodes===nodes && plan.nodeCount===nodes.length && plan.epoch===poseEpoch)
+        return plan.cameras.find(n => n.enabled);
       return nodes.find(n => n.type === 'render' && n.enabled);
     }
     // Camera tracks own the full navigation pose, including paused/partial tracks and animated dependencies.
     function cameraNavigationOwned(index=viewIndex){
       if(globalThis.frameHTMLPlayer&&!FrameSceneControl.defaultNavigation)return true;
-      if(index!==0)return false;const camera=cameraConfig();if(!camera||!nativeValue(camera.nativeHash,'type'))return false;
-      const channels=FrameMorph.sceneChannels(),seen=new Set(),pending=[camera.nativeHash];let byHash;
-      while (pending.length) {
-        const hash = pending.pop();
-        if (!hash || seen.has(hash)) continue;
-        seen.add(hash);
-        const n = hash === camera.nativeHash ?
-          camera : seen.size === 2 ? frameNodeByHash(hash) :
-          (byHash ??= new Map(nodes.map(n => [n.nativeHash, n]))).get(hash), tracks =
-          channels.get(n?.id);
-        if(FRAME_TRANSFORM_FIELDS.some(path=>tracks?.get(path)?.keys.size))return true;
-        pending.push(transformParent(hash),poseConstraints.get(hash)?.nativeHash);
-      }return false;
+      if(index!==0)return false;
+      const channels=FrameMorph.sceneChannels();
+      if(!channels.size)return false;
+      const camera=cameraConfig();
+      if(!camera||!nativeValue(camera.nativeHash,'type'))return false;
+      const keyed=id=>{
+        const tracks=channels.get(id);
+        return tracks&&FRAME_TRANSFORM_FIELDS.some(path=>tracks.get(path)?.keys.size);
+      };
+      // Keep track membership live through key edits and Undo. Reuse the
+      // exact parent and locator set that produced the displayed pose.
+      if(cameraDrivers?.nodes===nodes&&cameraDrivers.camera===camera)return cameraDrivers.ids.some(keyed);
+      // Inspection can precede the first pose publication in a new document.
+      const rows=frameTargetRows();
+      return !!rows&&rows[rows.camera]?.node===camera&&FrameWasmCore.targetLinks(rows,true)!==0xffffffff&&
+        rows.some(row=>row.driver&&keyed(row.node.id));
     }
     function cancelCameraNavigation(){
       const mouse=drag&&!drag.navigationBlocked?drag:null,touch=touchNavigation&&!touchNavigation.navigationBlocked?touchNavigation:null,wheel=!!pendingWheel||wheelNavigation&&!wheelNavigation.cancelled;

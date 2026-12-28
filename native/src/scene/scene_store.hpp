@@ -1512,6 +1512,7 @@ private:
     struct TargetGraph {
         std::vector<editor::TargetRow> rows;
         std::vector<EntityId> owners;
+        EntityId camera = EntityId::invalid();  // optional first slot for navigation
     };
     bool readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner = EntityId::invalid(),
                          EntityId parent = EntityId::invalid(), std::optional<Guid128> reference = {},
@@ -1785,6 +1786,12 @@ private:
     u64 meshPaletteRevision_ = 1;
     std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
     AppendMeshFn appendMeshFn_;
+    struct CameraLock {
+        EntityId camera = EntityId::invalid();
+        u64 structure = 0, visibility = 0, animation = 0;
+        bool owned = false;
+    };
+    mutable CameraLock cameraLock_;
     std::unordered_map<Guid128, u64, Guid128Hash> cameraNavRevisions_;
     std::unordered_map<Guid128, u64, Guid128Hash> manualAnimOverrideRev_;
     bool evaluatingAnimation_ = false;

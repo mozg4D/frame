@@ -747,7 +747,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
     parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1',
                   'frame_wasm_write_owner_links_v1', 'frame_wasm_write_owner_payload_v1', 'frame_wasm_target_links_v1',
-                  'frame_wasm_target_order_v1', 'frame_wasm_freeze_targets_v1', 'frame_wasm_target_orient']
+                  'frame_wasm_target_order_v2', 'frame_wasm_freeze_targets_v1', 'frame_wasm_target_orient']
     parent_write = 'frame::editor::writeParent'
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
@@ -762,6 +762,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                       'frame::editor::writeOwnerLink', 'frame::editor::writeOwnerPayload',
                       'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement',
                       'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy',
+                      'frame::SceneStore::isCameraNavigationOwnedByAnimation',
                       'frame::SceneStore::evaluatedFrame', 'frame::SceneStore::deleteEntitiesWithUndo']
     if ({'parent_edit.cpp', 'pure_math.cpp', 'scene_evaluation.cpp'} - objects
             or not set(parent_symbols) <= pc):

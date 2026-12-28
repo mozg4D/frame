@@ -170,9 +170,31 @@ bool validTargetLinks(std::span<TargetRow> rows) {
     return solveTargetGraph(rows, nullptr);
 }
 
-u32 targetOrder(std::span<TargetRow> rows) {
-    u32 head = TargetRow::none;
-    return solveTargetGraph(rows, &head) ? head : TargetRow::none;
+u32 targetOrder(std::span<TargetRow> rows, u32 camera) {
+    using Row = TargetRow;
+    if (camera != Row::none && (camera >= rows.size() || rows[camera].object != Row::none)) return Row::none;
+    u32 head = Row::none;
+    if (!solveTargetGraph(rows, &head)) return Row::none;
+    if (camera == Row::none) return head;
+
+    // The binding lists are dead after ordering. Use their words as an
+    // intrusive stack. Mark each driver once, including shared ancestors.
+    for (auto& row : rows) row.object = Row::none;
+    u32 stack = Row::unbound;
+    auto push = [&](u32 i) {
+        if (i == Row::none || rows[i].object != Row::none) return;
+        rows[i].object = stack;
+        stack = i;
+    };
+    push(camera);
+    while (stack != Row::unbound) {
+        auto& driver = rows[stack];
+        stack = driver.object;
+        driver.object = 0;
+        push(driver.parent);
+        push(driver.first);
+    }
+    return head;
 }
 
 const Guid128* instanceTarget(const InstanceBinding& edit, Guid128 current, bool inverse) {

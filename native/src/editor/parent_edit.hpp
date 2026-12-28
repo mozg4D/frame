@@ -36,7 +36,10 @@ bool validTargetLinks(std::span<TargetRow> rows);
 // each owner wins. Follow incoming from the returned head to evaluate
 // dependencies first. The `first` member names the winning Target or none.
 // An empty or invalid graph returns none. Discard scratch on failure.
-u32 targetOrder(std::span<TargetRow> rows);
+// With a camera slot, object is reused as the effective driver mask.
+// Its value is zero for reachable parents and winning Targets including
+// the camera itself, or none for rows outside the camera dependencies.
+u32 targetOrder(std::span<TargetRow> rows, u32 camera = TargetRow::none);
 
 // Use the evaluated linear map, preserving the authored location of the
 // pivot. World origins may be too far away to resolve small local offsets.

@@ -13,6 +13,7 @@ DECISIONS = {
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'Point projection': 'pointProjection',
+    'portable camera dependencies': 'parentAssignment',
     'portable cursor zoom': 'cursorZoom',
     'portable navigation plane': 'navigationPlane',
     'portable projected chord parameter': 'chordParameter',
@@ -102,6 +103,8 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3ax', WEB, 'pending.push(transformParent(hash),poseConstraints.get(hash)', 'Independent browser navigation dependency traversal'),
+    ('U3ax', 'native/src/scene/scene_store.cpp', 'auto chainHasPsrTrack =', 'Desktop direct locator and parent scan'),
     ('U3aw', WEB, 'Make an independent copy using the native object copy transaction', 'Browser-only Duplicate contract'),
     ('U3aw', 'native/src/editor/command_service.cpp', 'scene.update scene.duplicate scene.delete', 'Separate Duplicate eligibility in the pending command list'),
     ('U3av', 'native/src/scene/scene_history.cpp', 'link(guid).has_value() == restore', 'Desktop presence-only replay rule for non-group records'),

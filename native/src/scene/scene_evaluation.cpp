@@ -195,7 +195,8 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
     if (!targetParams_.empty()) {
         TargetGraph graph;
         if (!readTargetGraph(graph, true) || graph.rows.empty()) return updatedCount;
-        const auto& [rows, owners] = graph;
+        const auto& rows = graph.rows;
+        const auto& owners = graph.owners;
         const u32 head = editor::targetOrder(graph.rows);
         if (head == editor::TargetRow::none) return updatedCount;
         auto slot = [&](u32 i) { return handles_.toDense(owners[i]); };

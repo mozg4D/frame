@@ -836,12 +836,22 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.freezeTargets(freezes)', 'ex.frame_wasm_freeze_targets_v1('),
         'Freeze the winning Target orientation while keeping the authored local pivot fixed. Hosts remove objects and record history.',
         'U3', 'shared')
+    add('view.set', 'portable camera dependencies',
+        locate(sources, 'editor/parent_edit.cpp', 'u32 targetOrder(', 'push(driver.first)', 'push(driver.parent)') +
+        locate(sources, 'scene/scene_store.cpp', 'SceneStore::isCameraNavigationOwnedByAnimation(', 'editor::targetOrder(graph.rows, 0)') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'slot(graph.camera)') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'scene.isCameraNavigationOwnedByAnimation(') +
+        locate(sources, APP, 'scene.isCameraNavigationOwnedByAnimation(activeCameraEntity)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::targetOrder({rows, count}, camera)') +
+        locate(sources, WEB, 'ex.frame_wasm_target_order_v2(', 'cameraDrivers.ids.push(n.id)', 'function cameraNavigationOwned('),
+        'Mark the effective transform dependencies of the active camera. Host track stores supply live position, rotation and scale membership.',
+        'U3', 'shared')
     add('scene.update', 'Target dependency order',
         locate(sources, 'editor/parent_edit.cpp', 'static bool solveTargetGraph(', 'u32 targetOrder(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::readTargetGraph(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'editor::targetOrder(graph.rows)') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_target_order_v1(', 'editor::targetOrder({rows, count})') +
-        locate(sources, WEB, 'function frameTargetRows(', 'FrameWasmCore.targetLinks(rows,true)', 'ex.frame_wasm_target_order_v1('),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_target_order_v2(', 'editor::targetOrder({rows, count}, camera)') +
+        locate(sources, WEB, 'function frameTargetRows(', 'FrameWasmCore.targetLinks(rows,true)', 'ex.frame_wasm_target_order_v2('),
         'Select the last active Target for each owner and evaluate transform dependencies first.',
         'U3', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup', 'edit.history'):

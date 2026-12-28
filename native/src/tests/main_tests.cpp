@@ -22996,9 +22996,51 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(ordered && chain.front().incoming == Row::none, "Deep dependency path runs from locator to owner");
         prepare(true);
         CHECK(editor::targetOrder(chain) == Row::none, "Do not publish a partial dependency order");
+        prepare(false);
+        CHECK(editor::targetOrder(chain, 0) == last &&
+              std::ranges::all_of(chain, [](const Row& r) { return r.object == 0; }),
+              "Mark the 100003 camera dependencies without recursive calls or a second graph");
         std::array<Row, 5> multiple{{{Row::none, 3}, {Row::none, 2}, {}, {2}, {2, 3}}};
-        CHECK(editor::targetOrder(multiple) != Row::none && multiple[2].first == 1 && multiple[3].first == 4,
+        CHECK(editor::targetOrder(multiple, 0) == Row::none && editor::targetOrder(multiple, 5) == Row::none,
+              "Reject a Target or missing slot as the active camera");
+        CHECK(editor::targetOrder(multiple, 3) != Row::none && multiple[2].first == 1 && multiple[3].first == 4,
               "Use the last active binding for a child with a constrained parent");
+        CHECK(multiple[0].object == Row::none && std::ranges::all_of(std::span(multiple).subspan(1),
+              [](const Row& r) { return r.object == 0; }), "Only the winning camera locator drives the camera");
+    }
+    {
+        SceneStore doc;
+        auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        auto add = [&](EntityKind kind, EntityId parent = EntityId::invalid()) {
+            EntityCreateDesc desc{};
+            desc.kind = kind;
+            desc.parent = parent;
+            return doc.createEntity(desc);
+        };
+        const auto rig = add(EntityKind::Group), cam = add(EntityKind::Camera, rig), arm = add(EntityKind::Group);
+        const auto aim = add(EntityKind::Target, arm), follow = add(EntityKind::Target);
+        doc.setTargetParams(aim, TargetParams{guid(rig)});
+        doc.setTargetParams(follow, TargetParams{guid(arm)});
+        auto& animation = doc.animation();
+        auto locked = [&] { return doc.isCameraNavigationOwnedByAnimation(cam); };
+        animation.setKey(guid(follow), AnimChannelKind::PosX, 10, 35);
+        CHECK(locked() && locked(), "Follow the effective locator on a locator parent before viewport evaluation");
+        doc.setEnabled(aim, false);
+        CHECK(!locked(), "Disabled locator disconnects its keyed parent");
+        doc.setEnabled(aim, true);
+        CHECK(locked(), "Re-enable restores the same dependency");
+        doc.setTargetParams(follow, {}, true);
+        CHECK(!locked() && doc.undo() && locked() && doc.redo() && !locked(),
+              "Binding replacement and history invalidate the camera dependency cache");
+        animation.setKey(guid(aim), AnimChannelKind::PosY, 10, 25);
+        CHECK(locked(), "Track admission reaches the parent locator");
+        CHECK(animation.removeKey(guid(aim), AnimChannelKind::PosY, 10) && !locked(),
+              "Removing the last effective key leaves unrelated tracks and releases the camera");
+        animation.setKey(guid(rig), AnimChannelKind::SclZ, 13, 1);
+        CHECK(locked() && doc.reparentEntity(cam, EntityId::invalid()) && !locked() && doc.undo() && locked(),
+              "Reparent and Undo rebind a camera under an animated rig");
+        const auto cloner = add(EntityKind::Cloner, rig);
+        CHECK(doc.reparentEntity(cam, cloner) && !locked(), "A Cloner parent cuts camera transform inheritance");
     }
     {
         SceneStore doc;

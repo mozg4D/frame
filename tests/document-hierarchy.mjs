@@ -579,6 +579,58 @@ export async function pointProjection(host,call){
   return checks;
 }
 
+// The same bytes must give ownership to the same active transform paths.
+// Author the keys once to isolate navigation from the track import adapters.
+export async function cameraDependencies(web,desktop){
+  const {save}=await import('./document-author-checks.mjs');
+  const cases=['camera','direct','parent','parentTarget','locatorParent','nested','losing','winning','disabled','unrelated'];
+  const create=async(type,name,parent,object)=>(await web('scene.create',{type,name,...parent&&{parent},
+    ...object?{params:{object}}:type==='render'?{params:{renderer:'Viewport',realtime:'off'}}:{}})).hash;
+  const read=async(call,expected,label)=>{
+    const {view}=await call('scene.inspect');
+    assert.equal(view.navigationOwnedByAnimation,expected,label+' ownership');
+    const camera=[...view.camera];
+    camera[8]+=33.25;
+    const apply=()=>call('view.set',{index:0,camera});
+    if(expected)await assert.rejects(apply,/animation/i,label);
+    else await apply();
+    const after=(await call('scene.inspect')).view.camera;
+    if(expected)assert.deepEqual(after,view.camera,label+' stable pose');
+    else assert.notDeepEqual(after,view.camera,label+' manual navigation');
+  };
+  for(const key of cases){
+    await web('scene.new');
+    const parent=await create('group','Rig'),camera=await create('render','Camera',parent);
+    const arm=await create('group','Arm');
+    const aim=await create('target','Preferred',arm,key==='parentTarget'?parent:camera);
+    const nested=key==='nested'?await create('target','Follow',null,arm):null;
+    if(['winning','losing'].includes(key))await create('target','Second',null,camera);
+    await web('transform.set',{ids:[aim],channel:'position',coordinates:'world',axis:0,value:250});
+    if(key==='disabled')await web('scene.update',{id:aim,enabled:false});
+    const ordered=(await web('scene.inspect')).objects.filter(o=>o.type==='target');
+    const id=key==='unrelated'?await create('group','Other'):
+      {camera,direct:aim,parent,parentTarget:aim,locatorParent:arm,nested,disabled:aim,
+        winning:ordered.at(-1).hash,losing:ordered[0].hash}[key];
+    for(const [frame,value] of [[0,[250,20,100]],[30,[450,100,200]]])
+      await web('animation.key',{id,path:'position',frame,value,interpolation:'hard'});
+    const input=await save(web),expected=!['losing','disabled','unrelated'].includes(key);
+    for(const [host,call] of [['PWA',web],['EXE',desktop]]){
+      const label=host+' camera '+key;
+      await call('scene.open',input);
+      await read(call,expected,label);
+      if(key!=='nested')continue;
+      await call('scene.update',{id:aim,enabled:false});
+      assert.equal((await call('scene.inspect')).view.navigationOwnedByAnimation,false,label+' disabled');
+      for(const action of ['undo','redo']){
+        assert.ok((await call('edit.history',{action})).changed,label+' '+action);
+        assert.equal((await call('scene.inspect')).view.navigationOwnedByAnimation,action==='undo',label+' '+action);
+      }
+    }
+  }
+  console.log('PASS PWA and EXE',cases.length,'camera dependency files, effective locks, manual moves and binding history');
+  return cases.length;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

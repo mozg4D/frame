@@ -796,9 +796,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_target_links_v1(editor::TargetRow* rows, u
     return validTargetRows(rows, count) && editor::validTargetLinks({rows, count});
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_target_order_v1(editor::TargetRow* rows, uint32_t count) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_target_order_v2(editor::TargetRow* rows, uint32_t count, uint32_t camera) {
     if (!validTargetRows(rows, count)) return editor::TargetRow::none;
-    return editor::targetOrder({rows, count});
+    return editor::targetOrder({rows, count}, camera);
 }
 
 // Bit 5 selects a Target at creation. Group history never stores it.

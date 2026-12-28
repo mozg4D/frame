@@ -2600,43 +2600,25 @@ bool SceneStore::isSlotEnabledEffective(u32 denseSlot) const {
 }
 
 bool SceneStore::isCameraNavigationOwnedByAnimation(EntityId camId) const {
-    if (!camId.isValid() || !isAlive(camId) || !animation_.hasTracks()) return false;
-    const u32 camSlot = handles_.toDense(camId);
-    if (camSlot >= kinds_.size() || kinds_[camSlot] != EntityKind::Camera) return false;
-
-    auto entityHasPsrTrack = [&](Guid128 g) -> bool {
-        if (!g.isValid()) return false;
-        for (const auto& tr : animation_.tracks()) {
-            if (tr.targetGuid != g || tr.keys.empty()) continue;
-            const u8 ch = static_cast<u8>(tr.channel);
-            if (ch <= static_cast<u8>(AnimChannelKind::SclZ)) return true;
-        }
+    if (!isAlive(camId) || animation_.tracks().empty() || kinds_[handles_.toDense(camId)] != EntityKind::Camera)
         return false;
-    };
-    auto chainHasPsrTrack = [&](u32 startSlot) -> bool {
-        u32 cur = startSlot;
-        u32 guard = 0;
-        while (cur != kInvalidU32 && cur < entityIds_.size() && guard++ < count()) {
-            if (entityHasPsrTrack(guids_[cur])) return true;
-            const u32 p = parentSlots_[cur];
-            if (p != kInvalidU32 && p < kinds_.size() && kinds_[p] == EntityKind::Cloner) break;
-            cur = p;
-        }
-        return false;
-    };
+    auto& lock = cameraLock_;
+    if (lock.camera == camId && lock.structure == structureRevision_ && lock.visibility == visibilityRevision_ &&
+        lock.animation == animation_.revision()) return lock.owned;
 
-    if (chainHasPsrTrack(camSlot)) return true;
-
-    const Guid128 camGuid = guids_[camSlot];
-    for (const auto& [rawTid, tp] : targetParams_) {
-        const EntityId tid{rawTid};
-        if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
-        if (tp.targetGuid != camGuid) continue;
-        const u32 tSlot = handles_.toDense(tid);
-        if (tSlot >= flags_.size() || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
-        if (chainHasPsrTrack(tSlot)) return true;
-    }
-    return false;
+    // Only a binding or track change affects ownership. Camera motion and
+    // animation playback change transforms without changing this graph.
+    TargetGraph graph;
+    graph.camera = camId;
+    if (!readTargetGraph(graph, true) || editor::targetOrder(graph.rows, 0) == editor::TargetRow::none) return false;
+    std::unordered_set<Guid128, Guid128Hash> drivers;
+    for (size_t i = 0; i < graph.rows.size(); ++i)
+        if (graph.rows[i].object != editor::TargetRow::none) drivers.insert(guids_[handles_.toDense(graph.owners[i])]);
+    const bool owned = std::ranges::any_of(animation_.tracks(), [&](const auto& tr) {
+        return tr.channel <= AnimChannelKind::SclZ && !tr.keys.empty() && drivers.contains(tr.targetGuid);
+    });
+    lock = {camId, structureRevision_, visibilityRevision_, animation_.revision(), owned};
+    return owned;
 }
 
 bool SceneStore::setIsolated(std::span<const EntityId> ids) {
