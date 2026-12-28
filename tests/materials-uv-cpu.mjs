@@ -2,7 +2,7 @@ import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, f
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {webcrypto, createHash} from "node:crypto";
-import {extractBetween, extractStatement, extractFunction, replaceCode} from "./source-extract.mjs";
+import {extractCommandCatalog, extractBetween, extractStatement, extractFunction, replaceCode} from "./source-extract.mjs";
 import {readFile, readdir, writeFile, mkdir} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 
@@ -108,7 +108,9 @@ function fixture(html){
  c.addMaterial=()=>{const m=c.add(c.materials.length+1);Object.assign(m,c.frameMaterialDefaults,{roughChannel:1,metalChannel:2,opacityChannel:4,bump:37,normalY:-1,heightBump:23,alphaMode:1});return m;};
  c.activeMaterial=1;c.addMaterial();
  // Register the real public command with inert completion/draw, never a second mutation model.
- c.commands=new Map();c.register=(name,description,schema,mutating,run)=>c.commands.set(name,{description,schema,run});c.str={type:'string'};c.bool={type:'boolean'};c.choice=(...values)=>({enum:values});c.obj=properties=>({properties});c.required=(schema,...required)=>({...schema,required});c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.run(range(html,"      register('material.texture',","      register('material.assign',"));
+ const {catalog}=extractCommandCatalog(html);
+ c.commands=new Map();c.register=(name,run)=>{const [,description,schema]=catalog[name];c.commands.set(name,{description,schema,run});};
+ c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.run(range(html,"      register('material.texture',","      register('material.assign',"));
  return c;
 }
 async function textureSlotDragChecks(){

@@ -13,6 +13,9 @@ namespace frame::editor {
 
 namespace ai_detail {
 std::string jsonEscapeStr(std::string_view s);
+// Legacy direct bus callers may still supply their plugin input as external text.
+CommandResult callDeclaredPluginText(CommandBus& bus, SceneStore& scene, const std::string& target,
+                                     std::string_view input, bool diagnostic);
 }
 
 // PWA object type for Scene Control and frameAI. Native kind badges are separate.

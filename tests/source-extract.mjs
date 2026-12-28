@@ -554,3 +554,9 @@ export function extractEntry(source, anchor, fromIndex = 0) {
   const finalEnd = end ?? source.length;
   return source.slice(hit.start, finalEnd).trim();
 }
+
+// Synchronous public schema projection generated from the portable catalogue.
+export function extractCommandCatalog(html) {
+  return Function(extractStatement(html,'const Admission=') + extractStatement(html,'const commandCatalog=') +
+    ';return {catalog:commandCatalog,flags:Admission};')();
+}

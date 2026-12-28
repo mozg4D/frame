@@ -215,11 +215,16 @@ struct alignas(8) WasmParsedMeshHeader {
     uint32_t verticesPtr;   // f32[vertexCount * 3]
     uint32_t indicesPtr;    // u32[triCount * 3]
     uint32_t uvPtr;         // f32[triCount * 6] (0 if no UV)
-    uint32_t metaJsonPtr;   // utf8 JSON string for OBJ {mtllibs, ranges} (0 if absent)
-    uint32_t metaJsonLen;
-    uint32_t pad;
+    uint32_t namesPtr;      // Owned UTF-8 names, addressed by offset until the handle is freed
+    uint32_t librariesPtr;  // WasmObjName[libraryCount]
+    uint32_t libraryCount;
+    uint32_t rangesPtr;     // WasmObjRange[rangeCount]
+    uint32_t rangeCount;
 };
-static_assert(sizeof(WasmParsedMeshHeader) == 32);
+struct WasmObjName { uint32_t offset, length; };
+struct WasmObjRange { uint32_t start, count; WasmObjName material; };
+static_assert(sizeof(WasmParsedMeshHeader) == 40);
+static_assert(sizeof(WasmObjName) == 8 && sizeof(WasmObjRange) == 16);
 
 // Direct WebGPU-layout procedural plant result (FramePlants.makePlant)
 struct alignas(8) WasmWebPlantHeader {
@@ -273,9 +278,9 @@ struct alignas(8) WasmBooleanResultHeader {
     uint32_t seamPosPtr;
     uint32_t seamIdxPtr;
     uint32_t displayEdgesPtr;
-    uint32_t reportJsonPtr;
-    uint32_t reportJsonLen;
-    uint32_t pad;
+    uint32_t reportPtr;         // Live BooleanReport, borrowed until result release
+    uint32_t reportOffsetsPtr;  // Static u16 offsets for the numeric fields
+    uint32_t localOriginPtr;    // Optional f64[3]
 };
 static_assert(sizeof(WasmBooleanResultHeader) == 64);
 

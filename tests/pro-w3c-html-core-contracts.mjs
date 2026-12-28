@@ -12,6 +12,7 @@ import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 import {
   extractBetween,
+  extractCommandCatalog,
   extractEntry,
   extractFunction,
   extractScript,
@@ -1499,7 +1500,9 @@ function gestureRenderChecks() {
       }
     }
     const api = line("register('view.set'");
-    assert.ok(hasCode(api, 'snap:bool,quantize:bool'));
+    const {properties}=extractCommandCatalog(html).catalog['view.set'][2];
+    assert.equal(properties.snap.type,'boolean');
+    assert.equal(properties.quantize.type,'boolean');
     assert.ok(hasCode(api, 'setTransformOptions(a)'));
   });
 

@@ -134,15 +134,42 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
 bool isParamSolidType(SplineShapeType t);
 bool isParamSplineType(SplineShapeType t);
 
-// Authoritative DIN/ISO hardware catalogue (matches index.html FrameSpline.K().catalogue())
+// Direct views of static dimension records and trade lengths. The named DIN
+// structures stay in the geometry kernel. No result owns or copies a series.
+struct HardwareSize {
+    const char* key;
+    const void* dimensions;
+    const f64* lengths;
+    u32 lengthCount;
+
+    std::span<const f64> lengthsMm() const { return {lengths, lengthCount}; }
+};
+struct HardwareFamily {
+    const char* code;
+    const char* label;
+    const HardwareSize* rows;
+    u32 count;
+    u32 order;
+    const char* head = nullptr;
+    const char* drive = nullptr;
+    u32 point = 0;
+    f64 angle = 0;
+
+    std::span<const HardwareSize> sizes() const { return {rows, count}; }
+};
+std::span<const HardwareFamily> hardwareFamilies(SplineShapeType shape);
+struct HardwareChoice { u32 family, size; f64 length; };
+HardwareChoice chooseHardware(SplineShapeType shape, std::string_view type, std::string_view size,
+                              f64 lengthMm, bool allowCodes = false);
+
 std::vector<std::string> hardwareTypesForShape(SplineShapeType shape);
 std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type);
-std::vector<f64>         boltLengthsMmForTypeSize(std::string_view type, std::string_view size);
+std::span<const f64>     boltLengthsMmForTypeSize(std::string_view type, std::string_view size);
 struct HardwareSelection {
     std::string type, size;
     f64 lengthMm = 0;
     std::vector<std::string> types, sizes;
-    std::vector<f64> lengths;
+    std::span<const f64> lengths;
 };
 // Resolve omitted or incompatible dependent values in family, size, length order.
 // Command admission separately requires that every explicit choice is exact.
@@ -157,8 +184,5 @@ struct CarPaintPreset {
     f32 h, s, l;
 };
 std::span<const CarPaintPreset> carPaintPresets();
-
-// Serializes the complete authoritative DIN/ISO hardware catalogue + Car paint presets as UTF-8 JSON.
-std::string hardwareCatalogueJson();
 
 } // namespace frame::parametric

@@ -1,6 +1,7 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import vm, {runInNewContext} from "node:vm";
-import {extractBetween, hasCode, extractFunction} from "./source-extract.mjs";
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {extractCommandCatalog, extractBetween, hasCode, extractFunction} from "./source-extract.mjs";
 import {request as httpRequest, createServer} from "node:http";
 import assert from "node:assert/strict";
 import {mkdtemp, writeFile, readFile, readdir, rm, symlink} from "node:fs/promises";
@@ -233,8 +234,15 @@ try{
  await rm(path);try{await symlink(other,path);await assert.rejects(bridge.call({op:'beginRead',path}),/symbolic link/);checks++;}catch(error){if(process.platform==='win32'&&['EPERM','EACCES'].includes(error.code))unavailable.push('Symbolic link denial: Windows account lacks symlink privilege');else throw error;}
  await bridge.close();await assert.rejects(bridge.call({op:'beginRead',path}),/closed/);checks++;
  check((await readdir(dir)).every(p=>!p.startsWith('.frame-')),'temporary files cleaned');
- check(hasCode(source,"['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs']"),'save enters native document settlement');
- check(hasCode(source,"['scene.share','scene.export','scene.save','scene.saveAs','api.batch'].includes(name)?'save'"),'save and batch join editor flush barrier');
+ const {catalog,flags}=extractCommandCatalog(source), core=await loadActualBrowserFrameWasmCore();
+ const input={'scene.merge':{url:'https://example.invalid/model.hash'},'api.batch':{commands:[{name:'scene.save'}]}};
+ const admission=name=>core.commandAdmission(catalog[name][0],catalog[name][2],input[name]||{},false);
+ for(const name of ['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs'])
+   check(admission(name)&flags.WaitDocument,name+' enters native document settlement');
+ for(const name of ['scene.share','scene.export','scene.save','scene.saveAs','api.batch'])
+   check(admission(name)&flags.Save,name+' joins the editor flush barrier');
+ check(hasCode(source,'if (policy & Admission.WaitDocument) await settleDocument(!!(policy & Admission.Reset));'),'document barrier is awaited');
+ check(hasCode(source,"documentation: policy & Admission.Replace ? 'replace' : policy & Admission.Save ? 'save' : null"),'editor flush follows the admission policy');
  const ms=performance.now()-started;check(ms<20000,'completed large roundtrip and failure suite under 20s');return {pass:true,checks,unavailable,bytes:bytes.length,elapsedMs:ms};
 }finally{await bridge.close();await rm(dir,{recursive:true,force:true});}
 

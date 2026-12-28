@@ -128,6 +128,24 @@ updated, count = re.subn(r"const batchLiteralPath=.*?; // generated", lambda _:
 if count != 1:
     raise SystemExit("Expected one embedded literal batch argument path")
 
+# The module loader and the self-contained editor read the same borrowed views.
+# Keep each worker helper in its own script or factory, including offline players.
+loader = (root / "native/wasm/frame_wasm_loader.mjs").read_text(encoding="utf-8")
+for name in ("readFrameParsedMesh", "readFrameBooleanResult", "readFrameHardware", "readFramePresets", "readFrameFieldOptions"):
+    code = re.findall(r"^function " + name + r"\(.*?^\}$", loader, re.M | re.S)
+    if len(code) != 1:
+        raise SystemExit(f"Expected one module reader for {name}")
+    marker = rf"^([ ]*)// generated {name}\n[\s\S]*?^\1// end {name}$"
+
+    def inline(match):
+        indent = match[1]
+        block = [f"// generated {name}", *code[0].splitlines(), f"// end {name}"]
+        return "\n".join(indent + line if line else "" for line in block)
+
+    updated, count = re.subn(marker, inline, updated, flags=re.M)
+    if count != 1:
+        raise SystemExit(f"Expected one embedded reader for {name}")
+
 out = root / "wasm/frame-core.wasm"
 out.parent.mkdir(exist_ok=True)
 if not out.exists() or out.read_bytes() != module:

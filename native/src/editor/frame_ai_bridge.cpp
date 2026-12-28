@@ -778,11 +778,14 @@ bool preflightBatchCall(JsonVal& callObj,
     return true;
 }
 
+CommandResult callDeclaredPlugin(CommandBus& bus, SceneStore& scene, const std::string& target,
+                                 const JsonVal& input);
+
 CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& toolName,
                                  CommandBus& bus,
                                  SceneStore& scene,
                                  uint32_t ticket = 0, bool legacy = false,
-                                 const BatchInput& batch = {}) {
+                                 const BatchInput& batch = {}, bool forwarded = false) {
     const auto* foundSchema = bus.schema(toolName);
     if (!foundSchema) {
         return {false, "Unknown tool: " + toolName, {}, "UNKNOWN_TOOL"};
@@ -833,9 +836,10 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
             targetJson.push_back(']');
             bus.observeApiCommand(toolName, targetJson, nullptr);
         }
+        const auto reply = legacy && spec && spec->operation == Operation::Duplicate
+            ? CommandBus::Reply::Status : CommandBus::Reply::Api;
         auto result = missingOwner ? CommandResult{false, "Object not found: " + *missingOwner, {}, "NOT_FOUND"}
-                                   : bus.dispatch(toolName, args, ticket, legacy && spec && spec->operation == Operation::Duplicate
-                                        ? CommandBus::Reply::Status : CommandBus::Reply::Api);
+            : forwarded ? bus.forward(toolName, args, reply) : bus.dispatch(toolName, args, ticket, reply);
         if (observe) bus.observeApiCommand(toolName, targetJson, &result);
         return result;
     };
@@ -854,12 +858,12 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
         }
         // Web checkAuthorIdle also fences data-only reads. Direct native
         // extensions must respect the same editor and gesture ownership.
-        if (data && bus.service.blocked(bus.busy()))
+        if (data && (forwarded ? bus.busy() : bus.service.blocked(bus.busy())))
             return {false, "Finish native authoring work first", {}, "BUSY"};
     }
     // Public admission follows schema validation and precedes both owner
     // lookup and activity. The bus still owns the actual transaction ticket.
-    if (!ticket && entry && !entry->has(command::Coordination)) {
+    if (!forwarded && !ticket && entry && !entry->has(command::Coordination)) {
         const auto* action = entry->has(command::CloseView) && argsV ? argsV->find("action") : nullptr;
         if (bus.service.blocked(entry->operation, bus.busy(), action && action->sVal == "close"))
             return {false, CommandService::busyMessage, {}, "BUSY"};
@@ -910,6 +914,13 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
                     ids.push_back(id);
                 }
                 cargs[k] = std::move(ids);
+                continue;
+            }
+            if (toolName == "plugins.command" && k == "args") {
+                if (v.kind != JsonVal::Kind::Object) return {false, "Plugin args must be an object", {}, "INVALID_ARGUMENT"};
+                cargs.emplace(k, DeclaredArguments{v.oVal.empty(), [&bus, &scene, argsV](const std::string& target) {
+                    return callDeclaredPlugin(bus, scene, target, *argsV);
+                }});
                 continue;
             }
             if (toolName == "view.set" && k == "camera") {
@@ -966,7 +977,33 @@ std::string serializeResult(const CommandResult& r, const SceneStore& scene, std
     return oss.str();
 }
 
+// The parent request already owns a ticket. Validate and bind the target,
+// then preserve the plugin response contract at the protocol boundary.
+CommandResult callDeclaredPlugin(CommandBus& bus, SceneStore& scene, const std::string& target,
+                                 const JsonVal& input) {
+    auto result = invokeToolFromJson(input, target, bus, scene, 0, false, {}, true);
+    if (!result.ok) return {false, std::move(result.message)};
+    if (target == "scene.duplicate")
+        return duplicateStatus(scene.selectionOrder().size(), EntityId::invalid());
+    if (result.projection || commandSpec(target))
+        return {true, R"({"ok":true,"result":)" + result.message + "}"};
+    return {true, std::move(result.message)};
+}
+
 } // namespace
+
+CommandResult ai_detail::callDeclaredPluginText(CommandBus& bus, SceneStore& scene, const std::string& target,
+                                                std::string_view input, bool diagnostic) {
+    JsonVal call;
+    call.kind = JsonVal::Kind::Object;
+    if (!input.empty()) {
+        JsonVal& value = call.oVal.emplace_back("args", JsonVal{}).second;
+        if (!JsonParser(input).parse(value) || value.kind != JsonVal::Kind::Object || value.isolated)
+            return {false, "Plugin args must be an object"};
+        if (diagnostic && !value.oVal.empty()) return {false, "Invalid plugin status arguments"};
+    }
+    return diagnostic ? CommandResult{true, {}} : callDeclaredPlugin(bus, scene, target, call);
+}
 
 bool isReadOnlyToolName(std::string_view name) {
     const auto* spec = publicCommand(name);

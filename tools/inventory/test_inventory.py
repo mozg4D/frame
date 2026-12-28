@@ -7,7 +7,7 @@ import unittest
 
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_hardware_links, require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -25,6 +25,16 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_hardware_needs_both_choosers_and_bound_views(self):
+        names = {'frame::parametric::chooseHardware'}
+        abi = {'frame_wasm_hardware_catalog_v1', 'frame_wasm_hardware_choice_v1'}
+        args = [names, names, {'frame_parametric.cpp'}, abi, sorted(abi), abi]
+        self.assertEqual(require_hardware_links(*args)['wasmExports'], sorted(abi))
+        for i, group in enumerate(args):
+            for item in group:
+                with self.assertRaisesRegex(ValueError, 'hardware selection'):
+                    require_hardware_links(*args[:i], set(group) - {item}, *args[i+1:])
+
     def test_command_validation_requires_typed_rules_and_both_readers(self):
         native = (' 0001:f ??$validate@UJsonInput@ai_protocol@editor@frame@@@argument@editor@frame@@'
                   'YA_NAEBURule@012@... f i frame_editor:frame_ai_bridge.cpp.obj\n'
@@ -551,7 +561,7 @@ class InventoryTests(unittest.TestCase):
         objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'}
         abis = ['frame_wasm_field_validate_text_v1',
                 'frame_wasm_field_write_preflight_v1',
-                'frame_wasm_field_native_options_v1',
+                'frame_wasm_field_native_options_v2',
                 'frame_wasm_field_validate_number_v1',
                 'frame_wasm_field_response_v1']
         proof = require_fields_links(pc, web, objects, set(abis), abis, set(abis))

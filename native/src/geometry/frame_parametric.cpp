@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -171,138 +172,290 @@ constexpr DinWasherSpring kDinWasher127A[] = {
     {"M20",  20.2, 33.6, 6.0, 4.0, 9.60},
 };
 
-struct DinBoltRow { const char* key; f64 d, head, h, drive, depth, pitch; };
+struct BoltSeries {
+    const f64* data;
+    u32 count;
+    template <size_t N>
+    constexpr BoltSeries(const f64 (&values)[N]) : data(values), count(static_cast<u32>(N)) {}
+};
+struct DinBoltRow { const char* key; f64 d, head, h, drive, depth, pitch; BoltSeries series; };
 
+constexpr f64 kDinBolt912_M2[] = {3,4,5,6,7,8,10,12,14,16,18,20,25};
+constexpr f64 kDinBolt912_M2_5[] = {4,5,6,8,10,12,14,16,18,20,25};
+constexpr f64 kDinBolt912_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70};
+constexpr f64 kDinBolt912_M4[] = {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt912_M5[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150,160,170,180,200};
+constexpr f64 kDinBolt912_M6[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
+constexpr f64 kDinBolt912_M8[] = {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,140,145,150,155,160,165,170,180,185,190,200,220};
+constexpr f64 kDinBolt912_M10[] = {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,125,130,140,150,160,170,180,190,195,200,210,220,230,240,260,265,280,300};
+constexpr f64 kDinBolt912_M12[] = {16,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,130,135,140,150,160,170,180,190,200,210,220,230,240,260,280,300};
+constexpr f64 kDinBolt912_M16[] = {20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,130,140,150,160,170,180,190,195,200,210,220,230,240,250,260,280,300,340};
+constexpr f64 kDinBolt912_M20[] = {30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
 constexpr DinBoltRow kDinBolt912[] = {
-    {"M2",    2.0,  3.8,  2.0,  1.5,  1.0, 0.40}, {"M2.5",  2.5,  4.5,  2.5,  2.0,  1.1, 0.45},
-    {"M3",    3.0,  5.5,  3.0,  2.5,  1.3, 0.50}, {"M4",    4.0,  7.0,  4.0,  3.0,  2.0, 0.70},
-    {"M5",    5.0,  8.5,  5.0,  4.0,  2.5, 0.80}, {"M6",    6.0, 10.0,  6.0,  5.0,  3.0, 1.00},
-    {"M8",    8.0, 13.0,  8.0,  6.0,  4.0, 1.25}, {"M10",  10.0, 16.0, 10.0,  8.0,  5.0, 1.50},
-    {"M12",  12.0, 18.0, 12.0, 10.0,  6.0, 1.75}, {"M16",  16.0, 24.0, 16.0, 14.0,  8.0, 2.00},
-    {"M20",  20.0, 30.0, 20.0, 17.0, 10.0, 2.50},
+    {"M2",    2.0,  3.8,  2.0,  1.5,  1.0, 0.40, kDinBolt912_M2},
+    {"M2.5",  2.5,  4.5,  2.5,  2.0,  1.1, 0.45, kDinBolt912_M2_5},
+    {"M3",    3.0,  5.5,  3.0,  2.5,  1.3, 0.50, kDinBolt912_M3},
+    {"M4",    4.0,  7.0,  4.0,  3.0,  2.0, 0.70, kDinBolt912_M4},
+    {"M5",    5.0,  8.5,  5.0,  4.0,  2.5, 0.80, kDinBolt912_M5},
+    {"M6",    6.0, 10.0,  6.0,  5.0,  3.0, 1.00, kDinBolt912_M6},
+    {"M8",    8.0, 13.0,  8.0,  6.0,  4.0, 1.25, kDinBolt912_M8},
+    {"M10",  10.0, 16.0, 10.0,  8.0,  5.0, 1.50, kDinBolt912_M10},
+    {"M12",  12.0, 18.0, 12.0, 10.0,  6.0, 1.75, kDinBolt912_M12},
+    {"M16",  16.0, 24.0, 16.0, 14.0,  8.0, 2.00, kDinBolt912_M16},
+    {"M20",  20.0, 30.0, 20.0, 17.0, 10.0, 2.50, kDinBolt912_M20},
 };
 
+constexpr f64 kDinBolt933_M2[] = {3,4,5,6,8,10,12,16,20};
+constexpr f64 kDinBolt933_M2_5[] = {4,5,6,8,10,12,16,20,25};
+constexpr f64 kDinBolt933_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50};
+constexpr f64 kDinBolt933_M4[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70};
+constexpr f64 kDinBolt933_M5[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
+constexpr f64 kDinBolt933_M6[] = {8,10,12,14,16,18,20,22,25,27,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150};
+constexpr f64 kDinBolt933_M8[] = {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
+constexpr f64 kDinBolt933_M10[] = {12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,170,180,200};
+constexpr f64 kDinBolt933_M12[] = {16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,200,220,240,260,280,300};
+constexpr f64 kDinBolt933_M16[] = {20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,190,200,220,240,260,280,300};
+constexpr f64 kDinBolt933_M20[] = {30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
 constexpr DinBoltRow kDinBolt933[] = {
-    {"M2",    2.0, 0.0,  1.4,  4.0, 0.0, 0.40}, {"M2.5",  2.5, 0.0,  1.7,  5.0, 0.0, 0.45},
-    {"M3",    3.0, 0.0,  2.0,  5.5, 0.0, 0.50}, {"M4",    4.0, 0.0,  2.8,  7.0, 0.0, 0.70},
-    {"M5",    5.0, 0.0,  3.5,  8.0, 0.0, 0.80}, {"M6",    6.0, 0.0,  4.0, 10.0, 0.0, 1.00},
-    {"M8",    8.0, 0.0,  5.3, 13.0, 0.0, 1.25}, {"M10",  10.0, 0.0,  6.4, 17.0, 0.0, 1.50},
-    {"M12",  12.0, 0.0,  7.5, 19.0, 0.0, 1.75}, {"M16",  16.0, 0.0, 10.0, 24.0, 0.0, 2.00},
-    {"M20",  20.0, 0.0, 12.5, 30.0, 0.0, 2.50},
+    {"M2",    2.0, 0.0,  1.4,  4.0, 0.0, 0.40, kDinBolt933_M2},
+    {"M2.5",  2.5, 0.0,  1.7,  5.0, 0.0, 0.45, kDinBolt933_M2_5},
+    {"M3",    3.0, 0.0,  2.0,  5.5, 0.0, 0.50, kDinBolt933_M3},
+    {"M4",    4.0, 0.0,  2.8,  7.0, 0.0, 0.70, kDinBolt933_M4},
+    {"M5",    5.0, 0.0,  3.5,  8.0, 0.0, 0.80, kDinBolt933_M5},
+    {"M6",    6.0, 0.0,  4.0, 10.0, 0.0, 1.00, kDinBolt933_M6},
+    {"M8",    8.0, 0.0,  5.3, 13.0, 0.0, 1.25, kDinBolt933_M8},
+    {"M10",  10.0, 0.0,  6.4, 17.0, 0.0, 1.50, kDinBolt933_M10},
+    {"M12",  12.0, 0.0,  7.5, 19.0, 0.0, 1.75, kDinBolt933_M12},
+    {"M16",  16.0, 0.0, 10.0, 24.0, 0.0, 2.00, kDinBolt933_M16},
+    {"M20",  20.0, 0.0, 12.5, 30.0, 0.0, 2.50, kDinBolt933_M20},
 };
 
+constexpr f64 kDinBolt6921_M4[] = {8,10,12,14,16,20,25,30};
+constexpr f64 kDinBolt6921_M5[] = {8,10,12,14,16,20,25,30,35,40};
+constexpr f64 kDinBolt6921_M6[] = {10,12,14,16,18,20,25,30,35,40,45,50,55,60};
+constexpr f64 kDinBolt6921_M8[] = {10,12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt6921_M10[] = {16,20,25,30,35,40,45,50,55,60,65,70,75,80,90,100,110};
+constexpr f64 kDinBolt6921_M12[] = {20,25,30,35,40,45,50,55,60,70,80,90,100,120,200};
+constexpr f64 kDinBolt6921_M16[] = {30,35,40,50,55,60,70,80,90,100,110,130,200};
 constexpr DinBoltRow kDinBolt6921[] = {
-    {"M4",    4.0,  9.4,  4.4,  7.0, 0.8, 0.70}, {"M5",    5.0, 11.8,  5.4,  8.0, 1.0, 0.80},
-    {"M6",    6.0, 14.2,  6.6, 10.0, 1.1, 1.00}, {"M8",    8.0, 18.0,  8.1, 13.0, 1.2, 1.25},
-    {"M10",  10.0, 22.3,  9.2, 15.0, 1.5, 1.50}, {"M12",  12.0, 26.6, 11.5, 16.0, 1.8, 1.75},
-    {"M16",  16.0, 35.0, 14.4, 21.0, 2.4, 2.00},
+    {"M4",    4.0,  9.4,  4.4,  7.0, 0.8, 0.70, kDinBolt6921_M4},
+    {"M5",    5.0, 11.8,  5.4,  8.0, 1.0, 0.80, kDinBolt6921_M5},
+    {"M6",    6.0, 14.2,  6.6, 10.0, 1.1, 1.00, kDinBolt6921_M6},
+    {"M8",    8.0, 18.0,  8.1, 13.0, 1.2, 1.25, kDinBolt6921_M8},
+    {"M10",  10.0, 22.3,  9.2, 15.0, 1.5, 1.50, kDinBolt6921_M10},
+    {"M12",  12.0, 26.6, 11.5, 16.0, 1.8, 1.75, kDinBolt6921_M12},
+    {"M16",  16.0, 35.0, 14.4, 21.0, 2.4, 2.00, kDinBolt6921_M16},
 };
 
+constexpr f64 kDinBolt7991_M2[] = {3,4,5,6,8,10,12,16,20};
+constexpr f64 kDinBolt7991_M2_5[] = {4,5,6,8,10,12,16,20};
+constexpr f64 kDinBolt7991_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,60,80};
+constexpr f64 kDinBolt7991_M4[] = {5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70};
+constexpr f64 kDinBolt7991_M5[] = {6,7,8,10,11,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,75,80,90,100,105};
+constexpr f64 kDinBolt7991_M6[] = {6,8,10,11,12,13,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,150};
+constexpr f64 kDinBolt7991_M8[] = {8,10,11,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150};
+constexpr f64 kDinBolt7991_M10[] = {12,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,135,140,150,160,180,190,200,250};
+constexpr f64 kDinBolt7991_M12[] = {13,16,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,115,120,130,135,140,150,160,170,180,190,200,210};
+constexpr f64 kDinBolt7991_M16[] = {25,30,35,40,45,50,55,60,70,80,90,100,120};
 constexpr DinBoltRow kDinBolt7991[] = {
-    {"M2",    2.0,  4.0, 1.2,  1.3, 0.6, 0.40}, {"M2.5",  2.5,  5.0, 1.5,  1.5, 1.0, 0.45},
-    {"M3",    3.0,  6.0, 1.7,  2.0, 1.2, 0.50}, {"M4",    4.0,  8.0, 2.3,  2.5, 1.8, 0.70},
-    {"M5",    5.0, 10.0, 2.8,  3.0, 2.3, 0.80}, {"M6",    6.0, 12.0, 3.3,  4.0, 2.5, 1.00},
-    {"M8",    8.0, 16.0, 4.4,  5.0, 3.5, 1.25}, {"M10",  10.0, 20.0, 5.5,  6.0, 4.4, 1.50},
-    {"M12",  12.0, 24.0, 6.5,  8.0, 4.6, 1.75}, {"M16",  16.0, 30.0, 7.5, 10.0, 5.3, 2.00},
+    {"M2",    2.0,  4.0, 1.2,  1.3, 0.6, 0.40, kDinBolt7991_M2},
+    {"M2.5",  2.5,  5.0, 1.5,  1.5, 1.0, 0.45, kDinBolt7991_M2_5},
+    {"M3",    3.0,  6.0, 1.7,  2.0, 1.2, 0.50, kDinBolt7991_M3},
+    {"M4",    4.0,  8.0, 2.3,  2.5, 1.8, 0.70, kDinBolt7991_M4},
+    {"M5",    5.0, 10.0, 2.8,  3.0, 2.3, 0.80, kDinBolt7991_M5},
+    {"M6",    6.0, 12.0, 3.3,  4.0, 2.5, 1.00, kDinBolt7991_M6},
+    {"M8",    8.0, 16.0, 4.4,  5.0, 3.5, 1.25, kDinBolt7991_M8},
+    {"M10",  10.0, 20.0, 5.5,  6.0, 4.4, 1.50, kDinBolt7991_M10},
+    {"M12",  12.0, 24.0, 6.5,  8.0, 4.6, 1.75, kDinBolt7991_M12},
+    {"M16",  16.0, 30.0, 7.5, 10.0, 5.3, 2.00, kDinBolt7991_M16},
 };
 
+constexpr f64 kIsoBolt7380_M2[] = {3,4,5,6,8,10,12,14,16,20};
+constexpr f64 kIsoBolt7380_M2_5[] = {4,5,6,8,10,12,14,16,20};
+constexpr f64 kIsoBolt7380_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40};
+constexpr f64 kIsoBolt7380_M4[] = {5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,60};
+constexpr f64 kIsoBolt7380_M5[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80};
+constexpr f64 kIsoBolt7380_M6[] = {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
+constexpr f64 kIsoBolt7380_M8[] = {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kIsoBolt7380_M10[] = {12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100};
+constexpr f64 kIsoBolt7380_M12[] = {16,20,25,30,35,40,45,50,55,60,65,70,80,90,100};
 constexpr DinBoltRow kIsoBolt7380[] = {
-    {"M2",    2.0,  3.5, 1.30, 1.3, 0.60, 0.40}, {"M2.5",  2.5,  4.5, 1.50, 1.5, 0.80, 0.45},
-    {"M3",    3.0,  5.7, 1.65, 2.0, 1.04, 0.50}, {"M4",    4.0,  7.6, 2.20, 2.5, 1.30, 0.70},
-    {"M5",    5.0,  9.5, 2.75, 3.0, 1.56, 0.80}, {"M6",    6.0, 10.5, 3.30, 4.0, 2.08, 1.00},
-    {"M8",    8.0, 14.0, 4.40, 5.0, 2.60, 1.25}, {"M10",  10.0, 17.5, 5.50, 6.0, 3.12, 1.50},
-    {"M12",  12.0, 21.0, 6.60, 8.0, 4.16, 1.75},
+    {"M2",    2.0,  3.5, 1.30, 1.3, 0.60, 0.40, kIsoBolt7380_M2},
+    {"M2.5",  2.5,  4.5, 1.50, 1.5, 0.80, 0.45, kIsoBolt7380_M2_5},
+    {"M3",    3.0,  5.7, 1.65, 2.0, 1.04, 0.50, kIsoBolt7380_M3},
+    {"M4",    4.0,  7.6, 2.20, 2.5, 1.30, 0.70, kIsoBolt7380_M4},
+    {"M5",    5.0,  9.5, 2.75, 3.0, 1.56, 0.80, kIsoBolt7380_M5},
+    {"M6",    6.0, 10.5, 3.30, 4.0, 2.08, 1.00, kIsoBolt7380_M6},
+    {"M8",    8.0, 14.0, 4.40, 5.0, 2.60, 1.25, kIsoBolt7380_M8},
+    {"M10",  10.0, 17.5, 5.50, 6.0, 3.12, 1.50, kIsoBolt7380_M10},
+    {"M12",  12.0, 21.0, 6.60, 8.0, 4.16, 1.75, kIsoBolt7380_M12},
 };
 
+constexpr f64 kDinBolt7985_M2[] = {3,4,5,6,8,10,12,14,16,20};
+constexpr f64 kDinBolt7985_M2_5[] = {4,5,6,8,10,12,14,16,20,25};
+constexpr f64 kDinBolt7985_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60};
+constexpr f64 kDinBolt7985_M4[] = {4,5,6,8,10,12,14,16,18,20,22,25,28,30,32,35,38,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt7985_M5[] = {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt7985_M6[] = {6,8,10,12,14,16,18,20,22,25,28,30,32,35,40,45,50,55,60,65,70,75,80,85,90,95,100};
+constexpr f64 kDinBolt7985_M8[] = {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80};
+constexpr f64 kDinBolt7985_M10[] = {16,20,25,30,35,40,45,50,60,70,80};
 constexpr DinBoltRow kDinBolt7985[] = {
-    {"M2",    2.0,  4.0, 1.6,  2.3, 1.20, 0.40}, {"M2.5",  2.5,  5.0, 2.0,  2.7, 1.50, 0.45},
-    {"M3",    3.0,  6.0, 2.4,  3.1, 1.85, 0.50}, {"M4",    4.0,  8.0, 3.1,  4.6, 2.29, 0.70},
-    {"M5",    5.0, 10.0, 3.8,  5.3, 3.02, 0.80}, {"M6",    6.0, 12.0, 4.6,  6.8, 3.28, 1.00},
-    {"M8",    8.0, 16.0, 6.0,  9.0, 4.43, 1.25}, {"M10",  10.0, 20.0, 7.5, 10.2, 5.63, 1.50},
+    {"M2",    2.0,  4.0, 1.6,  2.3, 1.20, 0.40, kDinBolt7985_M2},
+    {"M2.5",  2.5,  5.0, 2.0,  2.7, 1.50, 0.45, kDinBolt7985_M2_5},
+    {"M3",    3.0,  6.0, 2.4,  3.1, 1.85, 0.50, kDinBolt7985_M3},
+    {"M4",    4.0,  8.0, 3.1,  4.6, 2.29, 0.70, kDinBolt7985_M4},
+    {"M5",    5.0, 10.0, 3.8,  5.3, 3.02, 0.80, kDinBolt7985_M5},
+    {"M6",    6.0, 12.0, 4.6,  6.8, 3.28, 1.00, kDinBolt7985_M6},
+    {"M8",    8.0, 16.0, 6.0,  9.0, 4.43, 1.25, kDinBolt7985_M8},
+    {"M10",  10.0, 20.0, 7.5, 10.2, 5.63, 1.50, kDinBolt7985_M10},
 };
 
+constexpr f64 kDinBolt965_M2[] = {3,4,5,6,8,10,12,14,16,20};
+constexpr f64 kDinBolt965_M2_5[] = {4,5,6,8,10,12,14,16,20};
+constexpr f64 kDinBolt965_M3[] = {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,60};
+constexpr f64 kDinBolt965_M4[] = {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,80,90,100,105};
+constexpr f64 kDinBolt965_M5[] = {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt965_M6[] = {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+constexpr f64 kDinBolt965_M8[] = {10,12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,80,90,100};
+constexpr f64 kDinBolt965_M10[] = {16,20,25,30,35,40,45,50,60,70,80};
 constexpr DinBoltRow kDinBolt965[] = {
-    {"M2",    2.0,  3.8, 1.20, 2.2, 1.00, 0.40}, {"M2.5",  2.5,  4.7, 1.50, 2.5, 1.30, 0.45},
-    {"M3",    3.0,  5.6, 1.65, 2.9, 1.60, 0.50}, {"M4",    4.0,  7.5, 2.20, 4.4, 2.15, 0.70},
-    {"M5",    5.0,  9.2, 2.50, 4.6, 2.35, 0.80}, {"M6",    6.0, 11.0, 3.00, 6.6, 3.05, 1.00},
-    {"M8",    8.0, 14.5, 4.00, 8.7, 4.15, 1.25}, {"M10",  10.0, 18.0, 5.00, 9.6, 5.05, 1.50},
+    {"M2",    2.0,  3.8, 1.20, 2.2, 1.00, 0.40, kDinBolt965_M2},
+    {"M2.5",  2.5,  4.7, 1.50, 2.5, 1.30, 0.45, kDinBolt965_M2_5},
+    {"M3",    3.0,  5.6, 1.65, 2.9, 1.60, 0.50, kDinBolt965_M3},
+    {"M4",    4.0,  7.5, 2.20, 4.4, 2.15, 0.70, kDinBolt965_M4},
+    {"M5",    5.0,  9.2, 2.50, 4.6, 2.35, 0.80, kDinBolt965_M5},
+    {"M6",    6.0, 11.0, 3.00, 6.6, 3.05, 1.00, kDinBolt965_M6},
+    {"M8",    8.0, 14.5, 4.00, 8.7, 4.15, 1.25, kDinBolt965_M8},
+    {"M10",  10.0, 18.0, 5.00, 9.6, 5.05, 1.50, kDinBolt965_M10},
 };
 
 // Washer-head wood screws. Nominal shank envelope only, no pitch specification.
 // Head dimensions from Art. 9250, drive choices and length series in tests/hardware-*-reference.json.
+constexpr f64 kWoodTX_D3[] = {20,25,30,35,40,45,50};
+constexpr f64 kWoodTX_D4[] = {20,25,30,35,40,45,50,55,60,65,70,80};
+constexpr f64 kWoodTX_D4_5[] = {20,25,30,35,40,45,50,55,60,65,70,80,90,100};
+constexpr f64 kWoodTX_D5[] = {25,30,35,40,45,50,55,60,65,70,80,90,100,120};
+constexpr f64 kWoodTX_D6[] = {30,35,40,45,50,55,60,65,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,260,280,300};
+constexpr f64 kWoodTX_D8[] = {30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,225,240,250,260,280,300,320,325,340,350,360,380,400,420,440,450};
+constexpr f64 kWoodTX_D10[] = {60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,250,260,280,300,320,340,350,360,380,400};
 constexpr DinBoltRow kWoodTX[] = {
-    {"D3", 3, 9, 2.2, 2.8, 1.2, 0},  // TX10
-    {"D4", 4, 12, 3, 3.95, 1.6, 0},  // TX20
-    {"D4.5", 4.5, 13, 3.2, 4.5, 1.9, 0},  // TX25
-    {"D5", 5, 14, 3.5, 4.5, 2, 0},  // TX25
-    {"D6", 6, 15, 3.8, 5.6, 2.4, 0},  // TX30
-    {"D8", 8, 20, 4.6, 6.75, 2.8, 0},  // TX40
-    {"D10", 10, 25, 5, 6.75, 3.2, 0},  // TX40
+    {"D3", 3, 9, 2.2, 2.8, 1.2, 0, kWoodTX_D3},  // TX10
+    {"D4", 4, 12, 3, 3.95, 1.6, 0, kWoodTX_D4},  // TX20
+    {"D4.5", 4.5, 13, 3.2, 4.5, 1.9, 0, kWoodTX_D4_5},  // TX25
+    {"D5", 5, 14, 3.5, 4.5, 2, 0, kWoodTX_D5},  // TX25
+    {"D6", 6, 15, 3.8, 5.6, 2.4, 0, kWoodTX_D6},  // TX30
+    {"D8", 8, 20, 4.6, 6.75, 2.8, 0, kWoodTX_D8},  // TX40
+    {"D10", 10, 25, 5, 6.75, 3.2, 0, kWoodTX_D10},  // TX40
 };
 
 // Hex socket furniture connectors. L includes the head. Nominal 90 degree
 // bearing cone with a 0.1 mm rim. Dimensions and trade lengths are recorded
 // separately in the two hardware-reference fixtures.
+constexpr f64 kConfirmat_D4_8[] = {18,20,25,28,30,35,38,40,45,50,60,70,80};
+constexpr f64 kConfirmat_D5[] = {18,20,25,28,30,35,38,40,45,50,60,70,85};
+constexpr f64 kConfirmat_D6[] = {50};
+constexpr f64 kConfirmat_D6_2[] = {50};
+constexpr f64 kConfirmat_D6_3[] = {18,20,25,28,30,35,38,40,45,50,60,70,85};
+constexpr f64 kConfirmat_D6_4[] = {40,50,60};
+constexpr f64 kConfirmat_D7[] = {18,20,25,28,30,35,38,40,45,50,60,70,80,85,100};
 constexpr DinBoltRow kConfirmat[] = {
-    {"D4.8", 4.8,  7.3, 1.35, 3.0, 2.2, 2.4},
-    {"D5",   5.0,  7.3, 1.25, 3.0, 2.2, 2.4},
-    {"D6",   6.0, 10.0, 2.10, 4.0, 3.0, 2.4},
-    {"D6.2", 6.2, 10.0, 2.00, 4.0, 3.0, 2.4},
-    {"D6.3", 6.3, 10.0, 1.95, 4.0, 3.0, 2.4},
-    {"D6.4", 6.4, 10.0, 1.90, 4.0, 3.0, 2.4},
-    {"D7",   7.0, 10.0, 1.60, 4.0, 3.0, 3.0},
+    {"D4.8", 4.8,  7.3, 1.35, 3.0, 2.2, 2.4, kConfirmat_D4_8},
+    {"D5",   5.0,  7.3, 1.25, 3.0, 2.2, 2.4, kConfirmat_D5},
+    {"D6",   6.0, 10.0, 2.10, 4.0, 3.0, 2.4, kConfirmat_D6},
+    {"D6.2", 6.2, 10.0, 2.00, 4.0, 3.0, 2.4, kConfirmat_D6_2},
+    {"D6.3", 6.3, 10.0, 1.95, 4.0, 3.0, 2.4, kConfirmat_D6_3},
+    {"D6.4", 6.4, 10.0, 1.90, 4.0, 3.0, 2.4, kConfirmat_D6_4},
+    {"D7",   7.0, 10.0, 1.60, 4.0, 3.0, 3.0, kConfirmat_D7},
 };
 
+constexpr f64 kDinBolt7982_ST2_2[] = {4.5,6.5,9.5,13,16,19};
+constexpr f64 kDinBolt7982_ST2_9[] = {6.5,9.5,13,16,19,22,25,32,38};
+constexpr f64 kDinBolt7982_ST3_5[] = {6.5,9.5,13,16,19,22,25,32,38,45,50,60,70};
+constexpr f64 kDinBolt7982_ST4_2[] = {9.5,13,16,19,22,25,32,38,45,50,55,60,70,90};
+constexpr f64 kDinBolt7982_ST4_8[] = {9.5,13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
+constexpr f64 kDinBolt7982_ST5_5[] = {13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
+constexpr f64 kDinBolt7982_ST6_3[] = {13,16,19,22,25,32,38,45,50,60,70,80,90,100,110,120};
 constexpr DinBoltRow kDinBolt7982[] = {
-    {"ST2.2", 2.2,  4.3, 1.3, 2.4, 1.10, 0.8}, {"ST2.9", 2.9,  5.5, 1.7, 3.0, 1.40, 1.1},
-    {"ST3.5", 3.5,  6.8, 2.1, 4.2, 1.80, 1.3}, {"ST4.2", 4.2,  8.1, 2.5, 4.7, 2.35, 1.4},
-    {"ST4.8", 4.8,  9.5, 3.0, 5.1, 2.60, 1.6}, {"ST5.5", 5.5, 10.8, 3.4, 6.8, 3.24, 1.8},
-    {"ST6.3", 6.3, 12.4, 3.8, 7.1, 3.62, 1.8},
+    {"ST2.2", 2.2,  4.3, 1.3, 2.4, 1.10, 0.8, kDinBolt7982_ST2_2},
+    {"ST2.9", 2.9,  5.5, 1.7, 3.0, 1.40, 1.1, kDinBolt7982_ST2_9},
+    {"ST3.5", 3.5,  6.8, 2.1, 4.2, 1.80, 1.3, kDinBolt7982_ST3_5},
+    {"ST4.2", 4.2,  8.1, 2.5, 4.7, 2.35, 1.4, kDinBolt7982_ST4_2},
+    {"ST4.8", 4.8,  9.5, 3.0, 5.1, 2.60, 1.6, kDinBolt7982_ST4_8},
+    {"ST5.5", 5.5, 10.8, 3.4, 6.8, 3.24, 1.8, kDinBolt7982_ST5_5},
+    {"ST6.3", 6.3, 12.4, 3.8, 7.1, 3.62, 1.8, kDinBolt7982_ST6_3},
 };
 
-template <typename Table>
-const auto& lookupDinRow(const Table& table, std::string_view key, std::string_view fallbackKey = {}) {
-    for (const auto& row : table) {
-        if (key == row.key) return row;
-    }
-    if (!fallbackKey.empty()) {
-        for (const auto& row : table) {
-            if (fallbackKey == row.key) return row;
+// Each catalogue view reads the dimension fields directly after the aligned name pointer.
+static_assert(offsetof(DinNutRegDim, h) == 24 && offsetof(DinNutLockDim, m) == 32 &&
+              offsetof(DinNutFlange, c) == 40 && offsetof(DinRivetNut, hole) == 48 &&
+              offsetof(DinInsertNut, h) == 32 && offsetof(DinTSlotNut, bevel) == 64 &&
+              offsetof(DinTSwivelNut, h1) == 48 && offsetof(DinWasherDim, t) == 24 &&
+              offsetof(DinWasherTooth, teeth) == 40 && offsetof(DinWasherSpring, h) == 40 &&
+              offsetof(DinBoltRow, d) == 8 && offsetof(DinBoltRow, pitch) == 48);
+
+template <auto& Table>
+constexpr auto kSizes = [] {
+    std::array<HardwareSize, std::size(Table)> sizes{};
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto& dim = Table[i];
+        sizes[i] = {dim.key, &dim, nullptr, 0};
+        if constexpr (requires { dim.series; }) {
+            sizes[i].lengths = dim.series.data;
+            sizes[i].lengthCount = dim.series.count;
         }
     }
-    return table[0];
+    return sizes;
+}();
+
+template <auto& Table>
+constexpr HardwareFamily family(const char* code, const char* label, u32 order, const char* head = nullptr,
+                                const char* drive = nullptr, bool point = false, f64 angle = 0.0) {
+    return {code, label, kSizes<Table>.data(), static_cast<u32>(std::size(Table)), order, head, drive, point, angle};
 }
 
-std::string_view canonicalNutKind(std::string_view raw) {
-    if (raw == "rivet" || raw == "rivet nut")             return "rivet";
-    if (raw == "rivet_csk" || raw == "rivet nut CSK")     return "rivet_csk";
-    if (raw == "tslide" || raw == "T-slot slide")         return "tslide";
-    if (raw == "tswivel" || raw == "T-slot swivel")       return "tswivel";
-    if (raw == "insert")                                  return "insert";
-    if (raw == "flange")                                  return "flange";
-    if (raw == "nyloc" || raw == "self-locking")          return "nyloc";
-    if (raw == "high")                                    return "high";
-    return "hex";
-}
+constexpr HardwareFamily kNutFamilies[] = {
+    family<kDinNutRegular>("hex", "regular", 0),
+    family<kDinNutSelfLock>("nyloc", "self-locking", 2),
+    family<kDinNutHigh>("high", "high", 3),
+    family<kDinNutFlange>("flange", "flange", 1),
+    family<kDinRivetNut>("rivet", "rivet nut", 5),
+    family<kDinRivetNutCsk>("rivet_csk", "rivet nut CSK", 6),
+    family<kDinInsertNut>("insert", nullptr, 0),
+    family<kDinTSlot>("tslide", "T-slot slide", 4),
+    family<kDinTSwivel>("tswivel", nullptr, 0),
+};
 
-std::string_view canonicalWasherStd(std::string_view raw) {
-    if (raw == "DIN9021"  || raw == "DIN 9021")  return "DIN9021";
-    if (raw == "DIN6797J" || raw == "DIN 6797J") return "DIN6797J";
-    if (raw == "DIN127A"  || raw == "DIN 127A")  return "DIN127A";
-    return "DIN125";
-}
+constexpr HardwareFamily kWasherFamilies[] = {
+    family<kDinWasher125>("DIN125", "DIN 125", 0),
+    family<kDinWasher9021>("DIN9021", "DIN 9021", 1),
+    family<kDinWasher6797J>("DIN6797J", "DIN 6797J", 2),
+    family<kDinWasher127A>("DIN127A", "DIN 127A", 3),
+};
 
-std::string_view canonicalBoltLabel(std::string_view raw) {
-    if (raw == "ISO7380" || raw == "DIN7380" || raw == "ISO 7380-1")    return "ISO 7380-1";
-    if (raw == "DIN7985" || raw == "DIN 7985 H")                        return "DIN 7985 H";
-    if (raw == "DIN6921" || raw == "DIN 6921")                          return "DIN 6921";
-    if (raw == "DIN933"  || raw == "DIN 933")                           return "DIN 933";
-    if (raw == "DIN965"  || raw == "DIN 965 H")                         return "DIN 965 H";
-    if (raw == "DIN7991" || raw == "DIN 7991")                          return "DIN 7991";
-    if (raw == "Confirmat") return "Confirmat";
-    if (raw == "WoodTX" || raw == "Wood TX flange") return "Wood TX flange";
-    if (raw == "DIN7982" || raw == "DIN 7982 C-H")                      return "DIN 7982 C-H";
-    return "DIN 912";
+constexpr HardwareFamily kBoltFamilies[] = {
+    family<kIsoBolt7380>("ISO7380", "ISO 7380-1", 0, "button", "hex"),
+    family<kDinBolt7985>("DIN7985", "DIN 7985 H", 1, "pan", "ph"),
+    family<kDinBolt6921>("DIN6921", "DIN 6921", 2, "flange", "external"),
+    family<kDinBolt933>("DIN933", "DIN 933", 3, "hex", "external"),
+    family<kDinBolt965>("DIN965", "DIN 965 H", 4, "countersunk", "ph"),
+    family<kDinBolt7991>("DIN7991", "DIN 7991", 5, "countersunk", "hex"),
+    family<kDinBolt912>("DIN912", "DIN 912", 6, "cap", "hex"),
+    family<kDinBolt7982>("DIN7982", "DIN 7982 C-H", 7, "countersunk", "ph", true, 80.0),
+    family<kWoodTX>("WoodTX", "Wood TX flange", 8, "flange", "tx", true, 0.0),
+    family<kConfirmat>("Confirmat", "Confirmat", 9, "countersunk", "hex", false, 90.0),
+};
+
+u32 familyIndex(SplineShapeType shape, std::string_view name, bool allowCodes) {
+    if (allowCodes && shape == SplineShapeType::Bolt && name == "DIN7380") name = "ISO7380";
+    if (allowCodes && shape == SplineShapeType::Nut && name == "T-slot swivel") name = "tswivel";
+    const auto families = hardwareFamilies(shape);
+    u32 fallback = 0;
+    for (u32 i = 0; i < families.size(); ++i) {
+        const auto& f = families[i];
+        if ((f.label && name == f.label) || (allowCodes && name == f.code)) return i;
+        if (shape == SplineShapeType::Bolt && std::string_view(f.code) == "DIN912") fallback = i;
+    }
+    return fallback;
 }
 
 // =============================================================================
@@ -632,33 +785,6 @@ struct SolidCageBuilder {
     }
 };
 
-// Matches index.html ye(e) screw parameter normalization
-void normalizeBoltParamsMm(std::string_view& boltLabel, std::string& sizeStr, f64& lenMm) {
-    boltLabel = canonicalBoltLabel(boltLabel);
-    const auto sizes = hardwareSizesForType(SplineShapeType::Bolt, boltLabel);
-    if (!sizes.empty() && std::find(sizes.begin(), sizes.end(), sizeStr) == sizes.end()) {
-        if (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) sizeStr = "M6";
-        else sizeStr = sizes.front();
-    }
-    const auto lens = boltLengthsMmForTypeSize(boltLabel, sizeStr);
-    if (!lens.empty()) {
-        const f64 raw = (std::isfinite(lenMm) && lenMm != 0.0) ? lenMm : 20.0;
-        bool exact = false;
-        for (f64 l : lens) {
-            if (l == lenMm) { exact = true; break; }
-        }
-        if (!exact) {
-            f64 best = lens.front();
-            f64 bestDiff = std::abs(best - raw);
-            for (f64 l : lens) {
-                const f64 diff = std::abs(l - raw);
-                if (diff < bestDiff) { bestDiff = diff; best = l; }
-            }
-            lenMm = best;
-        }
-    }
-}
-
 } // namespace
 
 f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm) {
@@ -866,11 +992,12 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     }
 
     case SplineShapeType::Nut: {
-        const std::string_view kind = canonicalNutKind(desc.hardwareType);
-        const std::string_view sz = desc.hardwareSize.empty() ? std::string_view("M6") : std::string_view(desc.hardwareSize);
+        const auto choice = chooseHardware(desc.shape, desc.hardwareType, desc.hardwareSize, 0, true);
+        const auto& nut = kNutFamilies[choice.family];
+        const std::string_view kind = nut.code;
         if (kind == "rivet" || kind == "rivet_csk") {
             const bool isCsk = (kind == "rivet_csk");
-            const auto& dim = isCsk ? lookupDinRow(kDinRivetNutCsk, sz, "M6") : lookupDinRow(kDinRivetNut, sz, "M6");
+            const auto& dim = isCsk ? kDinRivetNutCsk[choice.size] : kDinRivetNut[choice.size];
             const Profile2D oBody = SolidCageBuilder::makeCircleProfile(dim.body * 0.5, 4, false);
             const Profile2D oHead = SolidCageBuilder::makeCircleProfile(dim.head * 0.5, 4, false);
             const Profile2D bore  = SolidCageBuilder::makeCircleProfile(dim.d * 0.5, 4, true);
@@ -883,7 +1010,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                 {c, oHead},
             }, &bore, &bore, approx);
         } else if (kind == "tslide") {
-            const auto& dim = lookupDinRow(kDinTSlot, sz, "5/M3");
+            const auto& dim = kDinTSlot[choice.size];
             SolidCageBuilder b(approx);
             const f64 s = dim.w * 0.5;
             const f64 o = (dim.crown > 0.0 ? dim.crown : (dim.slot - 0.2)) * 0.5;
@@ -912,7 +1039,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             b.connectRings(vBot, vTop);
             outCage = std::move(b.cage);
         } else if (kind == "tswivel") {
-            const auto& dim = lookupDinRow(kDinTSwivel, sz, "6/M3");
+            const auto& dim = kDinTSwivel[choice.size];
             const Profile2D baseP = SolidCageBuilder::makeRectProfile(dim.l, dim.w, true);
             const Profile2D topP  = SolidCageBuilder::makeRectProfile(0.72 * dim.l, std::max(dim.d + 1.0, 0.88 * dim.slot), true);
             const Profile2D bore  = SolidCageBuilder::makeCircleProfile(dim.d * 0.5, 4, true);
@@ -920,7 +1047,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                 {0.0, baseP}, {dim.h1, baseP}, {dim.h1, topP}, {dim.h, topP}
             }, &bore, &bore, approx);
         } else if (kind == "insert") {
-            const auto& dim = lookupDinRow(kDinInsertNut, sz, "M6");
+            const auto& dim = kDinInsertNut[choice.size];
             if (dim.body == dim.flange) {
                 outCage = SolidCageBuilder::buildPrismWithBore(
                     SolidCageBuilder::makeCircleProfile(dim.body * 0.5, 4, false), dim.d, dim.h, approx);
@@ -935,7 +1062,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                 }, &bore, &bore, approx);
             }
         } else if (kind == "flange") {
-            const auto& dim = lookupDinRow(kDinNutFlange, sz, "M6");
+            const auto& dim = kDinNutFlange[choice.size];
             const Profile2D pHex = SolidCageBuilder::makeHexProfile(dim.s);
             const Profile2D pFlg = SolidCageBuilder::makeCircleProfile(0.5 * dim.flange, 4, false);
             const Profile2D bore = SolidCageBuilder::makeCircleProfile(0.5 * dim.d, 4, true);
@@ -944,7 +1071,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                 {0.0, pFlg}, {a, pFlg}, {a, pHex}, {dim.h, pHex}
             }, &bore, &bore, approx);
         } else if (kind == "nyloc") {
-            const auto& dim = lookupDinRow(kDinNutSelfLock, sz, "M6");
+            const auto& dim = kDinNutSelfLock[choice.size];
             const Profile2D pHex = SolidCageBuilder::makeHexProfile(dim.s);
             const Profile2D pDom = SolidCageBuilder::makeCircleProfile(0.47 * dim.s, 4, false);
             const Profile2D bore = SolidCageBuilder::makeCircleProfile(0.5 * dim.d, 4, true);
@@ -953,11 +1080,11 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                 {0.0, pHex}, {a, pHex}, {a, pDom}, {dim.h, pDom}
             }, &bore, &bore, approx);
         } else if (kind == "high") {
-            const auto& dim = lookupDinRow(kDinNutHigh, sz);
+            const auto& dim = kDinNutHigh[choice.size];
             outCage = SolidCageBuilder::buildPrismWithBore(
                 SolidCageBuilder::makeHexProfile(dim.s), dim.d, dim.h, approx);
         } else {
-            const auto& dim = lookupDinRow(kDinNutRegular, sz);
+            const auto& dim = kDinNutRegular[choice.size];
             outCage = SolidCageBuilder::buildPrismWithBore(
                 SolidCageBuilder::makeHexProfile(dim.s), dim.d, dim.h, approx);
         }
@@ -965,10 +1092,11 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     }
 
     case SplineShapeType::Washer: {
-        const std::string_view stdKey = canonicalWasherStd(desc.hardwareType);
-        const std::string_view sz = desc.hardwareSize.empty() ? std::string_view("M6") : std::string_view(desc.hardwareSize);
+        const auto choice = chooseHardware(desc.shape, desc.hardwareType, desc.hardwareSize, 0, true);
+        const auto& washer = kWasherFamilies[choice.family];
+        const std::string_view stdKey = washer.code;
         if (stdKey == "DIN6797J") {
-            const auto& dim = lookupDinRow(kDinWasher6797J, sz, "M6");
+            const auto& dim = kDinWasher6797J[choice.size];
             SolidCageBuilder b(approx);
             const u32 r = dim.teeth;
             const f64 s = dim.od * 0.5;
@@ -1024,7 +1152,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             }
             outCage = std::move(b.cage);
         } else if (stdKey == "DIN127A") {
-            const auto& dim = lookupDinRow(kDinWasher127A, sz, "M6");
+            const auto& dim = kDinWasher127A[choice.size];
             SolidCageBuilder b(approx);
             const f64 gap = 16.0 * kPiD / 180.0;
             const f64 s = 0.5 * gap;
@@ -1065,8 +1193,8 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             outCage = std::move(b.cage);
         } else {
             const auto& dim = (stdKey == "DIN9021")
-                                  ? lookupDinRow(kDinWasher9021, sz, "M6")
-                                  : lookupDinRow(kDinWasher125, sz, "M6");
+                                  ? kDinWasher9021[choice.size]
+                                  : kDinWasher125[choice.size];
             const Profile2D outer = SolidCageBuilder::makeCircleProfile(0.5 * dim.od, 4, false);
             const Profile2D inner = SolidCageBuilder::makeCircleProfile(0.5 * dim.id, 4, true);
             outCage = SolidCageBuilder::buildLoftedStack({{0.0, outer}, {dim.t, outer}}, &inner, &inner, approx);
@@ -1075,31 +1203,13 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     }
 
     case SplineShapeType::Bolt: {
-        std::string_view boltLabel = desc.hardwareType;
-        std::string sizeStr = desc.hardwareSize;
-        normalizeBoltParamsMm(boltLabel, sizeStr, boltLenMm);
-
-        const bool isHex933  = (boltLabel == "DIN 933");
-        const bool isFlange  = (boltLabel == "DIN 6921");
-        const bool isCsk7991 = (boltLabel == "DIN 7991");
-        const bool isCsk965  = (boltLabel == "DIN 965 H");
-        const bool isConfirmat = (boltLabel == "Confirmat");
-        const bool isWood = (boltLabel == "Wood TX flange");
-        const bool isCsk7982 = (boltLabel == "DIN 7982 C-H");
-        const bool isBtn7380 = (boltLabel == "ISO 7380-1");
-        const bool isPan7985 = (boltLabel == "DIN 7985 H");
-
-        const DinBoltRow& dim =
-            isHex933  ? lookupDinRow(kDinBolt933,  sizeStr, "M6") :
-            isFlange  ? lookupDinRow(kDinBolt6921, sizeStr, "M6") :
-            isCsk7991 ? lookupDinRow(kDinBolt7991, sizeStr, "M6") :
-            isCsk965  ? lookupDinRow(kDinBolt965,  sizeStr, "M6") :
-            isConfirmat ? lookupDinRow(kConfirmat, sizeStr, "D7") :
-            isWood ? lookupDinRow(kWoodTX, sizeStr, "D6") :
-            isCsk7982 ? lookupDinRow(kDinBolt7982, sizeStr, "ST4.2") :
-            isBtn7380 ? lookupDinRow(kIsoBolt7380, sizeStr, "M6") :
-            isPan7985 ? lookupDinRow(kDinBolt7985, sizeStr, "M6") :
-                        lookupDinRow(kDinBolt912,  sizeStr, "M6");
+        const auto choice = chooseHardware(desc.shape, desc.hardwareType, desc.hardwareSize, boltLenMm, true);
+        const auto& bolt = kBoltFamilies[choice.family];
+        const std::string_view code = bolt.code, head = bolt.head, drive = bolt.drive;
+        const bool isConfirmat = code == "Confirmat", isWood = drive == "tx";
+        const bool isHex933 = head == "hex", isFlange = head == "flange";
+        const bool isBtn7380 = head == "button", isPan7985 = head == "pan";
+        const auto& dim = *static_cast<const DinBoltRow*>(bolt.rows[choice.size].dimensions);
 
         const f64 r = dim.d;
         const f64 s = dim.head;
@@ -1107,13 +1217,13 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         const f64 a = dim.drive;
         const f64 i = dim.depth;
         const f64 l = dim.pitch;
-        const f64 c = boltLenMm;
+        const f64 c = choice.length;
 
         SolidCageBuilder b(approx);
         auto addCirc = [&](f64 rad, f64 y) {
             return b.addRing(SolidCageBuilder::makeCircleProfile(rad, 4, false), y);
         };
-        const bool isCsk = isCsk7991 || isCsk965 || isCsk7982 || isConfirmat;
+        const bool isCsk = head == "countersunk";
         const f64 d = isCsk ? -o : 0.0;
         const f64 p = isCsk ? 0.0 : o;
 
@@ -1127,7 +1237,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             b.connectRings(end, guide);
             mRing = addCirc(r * 0.5, -c + l + (r - pilot) * 0.5);
             b.connectRings(guide, mRing);
-        } else if (isCsk7982 || isWood) {
+        } else if (bolt.point) {
             const u32 tipV = b.addV({0.0, -c, 0.0});
             mRing = addCirc(r * 0.5, -c + std::min(0.85 * r, 0.4 * (c - o)));
             for (u32 v : mRing) b.addBar(tipV, v);
@@ -1154,7 +1264,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             const Profile2D hexP = SolidCageBuilder::makeHexProfile(a);
             b.connectRings(b.addRing(hexP, i), b.addRing(hexP, o));
         } else if (isCsk) {
-            const f64 angDeg = isCsk7982 ? 80.0 : 90.0;
+            const f64 angDeg = bolt.angle > 0.0 ? bolt.angle : 90.0;
             const f64 rimE = std::max(0.0, o - (s - r) / (2.0 * std::tan(angDeg * kPiD / 360.0)));
             const auto rimRing = addCirc(s * 0.5, -rimE);
             b.connectRings(gRing, rimRing);
@@ -1186,8 +1296,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             }
         }
 
-        const bool hasHexDrive = isCsk7991 || isBtn7380 || (!isWood && !isHex933 && !isFlange && !isCsk965 && !isCsk7982 && !isPan7985);
-        const bool hasPhDrive  = isCsk965 || isCsk7982 || isPan7985;
+        const bool hasHexDrive = drive == "hex", hasPhDrive = drive == "ph";
         if (isWood) {
             const Profile2D tx = SolidCageBuilder::makeTxProfile(a);
             b.connectRings(b.addRing(tx, p), b.addRing(tx, p - i));
@@ -1555,186 +1664,81 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
     return b;
 }
 
+std::span<const HardwareFamily> hardwareFamilies(SplineShapeType shape) {
+    switch (shape) {
+    case SplineShapeType::Nut: return kNutFamilies;
+    case SplineShapeType::Washer: return kWasherFamilies;
+    case SplineShapeType::Bolt: return kBoltFamilies;
+    default: return {};
+    }
+}
+
 std::vector<std::string> hardwareTypesForShape(SplineShapeType shape) {
-    if (shape == SplineShapeType::Nut) {
-        return {"regular", "flange", "self-locking", "high", "T-slot slide", "rivet nut", "rivet nut CSK"};
+    const auto families = hardwareFamilies(shape);
+    std::vector<std::string> types;
+    types.reserve(families.size());
+    for (const auto& f : families) {
+        if (!f.label) continue;
+        if (f.order >= types.size()) types.resize(f.order + 1);
+        types[f.order] = f.label;
     }
-    if (shape == SplineShapeType::Washer) {
-        return {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"};
-    }
-    if (shape == SplineShapeType::Bolt) {
-        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H", "Wood TX flange", "Confirmat"};
-    }
-    return {};
+    return types;
 }
 
 std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type) {
-    if (shape == SplineShapeType::Nut) {
-        if (type == "flange")        return {"M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        if (type == "self-locking")  return {"M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20", "M24"};
-        if (type == "high")          return {"M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20", "M24"};
-        if (type == "T-slot slide")  return {"5/M3", "5/M4", "6/M3", "6/M4", "6/M5", "8/M3", "8/M4", "8/M5", "8/M6", "10/M4", "10/M5", "10/M6", "10/M8"};
-        if (type == "rivet nut")     return {"M3", "M4", "M5", "M6", "M8", "M10", "M12"};
-        if (type == "rivet nut CSK") return {"M3", "M4", "M5", "M6", "M8", "M10", "M12"};
-        return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20", "M24"};
-    }
-    if (shape == SplineShapeType::Washer) {
-        if (type == "DIN 9021")  return {"M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        if (type == "DIN 6797J") return {"M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        if (type == "DIN 127A")  return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M7", "M8", "M10", "M12", "M16", "M20", "M24"}; // DIN 125
-    }
-    if (shape == SplineShapeType::Bolt) {
-        if (type == "ISO 7380-1")   return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12"};
-        if (type == "DIN 7985 H")   return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10"};
-        if (type == "DIN 6921")     return {"M4", "M5", "M6", "M8", "M10", "M12", "M16"};
-        if (type == "DIN 933")      return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        if (type == "DIN 965 H")    return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10"};
-        if (type == "DIN 7991")     return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"};
-        if (type == "Confirmat") return {"D4.8", "D5", "D6", "D6.2", "D6.3", "D6.4", "D7"};
-        if (type == "Wood TX flange") return {"D3", "D4", "D4.5", "D5", "D6", "D8", "D10"};
-        if (type == "DIN 7982 C-H") return {"ST2.2", "ST2.9", "ST3.5", "ST4.2", "ST4.8", "ST5.5", "ST6.3"};
-        return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"}; // DIN 912
-    }
-    return {};
+    const auto families = hardwareFamilies(shape);
+    if (families.empty()) return {};
+    const auto& family = families[familyIndex(shape, type, false)];
+    std::vector<std::string> sizes;
+    sizes.reserve(family.count);
+    for (const auto& size : family.sizes()) sizes.emplace_back(size.key);
+    return sizes;
 }
 
-std::vector<f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
-    if (type == "Confirmat") {
-        if (size == "D4.8") return {18,20,25,28,30,35,38,40,45,50,60,70,80};
-        if (size == "D5" || size == "D6.3") return {18,20,25,28,30,35,38,40,45,50,60,70,85};
-        if (size == "D6" || size == "D6.2") return {50};
-        if (size == "D6.4") return {40,50,60};
-        if (size == "D7") return {18,20,25,28,30,35,38,40,45,50,60,70,80,85,100};
-        return {};
+std::span<const f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
+    const auto& family = kBoltFamilies[familyIndex(SplineShapeType::Bolt, type, false)];
+    const auto fallback = std::string_view(family.code) == "DIN7982" ? "ST4.2" : "M6";
+    std::span<const f64> defaults;
+    for (const auto& row : family.sizes()) {
+        if (size == row.key) return row.lengthsMm();
+        if (std::string_view(row.key) == fallback) defaults = row.lengthsMm();
     }
-    if (type == "Wood TX flange") {
-        if (size == "D3") return {20,25,30,35,40,45,50};
-        if (size == "D4") return {20,25,30,35,40,45,50,55,60,65,70,80};
-        if (size == "D4.5") return {20,25,30,35,40,45,50,55,60,65,70,80,90,100};
-        if (size == "D5") return {25,30,35,40,45,50,55,60,65,70,80,90,100,120};
-        if (size == "D6") return {30,35,40,45,50,55,60,65,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,260,280,300};
-        if (size == "D8") return {30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,225,240,250,260,280,300,320,325,340,350,360,380,400,420,440,450};
-        if (size == "D10") return {60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,250,260,280,300,320,340,350,360,380,400};
-        return {};
+    return defaults;
+}
+
+HardwareChoice chooseHardware(SplineShapeType shape, std::string_view type, std::string_view size,
+                              f64 lengthMm, bool allowCodes) {
+    const auto families = hardwareFamilies(shape);
+    if (families.empty()) return {};
+    HardwareChoice result{familyIndex(shape, type, allowCodes), 0, 0};
+    const auto& family = families[result.family];
+    for (u32 i = 0; i < family.count; ++i) {
+        const std::string_view key = family.rows[i].key;
+        if (key == size) { result.size = i; break; }
+        if (key == "M6") result.size = i;
     }
-    if (type == "ISO 7380-1") {
-        if (size == "M2")   return {3,4,5,6,8,10,12,14,16,20};
-        if (size == "M2.5") return {4,5,6,8,10,12,14,16,20};
-        if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40};
-        if (size == "M4")   return {5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,60};
-        if (size == "M5")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80};
-        if (size == "M6")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
-        if (size == "M8")   return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M10")  return {12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100};
-        if (size == "M12")  return {16,20,25,30,35,40,45,50,55,60,65,70,80,90,100};
-        return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
+    const auto lengths = family.rows[result.size].lengthsMm();
+    if (!lengths.empty()) {
+        const f64 requested = std::isfinite(lengthMm) && lengthMm != 0.0 ? lengthMm : 20.0;
+        result.length = std::ranges::min(lengths, {}, [requested](f64 mm) { return std::abs(mm - requested); });
     }
-    if (type == "DIN 7985 H") {
-        if (size == "M2")   return {3,4,5,6,8,10,12,14,16,20};
-        if (size == "M2.5") return {4,5,6,8,10,12,14,16,20,25};
-        if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60};
-        if (size == "M4")   return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,32,35,38,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M5")   return {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M6")   return {6,8,10,12,14,16,18,20,22,25,28,30,32,35,40,45,50,55,60,65,70,75,80,85,90,95,100};
-        if (size == "M8")   return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80};
-        if (size == "M10")  return {16,20,25,30,35,40,45,50,60,70,80};
-        return {6,8,10,12,14,16,18,20,22,25,28,30,32,35,40,45,50,55,60,65,70,75,80,85,90,95,100};
-    }
-    if (type == "DIN 6921") {
-        if (size == "M4")  return {8,10,12,14,16,20,25,30};
-        if (size == "M5")  return {8,10,12,14,16,20,25,30,35,40};
-        if (size == "M6")  return {10,12,14,16,18,20,25,30,35,40,45,50,55,60};
-        if (size == "M8")  return {10,12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M10") return {16,20,25,30,35,40,45,50,55,60,65,70,75,80,90,100,110};
-        if (size == "M12") return {20,25,30,35,40,45,50,55,60,70,80,90,100,120,200};
-        if (size == "M16") return {30,35,40,50,55,60,70,80,90,100,110,130,200};
-        return {10,12,14,16,18,20,25,30,35,40,45,50,55,60};
-    }
-    if (type == "DIN 933") {
-        if (size == "M2")   return {3,4,5,6,8,10,12,16,20};
-        if (size == "M2.5") return {4,5,6,8,10,12,16,20,25};
-        if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50};
-        if (size == "M4")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70};
-        if (size == "M5")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
-        if (size == "M6")   return {8,10,12,14,16,18,20,22,25,27,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150};
-        if (size == "M8")   return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
-        if (size == "M10")  return {12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,170,180,200};
-        if (size == "M12")  return {16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,200,220,240,260,280,300};
-        if (size == "M16")  return {20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,190,200,220,240,260,280,300};
-        if (size == "M20")  return {30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
-        return {8,10,12,14,16,18,20,22,25,27,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150};
-    }
-    if (type == "DIN 965 H") {
-        if (size == "M2")   return {3,4,5,6,8,10,12,14,16,20};
-        if (size == "M2.5") return {4,5,6,8,10,12,14,16,20};
-        if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,60};
-        if (size == "M4")   return {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,80,90,100,105};
-        if (size == "M5")   return {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M6")   return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
-        if (size == "M8")   return {10,12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,80,90,100};
-        if (size == "M10")  return {16,20,25,30,35,40,45,50,60,70,80};
-        return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
-    }
-    if (type == "DIN 7991") {
-        if (size == "M2")   return {3,4,5,6,8,10,12,16,20};
-        if (size == "M2.5") return {4,5,6,8,10,12,16,20};
-        if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,60,80};
-        if (size == "M4")   return {5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70};
-        if (size == "M5")   return {6,7,8,10,11,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,75,80,90,100,105};
-        if (size == "M6")   return {6,8,10,11,12,13,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,150};
-        if (size == "M8")   return {8,10,11,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150};
-        if (size == "M10")  return {12,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,135,140,150,160,180,190,200,250};
-        if (size == "M12")  return {13,16,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,115,120,130,135,140,150,160,170,180,190,200,210};
-        if (size == "M16")  return {25,30,35,40,45,50,55,60,70,80,90,100,120};
-        return {6,8,10,11,12,13,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,150};
-    }
-    if (type == "DIN 7982 C-H") {
-        if (size == "ST2.2") return {4.5,6.5,9.5,13,16,19};
-        if (size == "ST2.9") return {6.5,9.5,13,16,19,22,25,32,38};
-        if (size == "ST3.5") return {6.5,9.5,13,16,19,22,25,32,38,45,50,60,70};
-        if (size == "ST4.2") return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,90};
-        if (size == "ST4.8") return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
-        if (size == "ST5.5") return {13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
-        if (size == "ST6.3") return {13,16,19,22,25,32,38,45,50,60,70,80,90,100,110,120};
-        return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,90};
-    }
-    // DIN 912 (default)
-    if (size == "M2")   return {3,4,5,6,7,8,10,12,14,16,18,20,25};
-    if (size == "M2.5") return {4,5,6,8,10,12,14,16,18,20,25};
-    if (size == "M3")   return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70};
-    if (size == "M4")   return {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
-    if (size == "M5")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150,160,170,180,200};
-    if (size == "M6")   return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
-    if (size == "M8")   return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,140,145,150,155,160,165,170,180,185,190,200,220};
-    if (size == "M10")  return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,125,130,140,150,160,170,180,190,195,200,210,220,230,240,260,265,280,300};
-    if (size == "M12")  return {16,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,130,135,140,150,160,170,180,190,200,210,220,230,240,260,280,300};
-    if (size == "M16")  return {20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,130,140,150,160,170,180,190,195,200,210,220,230,240,250,260,280,300,340};
-    if (size == "M20")  return {30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
-    return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
+    return result;
 }
 
 HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, std::string_view size,
                                  f64 preferredLengthMm) {
+    const auto families = hardwareFamilies(shape);
+    if (families.empty()) return {};
+    const auto selected = chooseHardware(shape, type, size, preferredLengthMm > 0.0 ? preferredLengthMm : 0.0);
+    const auto& family = families[selected.family];
+    const auto& row = family.rows[selected.size];
     HardwareSelection result;
     result.types = hardwareTypesForShape(shape);
-    if (result.types.empty()) return result;
-    if (!std::ranges::contains(result.types, type))
-        type = shape == SplineShapeType::Bolt ? std::string_view{"DIN 912"} : result.types.front();
-    result.type = type;
-    result.sizes = hardwareSizesForType(shape, type);
-    if (result.sizes.empty()) return result;
-    if (!std::ranges::contains(result.sizes, size))
-        size = std::ranges::contains(result.sizes, "M6") ? std::string_view{"M6"} : result.sizes.front();
-    result.size = size;
-    if (shape == SplineShapeType::Bolt) {
-        result.lengths = boltLengthsMmForTypeSize(type, size);
-        const f64 requested = preferredLengthMm > 0.0 ? preferredLengthMm : 20.0;
-        if (!result.lengths.empty())
-            result.lengthMm = std::ranges::min(result.lengths, {}, [requested](f64 mm) {
-                return std::abs(mm - requested);
-            });
-    }
+    result.type = family.label;
+    result.sizes = hardwareSizesForType(shape, family.label);
+    result.size = row.key;
+    result.lengths = row.lengthsMm();
+    result.lengthMm = selected.length;
     return result;
 }
 
@@ -1783,190 +1787,6 @@ std::span<const CarPaintPreset> carPaintPresets() {
         {"black",     0.0f,   0.0f,  8.0f},
     };
     return kPresets;
-}
-
-std::string hardwareCatalogueJson() {
-    std::string out;
-    out.reserve(16384u);
-    auto num = [&](f64 v) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.12g", v);
-        out += buf;
-    };
-    auto str = [&](std::string_view s) {
-        out += '"';
-        out += s;
-        out += '"';
-    };
-
-    out += "{\"boltLabels\":{";
-    struct BoltFamilyMeta {
-        const char* code;
-        const char* label;
-        const char* head;
-        const char* drive;
-        f64 angle;
-        bool point;
-        std::span<const DinBoltRow> rows;
-    };
-    const BoltFamilyMeta kBoltFamilies[] = {
-        {"ISO7380", "ISO 7380-1",   "button",      "hex",      0.0,  false, kIsoBolt7380},
-        {"DIN7985", "DIN 7985 H",   "pan",         "ph",       0.0,  false, kDinBolt7985},
-        {"DIN6921", "DIN 6921",     "flange",      "external", 0.0,  false, kDinBolt6921},
-        {"DIN933",  "DIN 933",      "hex",         "external", 0.0,  false, kDinBolt933},
-        {"DIN965",  "DIN 965 H",    "countersunk", "ph",       0.0,  false, kDinBolt965},
-        {"DIN7991", "DIN 7991",     "countersunk", "hex",      0.0,  false, kDinBolt7991},
-        {"DIN912",  "DIN 912",      "cap",         "hex",      0.0,  false, kDinBolt912},
-        {"DIN7982", "DIN 7982 C-H", "countersunk", "ph",       80.0, true,  kDinBolt7982},
-        {"WoodTX", "Wood TX flange", "flange", "tx",            0.0, true,  kWoodTX},
-        {"Confirmat", "Confirmat", "countersunk", "hex",         90.0, false, kConfirmat},
-    };
-    for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
-        if (i) out += ',';
-        str(kBoltFamilies[i].code); out += ':'; str(kBoltFamilies[i].label);
-    }
-
-    out += "},\"bolts\":{";
-    for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
-        const auto& bf = kBoltFamilies[i];
-        if (i) out += ',';
-        str(bf.code); out += ":{\"label\":"; str(bf.label);
-        out += ",\"head\":"; str(bf.head);
-        out += ",\"drive\":"; str(bf.drive);
-        if (bf.angle > 0.0) { out += ",\"angle\":"; num(bf.angle); }
-        if (bf.point) { out += ",\"point\":true"; }
-        out += ",\"rows\":{";
-        for (size_t r = 0; r < bf.rows.size(); ++r) {
-            if (r) out += ',';
-            const auto& row = bf.rows[r];
-            str(row.key); out += ":[";
-            num(row.d); out += ','; num(row.head); out += ','; num(row.h); out += ',';
-            num(row.drive); out += ','; num(row.depth); out += ','; num(row.pitch);
-            out += ']';
-        }
-        out += "},\"lengths\":{";
-        for (size_t r = 0; r < bf.rows.size(); ++r) {
-            if (r) out += ',';
-            const auto& row = bf.rows[r];
-            str(row.key); out += ":[";
-            const auto lens = boltLengthsMmForTypeSize(bf.label, row.key);
-            for (size_t li = 0; li < lens.size(); ++li) {
-                if (li) out += ',';
-                num(lens[li]);
-            }
-            out += ']';
-        }
-        out += "}}";
-    }
-
-    out += "},\"nuts\":{";
-    out += "\"hex\":{";
-    for (size_t i = 0; i < std::size(kDinNutRegular); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinNutRegular[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += '}';
-    }
-    out += "},\"nyloc\":{";
-    for (size_t i = 0; i < std::size(kDinNutSelfLock); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinNutSelfLock[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += ",\"m\":"; num(r.m); out += '}';
-    }
-    out += "},\"high\":{";
-    for (size_t i = 0; i < std::size(kDinNutHigh); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinNutHigh[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += '}';
-    }
-    out += "},\"flange\":{";
-    for (size_t i = 0; i < std::size(kDinNutFlange); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinNutFlange[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h);
-        out += ",\"flange\":"; num(r.flange); out += ",\"c\":"; num(r.c); out += '}';
-    }
-    out += "},\"rivet\":{";
-    for (size_t i = 0; i < std::size(kDinRivetNut); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinRivetNut[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body); out += ",\"L\":"; num(r.L);
-        out += ",\"head\":"; num(r.head); out += ",\"K\":"; num(r.K); out += ",\"hole\":"; num(r.hole); out += '}';
-    }
-    out += "},\"rivet_csk\":{";
-    for (size_t i = 0; i < std::size(kDinRivetNutCsk); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinRivetNutCsk[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body); out += ",\"L\":"; num(r.L);
-        out += ",\"head\":"; num(r.head); out += ",\"K\":"; num(r.K); out += ",\"hole\":"; num(r.hole); out += '}';
-    }
-    out += "},\"insert\":{";
-    for (size_t i = 0; i < std::size(kDinInsertNut); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinInsertNut[i];
-        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body);
-        out += ",\"flange\":"; num(r.flange); out += ",\"h\":"; num(r.h); out += '}';
-    }
-    out += "},\"tslide\":{";
-    for (size_t i = 0; i < std::size(kDinTSlot); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinTSlot[i];
-        str(r.key); out += ":{\"slot\":"; num(r.slot); out += ",\"d\":"; num(r.d); out += ",\"w\":"; num(r.w);
-        out += ",\"l\":"; num(r.l); out += ",\"h\":"; num(r.h); out += ",\"h1\":"; num(r.h1);
-        out += ",\"crown\":"; num(r.crown); out += ",\"bevel\":"; num(r.bevel); out += '}';
-    }
-    out += "},\"tswivel\":{";
-    for (size_t i = 0; i < std::size(kDinTSwivel); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinTSwivel[i];
-        str(r.key); out += ":{\"slot\":"; num(r.slot); out += ",\"d\":"; num(r.d); out += ",\"w\":"; num(r.w);
-        out += ",\"l\":"; num(r.l); out += ",\"h\":"; num(r.h); out += ",\"h1\":"; num(r.h1); out += '}';
-    }
-
-    out += "}},\"washers\":{";
-    out += "\"DIN125\":{";
-    for (size_t i = 0; i < std::size(kDinWasher125); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinWasher125[i];
-        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t); out += '}';
-    }
-    out += "},\"DIN9021\":{";
-    for (size_t i = 0; i < std::size(kDinWasher9021); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinWasher9021[i];
-        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t); out += '}';
-    }
-    out += "},\"DIN6797J\":{";
-    for (size_t i = 0; i < std::size(kDinWasher6797J); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinWasher6797J[i];
-        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t);
-        out += ",\"e\":"; num(r.e); out += ",\"teeth\":"; num(static_cast<f64>(r.teeth)); out += '}';
-    }
-    out += "},\"DIN127A\":{";
-    for (size_t i = 0; i < std::size(kDinWasher127A); ++i) {
-        if (i) out += ',';
-        const auto& r = kDinWasher127A[i];
-        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"b\":"; num(r.b);
-        out += ",\"t\":"; num(r.t); out += ",\"h\":"; num(r.h); out += '}';
-    }
-
-    out += "}},\"nutTypes\":[";
-    const auto nTypes = hardwareTypesForShape(SplineShapeType::Nut);
-    for (size_t i = 0; i < nTypes.size(); ++i) { if (i) out += ','; str(nTypes[i]); }
-    out += "],\"washerTypes\":[";
-    const auto wTypes = hardwareTypesForShape(SplineShapeType::Washer);
-    for (size_t i = 0; i < wTypes.size(); ++i) { if (i) out += ','; str(wTypes[i]); }
-
-    out += "],\"carPaintPresets\":{";
-    const auto carPresets = carPaintPresets();
-    for (size_t i = 0; i < carPresets.size(); ++i) {
-        if (i) out += ',';
-        str(carPresets[i].name); out += ":[";
-        num(carPresets[i].h); out += ','; num(carPresets[i].s); out += ','; num(carPresets[i].l);
-        out += ']';
-    }
-    out += "}}";
-    return out;
 }
 
 } // namespace frame::parametric

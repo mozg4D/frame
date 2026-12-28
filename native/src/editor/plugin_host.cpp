@@ -497,35 +497,6 @@ PluginManifest* PluginHost::findMut(const std::string& id) {
     return nullptr;
 }
 
-CommandResult PluginHost::invokeCommand(const std::string& pluginId,
-                                        const std::string& cmdName,
-                                        const CommandArgs& args,
-                                        CommandBus& bus) const {
-    const PluginManifest* p = find(pluginId);
-    if (!p) return {false, "Plugin not found: " + pluginId};
-    if (!p->enabled) return {false, "Plugin is disabled: " + pluginId};
-
-    const PluginCommandDesc* foundCmd = nullptr;
-    for (const auto& c : p->commands) {
-        if (c.name == cmdName) { foundCmd = &c; break; }
-    }
-    if (!foundCmd) return {false, "Plugin '" + pluginId + "' does not declare command '" + cmdName + "'"};
-    const std::string target = foundCmd->targetCommand.empty() ? pluginId + "." + cmdName : foundCmd->targetCommand;
-    if (bus.hasCommand(target)) return bus.forward(target, args);
-    if (foundCmd->nativeHostDiagnostic) {
-        if (!args.empty()) {
-            const auto* nested = CommandBus::getArg<std::string>(args, "args");
-            MiniJson parsed;
-            if (args.size() != 1u || !nested || !MiniJsonParser{*nested}.parse(parsed) ||
-                parsed.kind != MiniJson::Kind::Obj || !parsed.oVal.empty()) return {false, "Invalid plugin status arguments"};
-        }
-        return {true, "{\"plugin\":" + jsonEsc(pluginId) +
-                      ",\"runtime\":\"unavailable\",\"available\":false,"
-                      "\"reason\":\"JavaScript plugin activation is not available in the native host\"}"};
-    }
-    return {false, "Plugin command is unavailable: '" + pluginId + "." + cmdName + "' has no registered native handler"};
-}
-
 std::string PluginHost::serializeListJson(bool enabledOnly) const {
     std::ostringstream oss;
     oss << "[";

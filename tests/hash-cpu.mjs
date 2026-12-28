@@ -46,7 +46,7 @@ export async function hashBulkReaderChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const html=await readFile(process.argv[2]||new URL('../index.html',import.meta.url),'utf8'),H=Function(extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nreturn createFrameHashCodec();')();
+    const html=await readFile(process.argv.slice(2).find(a=>!a.startsWith('--'))||new URL('../index.html',import.meta.url),'utf8'),H=Function(extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nreturn createFrameHashCodec();')();
 const id=i=>i.toString(16).padStart(32,'0'),rows=[];
 for(let i=1;i<=12000;i++)rows.push({id:id(i),type:H.T.uint32,value:new Uint32Array([i,0xffffffff-i])});
 rows.push({id:id(12001),type:H.T.float64,value:new Float64Array([0,-0,Math.PI,Number.MIN_VALUE])},{id:id(12002),type:H.T.text,value:'UTF-8: Ω русский 😀 '.repeat(100)},{id:id(12003),type:H.T.float32,value:new Float32Array([0,-0,1/3,-1e20])});
@@ -518,13 +518,12 @@ export async function exportStreamingSha256Checks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const source=readFileSync(process.argv[2]||'index.html','utf8');
-const exportBlock=extractBetween(source,'const frameExportSha256K=',"tools.get('scene.file').dataOnly");
+    const source=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
+const exportBlock=extractBetween(source,'const frameExportSha256K=',"register('diagnostics.replicas'");
 const setup=new Function('env',`
  const {active,exportTransfers,tools,runtime}=env,crypto=env.crypto,URL=env.URL,document=env.document,
   performance=env.clock,setTimeout=env.yieldTimer,sceneFileName='source.hash',
-  encodeBase64=bytes=>Buffer.from(bytes).toString('base64'),register=(name,desc,schema,readOnly,run)=>tools.set(name,run),
-  obj=v=>v,required=v=>v,choice=()=>null,str=null,bool=null,integer={},exportIds={},refs=ids=>ids,
+  encodeBase64=bytes=>Buffer.from(bytes).toString('base64'),register=(name,run)=>tools.set(name,run),refs=ids=>ids,
   fail=(code,message)=>{throw Object.assign(new Error(message),{code});},
   saveHash=()=>active('hash'),saveSTL=()=>active('stl'),savePLY=()=>active('ply'),saveVTK=()=>active('vtk'),
   save3MF=()=>active('3mf'),saveGLB=()=>active('glb'),exportPartHash=ids=>active('part:'+ids.join(',')),

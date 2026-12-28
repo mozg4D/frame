@@ -5,6 +5,7 @@
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/cage_resolver.hpp"
+#include <ranges>
 #include <type_traits>
 
 #ifdef _WIN32
@@ -1125,7 +1126,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!validateCanonicalParams(t, pView, err) ||
                     !validateHardwareParamsJson(shape, {}, {}, pView, err, &selection))
                     return {false, err, {}, "INVALID_ARGUMENT"};
-                const auto array = []<typename T>(const std::vector<T>& items) {
+                const auto array = [](const auto& items) {
+                    using T = std::ranges::range_value_t<decltype(items)>;
                     std::ostringstream out;
                     out.precision(std::numeric_limits<f64>::max_digits10);
                     out << '[';

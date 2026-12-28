@@ -357,6 +357,15 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     return result
 
 
+def require_hardware_links(pc, web, objects, functions, exports, refs):
+    chooser = 'frame::parametric::chooseHardware'
+    abi = {'frame_wasm_hardware_catalog_v1', 'frame_wasm_hardware_choice_v1'}
+    if ('frame_parametric.cpp' not in objects or chooser not in pc & web or
+            not abi <= functions & set(exports) & refs):
+        raise ValueError('Missing portable hardware selection or typed table')
+    return dict(symbol=chooser, wasmExports=sorted(abi))
+
+
 def require_command_validation_links(native, wasm, objects, functions, exports, refs):
     abi = 'frame_wasm_command_validate_v1'
     # The two readers borrow different representations of the same arguments.
@@ -543,7 +552,7 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
             'frame_wasm_field_write_preflight_v1',
-            'frame_wasm_field_native_options_v1',
+            'frame_wasm_field_native_options_v2',
             'frame_wasm_field_validate_number_v1',
             'frame_wasm_field_response_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
@@ -849,6 +858,7 @@ def link_report(registry, sources, desktop, wasm_dir):
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
+                   hardwareSelection=require_hardware_links(pc, web, objects, functions, exports, refs),
                    commandValidation=require_command_validation_links(native, wasm, objects, functions, exports, refs),
                    commands=require_command_links(pc, web, objects, functions, exports, refs, native),
                    parentAssignment=dict(desktop=parent, parentStandalone=parent in pc,

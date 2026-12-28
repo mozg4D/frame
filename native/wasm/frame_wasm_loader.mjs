@@ -1,6 +1,187 @@
 // Zero-dependency ESM loader for Frame standalone WASM cores (works in Browser, Web Workers & Node.js).
 // Reads TypedArray views directly from WASM linear memory and releases C++ handles deterministically.
 
+function readFrameHardware(ex, mem) {
+  const header = ex.frame_wasm_hardware_catalog_v1();
+  const h = new Uint32Array(mem.buffer, header, 10), d = new DataView(mem.buffer);
+  const bytes = new Uint8Array(mem.buffer), td = new TextDecoder(), tokens = new Map();
+  function text(ptr, reusable = false) {
+    const value = td.decode(bytes.subarray(ptr, bytes.indexOf(0, ptr)));
+    if (reusable) tokens.set(value, ptr);
+    return value;
+  }
+  const boltLabels = {}, bolts = {}, nuts = {}, washers = {}, nutTypes = [], washerTypes = [], carPaintPresets = {};
+  const names = {
+    hex:["d","s","h"], nyloc:["d","s","h","m"], high:["d","s","h"], flange:["d","s","h","flange","c"],
+    rivet:["d","body","L","head","K","hole"], rivet_csk:["d","body","L","head","K","hole"],
+    insert:["d","body","flange","h"], tslide:["slot","d","w","l","h","h1","crown","bevel"],
+    tswivel:["slot","d","w","l","h","h1"], DIN125:["id","od","t"], DIN9021:["id","od","t"],
+    DIN6797J:["id","od","t","e","teeth"], DIN127A:["id","od","b","t","h"]
+  };
+  const groups = [[], [], []];
+  for (let g = 0; g < 3; ++g) {
+    for (let i = 0; i < h[g*2+1]; ++i) {
+      const base = h[g*2] + i*40, f = new Uint32Array(mem.buffer, base, 10);
+      const code = text(f[0], true), label = f[1] && text(f[1], true);
+      const sizes = [], rows = {}, lengths = {};
+      groups[g].push({code, sizes, rows, lengths});
+      if (g === 2) {
+        boltLabels[code] = label;
+        const bolt = bolts[code] = {label, head:text(f[5]), drive:text(f[6])};
+        const angle = d.getFloat64(base+32, true);
+        if (angle) bolt.angle = angle;
+        if (f[7]) bolt.point = true;
+        bolt.rows = rows;
+        bolt.lengths = lengths;
+      } else {
+        (g ? washers : nuts)[code] = rows;
+        if (label) (g ? washerTypes : nutTypes)[f[4]] = label;
+      }
+      const series = new Uint32Array(mem.buffer, f[2], f[3]*4);
+      for (let j = 0; j < series.length; j += 4) {
+        const key = text(series[j], true), start = series[j+1]+8;
+        sizes.push(key);
+        if (g === 2) {
+          rows[key] = Array.from(new Float64Array(mem.buffer, start, 6));
+          lengths[key] = Array.from(new Float64Array(mem.buffer, series[j+2], series[j+3]));
+        } else {
+          const fields = names[code], row = rows[key] = {};
+          for (let k = 0; k < fields.length; ++k) {
+            const pos = start + k*8;
+            row[fields[k]] = fields[k] === "teeth" ? d.getUint32(pos, true) : d.getFloat64(pos, true);
+          }
+        }
+      }
+    }
+  }
+  for (let i = 0; i < h[7]; ++i) {
+    const base = h[6] + i*16;
+    carPaintPresets[text(d.getUint32(base, true))] = Array.from(new Float32Array(mem.buffer, base+4, 3));
+  }
+  text(h[8], true);
+  text(h[9], true);
+  const catalogue = {boltLabels, bolts, nuts, washers, nutTypes, washerTypes, carPaintPresets};
+
+  // The finite catalogue uses ASCII names. Reuse their static WASM addresses.
+  // Unknown labels are absent. C++ owns normalization, fallback and tie order.
+  function select(kind, type, size, length, update = null) {
+    const t = tokens.get(type) || 0, s = tokens.get(size) || 0;
+    const ptr = ex.frame_wasm_hardware_choice_v1(kind, t, t ? type.length : 0, s, s ? size.length : 0, Number(length));
+    if (!ptr) throw Error("Invalid hardware selection");
+    const choice = new DataView(mem.buffer, ptr, 16);
+    const family = groups[kind-6][choice.getUint32(0, true)], key = family.sizes[choice.getUint32(4, true)];
+    const value = choice.getFloat64(8, true);
+    if (update) {
+      update.standard = family.code;
+      update.size = key;
+      update.length = value;
+      return update;
+    }
+    const sizes = family.sizes.slice(), row = family.rows[key];
+    if (kind !== 8) return {sizes, size:key, dimensions:{...row}};
+    const [diameter, head, height, drive, depth, pitch] = row;
+    const dimensions = {d:diameter, head, h:height, drive, depth};
+    if (family.code !== "WoodTX") dimensions.pitch = pitch;
+    return {sizes, size:key, lengths:family.lengths[key], length:value, dimensions};
+  }
+  return {catalogue, select};
+}
+
+function readFramePresets(buffer, header) {
+  const h = new Uint32Array(buffer, header, 2), d = new DataView(buffer, h[0]);
+  const p = new Float64Array(buffer, h[0], h[1]*12), out = {};
+  for (let i = 1; i < h[1]; ++i) {
+    const j = i*12, k = i*96, mode = d.getUint32(k+32, true);
+    const row = {strength:p[j], bands:[p[j+1], p[j+2], p[j+3]]};
+    if (mode !== d.getUint32(32, true)) row.mode = mode;
+    if (p[j+5] !== p[5]) row.gamma = p[j+5];
+    if (d.getUint8(k+36)) row.range = [p[j+6], p[j+7]];
+    if (d.getUint8(k+37)) row.feature = [p[j+8], p[j+9], p[j+10], p[j+11]];
+    out["tex-" + String(i).padStart(2, "0")] = row;
+  }
+  return out;
+}
+
+function readFrameFieldOptions(buffer, header) {
+  const d = new DataView(buffer), bytes = new Uint8Array(buffer), td = new TextDecoder();
+  const text = p => td.decode(bytes.subarray(p, bytes.indexOf(0, p)));
+  const h = new Uint32Array(buffer, header, 2), rows = new Uint32Array(buffer, h[0], h[1]*4), out = {};
+  for (let i = 0; i < rows.length; i += 4) {
+    const fields = out[text(rows[i])] ??= {};
+    const option = fields[text(rows[i+1])] = {}, spec = rows[i+3], flags = d.getUint16(spec+18, true);
+    if (rows[i+2]) option.unit = text(rows[i+2]);
+    if (flags & 1) option.minimum = d.getFloat64(spec+24, true);
+    if (flags & 2) option.maximum = d.getFloat64(spec+32, true);
+    if (flags & 4) option.integer = true;
+    if (flags & 16) option.access = "read-write";
+  }
+  return out;
+}
+
+function readFrameParsedMesh(buffer, header, kind) {
+  if (!header) throw Error("Invalid WASM parsed mesh header");
+  const h = new Uint32Array(buffer, header, 10), vertexCount = h[0], triangleCount = h[1];
+  const out = {
+    vertices: new Float32Array(buffer, h[2], vertexCount * 3).slice(),
+    indices: new Uint32Array(buffer, h[3], triangleCount * 3).slice(),
+    vertexCount, triangleCount, nativeExact: true
+  };
+  if (kind === "stl") out.backend = "wasm-core";
+  if (kind === "obj") {
+    out.uv = h[4] && triangleCount ? new Float32Array(buffer, h[4], triangleCount * 6).slice() : null;
+    const libraries = new Uint32Array(buffer, h[6], 2 * h[7]), ranges = new Uint32Array(buffer, h[8], 4 * h[9]);
+    const decoder = new TextDecoder("utf-8", {ignoreBOM:true});
+    const name = (a, i) => decoder.decode(new Uint8Array(buffer, h[5] + a[i], a[i+1]));
+    out.mtllibs = new Array(h[7]);
+    for (let i = 0; i < h[7]; ++i) out.mtllibs[i] = name(libraries, 2*i);
+    out.ranges = new Array(h[9]);
+    for (let i = 0; i < h[9]; ++i) {
+      const j = i*4;
+      out.ranges[i] = {start:ranges[j], count:ranges[j+1], materialName:name(ranges, j+2)};
+    }
+  }
+  return out;
+}
+
+function readFrameBooleanResult(buffer, header, sources) {
+  const h = new Uint32Array(buffer, header, 16);
+  const r = new DataView(buffer, h[13]), offsets = new Uint16Array(buffer, h[14], 69);
+  const flag = i => !!r.getUint8(offsets[i]), count = i => r.getUint32(offsets[i], true);
+  const code = i => { const x = r.getInt32(offsets[i], true); return x < 0 ? null : x; };
+  const number = i => { const x = r.getFloat64(offsets[i], true); return Number.isFinite(x) ? x : 0; };
+  const report = {
+    backend: flag(0) ? "webgpu-grid-cpu" : "frame-wasm-r6",
+    ...(flag(0) && {gpuFilter:{inputTriangles:count(1), candidateTriangles:count(2), readbackBytes:count(3), milliseconds:number(4)}}),
+    crossingSeamVertices:count(5), splitFailure:null, topologyValid:flag(6), ambiguous:flag(7),
+    grid:count(8), pairClass:code(9), rasterMode:code(10), p32:flag(11),
+    uniquePairs:count(12), aabbPairs:count(13), facePairs:count(14), exactPairs:count(15), segmentHits:count(16),
+    coplanarPairs:count(17), coplanarSuppressed:count(18), cutFaces:count(19), bandPieces:count(20),
+    classifierQueries:count(21), twoSidedPieces:count(22), boundaryA:count(23), boundaryB:count(24),
+    nonmanifoldA:count(25), nonmanifoldB:count(26), windingRepairsA:count(27), windingRepairsB:count(28),
+    windingConflictsA:count(29), windingConflictsB:count(30), nestAmbA:count(31), nestAmbB:count(32),
+    droppedDegenerateA:count(33), droppedDegenerateB:count(34), droppedDuplicateA:count(35),
+    droppedDuplicateB:count(36), qualityA:count(37), qualityB:count(38), preflightMs:number(39),
+    preparationWorkers:count(40), patchCacheMs:number(41), discoveryMs:number(42), backendMs:number(43),
+    compactMs:0, totalMs:number(44), canonicalizeMs:number(45), classifyMs:number(46), splitMs:number(47),
+    bandGraphMs:number(48), assemblyMs:number(49), orientationWarnings:count(50), newDefectCount:count(51),
+    inheritedDefects:count(52), disjointBounds:flag(53), postprocessMilliseconds:number(54),
+    transferTrusted:flag(55), trusted:flag(56), watertight:flag(57), empty:flag(58),
+    postTransfer:{vertices:h[1], triangles:h[2]/3, weldedVertices:count(59), tolerance:number(60),
+      droppedDegenerate:count(61), droppedDuplicate:count(62), conformedEdges:count(63), boundaryEdges:count(64),
+      nonManifoldEdges:count(65), expectsClosed:flag(66), fastPath:flag(67)}
+  };
+  if (report.trusted && h[2]) report.displayEdgeMilliseconds = number(68);
+  if (h[15]) report.localOrigin = Array.from(new Float64Array(buffer, h[15], 3), x => Number.isFinite(x) ? x : 0);
+  const copy = (T, p, n) => p && n ? new T(buffer, p, n).slice() : new T(0);
+  return {
+    rc:h[0]|0, positions:copy(Float32Array, h[6], h[1]*3), indices:copy(Uint32Array, h[7], h[2]),
+    faceMaterials:copy(Uint32Array, h[8], h[2]/3),
+    ...(sources && {triangleSources:copy(Int32Array, h[9], h[2]/3)}),
+    seamPositions:copy(Float32Array, h[10], h[3]*3), seamIndices:copy(Uint32Array, h[11], h[4]),
+    displayEdges:copy(Uint32Array, h[12], h[5]), report
+  };
+}
+
 export const WasmFormat = Object.freeze({
     HASH: 0,
     STL:  1,
@@ -82,6 +263,7 @@ export async function loadFrameWasm(wasmSource) {
 
     const wasi = createMinimalWasiImports();
     const inst = await WebAssembly.instantiate(mod, wasi.imports);
+    let hardware;
     const ex = inst.exports;
     const mem = ex.memory;
     wasi.setMemory(mem);
@@ -1576,29 +1758,7 @@ export async function loadFrameWasm(wasmSource) {
                 else if (kind === 'stl') h = ex.frame_wasm_parse_stl(p, u8Bytes.byteLength);
                 else throw new Error('Unsupported mesh parser kind: ' + kind);
                 if (!h) throw new Error(lastError());
-                const hp = ex.frame_wasm_parsed_mesh_header(h);
-                const view = dv();
-                const vertexCount = view.getUint32(hp + 0, true);
-                const triCount = view.getUint32(hp + 4, true);
-                const vp = view.getUint32(hp + 8, true);
-                const ip = view.getUint32(hp + 12, true);
-                const up = view.getUint32(hp + 16, true);
-                const mp = view.getUint32(hp + 20, true);
-                const ml = view.getUint32(hp + 24, true);
-                const out = {
-                    vertices: vp ? new Float32Array(mem.buffer, vp, vertexCount * 3).slice() : new Float32Array(0),
-                    indices: ip ? new Uint32Array(mem.buffer, ip, triCount * 3).slice() : new Uint32Array(0),
-                    vertexCount, triangleCount: triCount, nativeExact: true,
-                };
-                if (kind === 'stl') {
-                    out.backend = mp && ml ? textDecoder.decode(new Uint8Array(mem.buffer, mp, ml)) : 'wasm-core';
-                } else if (kind === 'obj') {
-                    out.uv = up ? new Float32Array(mem.buffer, up, triCount * 6).slice() : null;
-                    const meta = mp && ml ? JSON.parse(textDecoder.decode(new Uint8Array(mem.buffer, mp, ml))) : { mtllibs: [], ranges: [] };
-                    out.mtllibs = meta.mtllibs;
-                    out.ranges = meta.ranges;
-                }
-                return out;
+                return readFrameParsedMesh(mem.buffer, ex.frame_wasm_parsed_mesh_header(h), kind);
             } finally {
                 if (h) ex.frame_wasm_parsed_mesh_free(h);
                 ex.frame_wasm_free(p);
@@ -1841,10 +2001,11 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         hardwareCatalogue() {
-            const h = ex.frame_wasm_hardware_catalog_json();
-            if (!h) throw new Error(lastError());
-            const bytes = takeBytesHandle(h);
-            return JSON.parse(textDecoder.decode(bytes));
+            return readFrameHardware(ex, mem).catalogue;
+        },
+
+        hardwareSelection(kind, type, size, length, update) {
+            return (hardware ??= readFrameHardware(ex, mem)).select(kind, type, size, length, update);
         },
 
         hardwareAutoName(type, params = {}) {
@@ -2214,34 +2375,7 @@ export async function loadFrameWasm(wasmSource) {
                     pCL, cl ? cl.length >>> 0 : 0
                 );
                 if (!resH) throw new Error(lastError());
-                const rhp = ex.frame_wasm_boolean_result_header(resH);
-                const rd = dv();
-                const rc = rd.getInt32(rhp + 0, true);
-                const vc = rd.getUint32(rhp + 4, true);
-                const ic = rd.getUint32(rhp + 8, true);
-                const svc = rd.getUint32(rhp + 12, true);
-                const sic = rd.getUint32(rhp + 16, true);
-                const dec = rd.getUint32(rhp + 20, true);
-                const posPtr = rd.getUint32(rhp + 24, true);
-                const idxPtr = rd.getUint32(rhp + 28, true);
-                const matPtr = rd.getUint32(rhp + 32, true);
-                const srcPtr = rd.getUint32(rhp + 36, true);
-                const seamPosPtr = rd.getUint32(rhp + 40, true);
-                const seamIdxPtr = rd.getUint32(rhp + 44, true);
-                const dispPtr = rd.getUint32(rhp + 48, true);
-                const repPtr = rd.getUint32(rhp + 52, true);
-                const repLen = rd.getUint32(rhp + 56, true);
-                return {
-                    rc,
-                    positions: posPtr && vc ? new Float32Array(mem.buffer, posPtr, vc * 3).slice() : new Float32Array(0),
-                    indices: idxPtr && ic ? new Uint32Array(mem.buffer, idxPtr, ic).slice() : new Uint32Array(0),
-                    faceMaterials: matPtr && ic ? new Uint32Array(mem.buffer, matPtr, ic / 3).slice() : new Uint32Array(0),
-                    triangleSources: srcPtr && ic ? new Int32Array(mem.buffer, srcPtr, ic / 3).slice() : new Int32Array(0),
-                    seamPositions: seamPosPtr && svc ? new Float32Array(mem.buffer, seamPosPtr, svc * 3).slice() : new Float32Array(0),
-                    seamIndices: seamIdxPtr && sic ? new Uint32Array(mem.buffer, seamIdxPtr, sic).slice() : new Uint32Array(0),
-                    displayEdges: dispPtr && dec ? new Uint32Array(mem.buffer, dispPtr, dec).slice() : new Uint32Array(0),
-                    report: repPtr && repLen ? JSON.parse(textDecoder.decode(new Uint8Array(mem.buffer, repPtr, repLen))) : {},
-                };
+                return readFrameBooleanResult(mem.buffer, ex.frame_wasm_boolean_result_header(resH), true);
             } finally {
                 if (resH) ex.frame_wasm_boolean_result_free(resH);
                 if (sess) ex.frame_wasm_boolean_session_free(sess);
@@ -2556,9 +2690,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         normalMapPresets() {
-            const h = ex.frame_wasm_normal_map_presets_json();
-            if (!h) throw new Error(lastError());
-            return JSON.parse(textDecoder.decode(takeBytesHandle(h)));
+            return readFramePresets(mem.buffer, ex.frame_wasm_normal_map_presets_v1());
         },
 
         generateNormalMap(rgba, width, height, strength = 1.0, pathHint = '') {
@@ -3762,9 +3894,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         nativeFieldOptions() {
-            const h = ex.frame_wasm_field_native_options_v1() >>> 0;
-            if (!h) throw new Error('nativeFieldOptions failed');
-            return JSON.parse(textDecoder.decode(takeBytesHandle(h)));
+            return readFrameFieldOptions(mem.buffer, ex.frame_wasm_field_native_options_v2());
         },
 
         authorValidate(mode, bytes) {

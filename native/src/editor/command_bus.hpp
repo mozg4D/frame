@@ -36,6 +36,23 @@ enum class ArgType : u8 {
     Material,
 };
 
+struct CommandResult {
+    bool        ok = false;
+    std::string message;
+    EntityId    affectedEntity = EntityId::invalid();
+    const char* code = nullptr;
+    std::optional<ResultType> projection = {};
+
+    bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
+};
+
+// Synchronous declared command input. Only the protocol adapter knows the
+// original representation. A target receives its own validated CommandArgs.
+struct DeclaredArguments {
+    bool empty;
+    std::function<CommandResult(const std::string&)> invoke;
+};
+
 using CommandArg = std::variant<
     std::monostate,
     bool,
@@ -49,7 +66,8 @@ using CommandArg = std::variant<
     std::vector<EntityId>,
     std::vector<f64>,
     TransformDeltaEntry,
-    MaterialRecord>;
+    MaterialRecord,
+    DeclaredArguments>;
 
 using CommandArgs = std::unordered_map<std::string, CommandArg>;
 
@@ -63,16 +81,6 @@ struct CommandSchema {
     std::string                     name;
     std::string                     description;
     std::vector<CommandParamSchema> params;
-};
-
-struct CommandResult {
-    bool        ok = false;
-    std::string message;
-    EntityId    affectedEntity = EntityId::invalid();
-    const char* code = nullptr;
-    std::optional<ResultType> projection = {};
-
-    bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
 };
 
 inline CommandResult duplicateStatus(size_t roots, EntityId primary) {
@@ -101,8 +109,8 @@ public:
                            Reply reply = Reply::Status);
     // Only synchronous forwarding handlers may lend their current ticket.
     // Ordinary dispatch (including reentrant UI) always requests admission.
-    CommandResult forward(std::string_view name, const CommandArgs& args) {
-        return dispatch(name, args, handlerTicket_);
+    CommandResult forward(std::string_view name, const CommandArgs& args, Reply reply = Reply::Status) {
+        return dispatch(name, args, handlerTicket_, reply);
     }
     // API adapters may project committed objects while this ticket still owns
     // the scene. Menu commands and the log keep only the handler's status.

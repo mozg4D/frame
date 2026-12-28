@@ -9,7 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
-import {extractStatement} from './source-extract.mjs';
+import {extractCommandCatalog} from './source-extract.mjs';
 
 const root = new URL('../', import.meta.url);
 const bytesOf = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -565,8 +565,7 @@ export async function wasmContractMatrix() {
 
   await check('Portable admission covers each command and rejects malformed vector members without copying payloads', async () => {
     const html = await readFile(new URL('index.html', root), 'utf8');
-    const tables = Function(extractStatement(html,'const Admission=') + extractStatement(html,'const commandCatalog=') +
-        ';return {catalog:commandCatalog,flags:Admission};')();
+    const tables = extractCommandCatalog(html);
     const {catalog,flags} = tables, core = await loadActualBrowserFrameWasmCore();
     const plan = (name,input,refs=false) => {
       const [op,,schema] = catalog[name];
@@ -618,6 +617,39 @@ export async function wasmContractMatrix() {
     const check=api.exports.frame_wasm_command_validate_v1;
     for(const [id,offset,n,mode] of [[1,0,0,0],[0,0,3,0],[2,memory-4,3,0],[9,4,0xffffffff,0]])
       assert.equal(check(id,offset,n,mode),0);
+  });
+
+  await check('Typed catalogue, OBJ and Boolean projections require no JSON transport', async () => {
+    const core=await loadActualBrowserFrameWasmCore(), name='\ufeffМ6 ⚙';
+    const obj=Buffer.from('mtllib '+name+'.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl '+name+'\nf 1 2 3\n');
+    const {parse,stringify}=JSON;
+    let views, result;
+    try {
+      JSON.parse=JSON.stringify=()=>{throw Error('Unexpected JSON conversion');};
+      views=[api,core].map(host=>({
+        hardware:host.hardwareCatalogue(), options:host.nativeFieldOptions(), presets:host.normalMapPresets(),
+        mesh:host.parseMeshFormat('obj',obj), nut:host.hardwareSelection(6,'unknown','',0),
+        bolt:host.hardwareSelection(8,'DIN 912','M6',21)
+      }));
+      result=api.booleanRun(0,box(),box(1,0.5));
+    } finally { JSON.parse=parse; JSON.stringify=stringify; }
+    assert.deepEqual(views[1],views[0]);
+    const {hardware,options,presets,mesh,nut,bolt}=views[0];
+    assert.equal(nut.size,'M6');
+    assert.equal(bolt.dimensions.d,6);
+    assert.equal(bolt.length,20,'tie uses the first listed length');
+    assert.equal(Object.keys(presets).length,32);
+    assert(options.mesh && hardware.nutTypes.length && hardware.washerTypes.length);
+    assert.equal(mesh.ranges[0].materialName,name);
+    assert.deepEqual(mesh.mtllibs,[name+'.mtl']);
+    assert.equal(result.report.postTransfer.triangles,result.indices.length/3);
+    assert.equal(result.report.watertight,true);
+    assert.equal(result.report.splitFailure,null);
+    assert.equal(Object.hasOwn(result.report,'gpuFilter'),false);
+    hardware.nutTypes.pop();
+    assert.deepEqual(api.hardwareCatalogue(),views[1].hardware,'standalone reads return independent values');
+    const choose=api.exports.frame_wasm_hardware_choice_v1,end=api.memory.buffer.byteLength;
+    for(const args of [[0,0,0,0,0],[6,end-1,2,0,0],[8,0,0,1,0xffffffff]])assert.equal(choose(...args,0),0);
   });
 
   await check('Command admission, stale completions and journal acknowledgments', async () => {

@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstdio>
 #include <utility>
 
 namespace frame::normal_map {
@@ -46,81 +45,63 @@ f32 quantizeHalf(f32 value) {
     return std::bit_cast<f32>(sign | rounded);
 }
 
+std::span<const NormalMapRecipe> recipes() {
+    static constexpr NormalMapRecipe settings[] = {
+        {},
+        {/* tex-01 */ .strength = 2.1, .bands = {0.65, 1.0, 0.15}},
+        {/* tex-02 */ .strength = 0.65, .bands = {1.0, 0.35, 0.0}},
+        {/* tex-03 */ .strength = 4.5, .bands = {0.25, 1.1, 0.65}, .mode = 2, .hasFeature = true, .feature = {0.065, 0.604, 6.0, 0.0}},
+        {/* tex-04 */ .strength = 2.5, .bands = {0.5, 1.0, 0.35}},
+        {/* tex-05 */ .strength = 2.1, .bands = {0.8, 0.8, 0.15}},
+        {/* tex-06 */ .strength = 1.3, .bands = {0.7, 0.5, 0.0}},
+        {/* tex-07 */ .strength = 0.6, .bands = {0.7, 0.5, 0.0}},
+        {/* tex-08 */ .strength = 1.1, .bands = {0.7, 0.8, 0.08}},
+        {/* tex-09 */ .strength = 1.6, .bands = {0.5, 0.8, 0.1}},
+        {/* tex-10 */ .strength = 1.2, .bands = {0.65, 0.7, 0.05}},
+        {/* tex-11 */ .strength = 1.0, .bands = {0.65, 0.7, 0.05}},
+        {/* tex-12 */ .strength = 1.1, .bands = {0.6, 0.7, 0.1}},
+        {/* tex-13 */ .strength = 1.1, .bands = {0.8, 0.5, 0.0}},
+        {/* tex-14 */ .strength = 1.6, .bands = {0.7, 0.7, 0.1}},
+        {/* tex-15 */ .strength = 1.1, .bands = {0.6, 0.65, 0.08}},
+        {/* tex-16 */ .strength = 1.5, .bands = {0.65, 0.8, 0.1}},
+        {/* tex-17 */ .strength = 2.0, .bands = {0.75, 0.7, 0.05}},
+        {/* tex-18 */ .strength = 2.1, .bands = {0.6, 0.8, 0.12}, .gamma = 0.8},
+        {/* tex-19 */ .strength = 4.5, .bands = {0.08, 0.6, 4.5}},
+        {/* tex-20 */ .strength = 2.0, .bands = {0.6, 0.8, 0.15}},
+        {/* tex-21 */ .strength = 3.0, .bands = {0.4, 1.1, 0.4}},
+        {/* tex-22 */ .strength = 6.0, .bands = {0.0, 1.1, 1.0}, .mode = 3, .hasFeature = true, .feature = {0.2, 0.0, 10.0, 0.05}},
+        {/* tex-23 */ .strength = 2.6, .bands = {0.6, 0.9, 0.15}},
+        {/* tex-24 */ .strength = 2.2, .bands = {0.5, 0.9, 0.2}},
+        {/* tex-25 */ .strength = 2.0, .bands = {0.5, 1.0, 0.2}, .hasRange = true, .rangeMin = 0.63, .rangeMax = 0.76},
+        {/* tex-26 */ .strength = 3.4, .bands = {0.45, 1.0, 0.25}, .mode = 1, .hasRange = true, .rangeMin = 0.07, .rangeMax = 0.23},
+        {/* tex-27 */ .strength = 2.6, .bands = {0.4, 1.0, 0.15}, .hasRange = true, .rangeMin = 0.55, .rangeMax = 0.72},
+        {/* tex-28 */ .strength = 1.5, .bands = {0.5, 0.8, 0.15}},
+        {/* tex-29 */ .strength = 2.8, .bands = {0.5, 1.0, 0.25}},
+        {/* tex-30 */ .strength = 0.3, .bands = {0.5, 0.3, 0.0}},
+        {/* tex-31 */ .strength = 1.8, .bands = {0.6, 0.85, 0.12}, .gamma = 0.65},
+        {/* tex-32 */ .strength = 2.7, .bands = {0.5, 1.0, 0.2}},
+    };
+    return settings;
+}
+
 NormalMapPreset presetByIndex(u32 idx) {
-    // Authoritative 32 built-in texture normal map recipes shared between Frame.exe and PWA.
+    const auto table = recipes();
+    const auto& r = table[idx < table.size() ? idx : 0u];
     NormalMapPreset p{};
-    switch (idx) {
-    case 1:  p.strength = 2.1f; p.bands[0] = 0.65f; p.bands[1] = 1.0f;  p.bands[2] = 0.15f; break;
-    case 2:  p.strength = 0.65f;p.bands[0] = 1.0f;  p.bands[1] = 0.35f; p.bands[2] = 0.0f;  break;
-    case 3:  p.strength = 4.5f; p.bands[0] = 0.25f; p.bands[1] = 1.1f;  p.bands[2] = 0.65f; p.mode = 2u; p.feature[0] = 0.065f; p.feature[1] = 0.604f; p.feature[2] = 6.0f; p.feature[3] = 0.0f; break;
-    case 4:  p.strength = 2.5f; p.bands[0] = 0.5f;  p.bands[1] = 1.0f;  p.bands[2] = 0.35f; break;
-    case 5:  p.strength = 2.1f; p.bands[0] = 0.8f;  p.bands[1] = 0.8f;  p.bands[2] = 0.15f; break;
-    case 6:  p.strength = 1.3f; p.bands[0] = 0.7f;  p.bands[1] = 0.5f;  p.bands[2] = 0.0f;  break;
-    case 7:  p.strength = 0.6f; p.bands[0] = 0.7f;  p.bands[1] = 0.5f;  p.bands[2] = 0.0f;  break;
-    case 8:  p.strength = 1.1f; p.bands[0] = 0.7f;  p.bands[1] = 0.8f;  p.bands[2] = 0.08f; break;
-    case 9:  p.strength = 1.6f; p.bands[0] = 0.5f;  p.bands[1] = 0.8f;  p.bands[2] = 0.1f;  break;
-    case 10: p.strength = 1.2f; p.bands[0] = 0.65f; p.bands[1] = 0.7f;  p.bands[2] = 0.05f; break;
-    case 11: p.strength = 1.0f; p.bands[0] = 0.65f; p.bands[1] = 0.7f;  p.bands[2] = 0.05f; break;
-    case 12: p.strength = 1.1f; p.bands[0] = 0.6f;  p.bands[1] = 0.7f;  p.bands[2] = 0.1f;  break;
-    case 13: p.strength = 1.1f; p.bands[0] = 0.8f;  p.bands[1] = 0.5f;  p.bands[2] = 0.0f;  break;
-    case 14: p.strength = 1.6f; p.bands[0] = 0.7f;  p.bands[1] = 0.7f;  p.bands[2] = 0.1f;  break;
-    case 15: p.strength = 1.1f; p.bands[0] = 0.6f;  p.bands[1] = 0.65f; p.bands[2] = 0.08f; break;
-    case 16: p.strength = 1.5f; p.bands[0] = 0.65f; p.bands[1] = 0.8f;  p.bands[2] = 0.1f;  break;
-    case 17: p.strength = 2.0f; p.bands[0] = 0.75f; p.bands[1] = 0.7f;  p.bands[2] = 0.05f; break;
-    case 18: p.strength = 2.1f; p.bands[0] = 0.6f;  p.bands[1] = 0.8f;  p.bands[2] = 0.12f; p.gamma = 0.8f; break;
-    case 19: p.strength = 4.5f; p.bands[0] = 0.08f; p.bands[1] = 0.6f;  p.bands[2] = 4.5f;  break;
-    case 20: p.strength = 2.0f; p.bands[0] = 0.6f;  p.bands[1] = 0.8f;  p.bands[2] = 0.15f; break;
-    case 21: p.strength = 3.0f; p.bands[0] = 0.4f;  p.bands[1] = 1.1f;  p.bands[2] = 0.4f;  break;
-    case 22: p.strength = 6.0f; p.bands[0] = 0.0f;  p.bands[1] = 1.1f;  p.bands[2] = 1.0f;  p.mode = 3u; p.feature[0] = 0.2f; p.feature[1] = 0.0f; p.feature[2] = 10.0f; p.feature[3] = 0.05f; break;
-    case 23: p.strength = 2.6f; p.bands[0] = 0.6f;  p.bands[1] = 0.9f;  p.bands[2] = 0.15f; break;
-    case 24: p.strength = 2.2f; p.bands[0] = 0.5f;  p.bands[1] = 0.9f;  p.bands[2] = 0.2f;  break;
-    case 25: p.strength = 2.0f; p.bands[0] = 0.5f;  p.bands[1] = 1.0f;  p.bands[2] = 0.2f;  p.hasRange = true; p.rangeMin = 0.63f; p.rangeMax = 0.76f; break;
-    case 26: p.strength = 3.4f; p.bands[0] = 0.45f; p.bands[1] = 1.0f;  p.bands[2] = 0.25f; p.mode = 1u; p.hasRange = true; p.rangeMin = 0.07f; p.rangeMax = 0.23f; break;
-    case 27: p.strength = 2.6f; p.bands[0] = 0.4f;  p.bands[1] = 1.0f;  p.bands[2] = 0.15f; p.hasRange = true; p.rangeMin = 0.55f; p.rangeMax = 0.72f; break;
-    case 28: p.strength = 1.5f; p.bands[0] = 0.5f;  p.bands[1] = 0.8f;  p.bands[2] = 0.15f; break;
-    case 29: p.strength = 2.8f; p.bands[0] = 0.5f;  p.bands[1] = 1.0f;  p.bands[2] = 0.25f; break;
-    case 30: p.strength = 0.3f; p.bands[0] = 0.5f;  p.bands[1] = 0.3f;  p.bands[2] = 0.0f;  break;
-    case 31: p.strength = 1.8f; p.bands[0] = 0.6f;  p.bands[1] = 0.85f; p.bands[2] = 0.12f; p.gamma = 0.65f; break;
-    case 32: p.strength = 2.7f; p.bands[0] = 0.5f;  p.bands[1] = 1.0f;  p.bands[2] = 0.2f;  break;
-    default: break;
-    }
+    p.strength = static_cast<f32>(r.strength);
+    p.mode = r.mode;
+    p.hasRange = r.hasRange;
+    p.hasFeature = r.hasFeature;
+    p.gamma = static_cast<f32>(r.gamma);
+    p.rangeMin = static_cast<f32>(r.rangeMin);
+    p.rangeMax = static_cast<f32>(r.rangeMax);
+    for (size_t i = 0; i < 3; ++i) p.bands[i] = static_cast<f32>(r.bands[i]);
+    for (size_t i = 0; i < 4; ++i) p.feature[i] = static_cast<f32>(r.feature[i]);
     return p;
 }
 
 NormalMapPreset lookupPreset(std::string_view pathHint) {
     return presetByIndex(presetIndexFromPath(pathHint));
-}
-
-std::string presetsJson() {
-    auto fmtNum = [](f32 v) -> std::string {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.7g", static_cast<double>(v));
-        return std::string(buf);
-    };
-    const NormalMapPreset def{};
-    std::string out = "{";
-    for (u32 i = 1u; i <= 32u; ++i) {
-        if (i > 1u) out += ",";
-        char key[16];
-        std::snprintf(key, sizeof(key), "\"tex-%02u\":{", i);
-        out += key;
-        const NormalMapPreset p = presetByIndex(i);
-        out += "\"strength\":" + fmtNum(p.strength);
-        out += ",\"bands\":[" + fmtNum(p.bands[0]) + "," + fmtNum(p.bands[1]) + "," + fmtNum(p.bands[2]) + "]";
-        if (p.mode != def.mode) out += ",\"mode\":" + std::to_string(p.mode);
-        if (p.gamma != def.gamma) out += ",\"gamma\":" + fmtNum(p.gamma);
-        if (p.hasRange) {
-            out += ",\"range\":[" + fmtNum(p.rangeMin) + "," + fmtNum(p.rangeMax) + "]";
-        }
-        if (p.feature[0] != def.feature[0] || p.feature[1] != def.feature[1] ||
-            p.feature[2] != def.feature[2] || p.feature[3] != def.feature[3]) {
-            out += ",\"feature\":[" + fmtNum(p.feature[0]) + "," + fmtNum(p.feature[1]) + "," +
-                   fmtNum(p.feature[2]) + "," + fmtNum(p.feature[3]) + "]";
-        }
-        out += "}";
-    }
-    out += "}";
-    return out;
 }
 
 bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,

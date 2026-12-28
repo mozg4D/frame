@@ -282,9 +282,9 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::validateWriteBatch(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(', 'frame_wasm_field_write_preflight_v1(',
-               'editor::fields::validateWriteBatch(', 'frame_wasm_field_native_options_v1(') +
+               'editor::fields::validateWriteBatch(', 'frame_wasm_field_native_options_v2(') +
         locate(sources, WEB, 'FrameFields.write(', 'globalThis.frameWasm.preflightFieldWrites(', 'ex.frame_wasm_field_validate_text_v1(',
-               'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v1('),
+               'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v2('),
         'Apply shared text limits, parameter options and write preflight to host-supplied classifications and CAS flags.',
         'U9', 'shared')
     add('fields.write', 'host field classification and publication',
@@ -949,6 +949,17 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
+    for name, consumer in (('scene.catalogue', 'validateHardwareParamsJson(shape, {}, {}, pView'),
+                           ('scene.create', 'validateHardwareParamsJson(shape, "", "", pView'),
+                           ('scene.update', 'validateHardwareParamsJson(cur->shape, cur->hardwareType')):
+        add(name, 'portable hardware selection',
+            locate(sources, 'geometry/frame_parametric.cpp', 'HardwareChoice chooseHardware(',
+                   'const auto selected = chooseHardware(shape,', 'std::ranges::min(lengths,') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'parametric::selectHardware(', consumer) +
+            locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'choice = chooseHardware(', 'frame_wasm_hardware_catalog_v1(') +
+            locate(sources, WEB, 'requireSplineWasm().hardwareSelection(kind,', 'ex.frame_wasm_hardware_choice_v1('),
+            'Resolve family, size, default and nearest length in catalogue order. Host validation and publication remain.',
+            'U4', 'shared')
     # Check source against the actual public projections on both hosts.
     # Native-only fields extensions have a second, wider low-level form.
     catalog_file = 'native/src/editor/command_catalog.cpp'

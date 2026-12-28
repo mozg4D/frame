@@ -9067,6 +9067,23 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"operation", std::string("spawnGroup")},
                                                          {"args", std::string(R"({"type":"group"})")}});
         CHECK(pCmd.ok && sc.count() == countBeforePlg + 1u, "plugins.command dispatches target command via CommandBus");
+        const auto pluginCall = [&](std::string_view payload) {
+            return editor::executeFrameAiJson(
+                std::string(R"({"op":"call","tool":"plugins.command","args":{"id":"demo-kit","operation":"spawnGroup","args":)") +
+                std::string(payload) + "}}", bus, sc);
+        };
+        const auto viaBridge = pluginCall(R"({"type":"group","name":"DeclaredTarget"})");
+        CHECK(viaBridge.starts_with(R"({"ok":true,)") && viaBridge.find("DeclaredTarget") != std::string::npos &&
+              sc.count() == countBeforePlg + 2u, "Admitted command forwards already parsed arguments once");
+        CHECK(sc.undo() && sc.count() == countBeforePlg + 1u, "Undo removes just the forwarded group");
+        CHECK(pluginCall(R"({"type":0})").starts_with(R"({"ok":false,)") && sc.count() == countBeforePlg + 1u,
+              "Forwarding still validates the target schema before mutation");
+        const auto held = bus.service.open(editor::Operation::Create, 1, false, false, false);
+        const auto blocked = pluginCall(R"({"type":"group"})");
+        CHECK(held && blocked.find("BUSY") != std::string::npos && bus.service.owns(held) && sc.count() == countBeforePlg + 1u,
+              "An unrelated ticket cannot be borrowed by a public request");
+        bus.service.close(held);
+        CHECK(sc.redo() && sc.count() == countBeforePlg + 2u, "Rejected plugin calls preserve Redo");
         std::error_code plgRmEc;
         std::filesystem::remove_all(tmpPlgRoot, plgRmEc);
 
@@ -20508,11 +20525,26 @@ static void testSharedPwaCore(JobSystem& jobs) {
             const auto presets = parametric::carPaintPresets();
             CHECK(presets.size() == 10u && std::string_view(presets[0].name) == "red" && std::string_view(presets[2].name) == "blue",
                   "parametric::carPaintPresets exposes canonical 10-entry table");
-            const std::string catJson = parametric::hardwareCatalogueJson();
-            CHECK(catJson.find("\"DIN 912\"") != std::string::npos &&
-                  catJson.find("\"T-slot slide\"") != std::string::npos &&
-                  catJson.find("\"carPaintPresets\"") != std::string::npos,
-                  "parametric::hardwareCatalogueJson serializes DIN/ISO hardware & car presets");
+            const auto bolts = parametric::hardwareFamilies(SplineShapeType::Bolt);
+            const auto nuts = parametric::hardwareTypesForShape(SplineShapeType::Nut);
+            CHECK(bolts.size() == 10 && std::string_view(bolts[6].label) == "DIN 912" &&
+                  nuts.size() == 7 && nuts[4] == "T-slot slide", "DIN and ISO family order");
+            size_t series = 0;
+            for (const auto& family : bolts) for (const auto& size : family.sizes()) {
+                const auto lengths = size.lengthsMm();
+                CHECK(!lengths.empty(), "Hardware size supplies at least one length");
+                if (lengths.empty()) continue;
+                const auto selected = parametric::selectHardware(SplineShapeType::Bolt, family.label, size.key, lengths.back());
+                CHECK(selected.size == size.key && selected.type == family.label &&
+                      selected.lengths.data() == lengths.data() && selected.lengthMm == lengths.back(),
+                      "Every hardware size borrows its trade length series");
+                ++series;
+            }
+            CHECK(series == 85, "All nominal bolt sizes");
+            const auto tie = parametric::selectHardware(SplineShapeType::Bolt, "DIN 912", "M2", 4.5);
+            CHECK(tie.lengthMm == 4 && parametric::boltLengthsMmForTypeSize("DIN 7982 C-H", "unknown").data() ==
+                  parametric::boltLengthsMmForTypeSize("DIN 7982 C-H", "ST4.2").data(),
+                  "Equidistant lengths keep the earlier entry and tapping screws keep their own default");
 
             // Single-node StockAsset Car & Human + Paint/Seams preset switching + Undo/Redo
             SceneStore stSc;
@@ -20774,13 +20806,17 @@ static void testSharedPwaCore(JobSystem& jobs) {
 
     // Phase 3a: Unified Normal Map Kernel, Spline Line Cut, Bevel (Vertex + 3D Edge), Outline Cage (2D+3D) & Surface Recognition
     {
-        // 1. Normal map kernel: 32 presets JSON + deterministic derived RGBA8 normal map
-        const std::string nmJson = normal_map::presetsJson();
-        CHECK(nmJson.find("\"tex-01\"") != std::string::npos &&
-              nmJson.find("\"tex-03\"") != std::string::npos &&
-              nmJson.find("\"tex-22\"") != std::string::npos &&
-              nmJson.find("\"tex-32\"") != std::string::npos,
-              "normal_map::presetsJson contains all 32 tex-01..tex-32 presets");
+        const auto settings = normal_map::recipes();
+        CHECK(settings.size() == 33 && settings[3].mode == 2 && settings[22].mode == 3 &&
+              settings[1].strength == 2.1 && settings[32].strength == 2.7,
+              "Normal map recipes publish exact decimals, optional fields and a default");
+        for (u32 i = 0; i < settings.size(); ++i) {
+            const auto gpu = normal_map::presetByIndex(i);
+            CHECK(gpu.strength == static_cast<f32>(settings[i].strength) &&
+                  gpu.gamma == static_cast<f32>(settings[i].gamma) && gpu.mode == settings[i].mode &&
+                  gpu.hasRange == settings[i].hasRange && gpu.hasFeature == settings[i].hasFeature,
+                  "Kernel preset is the Float32 projection of the authored recipe");
+        }
         std::vector<u8> albedo(16u * 16u * 4u, 255u);
         for (u32 y = 0; y < 16u; ++y) {
             for (u32 x = 0; x < 16u; ++x) {
@@ -25329,11 +25365,13 @@ static void testU3uSharedFieldsContract() {
           classifyField("cube", "param:size x", false, true).unavailableReason == "animated-field",
           "animated cube size x is RO with animated-field reason");
     CHECK(!classifyField("cube", "param:size x", true).supported, "ignored unknown plugin borrows no native schema");
-    CHECK(nativeFieldOptionsJson().find("\"cube\"") != std::string::npos &&
-          nativeFieldOptionsJson().find("\"spline_patch\"") != std::string::npos &&
-          nativeFieldOptionsJson().find("\"unite\"") != std::string::npos &&
-          nativeFieldOptionsJson().find("\"tree\"") != std::string::npos,
-          "nativeFieldOptionsJson covers built-in RW types");
+    const auto options = nativeFieldOptions();
+    for (std::string_view family : {"cube", "spline_patch", "unite", "tree"}) {
+        CHECK(std::ranges::any_of(options, [&](const auto& row) {
+            return family == row.type && row.spec == findNativeParam(family, row.key) &&
+                   (row.spec->flags & kFieldReadWrite) != 0;
+        }), "Field options borrow the actual writable parameter specifications");
+    }
 
     SceneStore sc;
     std::vector<CanonicalMesh> meshes;

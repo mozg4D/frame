@@ -1955,33 +1955,27 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return command.name == operation;
             });
             if (declared == manifest->commands.end()) return {false, "Undeclared plugin operation: " + operation};
-            const std::string input = CommandBus::getArg<std::string>(args, "args") ? *CommandBus::getArg<std::string>(args, "args") : "{}";
-            MiniJson parsed{};
-            if (!parseMiniJsonValue(input, parsed) || parsed.kind != MiniJson::Kind::Object) return {false, "Plugin args must be an object"};
             std::string target = declared->targetCommand;
-            if (target.empty() && bus.hasCommand(pid + "." + operation)) target = pid + "." + operation;
-            if (!target.empty() && bus.hasCommand(target)) {
-                // Only an explicitly declared operation can reach a native
-                // handler. Never reinterpret an arbitrary operation as core API.
-                const std::string request = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(target) + ",\"args\":" + input + "}";
-                const std::string response = executeFrameAiJson(request, bus, scene);
-                MiniJson result{};
-                if (!parseMiniJsonValue(response, result)) return {false, "Invalid native plugin response"};
-                const auto* ok = result.get("ok"); const auto* message = result.get("message");
-                const bool success = ok && ok->kind == MiniJson::Kind::Bool && ok->bVal;
-                return {success, message && message->kind == MiniJson::Kind::String ? message->sVal : response};
+            if (target.empty()) target = pid + "." + operation;
+            const bool available = bus.hasCommand(target);
+            // Resolve the manifest before lending admission. Only this synchronous
+            // call may reuse the plugin ticket. A reentrant public request stays busy.
+            if (const auto* input = CommandBus::getArg<DeclaredArguments>(args, "args")) {
+                if (available) return input->invoke(target);
+                if (declared->nativeHostDiagnostic && !input->empty) return {false, "Invalid plugin status arguments"};
+            } else {
+                const auto* text = CommandBus::getArg<std::string>(args, "args");
+                if (text && text->empty()) return {false, "Plugin args must be an object"};
+                auto direct = callDeclaredPluginText(bus, scene, target, text ? std::string_view(*text) : std::string_view{}, !available);
+                if (available || !direct.ok) return direct;
             }
-            CommandArgs forwarded;
-            forwarded["args"] = parsed.obj.empty() ? std::string("{}") : input;
-            CommandResult result = state->plugins->invokeCommand(pid, operation, forwarded, bus);
-            if (result.ok && owner && declared->nativeHostDiagnostic) {
-                MiniJson diagnostic{};
-                if (parseMiniJsonValue(result.message, diagnostic) && diagnostic.kind == MiniJson::Kind::Object) {
-                    result.message.pop_back();
-                    result.message += ",\"owner\":" + jsonEscapeStr(token) + ",\"type\":" + jsonEscapeStr(owner->findKey("type")->strVal) + '}';
-                }
-            }
-            return result;
+            if (!declared->nativeHostDiagnostic)
+                return {false, "Plugin command is unavailable: '" + pid + "." + operation + "' has no registered native handler"};
+            std::string status = "{\"plugin\":" + jsonEscapeStr(pid) +
+                ",\"runtime\":\"unavailable\",\"available\":false,"
+                "\"reason\":\"JavaScript plugin activation is not available in the native host\"";
+            if (owner) status += ",\"owner\":" + jsonEscapeStr(token) + ",\"type\":" + jsonEscapeStr(owner->findKey("type")->strVal);
+            return {true, status + '}'};
         });
 }
 

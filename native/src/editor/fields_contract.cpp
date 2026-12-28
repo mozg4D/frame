@@ -5,7 +5,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <limits>
 #include <string>
 #include <vector>
@@ -273,23 +272,6 @@ const TypeCatalogEntry* findTypeEntry(SV typeName) {
         if (entry.type == typeName) return &entry;
     }
     return nullptr;
-}
-
-void appendJsonNumber(std::string& out, f64 v) {
-    char buf[64]{};
-    const int n = std::snprintf(buf, sizeof(buf), "%.17g", v);
-    if (n > 0) out.append(buf, static_cast<size_t>(n));
-    else out.push_back('0');
-}
-
-void appendJsonQuoted(std::string& out, SV s) {
-    out.push_back('"');
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else out.push_back(c);
-    }
-    out.push_back('"');
 }
 
 } // namespace
@@ -588,55 +570,28 @@ const char* statusErrorMessage(FieldStatus status) {
     return "Invalid field write item";
 }
 
-std::string nativeFieldOptionsJson() {
-    std::string out;
-    out.reserve(1536u);
-    out.push_back('{');
-    bool firstType = true;
-    for (const auto& entry : kTypeCatalog) {
-        bool hasAny = false;
-        for (const auto& p : entry.params) {
-            if ((p.flags & (kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldHasUnit | kFieldReadWrite)) != 0u) {
-                hasAny = true;
-                break;
+std::span<const NativeFieldOption> nativeFieldOptions() {
+    static constexpr auto rows = [] {
+        constexpr u16 mask = kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldHasUnit | kFieldReadWrite;
+        constexpr size_t count = [] {
+            size_t n = 0;
+            for (const auto& entry : kTypeCatalog)
+                for (const auto& p : entry.params)
+                    n += (p.flags & mask) != 0u;
+            return n;
+        }();
+        std::array<NativeFieldOption, count> result{};
+        size_t i = 0;
+        for (const auto& entry : kTypeCatalog) {
+            for (const auto& p : entry.params) {
+                if ((p.flags & mask) == 0u) continue;
+                const bool unit = (p.flags & kFieldHasUnit) && !p.unit.empty();
+                result[i++] = {entry.type.data(), p.key.data(), unit ? p.unit.data() : nullptr, &p};
             }
         }
-        if (!hasAny) continue;
-        if (!firstType) out.push_back(',');
-        firstType = false;
-        appendJsonQuoted(out, entry.type);
-        out += ":{";
-        bool firstParam = true;
-        for (const auto& p : entry.params) {
-            const u16 optMask = kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldHasUnit | kFieldReadWrite;
-            if ((p.flags & optMask) == 0u) continue;
-            if (!firstParam) out.push_back(',');
-            firstParam = false;
-            appendJsonQuoted(out, p.key);
-            out += ":{";
-            bool firstProp = true;
-            auto sep = [&]() { if (!firstProp) out.push_back(','); firstProp = false; };
-            if ((p.flags & kFieldHasUnit) != 0u && !p.unit.empty()) {
-                sep(); out += "\"unit\":"; appendJsonQuoted(out, p.unit);
-            }
-            if ((p.flags & kFieldHasMin) != 0u) {
-                sep(); out += "\"minimum\":"; appendJsonNumber(out, p.minVal);
-            }
-            if ((p.flags & kFieldHasMax) != 0u) {
-                sep(); out += "\"maximum\":"; appendJsonNumber(out, p.maxVal);
-            }
-            if ((p.flags & kFieldIsInteger) != 0u) {
-                sep(); out += "\"integer\":true";
-            }
-            if ((p.flags & kFieldReadWrite) != 0u) {
-                sep(); out += "\"access\":\"read-write\"";
-            }
-            out.push_back('}');
-        }
-        out.push_back('}');
-    }
-    out.push_back('}');
-    return out;
+        return result;
+    }();
+    return rows;
 }
 
 } // namespace frame::editor::fields

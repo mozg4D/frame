@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -113,7 +114,9 @@ struct ParsedMeshSlot {
     std::vector<float>    vertices;
     std::vector<uint32_t> indices;
     std::vector<float>    uv;
-    std::string           metaJson;
+    std::string names;
+    std::vector<WasmObjName> libraries;
+    std::vector<WasmObjRange> ranges;
     WasmParsedMeshHeader  header{};
 };
 
@@ -453,28 +456,6 @@ inline void splitWS(std::string_view s, std::vector<std::string_view>& out) {
     }
 }
 
-void appendJsonEscaped(std::string& dst, std::string_view s) {
-    dst.push_back('"');
-    for (unsigned char c : s) {
-        if (c == '"') dst += "\\\"";
-        else if (c == '\\') dst += "\\\\";
-        else if (c == '\b') dst += "\\b";
-        else if (c == '\f') dst += "\\f";
-        else if (c == '\n') dst += "\\n";
-        else if (c == '\r') dst += "\\r";
-        else if (c == '\t') dst += "\\t";
-        else if (c < 0x20u) {
-            static const char hex[] = "0123456789abcdef";
-            dst += "\\u00";
-            dst.push_back(hex[(c >> 4) & 0xfu]);
-            dst.push_back(hex[c & 0xfu]);
-        } else {
-            dst.push_back(static_cast<char>(c));
-        }
-    }
-    dst.push_back('"');
-}
-
 uint32_t storeParsedMesh(std::unique_ptr<ParsedMeshSlot> slot) {
     WasmParsedMeshHeader& h = slot->header;
     h = WasmParsedMeshHeader{};
@@ -488,8 +469,11 @@ uint32_t storeParsedMesh(std::unique_ptr<ParsedMeshSlot> slot) {
     }
     h.indicesPtr  = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
     h.uvPtr       = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
-    h.metaJsonPtr = slot->metaJson.empty() ? 0u : ptrToU32(slot->metaJson.data());
-    h.metaJsonLen = static_cast<uint32_t>(slot->metaJson.size());
+    h.namesPtr = ptrToU32(slot->names.data());
+    h.librariesPtr = ptrToU32(slot->libraries.data());
+    h.libraryCount = static_cast<uint32_t>(slot->libraries.size());
+    h.rangesPtr = ptrToU32(slot->ranges.data());
+    h.rangeCount = static_cast<uint32_t>(slot->ranges.size());
     const uint32_t id = gNextAccelHandle++;
     gParsedMeshes.emplace(id, std::move(slot));
     return id;
@@ -3621,17 +3605,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
 
     struct RawPos { float x, y, z; uint8_t valid; };
     struct RawUv  { float u, v; uint8_t valid; };
-    struct MtlRange { uint32_t start, count; std::string name; };
 
     std::vector<RawPos> positions;
     std::vector<RawUv>  texcoords;
     std::vector<int32_t> vertRemap;
-    std::vector<std::string> mtllibs;
-    std::vector<MtlRange> ranges;
-    std::string activeMtl;
+    std::string_view activeMtl, previousMtl;
     bool withUV = false;
 
     auto slot = std::make_unique<ParsedMeshSlot>();
+    auto& ranges = slot->ranges;
+    auto keepName = [&](std::string_view name) {
+        const WasmObjName ref{static_cast<uint32_t>(slot->names.size()), static_cast<uint32_t>(name.size())};
+        slot->names.append(name);
+        return ref;
+    };
     std::vector<std::string_view> tok;
     struct FaceCorner { uint32_t v; bool hasUv; float u, tv; };
     std::vector<FaceCorner> polygon;
@@ -3696,11 +3683,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
         } else if (kind == "mtllib") {
             if (line.size() > 6u) {
                 const std::string_view name = trimWS(line.substr(6u));
-                if (!name.empty()) mtllibs.emplace_back(name);
+                if (!name.empty()) slot->libraries.push_back(keepName(name));
             }
         } else if (kind == "usemtl") {
-            if (line.size() > 6u) activeMtl = std::string(trimWS(line.substr(6u)));
-            else activeMtl.clear();
+            activeMtl = line.size() > 6u ? trimWS(line.substr(6u)) : std::string_view{};
         } else if (kind == "f") {
             if (tok.size() < 4u) continue;
             polygon.clear();
@@ -3769,11 +3755,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
             }
             const uint32_t added = static_cast<uint32_t>(slot->indices.size() / 3u) - triStart;
             if (added > 0u && !activeMtl.empty()) {
-                if (!ranges.empty() && ranges.back().name == activeMtl &&
+                if (!ranges.empty() && previousMtl == activeMtl &&
                     ranges.back().start + ranges.back().count == triStart) {
                     ranges.back().count += added;
                 } else {
-                    ranges.push_back({triStart, added, activeMtl});
+                    ranges.push_back({triStart, added, keepName(activeMtl)});
+                    previousMtl = activeMtl;
                 }
             }
         }
@@ -3783,26 +3770,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
         setLastError("OBJ has no polygon faces");
         return 0u;
     }
-
-    // Build compact JSON metadata for mtllibs and ranges
-    std::string& js = slot->metaJson;
-    js = "{\"mtllibs\":[";
-    for (size_t i = 0; i < mtllibs.size(); ++i) {
-        if (i) js.push_back(',');
-        appendJsonEscaped(js, mtllibs[i]);
-    }
-    js += "],\"ranges\":[";
-    for (size_t i = 0; i < ranges.size(); ++i) {
-        if (i) js.push_back(',');
-        js += "{\"start\":";
-        js += std::to_string(ranges[i].start);
-        js += ",\"count\":";
-        js += std::to_string(ranges[i].count);
-        js += ",\"materialName\":";
-        appendJsonEscaped(js, ranges[i].name);
-        js.push_back('}');
-    }
-    js += "]}";
 
     return storeParsedMesh(std::move(slot));
 }
@@ -3821,7 +3788,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_stl(const uint8_t* dataPtr, uint32_t
         setLastError(error.c_str());
         return 0u;
     }
-    slot->metaJson = "wasm-core";
     return storeParsedMesh(std::move(slot));
 }
 
@@ -5245,11 +5211,43 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_control_bytes() {
     return storeBytesResult(std::move(bytes));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_hardware_catalog_json() {
-    setLastError("");
-    const std::string json = frame::parametric::hardwareCatalogueJson();
-    std::vector<uint8_t> bytes(json.begin(), json.end());
-    return storeBytesResult(std::move(bytes));
+// Borrow the static catalogue. Only the key and field addresses cross WASM.
+// Family and size names passed back by the JS adapter already live in this module.
+FRAME_WASM_EXPORT const uint32_t* frame_wasm_hardware_catalog_v1() {
+    using namespace frame::parametric;
+    static_assert(sizeof(HardwareSize) == 16 && offsetof(HardwareSize, lengthCount) == 12);
+    static_assert(sizeof(HardwareFamily) == 40 && offsetof(HardwareFamily, order) == 16 &&
+                  offsetof(HardwareFamily, point) == 28 && offsetof(HardwareFamily, angle) == 32);
+    static_assert(sizeof(CarPaintPreset) == 16 && offsetof(CarPaintPreset, h) == 4);
+    const auto nuts = hardwareFamilies(frame::SplineShapeType::Nut);
+    const auto washers = hardwareFamilies(frame::SplineShapeType::Washer);
+    const auto bolts = hardwareFamilies(frame::SplineShapeType::Bolt);
+    const auto paint = carPaintPresets();
+    static const uint32_t view[]{
+        ptrToU32(nuts.data()), static_cast<uint32_t>(nuts.size()),
+        ptrToU32(washers.data()), static_cast<uint32_t>(washers.size()),
+        ptrToU32(bolts.data()), static_cast<uint32_t>(bolts.size()),
+        ptrToU32(paint.data()), static_cast<uint32_t>(paint.size()),
+        ptrToU32("DIN7380"), ptrToU32("T-slot swivel")
+    };
+    return view;
+}
+
+FRAME_WASM_EXPORT const frame::parametric::HardwareChoice* frame_wasm_hardware_choice_v1(
+    uint32_t kind, const char* type, uint32_t typeLen, const char* size, uint32_t sizeLen, double length) {
+    using namespace frame::parametric;
+    static_assert(sizeof(HardwareChoice) == 16 && offsetof(HardwareChoice, length) == 8);
+    if (kind < 6u || kind > 8u ||
+        (typeLen && (!type || !readableRange(type, typeLen, 1u, 1u))) ||
+        (sizeLen && (!size || !readableRange(size, sizeLen, 1u, 1u)))) {
+        setLastError("Invalid hardware selection");
+        return nullptr;
+    }
+    const auto shape = kind == 6u ? frame::SplineShapeType::Nut : kind == 7u ? frame::SplineShapeType::Washer
+                                                                         : frame::SplineShapeType::Bolt;
+    static HardwareChoice choice{};
+    choice = chooseHardware(shape, {typeLen ? type : "", typeLen}, {sizeLen ? size : "", sizeLen}, length, true);
+    return &choice;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_hardware_auto_name(uint32_t shapeKind,
@@ -5480,11 +5478,14 @@ size_t estimateSplineOutlineBytes(const frame::spline_outline_cage::PreparedSpli
 
 } // namespace
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_presets_json() {
-    setLastError("");
-    const std::string json = frame::normal_map::presetsJson();
-    std::vector<uint8_t> bytes(json.begin(), json.end());
-    return storeBytesResult(std::move(bytes));
+FRAME_WASM_EXPORT const uint32_t* frame_wasm_normal_map_presets_v1() {
+    using Recipe = frame::normal_map::NormalMapRecipe;
+    static_assert(sizeof(Recipe) == 96 && offsetof(Recipe, mode) == 32 &&
+                  offsetof(Recipe, hasRange) == 36 && offsetof(Recipe, hasFeature) == 37 &&
+                  offsetof(Recipe, gamma) == 40 && offsetof(Recipe, feature) == 64);
+    const auto presets = frame::normal_map::recipes();
+    static const uint32_t view[]{ptrToU32(presets.data()), static_cast<uint32_t>(presets.size())};
+    return view;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_generate(

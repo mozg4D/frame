@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-t3V3WhrKLzeSbd98IuNaXeph1GTNDlwWYwa+kZfEBB0=">
-<meta name="frame-version" content="2026 28 dec 18:40">
+<meta name="frame-wasm" content="sha256-Wl9+uRc5iLe6HvK0Vge9PKx3Z+d2+zFLaFFwN9NxWfg=">
+<meta name="frame-version" content="2026 28 dec 20:05">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1428,17 +1428,8 @@ function he(e, t, n = {}) {
   function hwCat(){return requireSplineWasm().hardwareCatalogue();}
   function be(e){const b=hwCat().bolts;return Object.keys((b[e]||b.DIN912).lengths);}
   function ve(e){const b=hwCat().bolts,t=(b[e.standard]||b.DIN912).lengths;return t[e.size]||t[Object.keys(t)[0]];}
-  function ye(e){
-    const b=hwCat().bolts;
-    "DIN7380"===e.standard&&(e.standard="ISO7380"),b[e.standard]||(e.standard="DIN912");
-    const t=be(e.standard);t.includes(e.size)||(e.size=t.includes("M6")?"M6":t[0]);
-    const n=ve(e),r=Number(e.length);
-    return n.includes(r)?e.length=r:e.length=n.reduce((e,t)=>Math.abs(t-(r||20))<Math.abs(e-(r||20))?t:e,n[0]),e;
-  }
-  function He(e){
-    const n=hwCat().nuts;
-    return "rivet"===e?Object.keys(n.rivet).sort((a,b)=>+a.slice(1)-+b.slice(1)):Object.keys(n[e]||n.hex);
-  }
+  function ye(e){return requireSplineWasm().hardwareSelection(8,e.standard,e.size,e.length,e);}
+  function He(e){const n=hwCat().nuts;return Object.keys(n[e]||n.hex);}
   function Ue(e){const w=hwCat().washers;return Object.keys(w[e]||w.DIN125);}
 function Ze(e,t){
   const r=requireSplineWasm().paramSolidCage(e,t||{},false);
@@ -1548,37 +1539,13 @@ function planarExtrusion(profile,params){return requireSplineWasm().planarExtrus
     sizeZ: t["size z"], d1: t["outer diameter"], d2: t["inner diameter"],
     cylinderHeight: t["cylinder height"], totalHeight: t["total height"],
     startDiameter: t["start diameter"], endDiameter: t["end diameter"], boreDiameter: t["bore diameter"],
-    approximation: t["angle approximation"],
-    kind: {
-      regular: "hex", flange: "flange", "self-locking": "nyloc", high: "high", "T-slot slide": "tslide",
-      "rivet nut": "rivet", "rivet nut CSK": "rivet_csk"
-    }[t.type],
-    standard: "washer" === e ? String(t.type).replaceAll(" ", "") :
-      "bolt" === e ? (Object.keys(hwCat().bolts).find(k => hwCat().bolts[k].label === t.type) || t.type) : t.type }
-}
-function Et(e, t) {
-  const n = qt(e, t);
-  if ("nut" === e) {
-    const s = He(n.kind || "hex"), r = s.includes(t.size) ? t.size : s.includes("M6") ? "M6" : s[0];
-    const nuts = hwCat().nuts;
-    return { sizes: s, size: r, dimensions: { ...(nuts[n.kind || "hex"] || nuts.hex)[r] } }
+    approximation: t["angle approximation"]
+    };
   }
-  if ("washer" === e) {
-    const s = Ue(n.standard), r = s.includes(t.size) ? t.size : s.includes("M6") ? "M6" : s[0];
-    const washers = hwCat().washers;
-    return { sizes: s, size: r, dimensions: { ...(washers[n.standard] || washers.DIN125)[r] } }
+  function Et(type, params) {
+    const kind = type === "nut" ? 6 : type === "washer" ? 7 : type === "bolt" ? 8 : 0;
+    return kind ? requireSplineWasm().hardwareSelection(kind, params.type, params.size, params.length) : null;
   }
-  return "bolt" === e ? (ye(n),
-    {
-      sizes: be(n.standard),
-      size: n.size,
-      lengths: ve(n),
-      length: n.length,
-      dimensions: Object.fromEntries(["d", "head", "h", "drive", "depth", "pitch"].filter(k => k !== "pitch" || n.standard !== "WoodTX").map(
-          (k, i) => [k, hwCat().bolts[n.standard].rows[n.size][i]]
-        ))
-    }) : null
-}
 function primitivePivot(type,params){
     if ([
         'spline', 'square', 'circle', 'polyhedron', 'text', 'helix', 'gear', 'pulley', 'cube', 'cylinder',
@@ -1631,8 +1598,7 @@ setSegmentsAsSequence:function(e,t){const r=requireSplineWasm().splineSetSegment
   washerSizeOptions: Ue, normalizeScrewParams: ye, screwSizeOptions: be, screwLengthOptions: ve,
   buildSplineSurface: d, scalarBezier: At, merge: kt,
   primitive: function(e, t) {
-    const n = qt(e, t), r = Et(e, t);
-    r && (n.size = r.size, r.length && (n.length = r.length));
+    const n = qt(e, t);
     const data = zt.has(e) ? Ze(e, n) : et(e, n);
     const offset = e === "square" ? [n.w, n.h, 0] :
       e === "cube" ? [n.sizeX ?? n.size, n.sizeY ?? n.size, n.sizeZ ?? n.size] :
@@ -2758,8 +2724,49 @@ function runPlanarBoolean(contoursA, contoursB, op, curveSource = null) {
   return out;
 }
 
+// generated readFrameBooleanResult
+function readFrameBooleanResult(buffer, header, sources) {
+  const h = new Uint32Array(buffer, header, 16);
+  const r = new DataView(buffer, h[13]), offsets = new Uint16Array(buffer, h[14], 69);
+  const flag = i => !!r.getUint8(offsets[i]), count = i => r.getUint32(offsets[i], true);
+  const code = i => { const x = r.getInt32(offsets[i], true); return x < 0 ? null : x; };
+  const number = i => { const x = r.getFloat64(offsets[i], true); return Number.isFinite(x) ? x : 0; };
+  const report = {
+    backend: flag(0) ? "webgpu-grid-cpu" : "frame-wasm-r6",
+    ...(flag(0) && {gpuFilter:{inputTriangles:count(1), candidateTriangles:count(2), readbackBytes:count(3), milliseconds:number(4)}}),
+    crossingSeamVertices:count(5), splitFailure:null, topologyValid:flag(6), ambiguous:flag(7),
+    grid:count(8), pairClass:code(9), rasterMode:code(10), p32:flag(11),
+    uniquePairs:count(12), aabbPairs:count(13), facePairs:count(14), exactPairs:count(15), segmentHits:count(16),
+    coplanarPairs:count(17), coplanarSuppressed:count(18), cutFaces:count(19), bandPieces:count(20),
+    classifierQueries:count(21), twoSidedPieces:count(22), boundaryA:count(23), boundaryB:count(24),
+    nonmanifoldA:count(25), nonmanifoldB:count(26), windingRepairsA:count(27), windingRepairsB:count(28),
+    windingConflictsA:count(29), windingConflictsB:count(30), nestAmbA:count(31), nestAmbB:count(32),
+    droppedDegenerateA:count(33), droppedDegenerateB:count(34), droppedDuplicateA:count(35),
+    droppedDuplicateB:count(36), qualityA:count(37), qualityB:count(38), preflightMs:number(39),
+    preparationWorkers:count(40), patchCacheMs:number(41), discoveryMs:number(42), backendMs:number(43),
+    compactMs:0, totalMs:number(44), canonicalizeMs:number(45), classifyMs:number(46), splitMs:number(47),
+    bandGraphMs:number(48), assemblyMs:number(49), orientationWarnings:count(50), newDefectCount:count(51),
+    inheritedDefects:count(52), disjointBounds:flag(53), postprocessMilliseconds:number(54),
+    transferTrusted:flag(55), trusted:flag(56), watertight:flag(57), empty:flag(58),
+    postTransfer:{vertices:h[1], triangles:h[2]/3, weldedVertices:count(59), tolerance:number(60),
+      droppedDegenerate:count(61), droppedDuplicate:count(62), conformedEdges:count(63), boundaryEdges:count(64),
+      nonManifoldEdges:count(65), expectsClosed:flag(66), fastPath:flag(67)}
+  };
+  if (report.trusted && h[2]) report.displayEdgeMilliseconds = number(68);
+  if (h[15]) report.localOrigin = Array.from(new Float64Array(buffer, h[15], 3), x => Number.isFinite(x) ? x : 0);
+  const copy = (T, p, n) => p && n ? new T(buffer, p, n).slice() : new T(0);
+  return {
+    rc:h[0]|0, positions:copy(Float32Array, h[6], h[1]*3), indices:copy(Uint32Array, h[7], h[2]),
+    faceMaterials:copy(Uint32Array, h[8], h[2]/3),
+    ...(sources && {triangleSources:copy(Int32Array, h[9], h[2]/3)}),
+    seamPositions:copy(Float32Array, h[10], h[3]*3), seamIndices:copy(Uint32Array, h[11], h[4]),
+    displayEdges:copy(Uint32Array, h[12], h[5]), report
+  };
+}
+// end readFrameBooleanResult
+
 async function handleRun(data) {
-  const { ex, mem, err, alloc, td } = requireWasm();
+  const { ex, mem, err, alloc } = requireWasm();
   if (data.op !== 0 && data.op !== 1 && data.op !== 2) throw Error('Unknown Boolean operation code: ' + data.op);
   const partsA = data.partsA || [{ positions: data.positionsA, indices: data.indicesA, faceMaterials: data.faceMaterialsA }];
   const partsB = data.partsB || [{ positions: data.positionsB, indices: data.indicesB, faceMaterials: data.faceMaterialsB }];
@@ -2839,30 +2846,8 @@ async function handleRun(data) {
       pCL, cl ? cl.length >>> 0 : 0
     );
     if (!resH) throw Error(err());
-    const rhp = ex.frame_wasm_boolean_result_header(resH);
-    const rd = new DataView(mem.buffer);
-    const rc = rd.getInt32(rhp + 0, true);
-    const vc = rd.getUint32(rhp + 4, true);
-    const ic = rd.getUint32(rhp + 8, true);
-    const svc = rd.getUint32(rhp + 12, true);
-    const sic = rd.getUint32(rhp + 16, true);
-    const dec = rd.getUint32(rhp + 20, true);
-    const posPtr = rd.getUint32(rhp + 24, true);
-    const idxPtr = rd.getUint32(rhp + 28, true);
-    const matPtr = rd.getUint32(rhp + 32, true);
-    const seamPosPtr = rd.getUint32(rhp + 40, true);
-    const seamIdxPtr = rd.getUint32(rhp + 44, true);
-    const dispPtr = rd.getUint32(rhp + 48, true);
-    const repPtr = rd.getUint32(rhp + 52, true);
-    const repLen = rd.getUint32(rhp + 56, true);
-
-    const positions = posPtr && vc ? new Float32Array(mem.buffer, posPtr, vc * 3).slice() : new Float32Array(0);
-    const indices = idxPtr && ic ? new Uint32Array(mem.buffer, idxPtr, ic).slice() : new Uint32Array(0);
-    const faceMaterials = matPtr && ic ? new Uint32Array(mem.buffer, matPtr, ic / 3).slice() : new Uint32Array(0);
-    const seamPositions = seamPosPtr && svc ? new Float32Array(mem.buffer, seamPosPtr, svc * 3).slice() : new Float32Array(0);
-    const seamIndices = seamIdxPtr && sic ? new Uint32Array(mem.buffer, seamIdxPtr, sic).slice() : new Uint32Array(0);
-    const displayEdges = dispPtr && dec ? new Uint32Array(mem.buffer, dispPtr, dec).slice() : new Uint32Array(0);
-    const report = repPtr && repLen ? JSON.parse(td.decode(new Uint8Array(mem.buffer, repPtr, repLen))) : {};
+    const {rc, positions, indices, faceMaterials, seamPositions, seamIndices, report, displayEdges} =
+      readFrameBooleanResult(mem.buffer, ex.frame_wasm_boolean_result_header(resH), false);
     const wallMilliseconds = performance.now() - started;
     if (parallelPrepMs > 0 && report.preflightMs < parallelPrepMs) report.preflightMs = parallelPrepMs;
     report.workerTotalMilliseconds = wallMilliseconds;
@@ -36205,6 +36190,68 @@ const {FrameWasmCore,measureClearance}=(()=>{
       for(const p of inputs)ex.frame_wasm_free(p);
     }
   }
+  // generated readFrameFieldOptions
+  function readFrameFieldOptions(buffer, header) {
+    const d = new DataView(buffer), bytes = new Uint8Array(buffer), td = new TextDecoder();
+    const text = p => td.decode(bytes.subarray(p, bytes.indexOf(0, p)));
+    const h = new Uint32Array(buffer, header, 2), rows = new Uint32Array(buffer, h[0], h[1]*4), out = {};
+    for (let i = 0; i < rows.length; i += 4) {
+      const fields = out[text(rows[i])] ??= {};
+      const option = fields[text(rows[i+1])] = {}, spec = rows[i+3], flags = d.getUint16(spec+18, true);
+      if (rows[i+2]) option.unit = text(rows[i+2]);
+      if (flags & 1) option.minimum = d.getFloat64(spec+24, true);
+      if (flags & 2) option.maximum = d.getFloat64(spec+32, true);
+      if (flags & 4) option.integer = true;
+      if (flags & 16) option.access = "read-write";
+    }
+    return out;
+  }
+  // end readFrameFieldOptions
+
+  // generated readFramePresets
+  function readFramePresets(buffer, header) {
+    const h = new Uint32Array(buffer, header, 2), d = new DataView(buffer, h[0]);
+    const p = new Float64Array(buffer, h[0], h[1]*12), out = {};
+    for (let i = 1; i < h[1]; ++i) {
+      const j = i*12, k = i*96, mode = d.getUint32(k+32, true);
+      const row = {strength:p[j], bands:[p[j+1], p[j+2], p[j+3]]};
+      if (mode !== d.getUint32(32, true)) row.mode = mode;
+      if (p[j+5] !== p[5]) row.gamma = p[j+5];
+      if (d.getUint8(k+36)) row.range = [p[j+6], p[j+7]];
+      if (d.getUint8(k+37)) row.feature = [p[j+8], p[j+9], p[j+10], p[j+11]];
+      out["tex-" + String(i).padStart(2, "0")] = row;
+    }
+    return out;
+  }
+  // end readFramePresets
+
+  // generated readFrameParsedMesh
+  function readFrameParsedMesh(buffer, header, kind) {
+    if (!header) throw Error("Invalid WASM parsed mesh header");
+    const h = new Uint32Array(buffer, header, 10), vertexCount = h[0], triangleCount = h[1];
+    const out = {
+      vertices: new Float32Array(buffer, h[2], vertexCount * 3).slice(),
+      indices: new Uint32Array(buffer, h[3], triangleCount * 3).slice(),
+      vertexCount, triangleCount, nativeExact: true
+    };
+    if (kind === "stl") out.backend = "wasm-core";
+    if (kind === "obj") {
+      out.uv = h[4] && triangleCount ? new Float32Array(buffer, h[4], triangleCount * 6).slice() : null;
+      const libraries = new Uint32Array(buffer, h[6], 2 * h[7]), ranges = new Uint32Array(buffer, h[8], 4 * h[9]);
+      const decoder = new TextDecoder("utf-8", {ignoreBOM:true});
+      const name = (a, i) => decoder.decode(new Uint8Array(buffer, h[5] + a[i], a[i+1]));
+      out.mtllibs = new Array(h[7]);
+      for (let i = 0; i < h[7]; ++i) out.mtllibs[i] = name(libraries, 2*i);
+      out.ranges = new Array(h[9]);
+      for (let i = 0; i < h[9]; ++i) {
+        const j = i*4;
+        out.ranges[i] = {start:ranges[j], count:ranges[j+1], materialName:name(ranges, j+2)};
+      }
+    }
+    return out;
+  }
+  // end readFrameParsedMesh
+
   function createWorkerWasmRuntime(mod){
     if(!mod)return null;
     try{
@@ -36271,7 +36318,96 @@ const {FrameWasmCore,measureClearance}=(()=>{
   function createSplineWasmHelpers(td,te){
     const PRIMITIVE_KINDS={square:1,circle:2,polyhedron:3,helix:4,gear:5,pulley:6,text:7};
     const SOLID_KINDS={cube:1,cylinder:2,tube:3,sphere:4,capsule:5,nut:6,washer:7,bolt:8};
-    let cachedHwCat=null;
+    // generated readFrameHardware
+    function readFrameHardware(ex, mem) {
+      const header = ex.frame_wasm_hardware_catalog_v1();
+      const h = new Uint32Array(mem.buffer, header, 10), d = new DataView(mem.buffer);
+      const bytes = new Uint8Array(mem.buffer), td = new TextDecoder(), tokens = new Map();
+      function text(ptr, reusable = false) {
+        const value = td.decode(bytes.subarray(ptr, bytes.indexOf(0, ptr)));
+        if (reusable) tokens.set(value, ptr);
+        return value;
+      }
+      const boltLabels = {}, bolts = {}, nuts = {}, washers = {}, nutTypes = [], washerTypes = [], carPaintPresets = {};
+      const names = {
+        hex:["d","s","h"], nyloc:["d","s","h","m"], high:["d","s","h"], flange:["d","s","h","flange","c"],
+        rivet:["d","body","L","head","K","hole"], rivet_csk:["d","body","L","head","K","hole"],
+        insert:["d","body","flange","h"], tslide:["slot","d","w","l","h","h1","crown","bevel"],
+        tswivel:["slot","d","w","l","h","h1"], DIN125:["id","od","t"], DIN9021:["id","od","t"],
+        DIN6797J:["id","od","t","e","teeth"], DIN127A:["id","od","b","t","h"]
+      };
+      const groups = [[], [], []];
+      for (let g = 0; g < 3; ++g) {
+        for (let i = 0; i < h[g*2+1]; ++i) {
+          const base = h[g*2] + i*40, f = new Uint32Array(mem.buffer, base, 10);
+          const code = text(f[0], true), label = f[1] && text(f[1], true);
+          const sizes = [], rows = {}, lengths = {};
+          groups[g].push({code, sizes, rows, lengths});
+          if (g === 2) {
+            boltLabels[code] = label;
+            const bolt = bolts[code] = {label, head:text(f[5]), drive:text(f[6])};
+            const angle = d.getFloat64(base+32, true);
+            if (angle) bolt.angle = angle;
+            if (f[7]) bolt.point = true;
+            bolt.rows = rows;
+            bolt.lengths = lengths;
+          } else {
+            (g ? washers : nuts)[code] = rows;
+            if (label) (g ? washerTypes : nutTypes)[f[4]] = label;
+          }
+          const series = new Uint32Array(mem.buffer, f[2], f[3]*4);
+          for (let j = 0; j < series.length; j += 4) {
+            const key = text(series[j], true), start = series[j+1]+8;
+            sizes.push(key);
+            if (g === 2) {
+              rows[key] = Array.from(new Float64Array(mem.buffer, start, 6));
+              lengths[key] = Array.from(new Float64Array(mem.buffer, series[j+2], series[j+3]));
+            } else {
+              const fields = names[code], row = rows[key] = {};
+              for (let k = 0; k < fields.length; ++k) {
+                const pos = start + k*8;
+                row[fields[k]] = fields[k] === "teeth" ? d.getUint32(pos, true) : d.getFloat64(pos, true);
+              }
+            }
+          }
+        }
+      }
+      for (let i = 0; i < h[7]; ++i) {
+        const base = h[6] + i*16;
+        carPaintPresets[text(d.getUint32(base, true))] = Array.from(new Float32Array(mem.buffer, base+4, 3));
+      }
+      text(h[8], true);
+      text(h[9], true);
+      const catalogue = {boltLabels, bolts, nuts, washers, nutTypes, washerTypes, carPaintPresets};
+
+      // The finite catalogue uses ASCII names. Reuse their static WASM addresses.
+      // Unknown labels are absent. C++ owns normalization, fallback and tie order.
+      function select(kind, type, size, length, update = null) {
+        const t = tokens.get(type) || 0, s = tokens.get(size) || 0;
+        const ptr = ex.frame_wasm_hardware_choice_v1(kind, t, t ? type.length : 0, s, s ? size.length : 0, Number(length));
+        if (!ptr) throw Error("Invalid hardware selection");
+        const choice = new DataView(mem.buffer, ptr, 16);
+        const family = groups[kind-6][choice.getUint32(0, true)], key = family.sizes[choice.getUint32(4, true)];
+        const value = choice.getFloat64(8, true);
+        if (update) {
+          update.standard = family.code;
+          update.size = key;
+          update.length = value;
+          return update;
+        }
+        const sizes = family.sizes.slice(), row = family.rows[key];
+        if (kind !== 8) return {sizes, size:key, dimensions:{...row}};
+        const [diameter, head, height, drive, depth, pitch] = row;
+        const dimensions = {d:diameter, head, h:height, drive, depth};
+        if (family.code !== "WoodTX") dimensions.pitch = pitch;
+        return {sizes, size:key, lengths:family.lengths[key], length:value, dimensions};
+      }
+      return {catalogue, select};
+    }
+    // end readFrameHardware
+
+    let hardware;
+    const hardwareView = (ex,mem) => hardware ??= readFrameHardware(ex,mem);
     function unpackSpr1(bytes){
       const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
       if(bytes.byteLength<28||dv.getUint32(0,true)!==0x31525053)throw Error('Invalid SPR1 spline primitive response');
@@ -36728,12 +36864,9 @@ const {FrameWasmCore,measureClearance}=(()=>{
         }
         return unpackSpr1(bytes);
       },
-      hardwareCatalogue(ex,mem,err,takeBytes){
-        if(cachedHwCat)return cachedHwCat;
-        const h=ex.frame_wasm_hardware_catalog_json();
-        if(!h)throw Error(err());
-        cachedHwCat=JSON.parse(td.decode(takeBytes(h)));
-        return cachedHwCat;
+      hardwareCatalogue(ex,mem){return hardwareView(ex,mem).catalogue;},
+      hardwareSelection(ex,mem,kind,type,size,length,update){
+        return hardwareView(ex,mem).select(kind,type,size,length,update);
       },
       hardwareAutoName(ex,mem,err,alloc,takeBytes,type,params={}){
         const kind=SOLID_KINDS[type];
@@ -36843,10 +36976,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const r=unpackSgo1(bytes);return {delta:r.delta,surface:r.surface};
       },
       extrusionPlanFree(ex,token){return token?ex.frame_wasm_extrusion_plan_free(token>>>0)!==0:false;},
-      normalMapPresets(ex,mem,err,takeBytes){
-        const h=ex.frame_wasm_normal_map_presets_json();if(!h)throw Error(err());
-        return JSON.parse(td.decode(takeBytes(h)));
-      },
       generateNormalMap(ex,mem,err,alloc,takeBytes,rgba,width,height,strength=1,pathHint=''){
         const src=rgba instanceof Uint8Array?rgba:new Uint8Array(rgba.buffer,rgba.byteOffset,rgba.byteLength);
         const pb=pathHint?te.encode(String(pathHint)):null,pImg=alloc(src),pPath=pb&&pb.byteLength?alloc(pb):0;
@@ -37516,7 +37645,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
       },
       splinePrimitive(type,params,applyOffset=false){wPrimitives++;return sp.splinePrimitive(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
       paramSolidCage(type,params,applyOffset=false){wPrimitives++;return sp.paramSolidCage(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
-      hardwareCatalogue(){return sp.hardwareCatalogue(ex,mem,err,takeBytes);},
+      hardwareCatalogue(){return sp.hardwareCatalogue(ex,mem);},
+      hardwareSelection(kind,type,size,length,update){return sp.hardwareSelection(ex,mem,kind,type,size,length,update);},
       hardwareAutoName(type,params){return sp.hardwareAutoName(ex,mem,err,alloc,takeBytes,type,params);},
       resolveCage(data,previous=null){wResolves++;return sp.resolveCage(ex,mem,err,alloc,takeBytes,data,previous);},
       translatedRingCells(data){wResolves++;return sp.translatedRingCells(ex,mem,err,alloc,takeBytes,data);},
@@ -38006,7 +38136,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       compileMs=+(performance.now()-t0).toFixed(2);loadError=null;
       FrameHash.attachWasm(hashBridge);
       globalThis.FrameSpline?.attachWasm?.(api);
-      const hwCat=spHelpers.hardwareCatalogue(ex,mem,lastErr,takeBytes);
+      const hwCat=spHelpers.hardwareCatalogue(ex,mem);
       if(typeof boltLabels==='object'&&boltLabels)Object.assign(boltLabels,hwCat.boltLabels);
       if(typeof carPaintPresets==='object'&&carPaintPresets)Object.assign(carPaintPresets,hwCat.carPaintPresets);
       if(typeof definitions==='object'&&definitions){
@@ -38015,7 +38145,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         if(definitions.bolt?.[2])definitions.bolt[2].type=Object.values(hwCat.boltLabels);
         if(definitions.car?.[2])definitions.car[2]['color preset']=Object.keys(hwCat.carPaintPresets);
       }
-      const nmPresets=spHelpers.normalMapPresets(ex,mem,lastErr,takeBytes);
+      const nmPresets=api.normalMapPresets();
       if(typeof FrameNormalMaps==='object'&&FrameNormalMaps?.setPresets)FrameNormalMaps.setPresets(nmPresets);
       if(typeof definitions==='object'&&definitions){
         const fieldOpts=api.nativeFieldOptions();
@@ -39145,7 +39275,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }finally{ex.frame_wasm_free(ptr);}
     },
     compiledModule:()=>compiled,
-    workerRuntimeSource:(kind='')=>createWorkerWasmRuntime.toString()+(kind==='bvh'?';'+buildWasmBLAS.toString():''),
+    workerRuntimeSource:(kind='')=>createWorkerWasmRuntime.toString()+(kind==='bvh'?';'+buildWasmBLAS.toString():kind==='mesh'?';'+readFrameParsedMesh.toString():''),
     splineWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createSplineWasmHelpers.toString()+';'+createWorkerSplineBridge.toString(),
     booleanWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createWasmAffineTransform.toString(),
     polygonWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+runWasmPolygonKernel.toString(),
@@ -39987,21 +40117,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         else if(format==='stl')h=ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);
         else throw Error('Unsupported mesh format: '+format);
         if(!h)throw Error(lastErr());
-        const hp=ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error('Invalid WASM parsed mesh header');
-        const d=new DataView(mem.buffer);
-        const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);
-        const res={
-          vertices:vp&&vc?new Float32Array(mem.buffer,vp,vc*3).slice():new Float32Array(0),
-          indices:ip&&tc?new Uint32Array(mem.buffer,ip,tc*3).slice():new Uint32Array(0),
-          vertexCount:vc,triangleCount:tc,nativeExact:true
-        };
-        if(format==='stl')res.backend=mp&&ml?td.decode(new Uint8Array(mem.buffer,mp,ml)):'wasm-core';
-        else if(format==='obj'){
-          res.uv=up&&tc?new Float32Array(mem.buffer,up,tc*6).slice():null;
-          const meta=mp&&ml?JSON.parse(td.decode(new Uint8Array(mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};
-          res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];
-        }
-        return res;
+        return readFrameParsedMesh(mem.buffer,ex.frame_wasm_parsed_mesh_header(h),format);
       }finally{if(h)ex.frame_wasm_parsed_mesh_free(h);ex.frame_wasm_free(p);}
     },
     boolean(meshA,meshB,op=1,creaseAngleDeg=44){
@@ -40046,13 +40162,14 @@ const {FrameWasmCore,measureClearance}=(()=>{
     },
     splinePrimitive(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.splinePrimitive(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
     splineFontControlBytes(){requireReady();return takeBytes(ex.frame_wasm_spline_font_control_bytes());},
-    hardwareCatalogue(){requireReady();return spHelpers.hardwareCatalogue(ex,mem,lastErr,takeBytes);},
+    hardwareCatalogue(){requireReady();return spHelpers.hardwareCatalogue(ex,mem);},
+    hardwareSelection(kind,type,size,length,update){requireReady();return spHelpers.hardwareSelection(ex,mem,kind,type,size,length,update);},
     hardwareAutoName(type,params){requireReady();return spHelpers.hardwareAutoName(ex,mem,lastErr,allocCopy,takeBytes,type,params);},
     affineTransform(positions,matrix,doubles=true,destination=null,destinationOffset=0){requireReady();mainAffine??=createWasmAffineTransform({ex,mem,err:lastErr});return mainAffine(positions,matrix,doubles,destination,destinationOffset);},
     paramSolidCage(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.paramSolidCage(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
     resolveCage(data,previous=null){requireReady();stats.cageResolves++;return spHelpers.resolveCage(ex,mem,lastErr,allocCopy,takeBytes,data,previous);},
     translatedRingCells(data){requireReady();stats.cageResolves++;return spHelpers.translatedRingCells(ex,mem,lastErr,allocCopy,takeBytes,data);},
-    normalMapPresets(){requireReady();return spHelpers.normalMapPresets(ex,mem,lastErr,takeBytes);},
+    normalMapPresets(){requireReady();return readFramePresets(mem.buffer,ex.frame_wasm_normal_map_presets_v1());},
     generateNormalMap(rgba,width,height,strength=1,pathHint=''){requireReady();stats.normalMapOps++;return spHelpers.generateNormalMap(ex,mem,lastErr,allocCopy,takeBytes,rgba,width,height,strength,pathHint);},
     splineLineCut(data,options={}){requireReady();stats.splineLineCuts++;return spHelpers.splineLineCut(ex,mem,lastErr,allocCopy,takeBytes,data,options);},
     splineBevel(args={}){requireReady();stats.splineBevels++;return spHelpers.splineBevel(ex,mem,lastErr,allocCopy,takeBytes,args);},
@@ -40531,10 +40648,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
       return {status,failedIndex:dv.getUint32(failPtr,true)>>>0};
     },
     nativeFieldOptions(){
-      requireReady();stats.pureAnimOps++;
-      const h=ex.frame_wasm_field_native_options_v1()>>>0;
-      if(!h)throw Error('nativeFieldOptions failed');
-      return JSON.parse(td.decode(takeBytes(h)));
+      requireReady();
+      return readFrameFieldOptions(mem.buffer,ex.frame_wasm_field_native_options_v2());
     },
     authorValidate(mode,bytes){
       const n=packAuthorBytes(bytes);
@@ -63101,8 +63216,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const wasmMod=FrameWasmCore.compiledModule();
       if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
       const url=parseInWorker._wasmUrl??=URL.createObjectURL(new Blob([
-        FrameWasmCore.workerRuntimeSource(),
-        ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else if(kind==="step")h=rt.ex.frame_wasm_parse_step(p,u8.byteLength>>>0);else if(kind==="gltf"){const eu=extra?.extBuf?new Uint8Array(extra.extBuf):null;pn=eu&&eu.byteLength?rt.alloc(eu):0;h=rt.ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pn,eu?(eu.byteLength>>>0):0,extra?.units??1000,extra?.allowSkeletonOnly?1:0);}else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const hp=rt.ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error("Invalid WASM parsed mesh header");const d=new DataView(rt.mem.buffer);const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);const vertices=vp&&vc?new Float32Array(rt.mem.buffer,vp,vc*3).slice():new Float32Array(0);const indices=ip&&tc?new Uint32Array(rt.mem.buffer,ip,tc*3).slice():new Uint32Array(0);const res={vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true};const tr=[vertices.buffer,indices.buffer];if(kind==="stl")res.backend="wasm-core";else if(kind==="obj"){const uv=up&&tc?new Float32Array(rt.mem.buffer,up,tc*6).slice():null;res.uv=uv;if(uv)tr.push(uv.buffer);const meta=mp&&ml?JSON.parse(rt.td.decode(new Uint8Array(rt.mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];}postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
+        FrameWasmCore.workerRuntimeSource('mesh'),
+        ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else if(kind==="step")h=rt.ex.frame_wasm_parse_step(p,u8.byteLength>>>0);else if(kind==="gltf"){const eu=extra?.extBuf?new Uint8Array(extra.extBuf):null;pn=eu&&eu.byteLength?rt.alloc(eu):0;h=rt.ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pn,eu?(eu.byteLength>>>0):0,extra?.units??1000,extra?.allowSkeletonOnly?1:0);}else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const res=readFrameParsedMesh(rt.mem.buffer,rt.ex.frame_wasm_parsed_mesh_header(h),kind),tr=[res.vertices.buffer,res.indices.buffer];if(res.uv)tr.push(res.uv.buffer);postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
       ],{type:'text/javascript'}));
       const worker=new Worker(url);
       try{

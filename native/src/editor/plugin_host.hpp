@@ -53,11 +53,6 @@ public:
     PluginManifest*       findMut(const std::string& id);
     const std::vector<PluginManifest>& all() const { return plugins_; }
 
-    CommandResult invokeCommand(const std::string& pluginId,
-                                const std::string& cmdName,
-                                const CommandArgs& args,
-                                CommandBus& bus) const;
-
     std::string serializeListJson(bool enabledOnly = false) const;
     std::string serializeDescribeJson(const std::string& id) const;
 

@@ -197,7 +197,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_field_validate_number_v1
     _frame_wasm_field_response_v1
     _frame_wasm_field_write_preflight_v1
-    _frame_wasm_field_native_options_v1
+    _frame_wasm_field_native_options_v2
     _frame_wasm_author_reference_status_v1
     _frame_wasm_author_validate_v1
     _frame_wasm_author_transform_v1
@@ -301,7 +301,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
-    _frame_wasm_hardware_catalog_json
+    _frame_wasm_hardware_catalog_v1
+    _frame_wasm_hardware_choice_v1
     _frame_wasm_hardware_auto_name
     _frame_wasm_affine_transform
     _frame_wasm_param_solid_cage
@@ -330,7 +331,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_boolean_ray_vote_batch
     _frame_wasm_boolean_ray_leaves_check
     _frame_wasm_boolean_topo_check
-    _frame_wasm_normal_map_presets_json
+    _frame_wasm_normal_map_presets_v1
     _frame_wasm_normal_map_generate
     _frame_wasm_spline_line_cut
     _frame_wasm_spline_bevel

@@ -24,6 +24,7 @@ DECISIONS = {
     'portable patch incident ranges': 'patchIncidence',
     'portable patch edge sampling': 'patchSampling',
     'portable patch control origin': 'patchOrigin',
+    'portable hardware selection': 'hardwareSelection',
     'portable cubic subdivision': 'splineSplit',
     'portable spline copy plan': 'splineCopy',
     'portable projected spline cut': 'splineCut',
@@ -113,6 +114,18 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bg', WEB, 'n.reduce((e,t)=>Math.abs(t-(r||20))', 'Independent bolt length selection and tie order'),
+    ('U3bg', 'native/src/geometry/frame_parametric.cpp', 'std::string hardwareCatalogueJson(', 'Hardware table JSON writer'),
+    ('U3bg', 'native/src/geometry/normal_map_kernel.cpp', 'std::string presetsJson(', 'Normal map preset JSON writer'),
+    ('U3bg', 'native/src/editor/fields_contract.cpp', 'std::string nativeFieldOptionsJson(', 'Field option JSON writer'),
+    ('U3bg', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_native_options_v1(', 'Serialized field definition export'),
+    ('U3bg', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_hardware_catalog_json(', 'Serialized hardware catalogue export'),
+    ('U3bg', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_normal_map_presets_json(', 'Serialized normal map preset export'),
+    ('U3bg', 'native/wasm/wasm_web_accel_api.cpp', 'void appendJsonEscaped(', 'OBJ names and material range JSON'),
+    ('U3bg', 'native/wasm/wasm_boolean_api.cpp', 'std::string buildReportJson(', 'Boolean report JSON assembly'),
+    ('U3bg', 'native/src/editor/frame_ai_views.cpp', 'executeFrameAiJson(request, bus, scene)', 'Plugin command recursive protocol entry'),
+    ('U3bg', 'native/src/editor/frame_ai_views.cpp', 'parseMiniJsonValue(result.message, diagnostic)', 'Plugin handler reply reparse'),
+    ('U3bg', 'native/src/editor/plugin_host.cpp', 'CommandResult PluginHost::invokeCommand(', 'Duplicate native plugin command path'),
     ('U3bf', WEB, 'const editorOperations=', 'Independent Web operation ID subset'),
     ('U3bf', WEB, 'const commandInputs=', 'Second Web input registry'),
     ('U3bf', WEB, 'const editorCommands=', 'Independent browser command metadata'),

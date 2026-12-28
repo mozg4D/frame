@@ -5,7 +5,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
+#include <cstddef>
+#include <type_traits>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -42,7 +43,6 @@ struct BooleanSessionSlot {
 
 struct BooleanResultSlot {
     BooleanResult result;
-    std::string reportJson;
     WasmBooleanResultHeader header{};
 };
 
@@ -91,103 +91,50 @@ bool decodeParts(const WasmBooleanPartDesc* descs, uint32_t count, std::vector<R
     return true;
 }
 
-std::string fmtNum(f64 v) {
-    if (!std::isfinite(v)) return "0";
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.17g", v);
-    return std::string(buf);
-}
-
-std::string buildReportJson(const BooleanResult& res) {
-    const auto& r = res.report;
-    std::string s;
-    s.reserve(1024);
-    s += "{\"backend\":\"";
-    s += r.usedGpuFilter ? "webgpu-grid-cpu" : "frame-wasm-r6";
-    s += "\"";
-    if (r.usedGpuFilter) {
-        s += ",\"gpuFilter\":{\"inputTriangles\":" + std::to_string(r.gpuInputTriangles) +
-             ",\"candidateTriangles\":" + std::to_string(r.gpuCandidateTriangles) +
-             ",\"readbackBytes\":" + std::to_string(r.gpuReadbackBytes) +
-             ",\"milliseconds\":" + fmtNum(r.gpuFilterMs) + "}";
-    }
-    s += ",\"crossingSeamVertices\":" + std::to_string(r.crossingSeamVertices);
-    s += ",\"splitFailure\":null";
-    s += ",\"topologyValid\":" + std::string(r.topologyValid ? "true" : "false");
-    s += ",\"ambiguous\":" + std::string(r.ambiguous ? "true" : "false");
-    s += ",\"grid\":" + std::to_string(r.grid);
-    s += ",\"pairClass\":" + (r.pairClass >= 0 ? std::to_string(r.pairClass) : std::string("null"));
-    s += ",\"rasterMode\":" + (r.rasterMode >= 0 ? std::to_string(r.rasterMode) : std::string("null"));
-    s += ",\"p32\":" + std::string(r.p32 ? "true" : "false");
-    s += ",\"uniquePairs\":" + std::to_string(r.uniquePairs);
-    s += ",\"aabbPairs\":" + std::to_string(r.aabbPairs);
-    s += ",\"facePairs\":" + std::to_string(r.facePairs);
-    s += ",\"exactPairs\":" + std::to_string(r.exactPairs);
-    s += ",\"segmentHits\":" + std::to_string(r.segmentHits);
-    s += ",\"coplanarPairs\":" + std::to_string(r.coplanarPairs);
-    s += ",\"coplanarSuppressed\":" + std::to_string(r.coplanarSuppressed);
-    s += ",\"cutFaces\":" + std::to_string(r.cutFaces);
-    s += ",\"bandPieces\":" + std::to_string(r.bandPieces);
-    s += ",\"classifierQueries\":" + std::to_string(r.classifierQueries);
-    s += ",\"twoSidedPieces\":" + std::to_string(r.twoSidedPieces);
-    s += ",\"boundaryA\":" + std::to_string(r.preflightA.boundaryEdges);
-    s += ",\"boundaryB\":" + std::to_string(r.preflightB.boundaryEdges);
-    s += ",\"nonmanifoldA\":" + std::to_string(r.preflightA.nonManifoldEdges);
-    s += ",\"nonmanifoldB\":" + std::to_string(r.preflightB.nonManifoldEdges);
-    s += ",\"windingRepairsA\":" + std::to_string(r.preflightA.windingRepairs);
-    s += ",\"windingRepairsB\":" + std::to_string(r.preflightB.windingRepairs);
-    s += ",\"windingConflictsA\":" + std::to_string(r.preflightA.windingConflicts);
-    s += ",\"windingConflictsB\":" + std::to_string(r.preflightB.windingConflicts);
-    s += ",\"nestAmbA\":" + std::to_string(r.preflightA.shellNestingAmbiguous);
-    s += ",\"nestAmbB\":" + std::to_string(r.preflightB.shellNestingAmbiguous);
-    s += ",\"droppedDegenerateA\":" + std::to_string(r.preflightA.droppedDegenerate);
-    s += ",\"droppedDegenerateB\":" + std::to_string(r.preflightB.droppedDegenerate);
-    s += ",\"droppedDuplicateA\":" + std::to_string(r.preflightA.droppedDuplicate);
-    s += ",\"droppedDuplicateB\":" + std::to_string(r.preflightB.droppedDuplicate);
-    s += ",\"qualityA\":" + std::to_string(r.preflightA.quality);
-    s += ",\"qualityB\":" + std::to_string(r.preflightB.quality);
-    s += ",\"preflightMs\":" + fmtNum(r.preflightMs);
-    s += ",\"preparationWorkers\":" + std::to_string(r.preparationWorkers);
-    s += ",\"patchCacheMs\":" + fmtNum(r.patchCacheMs);
-    s += ",\"discoveryMs\":" + fmtNum(r.discoveryMs);
-    s += ",\"backendMs\":" + fmtNum(r.backendMs);
-    s += ",\"compactMs\":0";
-    s += ",\"totalMs\":" + fmtNum(r.totalMs);
-    s += ",\"canonicalizeMs\":" + fmtNum(r.canonicalizeMs);
-    s += ",\"classifyMs\":" + fmtNum(r.classifyMs);
-    s += ",\"splitMs\":" + fmtNum(r.splitMs);
-    s += ",\"bandGraphMs\":" + fmtNum(r.bandGraphMs);
-    s += ",\"assemblyMs\":" + fmtNum(r.assemblyMs);
-    s += ",\"orientationWarnings\":" + std::to_string(r.orientationWarnings);
-    s += ",\"newDefectCount\":" + std::to_string(r.newDefectCount);
-    s += ",\"inheritedDefects\":" + std::to_string(r.inheritedDefects);
-    s += ",\"disjointBounds\":" + std::string(r.disjointBounds ? "true" : "false");
-    s += ",\"postprocessMilliseconds\":" + fmtNum(r.postprocessMs);
-    s += ",\"transferTrusted\":" + std::string(r.transferTrusted ? "true" : "false");
-    s += ",\"trusted\":" + std::string(r.trusted ? "true" : "false");
-    s += ",\"watertight\":" + std::string(r.watertight ? "true" : "false");
-    s += ",\"empty\":" + std::string(r.empty ? "true" : "false");
-    s += ",\"postTransfer\":{\"vertices\":" + std::to_string(res.positions.size() / 3) +
-         ",\"triangles\":" + std::to_string(res.indices.size() / 3) +
-         ",\"weldedVertices\":" + std::to_string(r.postTransfer.weldedVertices) +
-         ",\"tolerance\":" + fmtNum(r.postTransfer.tolerance) +
-         ",\"droppedDegenerate\":" + std::to_string(r.postTransfer.droppedDegenerate) +
-         ",\"droppedDuplicate\":" + std::to_string(r.postTransfer.droppedDuplicate) +
-         ",\"conformedEdges\":" + std::to_string(r.postTransfer.conformedEdges) +
-         ",\"boundaryEdges\":" + std::to_string(r.postTransfer.boundaryEdges) +
-         ",\"nonManifoldEdges\":" + std::to_string(r.postTransfer.nonManifoldEdges) +
-         ",\"expectsClosed\":" + std::string(r.expectsClosed ? "true" : "false") +
-         ",\"fastPath\":" + std::string(r.postTransfer.fastPath ? "true" : "false") + "}";
-    if (r.trusted && !res.indices.empty()) {
-        s += ",\"displayEdgeMilliseconds\":" + fmtNum(r.displayEdgeMs);
-    }
-    if (res.hasLocalOrigin) {
-        s += ",\"localOrigin\":[" + fmtNum(res.localOrigin[0]) + "," +
-             fmtNum(res.localOrigin[1]) + "," + fmtNum(res.localOrigin[2]) + "]";
-    }
-    s += "}";
-    return s;
-}
+// Byte offsets into the live report. No vectors or allocator state cross this interface.
+// Keep the order in sync with readFrameBooleanResult in the module loader.
+static_assert(std::is_standard_layout_v<BooleanReport> && sizeof(BooleanReport) < 65536);
+static_assert(std::is_standard_layout_v<PreparedStats> && std::is_standard_layout_v<FloatCheckResult>);
+constexpr size_t kInputA = offsetof(BooleanReport, preflightA);
+constexpr size_t kInputB = offsetof(BooleanReport, preflightB);
+constexpr size_t kTransfer = offsetof(BooleanReport, postTransfer);
+constexpr uint16_t kReportOffsets[] = {
+    /*  0 */ offsetof(BooleanReport, usedGpuFilter), offsetof(BooleanReport, gpuInputTriangles),
+    /*  2 */ offsetof(BooleanReport, gpuCandidateTriangles), offsetof(BooleanReport, gpuReadbackBytes),
+    /*  4 */ offsetof(BooleanReport, gpuFilterMs), offsetof(BooleanReport, crossingSeamVertices),
+    /*  6 */ offsetof(BooleanReport, topologyValid), offsetof(BooleanReport, ambiguous),
+    /*  8 */ offsetof(BooleanReport, grid), offsetof(BooleanReport, pairClass),
+    /* 10 */ offsetof(BooleanReport, rasterMode), offsetof(BooleanReport, p32),
+    /* 12 */ offsetof(BooleanReport, uniquePairs), offsetof(BooleanReport, aabbPairs),
+    /* 14 */ offsetof(BooleanReport, facePairs), offsetof(BooleanReport, exactPairs),
+    /* 16 */ offsetof(BooleanReport, segmentHits), offsetof(BooleanReport, coplanarPairs),
+    /* 18 */ offsetof(BooleanReport, coplanarSuppressed), offsetof(BooleanReport, cutFaces),
+    /* 20 */ offsetof(BooleanReport, bandPieces), offsetof(BooleanReport, classifierQueries),
+    /* 22 */ offsetof(BooleanReport, twoSidedPieces), kInputA + offsetof(PreparedStats, boundaryEdges),
+    /* 24 */ kInputB + offsetof(PreparedStats, boundaryEdges), kInputA + offsetof(PreparedStats, nonManifoldEdges),
+    /* 26 */ kInputB + offsetof(PreparedStats, nonManifoldEdges), kInputA + offsetof(PreparedStats, windingRepairs),
+    /* 28 */ kInputB + offsetof(PreparedStats, windingRepairs), kInputA + offsetof(PreparedStats, windingConflicts),
+    /* 30 */ kInputB + offsetof(PreparedStats, windingConflicts), kInputA + offsetof(PreparedStats, shellNestingAmbiguous),
+    /* 32 */ kInputB + offsetof(PreparedStats, shellNestingAmbiguous), kInputA + offsetof(PreparedStats, droppedDegenerate),
+    /* 34 */ kInputB + offsetof(PreparedStats, droppedDegenerate), kInputA + offsetof(PreparedStats, droppedDuplicate),
+    /* 36 */ kInputB + offsetof(PreparedStats, droppedDuplicate), kInputA + offsetof(PreparedStats, quality),
+    /* 38 */ kInputB + offsetof(PreparedStats, quality), offsetof(BooleanReport, preflightMs),
+    /* 40 */ offsetof(BooleanReport, preparationWorkers), offsetof(BooleanReport, patchCacheMs),
+    /* 42 */ offsetof(BooleanReport, discoveryMs), offsetof(BooleanReport, backendMs),
+    /* 44 */ offsetof(BooleanReport, totalMs), offsetof(BooleanReport, canonicalizeMs),
+    /* 46 */ offsetof(BooleanReport, classifyMs), offsetof(BooleanReport, splitMs),
+    /* 48 */ offsetof(BooleanReport, bandGraphMs), offsetof(BooleanReport, assemblyMs),
+    /* 50 */ offsetof(BooleanReport, orientationWarnings), offsetof(BooleanReport, newDefectCount),
+    /* 52 */ offsetof(BooleanReport, inheritedDefects), offsetof(BooleanReport, disjointBounds),
+    /* 54 */ offsetof(BooleanReport, postprocessMs), offsetof(BooleanReport, transferTrusted),
+    /* 56 */ offsetof(BooleanReport, trusted), offsetof(BooleanReport, watertight),
+    /* 58 */ offsetof(BooleanReport, empty), kTransfer + offsetof(FloatCheckResult, weldedVertices),
+    /* 60 */ kTransfer + offsetof(FloatCheckResult, tolerance), kTransfer + offsetof(FloatCheckResult, droppedDegenerate),
+    /* 62 */ kTransfer + offsetof(FloatCheckResult, droppedDuplicate), kTransfer + offsetof(FloatCheckResult, conformedEdges),
+    /* 64 */ kTransfer + offsetof(FloatCheckResult, boundaryEdges), kTransfer + offsetof(FloatCheckResult, nonManifoldEdges),
+    /* 66 */ offsetof(BooleanReport, expectsClosed), kTransfer + offsetof(FloatCheckResult, fastPath),
+    /* 68 */ offsetof(BooleanReport, displayEdgeMs),
+};
 
 template <typename T>
 void appendPod(std::vector<uint8_t>& out, const T& v) {
@@ -350,7 +297,6 @@ uint32_t finishBooleanWasmImpl(
         return 0u;
     }
 
-    resSlot->reportJson = buildReportJson(resSlot->result);
     auto& h = resSlot->header;
     const auto& r = resSlot->result;
     h.rc = r.rc;
@@ -366,8 +312,9 @@ uint32_t finishBooleanWasmImpl(
     h.seamPosPtr = r.seamPositions.empty() ? 0u : ptrToU32(r.seamPositions.data());
     h.seamIdxPtr = r.seamIndices.empty() ? 0u : ptrToU32(r.seamIndices.data());
     h.displayEdgesPtr = r.displayEdges.empty() ? 0u : ptrToU32(r.displayEdges.data());
-    h.reportJsonPtr = resSlot->reportJson.empty() ? 0u : ptrToU32(resSlot->reportJson.data());
-    h.reportJsonLen = static_cast<u32>(resSlot->reportJson.size());
+    h.reportPtr = ptrToU32(&r.report);
+    h.reportOffsetsPtr = ptrToU32(kReportOffsets);
+    h.localOriginPtr = r.hasLocalOrigin ? ptrToU32(r.localOrigin.data()) : 0u;
 
     const uint32_t handle = gNextBoolHandle++;
     gResults.emplace(handle, std::move(resSlot));

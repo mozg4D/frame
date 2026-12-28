@@ -182,7 +182,13 @@ FieldStatus validateResponse(size_t bytes, size_t values, size_t depth);
 const char* statusErrorCode(FieldStatus status);
 const char* statusErrorMessage(FieldStatus status);
 
-// JSON representation of built-in `definitions[type][3]` options for WASM startup sync.
-std::string nativeFieldOptionsJson();
+// Static catalogue strings and a borrow of the original definition.
+struct NativeFieldOption {
+    const char* type;
+    const char* key;
+    const char* unit;
+    const NativeParamSpec* spec;
+};
+std::span<const NativeFieldOption> nativeFieldOptions();
 
 } // namespace frame::editor::fields

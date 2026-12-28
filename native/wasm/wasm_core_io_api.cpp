@@ -649,10 +649,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsP
     return static_cast<uint32_t>(status);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_field_native_options_v1() {
-    const std::string json = editor::fields::nativeFieldOptionsJson();
-    std::vector<uint8_t> bytes(json.begin(), json.end());
-    return storeBytesResult(std::move(bytes));
+FRAME_WASM_EXPORT const uint32_t* frame_wasm_field_native_options_v2() {
+    using namespace editor::fields;
+    static_assert(sizeof(NativeFieldOption) == 16 && offsetof(NativeParamSpec, flags) == 18 &&
+                  offsetof(NativeParamSpec, minVal) == 24 && offsetof(NativeParamSpec, maxVal) == 32);
+    static_assert(kFieldHasMin == 1 && kFieldHasMax == 2 && kFieldIsInteger == 4 && kFieldReadWrite == 16);
+    const auto rows = nativeFieldOptions();
+    static const uint32_t view[]{static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rows.data())),
+                                 static_cast<uint32_t>(rows.size())};
+    return view;
 }
 
 // Only presence facts cross this boundary. No owner strings or document
