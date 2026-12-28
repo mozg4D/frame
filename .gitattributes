@@ -1,453 +1,63 @@
-# Keep runtime validation hashes identical in Git and Windows working copies.
-index.html text eol=lf
-Frame.html -text -diff
-tools/standalone-editor.mjs text eol=lf
-tools/build-unite.mjs text eol=lf
-tools/unite-kernel.cpp text eol=lf
-tools/unite-surface.h text eol=lf
-tools/unite-contour.h text eol=lf
-tools/unite-field.h text eol=lf
-tools/unite-quality.h text eol=lf
-tools/unite-regions.h text eol=lf
-tests/unite-generator.mjs text eol=lf
-tests/unite-deviation.mjs text eol=lf
-tests/unite-regions.mjs text eol=lf
-tools/unite-planes.h text eol=lf
-tools/unite-perimeter.h text eol=lf
-tools/unite-field-outlines.h text eol=lf
-tools/unite-rims.h text eol=lf
-tools/unite-box-outlines.h text eol=lf
-tools/unite-facets.h text eol=lf
-tools/vendor/earcut/earcut.hpp text eol=lf
-tools/vendor/earcut/LICENSE text eol=lf
-tests/unite-facets.mjs text eol=lf
-tests/boolean-patch-feedback.mjs text eol=lf
-tests/boolean-isoparms.mjs text eol=lf
-tests/boolean-gpu-grid.mjs text eol=lf
-tests/boolean-kernel.mjs text eol=lf
-tests/boolean-threading.mjs text eol=lf
-tests/engineering.mjs text eol=lf
-tests/surface-recognition.mjs text eol=lf
-tests/step-import.mjs text eol=lf
-tests/hash-best-effort-browser.mjs text eol=lf
-tests/quad-patch-materials-browser.mjs text eol=lf
-tests/scene-field-writes-browser.mjs text eol=lf
-tests/surface-wire-pan-browser.mjs text eol=lf
-tests/scenes/boolean-meltus8.hash -text -diff
-tests/navigation-dropdown-feedback.mjs text eol=lf
-plugins/3d-printer/plugin.js -text whitespace=cr-at-eol
-plugins/3d-printer/icon.svg -text
-plugins/atomic/plugin.js text eol=lf
-# Preserve upstream geometry samples byte-for-byte for their recorded SHA-256.
-tests/scenes/obj-import/*.obj -text -diff
-tests/scenes/ply/*.ply -text -diff
-tests/scenes/print-formats/**/*.vtk -text -diff
-tests/scenes/print-formats/**/*.3mf -text -diff
-tests/scenes/step/*.step -text -diff
-tests/scenes/step/*.stp -text -diff
-tests/scenes/svg/*.svg -text -diff
-tests/scenes/dxf/*.dxf -text -diff
-tests/scenes/dxf.dxf -text -diff
-
-# User regression model and portable shared scene retain their original bytes.
-tests/scenes/sk30.stp -text -diff
-tests/scenes/selection-shading.hash -text -diff
-
-tests/scenes/october25-polygons.hash -text -diff
-tests/scenes/ведьма.obj filter=lfs diff=lfs merge=lfs -text
-
-# Keep Mill source evidence stable across Windows checkouts.
-plugins/mill/plugin.js text eol=lf
-plugins/mill/icon.svg -text whitespace=cr-at-eol
-
-# Keep deployed shell and plugin manifests byte-identical to validation reports.
-frame-sw.js text eol=lf
-plugins/index.json text eol=lf
-plugins/**/plugin.json text eol=lf
-
-# Keep popup/core runtime bytes identical in Git, Windows and release checks.
-viewport.html text eol=lf
-documentation.html text eol=lf
-core/*.mjs text eol=lf
-
-plugins/structural/** text eol=lf
-
-plugins/circuit/** text eol=lf
-
-plugins/cfd/** text eol=lf
-
-# Exact current-baseline text bytes on Windows and fresh clones; no scene/binary rules.
+# Runtime and development tools
 .gitattributes text eol=lf
-core/documentation-geometry.mjs text eol=lf
-core/documentation-window.mjs text eol=lf
+.gitignore text eol=lf
+AGENTS.md text eol=lf
+frame-icon.svg text eol=lf
 frame-sw.js text eol=lf
 index.html text eol=lf
-package.json text eol=lf
-plugins/index.json text eol=lf
-plugins/thermal/plugin.js text eol=lf
-plugins/thermal/plugin.json text eol=lf
-plugins/thermal/tests/authoring-browser.mjs text eol=lf
-plugins/thermal/tests/browser-gate-contract.mjs text eol=lf
-plugins/thermal/tests/fan-ui.mjs text eol=lf
-plugins/thermal/tests/native-history-contract.mjs text eol=lf
-plugins/thermal/tests/native-probe.mjs text eol=lf
-plugins/thermal/tests/native-selection.mjs text eol=lf
-plugins/thermal/tests/navigation-browser.mjs text eol=lf
-plugins/thermal/tests/opaque-authoring.mjs text eol=lf
-tests/README.md text eol=lf
-tests/camera-antialias.mjs text eol=lf
-tests/help-f1-state.mjs text eol=lf
-tests/scene-authoring-startup.mjs text eol=lf
-tests/scene-control-data-browser.mjs text eol=lf
-tests/scene-control-data-review.mjs text eol=lf
-tests/scene-control-data.mjs text eol=lf
-tests/scene-data-docs-barrier.mjs text eol=lf
-tests/scene-data-runtime.mjs text eol=lf
-tests/scene-field-writes.mjs text eol=lf
-tests/scene-parameters.mjs text eol=lf
-tests/scene-program-browser.mjs text eol=lf
-tests/scene-program-plans.mjs text eol=lf
-tests/scene-program-runtime.mjs text eol=lf
-tests/scene-reservations.mjs text eol=lf
-tests/scene-startup-diagnostics.mjs text eol=lf
-tests/selection-gizmo-browser.mjs text eol=lf
-tests/selection-gizmo-state.mjs text eol=lf
-tools/browser.mjs text eol=lf
-viewport.html text eol=lf
-
-frame-icon-v4.svg text eol=lf
-
 manifest.webmanifest text eol=lf
-
-plugins/atomic/icon.svg text eol=lf
-
-plugins/thermal/icon.svg text eol=lf
-
-tests/viewport-pointer-priority.mjs text eol=lf
-
-tests/plugin-overlay-refresh.mjs text eol=lf
-
-tests/native-file-completion.mjs text eol=lf
-
-tests/october23-feedback.mjs text eol=lf
-
-tests/october23-picker-fixture.mjs text eol=lf
-
-tests/file-controls.mjs text eol=lf
-
-tests/pwa.mjs text eol=lf
-
-plugins/magneto/** text eol=lf
-tests/plugin-tag-fields.mjs text eol=lf
-tests/plugin-tag-fields-browser.mjs text eol=lf
-
-tests/fixture-transform.mjs text eol=lf
-
-tests/authoring-stamp.mjs text eol=lf
-tests/authoring-stamp-browser.mjs text eol=lf
-AGENTS.md text eol=lf
-experiments/thermal/NATIVE-INPUTS.md text eol=lf
-experiments/thermal/native-inputs.js text eol=lf
-experiments/thermal/tests/native-input-fixture.mjs text eol=lf
-experiments/thermal/tests/native-inputs-browser.mjs text eol=lf
-experiments/thermal/tests/native-inputs.mjs text eol=lf
-tests/run.mjs text eol=lf
-tests/pointer-lock.mjs text eol=lf
-tests/pointer-return.mjs text eol=lf
-
-plugins/cut/** text eol=lf
-
-plugins/optics/** text eol=lf
-experiments/optics/** text eol=lf
-
-plugins/rf/** text eol=lf
-experiments/structural-pcg/** text eol=lf
-experiments/magneto-reference/** text eol=lf
-experiments/thermal/material-properties.js text eol=lf
-experiments/thermal/MATERIAL-PROPERTIES.md text eol=lf
-experiments/thermal/tests/material-properties.mjs text eol=lf
-plugins/circuit/plugin.js text eol=lf
-tests/spline-display-samples*.mjs text eol=lf
-
-experiments/structural-load/** text eol=lf
-experiments/thermal/material-storage.js text eol=lf
-experiments/thermal/MATERIAL-STORAGE.md text eol=lf
-experiments/thermal/tests/material-storage.mjs text eol=lf
-experiments/thermal/*.js text eol=lf
-tests/creation-sanity*.mjs text eol=lf
-tests/hardware-catalogue.mjs text eol=lf
-tests/hardware-length-reference.json text eol=lf
-tests/october24-library.mjs text eol=lf
-tools/extract-hardware-pdf.py text eol=lf
-tests/hand-workflow.mjs text eol=lf
-
-tests/camera-view*.mjs text eol=lf
-
-tests/hash-parent-membership.mjs text eol=lf
-
-tests/morph-input-settlement.mjs text eol=lf
-
-tests/compact-icon-artwork.mjs text eol=lf
-
-tests/instance-extrude.mjs text eol=lf
-tests/instance-spline-sources.mjs text eol=lf
-tests/file-bridge*.mjs text eol=lf
-tools/file-bridge.mjs text eol=lf
-
-# Keep PWA file access runtime and regression bytes stable across platforms.
-tools/file-host*.mjs text eol=lf
+native/wasm/frame_wasm_loader.mjs text eol=lf
+package.json text eol=lf
 tools/README.md text eol=lf
-tests/file-host*.mjs text eol=lf
-tests/file-permission*.mjs text eol=lf
+tools/browser.mjs text eol=lf
+tools/extract-hardware-pdf.py text eol=lf
+tools/file-bridge.mjs text eol=lf
+tools/file-host*.mjs text eol=lf
+tools/standalone-editor.mjs text eol=lf
 
-# Inline Doc regression sources must match their recorded release bytes.
-tests/documentation-*.mjs text eol=lf
-
-tests/object-enable.mjs text eol=lf
-
-tests/plugin-loading.mjs text eol=lf
-
-tests/test-policy.mjs text eol=lf
-
-# Preserve release source identities across Windows and fresh clones.
-AGENTS.md text eol=lf
-index.html text eol=lf
+# Plugins and manifests
+plugins/**/plugin.json text eol=lf
+plugins/atomic/icon.svg text eol=lf
+plugins/atomic/plugin.js text eol=lf
 plugins/atomic/tests/display-bounds.mjs text eol=lf
-tests/automatic-normal-browser.mjs text eol=lf
-tests/camera-relative-depth.mjs text eol=lf
-tests/camera-shader-order.mjs text eol=lf
+plugins/index.json text eol=lf
+
+# Test sources and reference data
+tests/README.md text eol=lf
+tests/documentation-*.mjs text eol=lf
 tests/features-suite.js text eol=lf
-tests/file-controls.mjs text eol=lf
-tests/file-permission-browser.mjs text eol=lf
-tests/heavy-live.mjs text eol=lf
-tests/instance-polygon-cage.mjs text eol=lf
-tests/mobile-release.mjs text eol=lf
-tests/modeling-feedback.mjs text eol=lf
-tests/november3-feedback.mjs text eol=lf
-tests/october23-feedback.mjs text eol=lf
-tests/october24-interaction.mjs text eol=lf
-tests/october25-feedback.mjs text eol=lf
-tests/plugin-loading.mjs text eol=lf
-tests/replica-feedback.mjs text eol=lf
-tests/run.mjs text eol=lf
-tests/syntax.mjs text eol=lf
-tests/texture-dnd-source-contract.json text eol=lf
-tests/texture-dnd-source-contract.mjs text eol=lf
-tests/texture-history-fixture.mjs text eol=lf
-tests/texture-slot-drag-browser.mjs text eol=lf
-tests/view-live.mjs text eol=lf
-frame-icon.svg text eol=lf
-tests/animation-transaction-browser.mjs text eol=lf
-tests/animation-transaction.mjs text eol=lf
-tests/camera-animation-navigation.mjs text eol=lf
-tests/camera-hash-coordinates.mjs text eol=lf
-tests/corner-screenshot-contract.mjs text eol=lf
-tests/corner-screenshot-evidence.mjs text eol=lf
-tests/diagnostic-pixels-contract.mjs text eol=lf
-tests/diagnostic-pixels.mjs text eol=lf
 tests/fixtures/animation-contract-negative.json text eol=lf
 tests/fixtures/icon-main-42f64a46.json text eol=lf
-tests/gizmo-query-work.mjs text eol=lf
-tests/icon-raster-contract.mjs text eol=lf
-tests/motion-path-perspective.mjs text eol=lf
-tests/numeric-display-browser.mjs text eol=lf
-tests/numeric-display.mjs text eol=lf
-tests/object-marquee-browser.mjs text eol=lf
-tests/object-marquee-heavy.mjs text eol=lf
-tests/object-marquee.mjs text eol=lf
-tests/performance-heavy.mjs text eol=lf
-tests/perspective-clipping-browser.mjs text eol=lf
-tests/perspective-clipping.mjs text eol=lf
-tests/plugin-icon-alignment.mjs text eol=lf
-tests/popup-packaging.mjs text eol=lf
-tests/scene-create-name-browser.mjs text eol=lf
-tests/scene-create-name.mjs text eol=lf
-tests/selection-bounds-flash-browser.mjs text eol=lf
-tests/selection-bounds-flash.mjs text eol=lf
-tests/spline-corner-browser.mjs text eol=lf
-tests/spline-corner-evidence-contract.mjs text eol=lf
-tests/spline-depth-browser.mjs text eol=lf
-tests/spline-depth.mjs text eol=lf
-tests/spline-palette-browser.mjs text eol=lf
-tests/spline-palette.mjs text eol=lf
-tests/spline-planar-contracts.mjs text eol=lf
-tests/spline-shader-source-contract.mjs text eol=lf
-tests/texture-slot-drag.mjs text eol=lf
-tests/viewport-connected-browser.mjs text eol=lf
-tests/viewport-connected-routing.mjs text eol=lf
-
-# Keep focused object-picking evidence identical after checkout.
-tests/object-click-selection.mjs text eol=lf
-
-# Native documents are binary addressed records.
-*.hash -text -diff
-
-# Keep the Patch normal regression source identities portable.
-tests/spline-patch-normals.mjs text eol=lf
-.gitignore text eol=lf
-
-# Keep repaired core and Atomic regression sources byte-identical across checkouts.
-tests/component-feedback.mjs text eol=lf
-tests/followup.mjs text eol=lf
+tests/hardware-length-reference.json text eol=lf
 tests/hash-codec-fixture.mjs text eol=lf
-tests/hash-docs-lifecycle.mjs text eol=lf
-tests/hash-native-state-browser.mjs text eol=lf
-tests/import-performance-feedback.mjs text eol=lf
-tests/materials-selection-feedback.mjs text eol=lf
-tests/october24-stock.mjs text eol=lf
-tests/october25-workflow-details.mjs text eol=lf
-tests/october26-editor.mjs text eol=lf
-tests/october26-maps-tools.mjs text eol=lf
-tests/planar-extrude.mjs text eol=lf
-tests/scene-control-native-boundaries.mjs text eol=lf
-tests/scene-control-panel-browser.mjs text eol=lf
-tests/surface-wire-stability-browser.mjs text eol=lf
-tests/viewport-copies.mjs text eol=lf
-tests/viewport-placement-browser.mjs text eol=lf
-tests/viewport-placement.mjs text eol=lf
-tests/viewport-printer-revision.mjs text eol=lf
-tests/current-release-fixture.mjs text eol=lf
-tests/hash-save-streaming.mjs text eol=lf
-tests/plain-polygon-lines-browser.mjs text eol=lf
-tests/polygon-line-mask.mjs text eol=lf
-tests/suite.js text eol=lf
-tests/ai-collaboration*.mjs text eol=lf
-
-# Keep the retained scene regression's current-byte binding portable.
-tests/meltus8-rod.mjs text eol=lf
-tests/extrude-pivot-browser.mjs text eol=lf
-tests/hash-best-effort.mjs text eol=lf
-tests/live-preview-work.mjs text eol=lf
-tests/plugin-references.mjs text eol=lf
-tests/viewport-prompt.mjs text eol=lf
-tests/polygon-line-mask-contract.mjs text eol=lf
-tests/boolean-patch-feedback.mjs text eol=lf
-tests/panel-layout-browser.mjs text eol=lf
-tests/attributes-choice-browser.mjs text eol=lf
-tests/recent-files.mjs text eol=lf
-tests/recent-camera-lines-browser.mjs text eol=lf
-
-# Keep engineering performance regression sources and fixtures byte-identical.
-tests/affine-source-invalidation-browser.mjs text eol=lf
-tests/affine-source-invalidation.mjs text eol=lf
-tests/ai-selection-work.mjs text eol=lf
-tests/baked-cloner-selection.mjs text eol=lf
-tests/cold-construction-pipeline.mjs text eol=lf
-tests/engineering-zoo-readiness.mjs text eol=lf
-tests/hash-address-cache.mjs text eol=lf
-tests/instance-uv-bindings.mjs text eol=lf
-tests/material-binding-cache.mjs text eol=lf
-tests/material-replica-batches-browser.mjs text eol=lf
-tests/material-replica-batches.mjs text eol=lf
-tests/material-thumbnail-cache.mjs text eol=lf
-tests/material-wire-specialization-browser.mjs text eol=lf
-tests/material-wire-specialization.mjs text eol=lf
-tests/native-line-batch-order-browser.mjs text eol=lf
-tests/native-line-batch-order.mjs text eol=lf
-tests/node-lookup.mjs text eol=lf
-tests/performance-engineering-workflows.mjs text eol=lf
-tests/performance-regressions.mjs text eol=lf
-tests/performance-zoo-10k-operations.mjs text eol=lf
-tests/performance-zoo-10k.mjs text eol=lf
-tests/render-bundle-cache-browser.mjs text eol=lf
-tests/render-bundle-cache.mjs text eol=lf
-tests/render-material-frame-cache.mjs text eol=lf
-tests/replica-batch-order.mjs text eol=lf
-tests/replica-source-hierarchy.mjs text eol=lf
+tests/plugin-tag-fields-browser.mjs text eol=lf
+tests/popup-packaging.mjs text eol=lf
+tests/run.mjs text eol=lf
+tests/scene-data-runtime.mjs text eol=lf
 tests/scenes/engineering-zoo-1000.json text eol=lf
 tests/scenes/engineering-zoo-10k.json text eol=lf
 tests/scenes/generate-engineering-zoo.mjs text eol=lf
 tests/scenes/generate-zoo-10k.mjs text eol=lf
 tests/scenes/stress-zoo-1000.json text eol=lf
 tests/scenes/stress-zoo-10k.json text eol=lf
-tests/scoped-replica-sync-browser.mjs text eol=lf
-tests/scoped-replica-sync.mjs text eol=lf
-tests/selected-roots.mjs text eol=lf
-tests/selection-hierarchy-work.mjs text eol=lf
-tests/spline-display-lookup.mjs text eol=lf
-tests/spline-highlight-work.mjs text eol=lf
-tests/spline-record-batch.mjs text eol=lf
-tests/spline-wire-lifecycle-browser.mjs text eol=lf
-tests/spline-wire-lifecycle.mjs text eol=lf
-tests/spline-worker-fanout.mjs text eol=lf
-tests/spline-worker-single-message.mjs text eol=lf
-tests/transform-metadata-work.mjs text eol=lf
-tests/zoo-metadata-work.mjs text eol=lf
-tests/scenes/engineering-zoo-1000.hash -text -diff
-tests/scenes/engineering-zoo-10k.hash -text -diff
-tests/scenes/stress-zoo-1000.hash -text -diff
-tests/scenes/stress-zoo-10k.hash -text -diff
-tests/boolean-signature-work.mjs text eol=lf
-tests/scene-bounds-reduction.mjs text eol=lf
-tests/worker-batch-profiling.mjs text eol=lf
-tests/replica-visibility-work.mjs text eol=lf
-tests/spline-navigation-bounds.mjs text eol=lf
-tests/spline-navigation-bounds-browser.mjs text eol=lf
-tests/mesh-render-group-cache.mjs text eol=lf
-tests/spline-evaluation-session.mjs text eol=lf
-tests/spline-evaluation-session-browser.mjs text eol=lf
-tests/spline-codec-text-cache.mjs text eol=lf
-tests/transform-background-work.mjs text eol=lf
-tests/transform-background-browser.mjs text eol=lf
-tests/hash-identifier-codec.mjs text eol=lf
-tests/spline-live-admission.mjs text eol=lf
-tests/boolean-material-signature.mjs text eol=lf
-tests/cold-construction-groups.mjs text eol=lf
-tests/transform-notification-work.mjs text eol=lf
-tests/cold-construction-token-ownership.mjs text eol=lf
-tests/spline-sample-cache-exact.mjs text eol=lf
-tests/scenes/spline-sample-cache-cages.value -text -diff
-tests/cold-worker-parity-capture.mjs text eol=lf
-tests/spline-codec-copy-browser.mjs text eol=lf
-tests/replica-authoring-index.mjs text eol=lf
-tests/replica-failed-path.mjs text eol=lf
-tests/performance-renderer-factorial.mjs text eol=lf
-tests/replica-failed-path-browser.mjs text eol=lf
-tests/replica-publication.mjs text eol=lf
-tests/replica-publication-browser.mjs text eol=lf
-tests/repeated-cloner-renderer-browser.mjs text eol=lf
-tests/plugin-infrastructure.mjs text eol=lf
-plugins/3d-printer/tests/*.mjs text eol=lf
-tests/symmetry-selection.mjs text eol=lf
-frame-sw.js text eol=lf
-tools/file-bridge.mjs text eol=lf
-tools/file-host.mjs text eol=lf
-tools/file-host-client.mjs text eol=lf
-tests/instance-files-browser.mjs text eol=lf
-tests/project-file-fixture.mjs text eol=lf
-tests/project-files-browser.mjs text eol=lf
-tests/scene-insertion-browser.mjs text eol=lf
-tests/instance-symmetry-copy.mjs text eol=lf
-tests/curvature-prediction-browser.mjs text eol=lf
-tests/curvature-prediction-fixtures.mjs text eol=lf
-tests/curvature-prediction.mjs text eol=lf
-tests/polygon-crease-angle-browser.mjs text eol=lf
-tests/material-interaction.mjs text eol=lf
-tests/modeling-viewport-feedback.mjs text eol=lf
-tests/curvature-native-seams.mjs text eol=lf
-tests/curvature-live-surface-browser.mjs text eol=lf
-tests/curvature-library-angles-browser.mjs text eol=lf
-tests/curvature-single-instance-browser.mjs text eol=lf
-tests/curvature-derived-groups-cpu.mjs text eol=lf
-tests/curvature-derived-groups-browser.mjs text eol=lf
-tests/cloner-copy-capacity-cpu.mjs text eol=lf
-tests/cloner-copy-rollback-cpu.mjs text eol=lf
-tests/cloner-warning-dom.mjs text eol=lf
-tests/cloner-large-counts-browser.mjs text eol=lf
-tests/cloner-dense-paint-browser.mjs text eol=lf
-tests/cloner-warning-browser.mjs text eol=lf
-tests/cloner-device-capacity-browser.mjs text eol=lf
-tests/curvature-ordered-shared-cpu.mjs text eol=lf
-tests/curvature-ordered-shared-browser.mjs text eol=lf
-tests/ai-workflows-browser.mjs text eol=lf
-tests/export-streaming-sha256-cpu.mjs text eol=lf
-tests/hash-object-browser-fixtures.mjs text eol=lf
-tests/hash-object-browser-native.mjs text eol=lf
-tests/hash-save-coalescer-cpu.mjs text eol=lf
-tests/hash-save-coalescer-native.mjs text eol=lf
-tests/hash-physical-record-count.mjs text eol=lf
-tests/hash-streaming-acceleration.mjs text eol=lf
-wasm/*.wasm -text -diff
+tests/suite.js text eol=lf
+tests/syntax.mjs text eol=lf
+tests/test-policy.mjs text eol=lf
 tests/wasm-core-phase1.mjs text eol=lf
-tests/wasm-pwa-browser.mjs text eol=lf
-native/wasm/frame_wasm_loader.mjs text eol=lf
+
+# Binary documents, delivery and reference assets
+*.hash -text -diff
+Frame.html -text -diff
+tests/scenes/dxf.dxf -text -diff
+tests/scenes/dxf/*.dxf -text -diff
+tests/scenes/obj-import/*.obj -text -diff
+tests/scenes/ply/*.ply -text -diff
+tests/scenes/print-formats/**/*.3mf -text -diff
+tests/scenes/print-formats/**/*.vtk -text -diff
+tests/scenes/sk30.stp -text -diff
+tests/scenes/spline-sample-cache-cages.value -text -diff
+tests/scenes/step/*.step -text -diff
+tests/scenes/step/*.stp -text -diff
+tests/scenes/svg/*.svg -text -diff
+tests/scenes/ведьма.obj filter=lfs diff=lfs merge=lfs -text
+wasm/*.wasm -text -diff
