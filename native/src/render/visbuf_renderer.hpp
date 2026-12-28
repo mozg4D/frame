@@ -39,24 +39,6 @@ inline bool isRenderShadingMode(ShadingMode m) {
     return m == ShadingMode::Render || m == ShadingMode::RenderWire || m == ShadingMode::RenderIsoparms;
 }
 
-inline const char* shadingModeName(ShadingMode m) {
-    switch (m) {
-    case ShadingMode::Solid:          return "Solid";
-    case ShadingMode::SolidWire:      return "Solid+Wire";
-    case ShadingMode::Meshlets:       return "Meshlets";
-    case ShadingMode::MotionVectors:  return "Motion";
-    case ShadingMode::Curvature:      return "Curvature";
-    case ShadingMode::Render:         return "Render";
-    case ShadingMode::RenderWire:     return "Render+Wire";
-    case ShadingMode::Wireframe:      return "Wire";
-    case ShadingMode::SolidIsoparms:  return "Solid+Iso";
-    case ShadingMode::IsoparmsOnly:   return "Isoparms";
-    case ShadingMode::RenderIsoparms: return "Render+Iso";
-    case ShadingMode::Off:            return "Off";
-    }
-    return "Solid";
-}
-
 struct PickResultCpu {
     u32   entityRaw     = 0;
     u32   instanceIdx   = kInvalidU32;

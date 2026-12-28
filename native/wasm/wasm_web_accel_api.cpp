@@ -4051,7 +4051,6 @@ struct WireBufReader {
     bool u8v(uint8_t& v) { if (!need(1u)) return false; v = ptr[pos++]; return true; }
     bool u32v(uint32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
     bool i32v(int32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
-    bool f32v(float& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
     bool f64v(double& v) { if (!need(8u)) return false; std::memcpy(&v, ptr + pos, 8u); pos += 8u; return true; }
     bool str(std::string& out) {
         uint32_t n = 0;

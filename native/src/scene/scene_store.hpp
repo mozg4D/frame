@@ -1466,17 +1466,6 @@ public:
         out.m[14] += shift.z;
         return out;
     }
-    Mat4d    placedEntityWorldMm(EntityId id, const Mat4d& baseFrameMm) const noexcept {
-        if (entityMeshLocalOrigin_.empty() || !id.isValid()) return baseFrameMm;
-        const auto it = entityMeshLocalOrigin_.find(id.raw);
-        if (it == entityMeshLocalOrigin_.end()) return baseFrameMm;
-        Mat4d out = baseFrameMm;
-        const Vec3d shift = baseFrameMm.transformVector(it->second * 1000.0);
-        out.m[12] += shift.x;
-        out.m[13] += shift.y;
-        out.m[14] += shift.z;
-        return out;
-    }
     bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)

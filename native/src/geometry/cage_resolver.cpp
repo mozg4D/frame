@@ -12,7 +12,6 @@
 #include <limits>
 #include <numeric>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -267,7 +266,6 @@ struct Hash128 {
     void mixU32(u32 v) { mixBytes(&v, sizeof(v)); }
     void mixU8(u8 v) { mixByte(v); }
     void mixF64(f64 v) { const f64 c = cleanZero(v); mixBytes(&c, sizeof(c)); }
-    void mixStr(std::string_view s) { mixU32(static_cast<u32>(s.size())); mixBytes(s.data(), s.size()); }
     std::string hex() const {
         char buf[33];
         std::snprintf(buf, sizeof(buf), "%016llx%016llx",
