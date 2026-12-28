@@ -2,6 +2,20 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bg Hardware selection and typed WASM outputs
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/535bd278453d040510905d8e306aa2290a1573af) · [Evidence](evidence/U3bg.json) · Source `d6718554` · Version `2026 28 dec 20:05` · Core `4adc60f478a54b1334574eae61bf731a5ff50538e65fd8bc2204d10289d4a29e`
+
+The portable hardware tables now own each family, dimension row, length series, fallback and nearest-value tie. Native creation, building, parameter checks and the web catalogue call the same chooser. The browser resolves known labels to static WASM addresses and reads only the selected indices and length on a lookup. Validation, object installation, redraw and history payloads remain host work.
+
+JS reads immutable field and normal settings, live Boolean report offsets and UTF-8 OBJ name ranges directly from WASM. Read and detach the necessary values before releasing the handle. The loader supplies the same readers to embedded and worker paths. There are 24 JSON calls left in index.html, down from 30 at U3bf and 93 at U3be. None of those six WASM result readers need JSON. Compare 3,594 choices, 81 cages, all 32 normal presets and their pixels, 12 OBJ reads and 21 Boolean results with U3bf. Check both packaged hosts, offline Players, Atomic and a synchronous test with JSON disabled.
+
+U3bf CI exposed stale source fixtures and one desktop dispatch regression. A declared plugin command re-entered admission and returned BUSY. Resolve its manifest once, validate the borrowed target arguments and use the existing ticket. A fresh command remains excluded. The desktop repro changed from one failure in 58 assertions to 63 passes including target execution, failure, Undo and Redo. Keep the legacy input text adapter at the protocol boundary.
+
+ABBA on the paired releases, RTX 2080 Ti. Median of twenty 300-call catalogue batches went from 16.75 to 16.60 ms in the PWA and 22.21 to 22.11 ms through the desktop pipe. Direct web selection took 16.2 then 5.8 ms per 15,000 choices. Sampled allocations under that loop fell from 16.33–16.41 to 4.80–5.02 MB. Ten reader cycles eliminated 30 parses of 38,610 characters. Sampled private memory stayed within 565–612 MiB web and 440–454 MiB desktop. Two launches each suggest no clear startup trend.
+
+Bytes against U3bf, JS +5,911 including the generated readers in the bridge (+6,468). Portable C++ −12,849, desktop +136, WASM adapter −155, headers +1,869. WASM −296,287, EXE −17,301, standalone −41,398. The combined Brotli web payload shrank by 18,024 bytes. Count 9,090 JS functions (+13) and 280 Frame exports (+1). The review covers 60 shared decisions, 36 partial operations, one separate codec and seven platform boundaries. Keep live rows and command effects open.
+
 ## U3bf Public command validation and viewport probes
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/9f86bf3e996c5c8a20a14418dcabae9c4040a6d4) · [Evidence](evidence/U3bf.json) · Source `72b9418f` · Version `2026 28 dec 18:40` · Core `cf2febd803dc82f0977911101b840adc3c83ac3f369b8d3c6926cfe9ff3973ee`
