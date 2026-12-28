@@ -1505,7 +1505,8 @@ bool SplinePhysicsTag::restoreToRest(SplineCageData& cage) {
     return true;
 }
 
-bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets) {
+bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets,
+                            std::span<const BoundPhysicsSphere> spheres) {
     if (!enabled || cage.vertices.empty() || !std::isfinite(dtSec) || dtSec <= 0.0) return false;
     for (const auto& v : cage.vertices) {
         if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
@@ -1583,13 +1584,15 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
         starFlat[i * 2u + 1u] = starPairs[i][1];
     }
 
-    std::vector<f64> packedCols(colliders.size() * 8u);
-    for (size_t c = 0; c < colliders.size(); ++c) {
-        f64* dst = packedCols.data() + c * 8u;
-        dst[0] = (colliders[c].kind == PhysicsCollider::Kind::Capsule) ? 1.0 : 0.0;
-        dst[1] = colliders[c].a.x; dst[2] = colliders[c].a.y; dst[3] = colliders[c].a.z;
-        dst[4] = colliders[c].b.x; dst[5] = colliders[c].b.y; dst[6] = colliders[c].b.z;
-        dst[7] = colliders[c].radius;
+    std::vector<f64> packedCols;
+    packedCols.reserve((colliders.size() + spheres.size()) * 8u);
+    for (const auto& c : colliders) {
+        const Vec3d a = c.aMm * .001, b = c.bMm * .001;
+        packedCols.insert(packedCols.end(), {c.kind == PhysicsCollider::Kind::Capsule ? 1. : 0.,
+                          a.x, a.y, a.z, b.x, b.y, b.z, c.radiusMm * .001});
+    }
+    for (const auto& [p, r] : spheres) {
+        packedCols.insert(packedCols.end(), {0., p.x, p.y, p.z, 0., 0., 0., r});
     }
 
     f64 ke = 0.0, maxDisp = 0.0;
@@ -1623,7 +1626,7 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
     xpbd.adjData            = adjData.data();
     xpbd.starPairs          = starFlat.data();
     xpbd.packedColliders    = packedCols.empty() ? nullptr : packedCols.data();
-    xpbd.colliderCount      = static_cast<u32>(colliders.size());
+    xpbd.colliderCount      = static_cast<u32>(packedCols.size() / 8u);
     xpbd.meshColliders      = meshColliders.empty() ? nullptr : meshColliders.data();
     xpbd.meshColliderCount  = static_cast<u32>(meshColliders.size());
     xpbd.outHandlesF64      = outHandles.data();

@@ -1,4 +1,6 @@
 #include "editor/command_bus.hpp"
+#include "editor/frame_ai_bridge.hpp"
+#include "io/hash_codec.hpp"
 #include "frame_core_id.hpp"
 
 #include <algorithm>
@@ -212,12 +214,13 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     }
     // The log also sees commands inside a batch or attributed request. Keep
     // their status and owner without pinning successful API payloads.
-    const bool statusOnly = (spec && (spec->operation == Operation::Inspect || spec->operation == Operation::History)) ||
+    const bool statusOnly = res.value || (spec && (spec->operation == Operation::Inspect || spec->operation == Operation::History)) ||
         name == "collab.run" || name == "collab.request" || name == "collab.events" ||
         (reply == Reply::Api && res.hasJsonPrefix());
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
         res.ok && statusOnly ? CommandResult{true, {}, res.affectedEntity, res.code, res.projection} : res});
     if (reply == Reply::Api && res.ok && managed && projectReply) projectReply(spec->operation, res);
+    if (reply == Reply::Status && res.value) ai_detail::projectCommandData(res);
     if (direct) service.step(ticket, res.ok);
     return res;
 }
@@ -482,9 +485,9 @@ void registerCoreSceneCommands(CommandBus& bus,
                 for (size_t i = 0; i < a->colliders.size(); ++i) {
                     const auto& ca = a->colliders[i];
                     const auto& cb = b->colliders[i];
-                    if (ca.kind != cb.kind || ca.radius != cb.radius ||
-                        ca.a.x != cb.a.x || ca.a.y != cb.a.y || ca.a.z != cb.a.z ||
-                        ca.b.x != cb.b.x || ca.b.y != cb.b.y || ca.b.z != cb.b.z) {
+                    if (ca.kind != cb.kind || ca.radiusMm != cb.radiusMm ||
+                        ca.aMm.x != cb.aMm.x || ca.aMm.y != cb.aMm.y || ca.aMm.z != cb.aMm.z ||
+                        ca.bMm.x != cb.bMm.x || ca.bMm.y != cb.bMm.y || ca.bMm.z != cb.bMm.z) {
                         return false;
                     }
                 }
@@ -550,62 +553,19 @@ void registerCoreSceneCommands(CommandBus& bus,
                 if (!(steps >= 1 && steps <= 32 && std::floor(steps) == steps))
                     return {false, "substeps must be an integer in [1, 32]"};
             }
-            // Parse optional analytic colliders JSON array before mutating
             std::optional<std::vector<PhysicsCollider>> parsedColliders;
-            if (const auto* colStr = CommandBus::getArg<std::string>(args, "colliders"); colStr && !colStr->empty()) {
-                std::vector<PhysicsCollider> cols;
-                auto extractVec3 = [](const std::string& objStr, const char* key, Vec3d& out) -> bool {
-                    const size_t k = objStr.find(std::string("\"") + key + "\"");
-                    if (k == std::string::npos) return false;
-                    const size_t lb = objStr.find('[', k);
-                    const size_t rb = (lb != std::string::npos) ? objStr.find(']', lb) : std::string::npos;
-                    if (lb == std::string::npos || rb == std::string::npos) return false;
-                    f64 vals[3] = {0, 0, 0};
-                    int cnt = 0;
-                    const char* cur = objStr.c_str() + lb + 1;
-                    const char* end = objStr.c_str() + rb;
-                    while (cur < end && cnt < 3) {
-                        while (cur < end && (*cur == ' ' || *cur == ',' || *cur == '\t')) ++cur;
-                        char* next = nullptr;
-                        const f64 v = std::strtod(cur, &next);
-                        if (next == cur) break;
-                        vals[cnt++] = v;
-                        cur = next;
-                    }
-                    if (cnt < 3) return false;
-                    out = {vals[0] * 0.001, vals[1] * 0.001, vals[2] * 0.001};
-                    return true;
-                };
-                auto extractNum = [](const std::string& objStr, const char* key, f64& out) -> bool {
-                    const size_t k = objStr.find(std::string("\"") + key + "\"");
-                    if (k == std::string::npos) return false;
-                    const size_t colon = objStr.find(':', k);
-                    if (colon == std::string::npos) return false;
-                    char* next = nullptr;
-                    const f64 v = std::strtod(objStr.c_str() + colon + 1, &next);
-                    if (next == objStr.c_str() + colon + 1 || !std::isfinite(v)) return false;
-                    out = v;
-                    return true;
-                };
-                size_t p = 0;
-                while ((p = colStr->find('{', p)) != std::string::npos) {
-                    const size_t q = colStr->find('}', p);
-                    if (q == std::string::npos) break;
-                    const std::string item = colStr->substr(p, q - p + 1);
-                    p = q + 1;
-                    f64 radMm = 0.0;
-                    if (!extractNum(item, "radius", radMm) || radMm <= 0.0) continue;
-                    PhysicsCollider col{};
-                    col.radius = radMm * 0.001;
-                    if (item.find("\"capsule\"") != std::string::npos) {
-                        col.kind = PhysicsCollider::Kind::Capsule;
-                        if (extractVec3(item, "a", col.a) && extractVec3(item, "b", col.b)) cols.push_back(col);
-                    } else if (item.find("\"sphere\"") != std::string::npos) {
-                        col.kind = PhysicsCollider::Kind::Sphere;
-                        if (extractVec3(item, "center", col.a)) cols.push_back(col);
-                    }
+            if (args.contains("colliders")) {
+                const ai_detail::ValueArgument input(args, "colliders");
+                const auto& values = input.value();
+                if (values.kind != hash::FrameValue::Kind::Array)
+                    return {false, "Invalid physics colliders", {}, "INVALID_ARGUMENT"};
+                auto& colliders = parsedColliders.emplace();
+                colliders.reserve(values.arrayVal.size());
+                for (const auto& item : values.arrayVal) {
+                    auto col = hash::physicsCollider(item);
+                    if (!col) return {false, "Invalid physics collider", {}, "INVALID_ARGUMENT"};
+                    colliders.push_back(*col);
                 }
-                parsedColliders = std::move(cols);
             }
 
             auto& pt = scene.ensurePhysicsTag(target);
@@ -645,40 +605,15 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"name", ArgType::String, false}, {"params", ArgType::Any, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             MaterialRecord m{};
-            m.uid   = scene.allocateFreshGuid();
             m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("mat" + std::to_string(scene.materials().size()));
-            if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
-                // Strictly validate every top-level key & numeric range before mutating scene.
-                const std::string& src = *pj;
-                size_t p = 0;
-                auto skipWs = [&]() {
-                    while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-                };
-                skipWs();
-                if (p >= src.size() || src[p] != '{') return {false, "material.create params must be a JSON object"};
-                ++p;
-                skipWs();
-                while (p < src.size() && src[p] != '}') {
-                    if (src[p] != '"') return {false, "Invalid JSON key in material.create params"};
-                    ++p;
-                    std::string key;
-                    while (p < src.size() && src[p] != '"') {
-                        if (src[p] == '\\' && p + 1 < src.size()) { ++p; key.push_back(src[p++]); }
-                        else key.push_back(src[p++]);
-                    }
-                    if (p >= src.size() || src[p] != '"') return {false, "Unterminated key in material.create params"};
-                    ++p;
-                    skipWs();
-                    if (p >= src.size() || src[p] != ':') return {false, "Expected ':' in material.create params"};
-                    ++p;
-                    skipWs();
-                    const char* numStart = src.c_str() + p;
-                    char* numEnd = nullptr;
-                    const f64 v = std::strtod(numStart, &numEnd);
-                    if (!numEnd || numEnd == numStart || !std::isfinite(v)) {
-                        return {false, "Invalid numeric value for material parameter: " + key};
-                    }
-                    p = static_cast<size_t>(numEnd - src.c_str());
+            const ai_detail::ValueArgument params(args, "params");
+            if (args.contains("params") && !params.emptyText()) {
+                const auto& input = params.value();
+                if (input.kind != hash::FrameValue::Kind::Object)
+                    return {false, "material.create params must be a JSON object"};
+                for (const auto& [key, value] : input.objectVal) {
+                    const f64 v = value.asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (!std::isfinite(v)) return {false, "Invalid numeric value for material parameter: " + key};
                     auto inRange = [&](f64 lo, f64 hi) { return v >= lo && v <= hi; };
                     if (key == "h" || key == "hue") {
                         if (!inRange(-360000.0, 360000.0)) return {false, "Invalid material parameter: " + key};
@@ -737,31 +672,14 @@ void registerCoreSceneCommands(CommandBus& bus,
                     } else {
                         return {false, "Invalid material parameter: " + key};
                     }
-                    skipWs();
-                    if (p < src.size() && src[p] == ',') {
-                        ++p;
-                        skipWs();
-                        if (p >= src.size() || src[p] == '}') return {false, "Trailing comma in material.create params"};
-                    } else if (p < src.size() && src[p] != '}') {
-                        return {false, "Expected ',' or '}' in material.create params"};
-                    }
                 }
-                if (p >= src.size() || src[p] != '}') return {false, "Unterminated JSON object in material.create params"};
-                ++p;
-                skipWs();
-                if (p != src.size()) return {false, "Unexpected trailing content in material.create params"};
             }
+            m.uid = scene.allocateFreshGuid();
             const u32 idx = scene.addMaterialWithUndo(std::move(m));
             const std::string uidHex = scene.materials()[idx].uid.toHex();
-            std::string escapedName;
-            escapedName.reserve(scene.materials()[idx].name.size() + 2);
-            for (char c : scene.materials()[idx].name) {
-                if (c == '"') escapedName += "\\\"";
-                else if (c == '\\') escapedName += "\\\\";
-                else escapedName.push_back(c);
-            }
             return {true, "{\"id\":" + std::to_string(idx) + ",\"uid\":\"" + uidHex +
-                          "\",\"material\":\"" + uidHex + "\",\"name\":\"" + escapedName + "\"}"};
+                          "\",\"material\":\"" + uidHex + "\",\"name\":" +
+                          ai_detail::jsonEscapeStr(scene.materials()[idx].name) + "}"};
         });
 
     registerCanonicalFrameAiCommands(bus, scene, meshes, plugins, std::move(viewport));

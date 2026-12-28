@@ -1703,11 +1703,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     };
     auto readDoc = [&scene, docVersionStr](bool withBytes = false) -> CommandResult {
         const auto& doc = scene.documentation();
-        const auto version = docVersionStr();
-        return {true, "{\"version\":" + jsonEscapeStr(version) +
-                      ",\"revision\":" + version +
-                      ",\"text\":" + jsonEscapeStr(doc.text()) +
-                      (withBytes ? ",\"bytes\":" + std::to_string(doc.text().size()) : "") + "}"};
+        auto data = reply::object(withBytes ? 4 : 3);
+        reply::field(data, "version", docVersionStr());
+        reply::field(data, "revision", doc.revision());
+        reply::field(data, "text", doc.text());
+        if (withBytes) reply::field(data, "bytes", doc.text().size());
+        return CommandResult::data(std::move(data));
     };
     auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
         if (SceneDocStore::utf16CodeUnitCount(text) > SceneDocStore::kMaxUtf16CodeUnits)
@@ -1754,28 +1755,25 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const bool exists = !SceneDocStore::isWhitespaceOnly(d.text());
             const std::string_view text = d.text();
             const auto refs = doc::references(text);
-            std::string reply;
-            reply.reserve(180 + refs.size() * 74);
-            reply += "{\"version\":\"" + docVersionStr() + "\",\"revision\":" + std::to_string(d.revision());
-            reply += text.empty() ? ",\"present\":false" : ",\"present\":true";
-            reply += exists ? ",\"exists\":true" : ",\"exists\":false";
-            reply += ",\"length\":" + std::to_string(u16Len) + ",\"bytes\":" + std::to_string(text.size());
-            reply += ",\"utf16Units\":" + std::to_string(u16Len) +
-                     ",\"maxUtf16Units\":" + std::to_string(SceneDocStore::kMaxUtf16CodeUnits);
-            reply += ",\"undoDepth\":" + std::to_string(d.undoDepth()) +
-                     ",\"redoDepth\":" + std::to_string(d.redoDepth()) + ",\"references\":[";
+            auto data = reply::object(11);
+            reply::field(data, "version", docVersionStr());
+            reply::field(data, "revision", d.revision());
+            reply::field(data, "present", !text.empty());
+            reply::field(data, "exists", exists);
+            reply::field(data, "length", u16Len);
+            reply::field(data, "bytes", text.size());
+            reply::field(data, "utf16Units", u16Len);
+            reply::field(data, "maxUtf16Units", SceneDocStore::kMaxUtf16CodeUnits);
+            reply::field(data, "undoDepth", d.undoDepth());
+            reply::field(data, "redoDepth", d.redoDepth());
+            auto& references = reply::field(data, "references", reply::array(refs.size()));
             for (const auto& ref : refs) {
-                if (&ref != refs.data()) reply.push_back(',');
-                reply += "{\"line\":";
-                reply += std::to_string(ref.line);
-                reply += ",\"hash\":";
-                unicode::appendJsonEscaped(reply, text.substr(ref.start, ref.end - ref.start));
-                reply += ",\"status\":\"";
-                reply += doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id)));
-                reply += "\"}";
+                auto& row = reply::item(references, reply::object(3));
+                reply::field(row, "line", ref.line);
+                reply::field(row, "hash", text.substr(ref.start, ref.end - ref.start));
+                reply::field(row, "status", doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id))));
             }
-            reply += "]}";
-            return {true, std::move(reply)};
+            return CommandResult::data(std::move(data));
         });
 
     bus.registerCommand(
@@ -1814,15 +1812,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (width > SceneDocStore::kMaxUtf16CodeUnits)
                 return {false, "Search query exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
             const auto matches = doc::search(hash::utf16Units(scene.documentation().text()), hash::utf16Units(q));
-            std::ostringstream oss;
-            oss << "{\"version\":" << jsonEscapeStr(docVersionStr()) << ",\"matches\":[";
-            for (size_t i = 0; i < matches.starts.size(); ++i) {
-                const u32 at = matches.starts[i];
-                if (i) oss << ",";
-                oss << "{\"start\":" << at << ",\"end\":" << at + width << "}";
+            auto data = reply::object(3);
+            reply::field(data, "version", docVersionStr());
+            auto& rows = reply::field(data, "matches", reply::array(matches.starts.size()));
+            for (const u32 at : matches.starts) {
+                auto& row = reply::item(rows, reply::object(2));
+                reply::field(row, "start", at);
+                reply::field(row, "end", at + width);
             }
-            oss << "],\"truncated\":" << (matches.truncated ? "true" : "false") << "}";
-            return {true, oss.str()};
+            reply::field(data, "truncated", matches.truncated);
+            return CommandResult::data(std::move(data));
         });
 
     bus.registerCommand(

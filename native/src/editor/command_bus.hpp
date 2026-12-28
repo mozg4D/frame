@@ -9,6 +9,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -45,7 +46,17 @@ struct CommandResult {
     const char* code = nullptr;
     std::optional<ResultType> projection = {};
 
+    // Structured command output may outlive its producer until the last
+    // synchronous batch reference. It is never pinned by the command log.
+    std::shared_ptr<hash::FrameValue> value = {};
+
     bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
+
+    static CommandResult data(hash::FrameValue result, EntityId entity = EntityId::invalid()) {
+        CommandResult reply{true, {}, entity};
+        reply.value = std::make_shared<hash::FrameValue>(std::move(result));
+        return reply;
+    }
 };
 
 // Synchronous declared command input. Only the protocol adapter knows the

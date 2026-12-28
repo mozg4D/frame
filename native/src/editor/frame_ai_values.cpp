@@ -100,6 +100,13 @@ FrameValue authorValue(FrameValue value) {
     return value;
 }
 
+void projectCommandData(CommandResult& result) {
+    if (!result.value) return;
+    result.message.clear();
+    if (!author::appendFrameValueJson(*result.value, result.message, true))
+        result = {false, "Invalid command result", {}, "COMMAND_FAILED"};
+}
+
 std::optional<std::string> frameValueJson(const hash::FrameValue& value) {
     std::string out;
     if (!author::appendFrameValueJson(value, out)) return std::nullopt;

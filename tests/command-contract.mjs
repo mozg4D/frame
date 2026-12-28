@@ -12,6 +12,52 @@ import {resolve} from 'node:path';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 
+async function structuredInputs(host,call,other) {
+  await call('scene.new');
+  const history=action=>call('edit.history',{action});
+  const params={h:17.25,s:32,l:68,rough:27.125,ior:1.75,sssRadius:16,opac:3};
+  const {uid}=await call('material.create',{name:'Red\n"17"',params});
+  const inspect=async()=>(await call('scene.inspect')).materials.find(m=>m.uid===uid);
+  const check=async()=>{
+    const saved=await inspect();
+    assert.equal(saved.name,'Red\n"17"');
+    for(const [key,value] of Object.entries(params)) assert.equal(saved[key],value,host+' material '+key);
+  };
+  await check();
+  await history('undo');
+  assert.equal(await inspect(),undefined);
+  await assert.rejects(call('material.create',{params:{rough:-1}}));
+  await history('redo');
+  await check();
+
+  const {hash:id}=await call('scene.create',{type:'square',name:'Typed cage'});
+  await call('scene.convert',{id});
+  const colliders=[{type:'sphere',center:[9,-13,250],radius:0.000125},
+                   {type:'capsule',a:[0,100,0],b:[20,51,100],radius:2.5}];
+  const read=async()=>(await call('physics.inspect',{id})).config.colliders;
+  await call('physics.configure',{id,enabled:true,colliders});
+  assert.deepEqual(await read(),colliders,host+' collider inputs');
+  await call('physics.configure',{id,damping:.1});
+  assert.deepEqual(await read(),colliders,host+' omitted collider list');
+  await call('physics.configure',{id,colliders:[]});
+  assert.deepEqual(await read(),[]);
+  await history('undo');
+  assert.deepEqual(await read(),colliders);
+  await assert.rejects(call('physics.configure',{id,colliders:[{...colliders[0],radius:0}]}));
+  await history('redo');
+  assert.deepEqual(await read(),[]);
+  await history('undo');
+  assert.deepEqual(await read(),colliders);
+  for (const target of [other,call]) {
+    const source=target===call ? other : call;
+    const {base64}=await source('scene.export',{format:'hash',includeData:true});
+    await target('scene.open',{name:'typed-inputs.hash',base64});
+    assert.deepEqual((await target('physics.inspect',{id})).config.colliders,colliders,
+      host+' collider precision after cross-host HASH');
+  }
+  console.log('PASS typed material and physics arguments, invalid edits, replay and cross-HASH',host);
+}
+
 const executable=resolve(repoRoot,option('binary','Frame.exe'));
 const session=await launch({headless:true});
 let desktop;
@@ -311,6 +357,8 @@ try {
     assert.equal(nativeError.message,webError.message,name);
   }
   console.log('PASS portable public schemas, access policy and invalid calls',tools.length);
+  await structuredInputs('PWA',web,desktop.call);
+  await structuredInputs('EXE',desktop.call,web);
   for(const [host,call,raw] of [['PWA',web,rawWeb],['EXE',desktop.call,rawDesktop]]){
     await call('scene.new');
     const {hash}=await call('scene.create',{type:'group',name:'Original'});

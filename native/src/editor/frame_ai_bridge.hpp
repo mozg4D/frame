@@ -1,9 +1,11 @@
 #pragma once
 
 #include "editor/command_bus.hpp"
+#include "editor/command_reply.hpp"
 #include "scene/scene_store.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -12,7 +14,29 @@
 namespace frame::editor {
 
 namespace ai_detail {
+using hash::FrameValue;
+
+// A structured parameter borrows the external decoder's tree. The old
+// direct bus also accepts a literal string, decoded once on that path.
+class ValueArgument {
+    FrameValue* borrowed_ = nullptr;
+    std::unique_ptr<FrameValue> decoded_;
+    const std::string* text_ = nullptr;
+public:
+    ValueArgument(const CommandArgs& args, const std::string& key);
+    explicit ValueArgument(const CommandArg& arg);
+    explicit operator bool() const { return borrowed_ || text_; }
+    const std::string* literal() const { return text_; }
+    bool emptyText() const { return text_ && text_->empty(); }
+    const FrameValue& value() const &;
+    // Batch binding, legacy morph and author number normalization can edit request storage.
+    FrameValue* request() const { return borrowed_ ? borrowed_ : decoded_.get(); }
+    const FrameValue& value() const && = delete;
+    std::vector<f64> numbers() const;
+};
+
 std::string jsonEscapeStr(std::string_view s);
+void projectCommandData(CommandResult& result);
 // Legacy direct bus callers may still supply their plugin input as external text.
 CommandResult callDeclaredPluginText(CommandBus& bus, SceneStore& scene, const std::string& target,
                                      std::string_view input, bool diagnostic);

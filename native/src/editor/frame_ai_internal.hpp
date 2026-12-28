@@ -51,27 +51,6 @@ namespace frame::editor::ai_detail {
 void appendJsonNumber(std::string& out, f64 value, int precision = std::numeric_limits<f64>::max_digits10);
 std::string objectType(const SceneStore& scene, EntityId id, const hash::FrameValue* plugin);
 
-using hash::FrameValue;
-
-// A structured parameter borrows the external decoder's tree. The old
-// direct bus also accepts a literal string, decoded once on that path.
-class ValueArgument {
-    FrameValue* borrowed_ = nullptr;
-    std::unique_ptr<FrameValue> decoded_;
-    const std::string* text_ = nullptr;
-public:
-    ValueArgument(const CommandArgs& args, const std::string& key);
-    explicit ValueArgument(const CommandArg& arg);
-    explicit operator bool() const { return borrowed_ || text_; }
-    const std::string* literal() const { return text_; }
-    bool emptyText() const { return text_ && text_->empty(); }
-    const FrameValue& value() const &;
-    // Batch binding, legacy morph and author number normalization can edit request storage.
-    FrameValue* request() const { return borrowed_ ? borrowed_ : decoded_.get(); }
-    const FrameValue& value() const && = delete;
-    std::vector<f64> numbers() const;
-};
-
 bool decodeArgumentText(std::string_view src, FrameValue& out);
 void normalizeAuthorNumbers(FrameValue& value);
 FrameValue authorValue(FrameValue value);

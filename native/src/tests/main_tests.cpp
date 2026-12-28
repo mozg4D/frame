@@ -17649,8 +17649,8 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         phys.hasGroundY   = true;
         phys.groundY      = -5.0;
         phys.vertexMass   = 1.0;
-        phys.colliders.push_back({PhysicsCollider::Kind::Sphere, {2.1, 0.2, 0.3}, {0, 0, 0}, 0.25});
-        phys.colliders.push_back({PhysicsCollider::Kind::Capsule, {2.0, 0.0, 0.0}, {2.0, 0.5, 0.0}, 0.12});
+        phys.colliders.push_back({PhysicsCollider::Kind::Sphere, {2100., 200., 300.}, {0, 0, 0}, 250.});
+        phys.colliders.push_back({PhysicsCollider::Kind::Capsule, {2000., 0., 0.}, {2000., 500., 0.}, 120.});
         const auto& baseCage = sc.splineData(spSrc)->cage;
         const std::string v0Key = !baseCage.vertices[0].id.empty() ? baseCage.vertices[0].id : "v0";
         phys.namedMasses.push_back({v0Key, 0.0}); // Pin v0
@@ -17708,9 +17708,9 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         CHECK(rtPhys && std::abs(rtPhys->damping - 0.94) < 0.01 &&
               rtPhys->colliders.size() == 2u &&
               rtPhys->colliders[0].kind == PhysicsCollider::Kind::Sphere &&
-              std::abs(rtPhys->colliders[0].radius - 0.25) < 1e-3 &&
+              rtPhys->colliders[0].radiusMm == 250. &&
               rtPhys->colliders[1].kind == PhysicsCollider::Kind::Capsule &&
-              std::abs(rtPhys->colliders[1].b.y - 0.5) < 1e-3,
+              rtPhys->colliders[1].bMm.y == 500.,
               "OP-15.04 Physics HASH round-trip preserves high damping and sphere+capsule colliders (mm<->m)");
 
         // CommandBus physics.inspect / reset / setMasses / step

@@ -1990,6 +1990,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                                    EntityId onlyEntity) {
     outRebuiltMeshIndices.clear();
     if (physicsTags_.empty()) return false;
+    std::vector<BoundPhysicsSphere> spheres;
     bool anyMoved = false;
     for (auto& [rawId, pt] : physicsTags_) {
         if (!pt.enabled) continue;
@@ -2002,7 +2003,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
             // Project bound scene-object colliders into spline-local exact Triangle-Mesh colliders (or Sphere fallback)!
             const u32 slot = handles_.toDense(splineOwner);
             const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot].metres());
-            const size_t staticCount = pt.colliders.size();
+            spheres.clear();
             pt.meshColliders.clear();
             for (const Guid128& cg : pt.colliderEntityGuids) {
                 const EntityId cid = findByGuid(cg);
@@ -2042,11 +2043,8 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                 const f64 maxS = std::max({scl.x, scl.y, scl.z, 1e-4});
                 const Vec3d ownerScl = worldTransforms_[slot].metres().columnLengths();
                 const f64 minOwnS = std::max(std::min({ownerScl.x, ownerScl.y, ownerScl.z}), 1e-4);
-                PhysicsCollider col{};
-                col.kind   = PhysicsCollider::Kind::Sphere;
-                col.a      = invOwnerW.transformPoint(cw);
-                col.radius = std::max(static_cast<f64>(ls.r) * maxS / minOwnS, 0.05);
-                pt.colliders.push_back(col);
+                spheres.push_back({invOwnerW.transformPoint(cw),
+                                   std::max(static_cast<f64>(ls.r) * maxS / minOwnS, 0.05)});
             }
             // Morph+Physics coupling (index.html:22731-22739): Solve-mode Morph provides kinematic/follow target positions
             std::vector<Vec3d> morphTargets;
@@ -2062,8 +2060,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                     }
                 }
             }
-            if (pt.step(sd->cage, dtSec, targetsPtr)) anyMoved = true;
-            pt.colliders.resize(staticCount);
+            if (pt.step(sd->cage, dtSec, targetsPtr, spheres)) anyMoved = true;
             pt.meshColliders.clear();
         }
     }

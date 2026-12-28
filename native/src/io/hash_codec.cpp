@@ -2733,35 +2733,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     for (const auto& c : cv->arrayVal) {
                         if (c.kind == FrameValue::Kind::String) {
                             if (auto g = Guid128::fromHex(c.strVal)) pt.colliderEntityGuids.push_back(*g);
-                        } else if (c.kind == FrameValue::Kind::Object) {
-                            const FrameValue* tv = c.findKey("type");
-                            const FrameValue* rv = c.findKey("radius");
-                            if (!tv || tv->kind != FrameValue::Kind::String || !rv) continue;
-                            PhysicsCollider col{};
-                            col.radius = std::max(rv->asNumber(100.0) * mmToSceneScale, 1e-5);
-                            if (tv->strVal == "sphere") {
-                                col.kind = PhysicsCollider::Kind::Sphere;
-                                if (const FrameValue* ctr = c.findKey("center"); ctr && ctr->kind == FrameValue::Kind::Array && ctr->arrayVal.size() >= 3) {
-                                    col.a = {ctr->arrayVal[0].asNumber(0.0) * mmToSceneScale,
-                                             ctr->arrayVal[1].asNumber(0.0) * mmToSceneScale,
-                                             ctr->arrayVal[2].asNumber(0.0) * mmToSceneScale};
-                                    pt.colliders.push_back(col);
-                                }
-                            } else if (tv->strVal == "capsule") {
-                                col.kind = PhysicsCollider::Kind::Capsule;
-                                const FrameValue* av = c.findKey("a");
-                                const FrameValue* bv = c.findKey("b");
-                                if (av && av->kind == FrameValue::Kind::Array && av->arrayVal.size() >= 3 &&
-                                    bv && bv->kind == FrameValue::Kind::Array && bv->arrayVal.size() >= 3) {
-                                    col.a = {av->arrayVal[0].asNumber(0.0) * mmToSceneScale,
-                                             av->arrayVal[1].asNumber(0.0) * mmToSceneScale,
-                                             av->arrayVal[2].asNumber(0.0) * mmToSceneScale};
-                                    col.b = {bv->arrayVal[0].asNumber(0.0) * mmToSceneScale,
-                                             bv->arrayVal[1].asNumber(0.0) * mmToSceneScale,
-                                             bv->arrayVal[2].asNumber(0.0) * mmToSceneScale};
-                                    pt.colliders.push_back(col);
-                                }
-                            }
+                        } else if (auto col = physicsCollider(c, mmToSceneScale * 1000.0)) {
+                            pt.colliders.push_back(*col);
                         }
                     }
                 }
@@ -3780,6 +3753,29 @@ bool mergeHashToScene(const HashDocument& doc,
     return importHashToSceneImpl(doc, scene, meshes, jobs, outResult, mmToSceneScale, true, recordUndo, nullptr);
 }
 
+std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm) {
+    const auto* type = row.findKey("type");
+    const auto* radius = row.findKey("radius");
+    if (!type || !radius || !(radius->asNumber() > 0.0)) return {};
+    const auto point = [&](std::string_view name, Vec3d& out) {
+        const auto* p = row.findKey(name);
+        if (!p || p->arrayVal.size() != 3) return false;
+        const auto& xyz = p->arrayVal;
+        constexpr f64 invalid = std::numeric_limits<f64>::quiet_NaN();
+        out = Vec3d{xyz[0].asNumber(invalid), xyz[1].asNumber(invalid), xyz[2].asNumber(invalid)} * scaleMm;
+        return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+    };
+    PhysicsCollider result{};
+    result.radiusMm = radius->asNumber() * scaleMm;
+    if (!(result.radiusMm > 0.0) || !std::isfinite(result.radiusMm)) return {};
+    if (type->strVal == "capsule" && point("a", result.aMm) && point("b", result.bMm))
+        result.kind = PhysicsCollider::Kind::Capsule;
+    else if (type->strVal == "sphere" && point("center", result.aMm))
+        result.kind = PhysicsCollider::Kind::Sphere;
+    else return {};
+    return result;
+}
+
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale) {
     auto makeDbl = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
     auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
@@ -3828,30 +3824,31 @@ FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePh
     }
     ph.objectVal.push_back({"masses", std::move(massesObj)});
     // Canonical Web HASH physics.colliders contains analytic {type:"sphere"|"capsule"} objects in mm
+    const f64 scaleMm = sceneToMmScale * .001;
     FrameValue cv{}; cv.kind = FrameValue::Kind::Array;
     for (const auto& col : tag.colliders) {
         FrameValue co{}; co.kind = FrameValue::Kind::Object;
         if (col.kind == PhysicsCollider::Kind::Sphere) {
             co.objectVal.push_back({"type", makeStr("sphere")});
             FrameValue ctr{}; ctr.kind = FrameValue::Kind::Array;
-            ctr.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
-            ctr.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
-            ctr.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+            ctr.arrayVal.push_back(makeDbl(col.aMm.x * scaleMm));
+            ctr.arrayVal.push_back(makeDbl(col.aMm.y * scaleMm));
+            ctr.arrayVal.push_back(makeDbl(col.aMm.z * scaleMm));
             co.objectVal.push_back({"center", std::move(ctr)});
         } else {
             co.objectVal.push_back({"type", makeStr("capsule")});
             FrameValue av{}; av.kind = FrameValue::Kind::Array;
-            av.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
-            av.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
-            av.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+            av.arrayVal.push_back(makeDbl(col.aMm.x * scaleMm));
+            av.arrayVal.push_back(makeDbl(col.aMm.y * scaleMm));
+            av.arrayVal.push_back(makeDbl(col.aMm.z * scaleMm));
             FrameValue bv{}; bv.kind = FrameValue::Kind::Array;
-            bv.arrayVal.push_back(makeDbl(col.b.x * sceneToMmScale));
-            bv.arrayVal.push_back(makeDbl(col.b.y * sceneToMmScale));
-            bv.arrayVal.push_back(makeDbl(col.b.z * sceneToMmScale));
+            bv.arrayVal.push_back(makeDbl(col.bMm.x * scaleMm));
+            bv.arrayVal.push_back(makeDbl(col.bMm.y * scaleMm));
+            bv.arrayVal.push_back(makeDbl(col.bMm.z * scaleMm));
             co.objectVal.push_back({"a", std::move(av)});
             co.objectVal.push_back({"b", std::move(bv)});
         }
-        co.objectVal.push_back({"radius", makeDbl(col.radius * sceneToMmScale)});
+        co.objectVal.push_back({"radius", makeDbl(col.radiusMm * scaleMm)});
         cv.arrayVal.push_back(std::move(co));
     }
     ph.objectVal.push_back({"colliders", std::move(cv)});

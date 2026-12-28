@@ -242,6 +242,8 @@ bool mergeHashToScene(const HashDocument& doc,
                       f64 mmToSceneScale = 0.001,
                       bool recordUndo = true);
 
+// Decode the same analytic collider from an API argument or a HASH value.
+std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm = 1.);
 // The public physics.inspect and HASH records use the same millimetre-based configuration.
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
 

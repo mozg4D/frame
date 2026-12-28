@@ -123,9 +123,15 @@ struct MorphTag {
 struct PhysicsCollider {
     enum class Kind : u8 { Sphere = 0, Capsule = 1 };
     Kind  kind   = Kind::Sphere;
-    Vec3d a{};
-    Vec3d b{};
-    f64   radius = 0.2;
+    // Authoring and HASH use millimetres. Convert only at the solver boundary.
+    Vec3d aMm{};
+    Vec3d bMm{};
+    f64   radiusMm = 200.;
+};
+
+struct BoundPhysicsSphere {
+    Vec3d center; // Evaluated local solver coordinates, in metres.
+    f64 radius;
 };
 
 struct PhysicsMeshCollider {
@@ -176,7 +182,8 @@ struct SplinePhysicsTag {
     void syncNamedMasses(const SplineCageData& cage);
     void resetFromCage(const SplineCageData& cage);
     bool restoreToRest(SplineCageData& cage);
-    bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr);
+    bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr,
+              std::span<const BoundPhysicsSphere> spheres = {});
 };
 
 // Shared PWA + Native XPBD Substep Integrator & Best-Area Star Polar SO(3) Handle Transport

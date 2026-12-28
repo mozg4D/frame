@@ -384,7 +384,9 @@ struct BatchStep {
     BatchLeaf* pending = nullptr;
     uint32_t lastUse = 0;
     bool ok = false;
-    // Public bindings borrow the JSON in the reply by offset. The legacy
+    // Typed results stay live only through the last dependent command.
+    std::shared_ptr<const FrameValue> value;
+    // Unconverted results still borrow the wire reply by offset. The legacy
     // protocol embeds an escaped status and needs its original text and ID.
     size_t offset = 0, bytes = 0;
     EntityId affectedEntity = EntityId::invalid();
@@ -597,6 +599,12 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
             outResolved.dblVal = static_cast<f64>(prev.affectedEntity.raw);
             return true;
         }
+        if (prev.value) {
+            const auto* selected = lookup(*prev.value, field);
+            if (!selected) return false;
+            outResolved = *selected;
+            return true;
+        }
         // Adjacent references often read owner, epoch and revision from a
         // single large result. Keep only that tree and release it before
         // argument conversion. A whole-result binding takes ownership.
@@ -642,7 +650,7 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
             // Resolve later small scalars while this tree is live. The value
             // fits within the space released by the placeholder. Leave large
             // values and missing paths for dispatch to preserve error order.
-            const auto& root = source == &prior ? decoded : *leaf;
+            const auto& root = prior.value ? *prior.value : source == &prior ? decoded : *leaf;
             for (auto* p = std::exchange(prior.pending, nullptr); p && p != &item; p = p->next) {
                 std::string_view path;
                 if (!extractRefSpec(*p->value, path, false) || path.size() <= p->binding.keyLength) continue;
@@ -957,6 +965,7 @@ CommandResult callDeclaredPlugin(CommandBus& bus, SceneStore& scene, const std::
                                  FrameValue& input) {
     auto result = invokeTool(input.findKeyMut("args"), target, bus, scene, 0, false, {}, true);
     if (!result.ok) return {false, std::move(result.message)};
+    if (result.value) return result;
     if (target == "scene.duplicate")
         return duplicateStatus(scene.selectionOrder().size(), EntityId::invalid());
     if (result.projection || commandSpec(target))
@@ -994,7 +1003,7 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
                 for (auto& leaf : plan[i].refs) {
                     auto& source = plan[leaf.binding.source];
                     if (!legacy) leaf.next = std::exchange(source.pending, &leaf);
-                    else source.lastUse = static_cast<uint32_t>(i);
+                    source.lastUse = static_cast<uint32_t>(i);
                 }
             }
             if (checks.firstError) return reject(checks.firstError);
@@ -1025,10 +1034,15 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
             for (const auto& leaf : step.refs) {
                 *leaf.value = FrameValue{};
                 auto& source = plan[leaf.binding.source];
-                if (source.lastUse == i) std::string{}.swap(source.legacyMessage);
+                if (source.lastUse == i) {
+                    source.value.reset();
+                    if (legacy) std::string{}.swap(source.legacyMessage);
+                }
             }
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
+            if (r.value) ai_detail::projectCommandData(r);
+            if (r.ok && step.lastUse) step.value = r.value;
             decision = bus.service.step(ticket, r.ok);
             step.ok = r.ok;
             if (!legacy) {
@@ -1037,7 +1051,7 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
                 if (r.ok) {
                     // Unmigrated tools can still return a plain status string.
                     FrameValue parsed;
-                    const bool data = r.projection || commandSpec(command->strVal) ||
+                    const bool data = r.value || r.projection || commandSpec(command->strVal) ||
                         (r.hasJsonPrefix() && JsonParser(r.message).parse(parsed));
                     // Store the same JSON value that later references see.
                     // The low-level protocol keeps its original status text.
@@ -1131,6 +1145,7 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (tool == "morph.edit" && !decodeNativeMorph(input))
         return rejectedInput(local, "arguments.values must be object");
     auto result = invokeTool(input, tool, bus, scene);
+    if (result.value) projectCommandData(result);
     if (local) local->completed = local->ok = result.ok;
     if (result.projection || commandSpec(tool)) {
         if (local && result.ok) return result.message;
@@ -1142,6 +1157,7 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     }
     if (local) {
         if (result.ok) {
+            if (result.value) return std::move(result.message);
             FrameValue parsed;
             if (result.hasJsonPrefix() && JsonParser(result.message).parse(parsed)) return std::move(result.message);
             return "{\"message\":" + jsonEscapeStr(result.message) + "}";

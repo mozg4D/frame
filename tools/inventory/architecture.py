@@ -114,6 +114,10 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bh', 'native/src/editor/command_bus.cpp', 'Parse optional analytic colliders JSON array', 'Physics collider command string scanning'),
+    ('U3bh', 'native/src/editor/command_bus.cpp', 'Unterminated key in material.create params', 'Material command parameter text reader'),
+    ('U3bh', 'native/src/app_frame/main.cpp', 'editor::CommandBus::getArg<std::string>(args, "points")', 'Two Windows point list parsers'),
+    ('U3bh', 'native/src/app_frame/main.cpp', 'const auto* aRaw = editor::CommandBus::getArg<std::string>(args, "args")', 'Windows preformatted program arguments'),
     ('U3bh', WEB, 'function requestData(value,seen=new Set()', 'Sorted collaboration request clone'),
     ('U3bh', WEB, 'new TextEncoder().encode(JSON.stringify(result)).length>byteLimit', 'Program result string and UTF-8 buffer for sizing'),
     ('U3bh', WEB, 'const value = JSON.stringify(payload);', 'Collaboration receipt serialization for sizing'),
