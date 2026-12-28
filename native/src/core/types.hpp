@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,15 @@ using f64 = double;
 
 constexpr u32 kInvalidU32 = 0xFFFFFFFFu;
 constexpr u64 kInvalidU64 = 0xFFFFFFFFFFFFFFFFull;
+
+namespace detail {
+// SplitMix64 finalizer shared by the stable seed generator and in-memory index.
+constexpr u64 mixGuidBits(u64 x) noexcept {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+} // namespace detail
 
 // 128-bit stable HASH GUID (compatible with Frame's 16-byte XOR-addressed HASH identity)
 struct Guid128 {
@@ -102,12 +112,7 @@ struct Guid128 {
     }
 
     static Guid128 fromSeed(u64 seed) {
-        auto splitmix64 = [](u64 x) -> u64 {
-            x += 0x9e3779b97f4a7c15ull;
-            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-            x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-            return x ^ (x >> 31);
-        };
+        auto splitmix64 = [](u64 x) { return detail::mixGuidBits(x + 0x9e3779b97f4a7c15ull); };
         u64 a = splitmix64(seed);
         u64 b = splitmix64(a ^ 0x517cc1b727220a95ull);
         if ((a | b) == 0) a = 1;
@@ -117,7 +122,10 @@ struct Guid128 {
 
 struct Guid128Hash {
     size_t operator()(const Guid128& g) const noexcept {
-        return static_cast<size_t>(g.lo ^ (g.hi * 0x9e3779b97f4a7c15ull));
+        // A padded hexadecimal counter changes the highest wire bytes first.
+        // Mix before size_t narrowing and power-of-two bucket selection.
+        const u64 bits = g.lo ^ std::rotl(g.hi * 0x9e3779b97f4a7c15ull, 29);
+        return static_cast<size_t>(detail::mixGuidBits(bits));
     }
 };
 

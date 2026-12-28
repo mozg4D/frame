@@ -188,6 +188,31 @@ static void printJsonStrings(const std::vector<std::string>& values, size_t star
 
 static void testCoreMath() {
     std::printf("[Test] Core Math & Floating Origin ...\n");
+    // Wire identifiers can be issued sequentially from either end. Both 32-bit
+    // and 64-bit tables can select a bucket using only the low bits.
+    {
+        CHECK(Guid128::fromSeed(0).toHex() == "afcd1d7b39a820e2615dce6af5c8c361" &&
+              Guid128::fromSeed(298171).toHex() == "f9ab9483d45440beb6ba402de856fe25",
+              "Stable generated wire identifiers");
+        for (unsigned byte = 0; byte < 16; ++byte) {
+            u8 wire[16]{};
+            wire[0] = 91;
+            wire[15] = 62;
+            std::array<u16, 256> bins{};
+            for (unsigned n = 0; n < 256; ++n) {
+                wire[byte] = static_cast<u8>(n);
+                ++bins[Guid128Hash{}(Guid128::fromWireBytes(wire)) & 255u];
+            }
+            CHECK(std::count(bins.begin(), bins.end(), 0) < 144 &&
+                  *std::max_element(bins.begin(), bins.end()) <= 12, "Every wire byte affects GUID table buckets");
+        }
+        std::vector<u16> bins(16384);
+        for (u64 n = 1; n <= 10000; ++n)
+            ++bins[Guid128Hash{}({0, std::byteswap(n)}) & (bins.size() - 1)];
+        CHECK(std::count(bins.begin(), bins.end(), 0) < 10384 &&
+              *std::max_element(bins.begin(), bins.end()) <= 16, "Padded hexadecimal scene IDs avoid long lookup chains");
+    }
+
     // 1. Float64 Floating Origin precision at 10,000 meters from world origin!
     const Vec3d farCam{10000.0, 250.0, -10000.0};
     const Mat4d farObj = Mat4d::translation({10000.001, 250.002, -9999.997});
