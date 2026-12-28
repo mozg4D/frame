@@ -2,6 +2,22 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3am detached wheel anchors and assembly navigation
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/4c2191eb61be5642fc60db14a02e4a4cd97e9a1c) · [Evidence](evidence/U3am.json) · Source `8a454eec` · Version `2026 28 dec 08:22` · Core `69ba5a8a69bc20fdcc879c4b827ac09b8d67e64eb11fd9207fbc29e1a8c0d5a6`
+
+Detached DX12 views previously discarded a center pick. The hovered pane now places the requested pixel in the existing readback slot, adding 32 bytes per frame slot. Navigation reuses a completed hit only for the same pane, exact pixel, camera, projection, shading mode, dimensions and scene revisions. A miss or pending slot keeps the existing fallback. Input, rendering, overlays and detail selection agree on the extra pixel in odd splits.
+
+A real off-center hit matched a synchronous DX12 reference. Two offscreen panes at 1184 × 860 measured median CPU submission of 0.500/0.493 ms and GPU time of 1.356/1.375 ms for idle/hover over 12 frames each. The 500k fixture took 0.929 ms CPU including waits and 0.971 ms GPU. These are independent measurements.
+
+WebGPU retains eligible navigation batches from 64 rows. Consecutive untagged nested occurrences can share their source's affine block across classified surfaces and lines. On 191 rows including 144 occurrences, entries to the mesh iterator fell from 265 to 4 for orbit, 258 to 2 for pan and 257 to 2 for drag zoom over 28 events each. These counts include short visits. At 60 Hz all 60 wheel inputs were accounted for, with 620 to 31 iterator entries and 8.4 to 8.2 ms median input to submission (p95 rose from 9.8 to 10.8 ms) in one instrumented session per build.
+
+Without counters, ABBA runs gave four passes per build. Median of per-pass input-to-submit medians in ms fell from 2.50 to 2.00 for orbit, 2.25 to 1.80 for pan, 2.20 to 1.80 for drag zoom and 7.80 to 7.55 for wheel. Wheel CPU p95 rose from 2.35 to 2.70 ms while input-to-submit p95 went from 9.40 to 9.15 ms. Presentation and OS event delay remain open.
+
+An earlier build switched to a cached coarse tier during a wheel gesture because rebasing invalidated the draw plan. The motion deadline now survives that invalidation. The 264-occurrence regression holds level 8 through a rebase, then settles without another input. The 191-row trace stayed at level 16 through all four passes with zero topology changes. On 100 million triangles, before the wheel correction, both fixed poses matched color and raw IDs. Fitted CPU/GPU medians were 0.8/22.018 and 0.7/21.638 ms. Rotated GPU time was 21.223 and 21.170 ms. The sampled private process peak rose by 37 MB and dedicated memory fell by 8 MB.
+
+The shipped core and WASM bytes are unchanged from U3al. Application JS grew by 1,917 bytes, desktop C++ by 2,386 and headers by 2,179. EXE grew by 2,639 bytes and standalone HTML by 780. The two targeted native suites passed 300 assertions. Hardware checks included selection, visibility, Undo, Redo, HASH reopen and ordered wheel anchors. All 31 inventory tests passed. Coverage remains 41 single implementations, 33 partial, 6 separate, 7 adapters and 102 retired paths. No physical input, DPR 2 or full suite.
+
 ## U3al motion paths and relative time
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/a9e265b032a2873a986003bda9a06e63ecd752f3) · [Evidence](evidence/U3al.json) · Source `0b7c2dff` · Version `2026 28 dec 07:19` · Core `69ba5a8a69bc20fdcc879c4b827ac09b8d67e64eb11fd9207fbc29e1a8c0d5a6`
