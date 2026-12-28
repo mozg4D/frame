@@ -75,7 +75,7 @@ inline void onGroupPayload(unsigned mode) {
         operation == 8 || (mode == 1 && operation == 1));
     gesture(owned ? 40 + mode : 43);
 }
-inline void onGroupRow(bool insert) {
+inline void onOwnerLink(bool insert) {
     const bool owned = operation == 2 || operation == 8 ||
         (insert ? operation == 3 || operation == 4 : operation == 1);
     gesture(owned ? (insert ? 34 : 35) : 36);

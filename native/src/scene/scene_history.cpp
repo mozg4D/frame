@@ -685,17 +685,17 @@ class ReplayProjection {
         if (!links) links.emplace();
         links->insert_or_assign(guid, Projected{parent, isGroup});
     }
-    bool lifetime(Guid128 guid, Guid128 parent, bool restore) {
-        if (!guid.isValid() || link(guid).has_value() == restore) return false;
-        if (restore && parent.isValid() && !link(parent)) return false;
-        write(guid, restore ? Link{parent} : Link{});
+    bool lifetime(Guid128 guid, Guid128 parent, bool restore, bool isGroup = false) {
+        auto current = link(guid);
+        const bool present = !parent.isValid() || link(parent).has_value();
+        if (!editor::writeOwnerLink(current, {guid, parent}, present, restore)) return false;
+        write(guid, current, restore && isGroup);
         return true;
     }
     bool lifetime(const EntitySnapshot& snap, bool restore) {
         if (restore && snap.hasInstance) projectSource(snap.guid, snap.instanceParams);
-        if (snap.kind != EntityKind::Group) return lifetime(snap.guid, snap.parentGuid, restore);
-        auto current = link(snap.guid);
-        if (!restore && !group(snap.guid)) return false;
+        const bool isGroup = snap.kind == EntityKind::Group;
+        if (isGroup && !restore && !group(snap.guid)) return false;
         if (snap.groupPayload) {
             if (restore && (!snap.local.finite() || !snap.pivot.finite())) return false;
             if (!restore) {
@@ -704,10 +704,7 @@ class ReplayProjection {
                                      !scene.pivotFrames()[scene.toDense(id)].finite())) return false;
             }
         }
-        const bool parent = !snap.parentGuid.isValid() || link(snap.parentGuid).has_value();
-        if (!editor::writeGroupRow(current, {snap.guid, snap.parentGuid}, parent, restore)) return false;
-        write(snap.guid, current, restore);
-        return true;
+        return lifetime(snap.guid, snap.parentGuid, restore, isGroup);
     }
     bool move(Guid128 guid, Guid128 parent) {
         if (!link(guid)) return false;
@@ -1292,7 +1289,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             // Stack transfers have already projected the complete entry.
             // Atomic rollback consumes its private entries directly. Resolve
             // the same row transition here without allocating another journal.
-            if (atomic_.active && snap && snap->kind == EntityKind::Group) {
+            if (atomic_.active && snap) {
                 const auto id = findByGuid(snap->guid);
                 std::optional<Guid128> live;
                 if (isAlive(id)) {
@@ -1300,7 +1297,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                     live = isAlive(parent) ? guids_[toDense(parent)] : Guid128{};
                 }
                 const bool parent = !snap->parentGuid.isValid() || isAlive(findByGuid(snap->parentGuid));
-                if (!editor::writeGroupRow(live, {snap->guid, snap->parentGuid}, parent, !erase)) {
+                if (!editor::writeOwnerLink(live, {snap->guid, snap->parentGuid}, parent, !erase)) {
                     restored = false;
                     continue;
                 }

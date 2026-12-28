@@ -1420,18 +1420,18 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     const bool creates = writes.front().node == newGroup;
     // Resolve lifetime in GUID space before touching order keys or parents.
     // The handle allocated below belongs only to this publication.
-    GroupRow birth{};
+    OwnerLink birth{};
     std::optional<Guid128> destination;
     if (creates) {
         const auto parent = entity(writes.front().parent);
         birth = {allocateFreshGuid(), guid(parent)};
         if (findByGuid(birth.owner).isValid() ||
-            !writeGroupRow(destination, birth, isAlive(parent), true)) return 0;
+            !writeOwnerLink(destination, birth, isAlive(parent), true)) return 0;
     } else {
         for (const auto& w : writes) if (w.removes()) {
             const auto id = entity(w.node), parent = entity(rows[w.node].parent);
             std::optional<Guid128> live = guid(parentOf(id));
-            if (!writeGroupRow(live, {guid(id), guid(parent)}, isAlive(parent), false)) return 0;
+            if (!writeOwnerLink(live, {guid(id), guid(parent)}, isAlive(parent), false)) return 0;
         }
     }
     const u32 anchor = slot(writes.front().anchor);

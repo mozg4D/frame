@@ -71,10 +71,10 @@ bool writeParent(ParentState& live, const ParentEdit& edit, bool inverse);
 
 // An absent row has no link. A present root has a link to the zero GUID.
 // Only GUIDs survive a change of host handle.
-struct GroupRow {
+struct OwnerLink {
     Guid128 owner, parent;
 };
-bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool parentPresent, bool insert);
+bool writeOwnerLink(std::optional<Guid128>& live, const OwnerLink& row, bool parentPresent, bool insert);
 
 // A view lasts until the adapter publishes the row or moves its name
 // into the opposite journal. Selection and Browser folding have other owners.

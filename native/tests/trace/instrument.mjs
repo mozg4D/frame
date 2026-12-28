@@ -40,8 +40,8 @@ instrument('editor/parent_edit.cpp', [
   ['bool freezeTargetLocal(TargetFreeze& row) {', '    trace::gesture(58);'],
   ['    target = next;', '    trace::onGroupPayload(static_cast<unsigned>(transfer));'],
   ['    live = *target;', '    trace::onParentWrite(inverse);'],
-  ['        live = row.parent;', '        trace::onGroupRow(true);'],
-  ['        live.reset();', '        trace::onGroupRow(false);']
+  ['        live = row.parent;', '        trace::onOwnerLink(true);'],
+  ['        live.reset();', '        trace::onOwnerLink(false);']
 ]);
 instrument('editor/ungroup.cpp', [
   ['    // The first common ancestor cancels,', '    trace::onPlacement(writes.front().node == newGroup);', true],

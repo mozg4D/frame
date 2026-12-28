@@ -386,7 +386,28 @@ try{
   check(storage+' copied Instance is visible at its moved position under Symmetry',displayed.length===2&&displayed.every(m=>Math.abs(Math.abs(m.x)-Math.abs(copy.worldMatrix[12]))<1e-7),{copy,displayed});
   check(storage+' copy completes within 3000 ms',performance.now()-started<3000);
   await call('edit.history',{action:'undo'});check(storage+' copy and motion share one Undo',!(await call('scene.inspect')).objects.some(n=>n.hash===copy.hash));
-  await call('edit.history',{action:'redo'});const redone=(await call('scene.inspect')).objects.find(n=>n.hash===copy.hash),afterRedo=await call('diagnostics.replicas',{id:symmetry.hash});check(storage+' Redo restores visible copy',!!redone&&afterRedo.visible===4&&afterRedo.copies.some(m=>Math.abs(Math.abs(m.worldMatrix[12])-Math.abs(redone.worldMatrix[12]))<1e-7),{redone,afterRedo});
+  // Let the copy publish into the gesture before cancelling. The previous
+  // Redo must still own its archived resources and exact committed pose.
+  await call('scene.select',{ids:[instance.hash]});
+  const checkpoint=async()=>{
+    const {objects,selection}=await call('scene.inspect');
+    const {undoDepth,redoDepth,historyBytes}=await call('edit.history',{action:'status'});
+    return {rows:objects.map(o=>[o.hash,o.parent,o.matrix,o.pivot]),selected:selection.objects,
+      primary:selection.primary,undoDepth,redoDepth,historyBytes};
+  };
+  const before=await checkpoint();
+  const second=await page.evaluate(async()=>{await frameEngine.draw(false);return frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested;});
+  try{
+    await page.keyboard.down('Control');
+    await page.mouse.move(...second);await page.mouse.down();
+    await page.mouse.move(second[0]+26,second[1],{steps:4});
+    await page.waitForFunction(()=>nodes.filter(n=>n.type==='instance').length===2,undefined,{timeout:5000});
+    await page.keyboard.press('Escape');
+  }finally{await page.mouse.up();await page.keyboard.up('Control');}
+  await page.waitForFunction(()=>nodes.filter(n=>n.type==='instance').length===1,undefined,{timeout:5000});
+  const cancelled=await checkpoint();
+  check(storage+' Escape restores the branch and preserves armed Redo',JSON.stringify(cancelled)===JSON.stringify(before),{before,cancelled});
+  await call('edit.history',{action:'redo'});const redone=(await call('scene.inspect')).objects.find(n=>n.hash===copy.hash),afterRedo=await call('diagnostics.replicas',{id:symmetry.hash});check(storage+' Redo restores visible copy',!!redone&&JSON.stringify(redone.matrix)===JSON.stringify(copy.matrix)&&afterRedo.visible===4&&afterRedo.copies.some(m=>Math.abs(Math.abs(m.worldMatrix[12])-Math.abs(redone.worldMatrix[12]))<1e-7),{redone,afterRedo});
  }
  check('No browser errors',!report.errors.length,report.errors);report.pass=true;
 }catch(e){report.error=e.stack;}return report;

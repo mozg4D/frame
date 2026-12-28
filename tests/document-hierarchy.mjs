@@ -2388,14 +2388,18 @@ export async function lifetimeAdmission(page){
     poses:frameEngine.poseSnapshot()
   }))];
   let count=0;
-  for(const kind of ['create','wrap','promote','empty','multi','mixed','metadata'])for(const action of ['undo','redo']){
+  for(const kind of ['create','wrap','promote','empty','multi','mixed','metadata','copy'])for(const action of ['undo','redo']){
     const mixed=kind==='mixed'||kind==='metadata';
-    const creating=mixed||kind==='create'||kind==='wrap',insert=creating===(action==='redo');
+    const creating=mixed||kind==='create'||kind==='wrap'||kind==='copy',insert=creating===(action==='redo');
     for(const fault of insert?['collision','missing parent']:['missing owner','changed parent']){
       const label=[kind,action,fault].join(' ');
       await call('scene.new');
       const p=await create('P'),gap=await create('Gap'),other=await create('Other');
-      let owner=creating?null:await create('Life',p);
+      let owner=creating?null:await create('Life',p),source;
+      if(kind==='copy'){
+        source=(await call('scene.create',{type:'target',name:'Copy',parent:p})).hash;
+        await create('Within',source);
+      }
       const makeChild=['wrap','promote','multi'].includes(kind);
       const a=makeChild?await create('A',owner??p):null;
       const b=kind==='wrap'?await create('B',p):null;
@@ -2410,6 +2414,10 @@ export async function lifetimeAdmission(page){
         const batch=await call('api.batch',{atomic:true,commands});
         assert.equal(batch.ok,true);
         owner=batch.results.find(r=>r.name==='scene.create').result.hash;
+      }else if(kind==='copy'){
+        await call('scene.duplicate',{ids:[source]});
+        owner=(await call('scene.inspect')).selection.primary;
+        assert.ok(owner&&owner!==source);
       }else if(kind==='create')owner=await create('Life',p);
       else if(kind==='wrap')owner=(await call('scene.group',{ids:[a,b]})).hash;
       else await call('scene.ungroup',{ids:second?[second,owner]:[owner]});
@@ -2424,12 +2432,15 @@ export async function lifetimeAdmission(page){
         return old;
       },{owner,p,gap,fault,prior});
       const saved=await mutate(),before=await read();
+      const stamp=()=>page.evaluate(()=>[FrameAuthorData.epoch,FrameAuthorData.fileRevision]);
+      const initial=await stamp();
       for(let i=0;i<2;i++){
         const code=await page.evaluate(async action=>{
           try{return (await frameAI.call('edit.history',{action})).changed;}catch(error){return error.code;}
         },action);
         assert.equal(code,'HISTORY_CONFLICT',label);
         assert.deepEqual(await read(),before,label+' no partial transfer');
+        assert.deepEqual(await stamp(),initial,label+' admission preserved the document stamp');
       }
       await mutate(saved);
       assert.equal((await history(action)).changed,true,label+' repaired retry');
@@ -2445,7 +2456,7 @@ export async function lifetimeAdmission(page){
       count++;
     }
   }
-  console.log('PASS PWA',count,'group lifetime conflicts, atomic rejection and repaired replay');
+  console.log('PASS PWA',count,'group and copy lifetime conflicts, atomic rejection and repaired replay');
   return count;
 }
 

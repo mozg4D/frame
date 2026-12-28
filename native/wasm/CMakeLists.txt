@@ -202,7 +202,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_history_order_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
-    _frame_wasm_write_group_rows_v1
+    _frame_wasm_write_owner_links_v1
     _frame_wasm_write_owner_payload_v1
     _frame_wasm_write_instance_v1
     _frame_wasm_replica_links_v1

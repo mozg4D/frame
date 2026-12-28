@@ -853,12 +853,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_owner_payload_v1(uint8_t* data, uint
 
 // Immutable (owner, parent) GUID pairs and one projected link per row.
 // The caller discards all scratch if any entry fails the lifetime check.
-FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_rows_v1(editor::GroupRow* rows, uint32_t count, uint32_t insert) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_owner_links_v1(editor::OwnerLink* rows, uint32_t count, uint32_t insert) {
     struct Slot { Guid128 parent; uint32_t present, parentPresent; };
-    static_assert(sizeof(editor::GroupRow) == 32 && sizeof(Slot) == 24);
-    constexpr auto stride = sizeof(editor::GroupRow) + sizeof(Slot);
+    static_assert(sizeof(editor::OwnerLink) == 32 && sizeof(Slot) == 24);
+    constexpr auto stride = sizeof(editor::OwnerLink) + sizeof(Slot);
     if (!rows || !count || insert > 1 || count > UINT32_MAX / stride ||
-        reinterpret_cast<uintptr_t>(rows) % alignof(editor::GroupRow) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::OwnerLink) ||
         !validInputBytes(rows, count * stride)) return 0;
     auto* slots = reinterpret_cast<Slot*>(rows + count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -866,7 +866,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_rows_v1(editor::GroupRow* rows
         if (slot.present > 1 || slot.parentPresent > 1) return 0;
         std::optional<Guid128> live;
         if (slot.present) live = slot.parent;
-        if (!editor::writeGroupRow(live, rows[i], slot.parentPresent != 0, insert != 0)) return 0;
+        if (!editor::writeOwnerLink(live, rows[i], slot.parentPresent != 0, insert != 0)) return 0;
         slot.parent = live.value_or(Guid128{});
         slot.present = live.has_value();
     }

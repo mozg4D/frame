@@ -89,6 +89,25 @@ export async function duplicateOrder(web,desktop) {
       assert.deepEqual(decoded.objects.map(o=>[o.hash,o.name,o.parent]),after.rows,label+' opposite host');
       results.push(label);
     }
+    const costs=[];
+    for(const extra of [0,512]){
+      const groups=rows.map(([hash,name,parent])=>({hash,name,parent}));
+      for(let i=0;i<extra;i++)groups.push({hash:guid(8000+i),name:'Unrelated'});
+      await call('scene.open',await authorFile({groups}));
+      await call('scene.select',{ids:[s,g]});
+      await call('scene.duplicate',{ids:[a]});
+      const retained=[];
+      for(const action of ['status','undo','redo']){
+        if(action!=='status')assert.equal((await history(call,action)).changed,true);
+        const {undoDepth,redoDepth,historyBytes}=await history(call,'status');
+        assert.deepEqual([undoDepth,redoDepth],action==='undo'?[0,1]:[1,0]);
+        assert.ok(historyBytes>0);
+        retained.push(historyBytes);
+      }
+      costs.push(retained);
+    }
+    assert.deepEqual(costs[1],costs[0],host+' Duplicate history grew with unrelated groups');
+    console.log('PASS',host,'Duplicate, Undo and Redo history bytes at 7 and 519 rows',costs);
     await call('scene.new');
   }
   await web('scene.new');

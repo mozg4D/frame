@@ -199,7 +199,7 @@ bool writeParent(ParentState& live, const ParentEdit& edit, bool inverse) {
     return true;
 }
 
-bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool parentPresent, bool insert) {
+bool writeOwnerLink(std::optional<Guid128>& live, const OwnerLink& row, bool parentPresent, bool insert) {
     if (!row.owner.isValid() || row.owner == row.parent || (row.parent.isValid() && !parentPresent)) return false;
     if (insert) {
         if (live) return false;

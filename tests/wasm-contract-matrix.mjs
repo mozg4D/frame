@@ -1009,7 +1009,7 @@ export async function wasmContractMatrix() {
         coords[23]=Infinity;
         assert.equal(payload(ptr,216,2,2),0);
       }
-      const lifetime=api.exports.frame_wasm_write_group_rows_v1;
+      const lifetime=api.exports.frame_wasm_write_owner_links_v1;
       for(const [p,n,d] of [[0,1,0],[ptr,0,0],[ptr+1,1,0],[end-48,1,0],[ptr,0xffffffff,0],[ptr,1,2]])
         assert.equal(lifetime(p,n,d),0);
       ids.fill(0);

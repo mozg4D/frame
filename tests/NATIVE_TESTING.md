@@ -802,7 +802,7 @@ child before binding, after binding, on disabling the Target and across
 Undo and Redo. Require all 25 states and calls to `orientTargetWorldFrame`
 with and without an active Target in both private builds.
 
-Count successful `writeGroupRow` transitions in the private builds.
+Count successful `writeOwnerLink` transitions in the private builds.
 The temporary wrapper fixture requires 18 inserts and 14 removals.
 The atomic parent fixture requires six and four, group replies seven
 and two, and the alternating replay 26 and ten. Require zero transitions

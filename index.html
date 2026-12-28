@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-FEyJioTz9pwZfXY+bent/3543J1AhofNOaAcIJJkXuE=">
-<meta name="frame-version" content="2026 28 dec 12:36">
+<meta name="frame-wasm" content="sha256-K2+3cxqgBK9v5vYD1AzhdPxJXY4w0/7TTngB47YixOQ=">
+<meta name="frame-version" content="2026 28 dec 12:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18818,13 +18818,15 @@ function frameGroupJournal(writes){
   }
   const edit={create,records};
   if(create&&writes[0].anchor)edit.anchor=FrameHash.idBytes(writes[0].anchor.nativeHash);
-  frameProjectGroups(edit,false);
+  frameProjectOwners(edit,false);
   return edit;
 }
-function frameProjectGroups(edit,back,links,restored,projection){
-  const conflict=()=>{throw Object.assign(Error('Group history no longer matches this document'),{code:'HISTORY_CONFLICT'});};
+function frameProjectOwners(edit,back,links,restored,projection){
+  const conflict=()=>{throw Object.assign(Error('Owner history no longer matches this document'),{code:'HISTORY_CONFLICT'});};
   const {records}=edit,count=records.length/32,insert=edit.create!==back,zero='0'.repeat(32);
   const slots=new Uint8Array(24*count),owners=[];
+  // A copy may contain its own parents later in authored order.
+  const added=insert&&edit.copies?new Set(edit.copies.map(o=>o.hash)):null;
   // Avoid repeated searches for missing GUIDs during a multi-row restore.
   const index=count>1?new Map(nodes.map(n=>[n.nativeHash,n])):null;
   const lookup=h=>index?index.get(h):frameNodeByHash(h);
@@ -18841,16 +18843,16 @@ function frameProjectGroups(edit,back,links,restored,projection){
     }else{
       const n=lookup(hash);
       if(n){
-        if(n.type!=='group')conflict();
+        if(!edit.copies&&n.type!=='group')conflict();
         current=n.parent==null?null:node(n.parent)?.nativeHash;
         if(current===undefined)conflict();
       }
     }
     if(current)slots.set(FrameHash.idBytes(current),24*i);
     slots[24*i+16]=current!==undefined;
-    slots[24*i+20]=parent===zero||(links?.has(parent)?links.get(parent)!==undefined:!!lookup(parent));
+    slots[24*i+20]=parent===zero||!!added?.has(parent)||(links?.has(parent)?links.get(parent)!==undefined:!!lookup(parent));
   }
-  const output=globalThis.frameWasm.writeGroupRows(records,slots,insert);
+  const output=globalThis.frameWasm.writeOwnerLinks(records,slots,insert);
   if(!output)conflict();
   const next=new Map(),target=restored&&new Map(restored.map(n=>[n.nativeHash,n]));
   for(let i=0;i<count;i++){
@@ -38671,17 +38673,17 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return rows;
       }finally{ex.frame_wasm_free(ptr);}
     },
-    writeGroupRows(records,slots,insert){
+    writeOwnerLinks(records,slots,insert){
       requireReady();
       const count=records.byteLength/32,bytes=count*56;
-      if(!count||!Number.isInteger(count)||bytes>0xffffffff||slots.byteLength!==count*24)throw RangeError('Invalid group journal');
+      if(!count||!Number.isInteger(count)||bytes>0xffffffff||slots.byteLength!==count*24)throw RangeError('Invalid owner links');
       const ptr=ex.frame_wasm_alloc(bytes)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
         const dst=ptr+records.byteLength;
         new Uint8Array(mem.buffer,ptr,records.byteLength).set(records);
         new Uint8Array(mem.buffer,dst,slots.byteLength).set(slots);
-        if(!ex.frame_wasm_write_group_rows_v1(ptr,count,insert?1:0))return null;
+        if(!ex.frame_wasm_write_owner_links_v1(ptr,count,insert?1:0))return null;
         return new Uint8Array(mem.buffer,dst,slots.byteLength).slice();
       }finally{ex.frame_wasm_free(ptr);}
     },
@@ -44425,9 +44427,9 @@ window.frameEngine=(()=>{
       const hashes=new Set();for(const h of roots){for(const child of objectDescendants(h))hashes.add(child);let p=transformParent(h);while(p&&!hashes.has(p)){hashes.add(p);p=transformParent(p);}}
       return snapshotFrames([...hashes]);
     }
-    function snapshotFrames(hashes = null) {
+    function snapshotFrames(hashes = null, keepWorlds = true) {
       const objects = poseObjects(),
-        index = poseRecordCache?.byHash ?? new Map(objects.map(o => [o.hash, o])),
+        index = hashes?.length && (poseRecordCache?.byHash ?? new Map(objects.map(o => [o.hash, o]))),
         rows = hashes ? hashes.map(h => index.get(h)).filter(Boolean) : objects;
       return {
         hashes,
@@ -44441,7 +44443,7 @@ window.frameEngine=(()=>{
                 parent: o.parent
               }
             ])),
-        worlds: new Map(rows.map(o => [o.hash, new Float64Array(objectWorld(o.hash))])),
+        worlds: keepWorlds && new Map(rows.map(o => [o.hash, new Float64Array(objectWorld(o.hash))])),
         units: [displayUnitIndex, rescaleUnitIndex],
         componentPivot: componentPivot && new Float64Array(componentPivot)
       };
@@ -56942,7 +56944,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         objects: currentObjects.map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
         selection: [...objectSelection],
         primary: objectSelection.length > 1 ? node(focusId)?.nativeHash : undefined,
-        frames: snapshotFrames(),
+        frames: snapshotFrames(null, false),
         authorData: FrameAuthorData.root()
       };
       try{
@@ -57034,10 +57036,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }
         }
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
-        g.roots = selectedRoots();
-        g.before = snapshotFrames();
-        g.frame = selectionFrame();
-        g.scope = 'objects';
+        if (g.ctrl && g.scope === 'objects') {
+          g.roots = selectedRoots();
+          g.before = objectTransformSnapshot(g.roots);
+          g.frame = selectionFrame();
+        }
         if (g.clipboard) {
           g.authorInverse = FrameAuthorData.setRoot(mergedAuthorData);
           g.authorPublished = true;
@@ -57440,18 +57443,56 @@ fn occupied(p:vec2i,channel:u32)->bool{
       g.rollbackAuthor?.(g.authorPublished);
       restoreFrames(g.copyBefore.frames);
     }
+    // Shape and plug-in metadata are decoded anew when installing a copy.
+    // Compare the admitted host values without allocating serialized keys.
+    function sameCopyValue(a,b) {
+      if (Object.is(a,b)) return true;
+      if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+      if (Array.isArray(a) || ArrayBuffer.isView(a)) {
+        if (a.constructor !== b.constructor || a.length !== b.length) return false;
+        for (let i=0;i<a.length;i++) if (!sameCopyValue(a[i],b[i])) return false;
+        return true;
+      }
+      if (Array.isArray(b) || ArrayBuffer.isView(b)) return false;
+      const keys = Object.keys(a);
+      return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b,k) && sameCopyValue(a[k],b[k]));
+    }
+    function copiedLinks(g,objects,root) {
+      // Merge, clipboard, placement and atomic jobs can also change the
+      // document or prior owners. Keep their complete rollback snapshots.
+      const prior = g.copyBefore, count = g.copyMapping?.size;
+      if (root !== prior.authorData ||
+          count + prior.objects.length !== objects.length) return null;
+      for (let i=0;i<count;i++)
+        if (objects[i].hash !== g.copySpecs[i].hash || objects[i].parent !== g.copySpecs[i].parent) return null;
+      for (let i=0;i<prior.objects.length;i++)
+        if (!sameCopyValue(prior.objects[i],objects[i+count])) return null;
+      const records = new Uint8Array(32*count);
+      for (let i=0;i<count;i++) {
+        const {hash,parent} = objects[i];
+        records.set(FrameHash.idBytes(hash),32*i);
+        if (parent) records.set(FrameHash.idBytes(parent),32*i+16);
+      }
+      return records;
+    }
     function commitObjectCopy(g){
       if (!g.copyCreated) return;
-      // A failed snapshot must leave Redo and the chronological sequence intact.
+      // Retain the original rollback state until the commit has succeeded.
+      const objects = poseObjects(), root = FrameAuthorData.root(), batch = window.frameAtomicPending?.();
+      const prior = g.copyBefore, links = !batch && !g.destination && !g.clipboard && g.copyMapping?.size &&
+        copiedLinks(g,objects,root);
+      const rows = links ? objects.slice(0,links.length/32) : objects;
       const action = {
           copy: true,
-          before: g.copyBefore,
+          before: links ? {selection: prior.selection, primary: prior.primary,
+            frames: {...prior.frames, records: new Map()}} : prior,
           after: {
-            objects: poseObjects().map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice() })),
+            objects: rows.map(o => ({ ...o, matrix: o.matrix?.slice(), pivot: o.pivot?.slice(),
+              projection: o.projection?.slice() })),
             selection: [...objectSelection],
             primary: objectSelection.length > 1 ? node(focusId)?.nativeHash : undefined,
-            frames: snapshotFrames(),
-            authorData: FrameAuthorData.root()
+            frames: snapshotFrames(links ? [] : null, false),
+            ...(links ? {copyLinks: links} : {authorData: root})
           },
           created: g.copyCreated,
           hashes: g.copyCreated.map(m => m.hashId),
@@ -57459,7 +57500,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         };
       releaseRedo();
       action.sequence = ++transformSequence;
-      FrameAuthorData.commitCopies(g, action.sequence, window.frameAtomicPending?.());
+      FrameAuthorData.commitCopies(g, action.sequence, batch);
       metaUndo.push(action);
       g.copyCommitted = true;
       trimMetadataHistory();
@@ -57655,8 +57696,30 @@ fn occupied(p:vec2i,channel:u32)->bool{
         finally{if(action.archiveReserved){if(renderer===gpu&&(gpu.historyEpoch||0)===epoch)undoReservedBytes-=action.archiveReserved;action.archiveReserved=0;}}
       })();
     }
-    async function undoObjectCopy(action){
-      FrameAuthorData.history(action.before.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(action.before.objects,poseObjects());
+    function copyTarget(action,back) {
+      const {objects: copies, copyLinks: records} = action.after, live = poseObjects();
+      const changes = frameProjectOwners({create: true,records,copies},back);
+      const objects = [];
+      if (!back) {
+        for (const o of copies) {
+          const parent = changes.get(o.hash);
+          if (parent === undefined || parent !== o.parent) parentConflict();
+          objects.push(o);
+        }
+      }
+      for (const o of live) {
+        if (changes.has(o.hash)) {
+          if (!back) parentConflict();
+          continue;
+        }
+        if (back && changes.has(o.parent)) parentConflict();
+        objects.push(o);
+      }
+      if (back && live.length !== objects.length + copies.length) parentConflict();
+      return {...(back ? action.before : action.after), objects, authorData: FrameAuthorData.root()};
+    }
+    async function undoObjectCopy(action, before = action.before){
+      FrameAuthorData.history(before.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(before.objects,poseObjects());
       const gpu=renderer,bytes=action.created.reduce((sum,m)=>sum+(m.vertexCount*3+m.count)*4,0);
       if(!action.archive){
         if(!reserveArchiveBytes(bytes))action.held=[...action.created];
@@ -57685,10 +57748,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
       action.removed = [...set];
       if (!action.held) for (const m of set) disposeMesh(m);
       action.created = [];
-      FrameAuthorData.restoreRoot(action.before.authorData || null);
-      await restoreStructure(action.before.objects, action.before.selection, true, false, action.before.primary);
-      restoreFrames(action.before.frames, true, true);
-      replayMergedDocumentation(action.before.documentation, true);
+      FrameAuthorData.restoreRoot(before.authorData || null);
+      await restoreStructure(before.objects, before.selection, true, false, before.primary);
+      restoreFrames(before.frames, true, true);
+      replayMergedDocumentation(before.documentation, true);
     }
     function replayMergedDocumentation(change, undo) {
       // A later independent edit in the Doc window takes priority over this scene history entry.
@@ -57700,15 +57763,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       docs.importText(undo ? change.before : change.after);
     }
-    async function redoObjectCopy(action){
-      FrameAuthorData.history(action.after.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(action.after.objects,poseObjects());
+    async function redoObjectCopy(action, after = action.after){
+      FrameAuthorData.history(after.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(after.objects,poseObjects());
       if (action.held) {
         scene.meshes.push(...action.held);
         action.created = action.held;
         action.held = null;
-        FrameAuthorData.restoreRoot(action.after.authorData || null);
-        await restoreStructure(action.after.objects, action.after.selection, true, false, action.after.primary);
-        restoreFrames(action.after.frames, true, true);
+        FrameAuthorData.restoreRoot(after.authorData || null);
+        await restoreStructure(after.objects, after.selection, true, false, after.primary);
+        restoreFrames(after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
         return;
       }
@@ -57746,9 +57809,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         scene.meshes.push(...created);
         action.created = created;
         action.removed = null;
-        FrameAuthorData.restoreRoot(action.after.authorData || null);
-        await restoreStructure(action.after.objects, action.after.selection, true, false, action.after.primary);
-        restoreFrames(action.after.frames, true, true);
+        FrameAuthorData.restoreRoot(after.authorData || null);
+        await restoreStructure(after.objects, after.selection, true, false, after.primary);
+        restoreFrames(after.frames, true, true);
         replayMergedDocumentation(action.before.documentation, false);
       } catch (error) {
         for (const m of created) if (!scene.meshes.includes(m)) disposeMesh(m);
@@ -57905,7 +57968,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return;
       const stepUndo = async (kind,parentPlan) => {
         coreNumeric = null;
-        if (kind!=='ui') FrameAuthorData.reset();
+        if (kind==='geometry') FrameAuthorData.reset();
         if (kind==='ui') {
           undoBusy = true;
           try {
@@ -57917,8 +57980,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
         if (kind==='metadata') {
           const metadata=metaUndo.at(-1);
-          if (metadata.copy)
-            FrameAuthorData.preflightObjects(metadata.before, poseObjects());
+          const before = metadata.after?.copyLinks ? copyTarget(metadata,true) : metadata.before;
+          if (metadata.copy) FrameAuthorData.preflightObjects(before, poseObjects());
+          FrameAuthorData.reset();
           metaUndo.pop();
           if (metadata.copy) {
             const gpu = renderer, epoch = gpu.historyEpoch || 0;
@@ -57926,7 +57990,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             try {
               const pending = prepareObjectCopyArchive(metadata);
               if (pending) await pending;
-              await undoObjectCopy(metadata);
+              await undoObjectCopy(metadata, before);
             } catch (error) {
               if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
                 metaUndo.push(metadata);
@@ -57985,7 +58049,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return;
       const stepRedo = async (kind,parentPlan) => {
         coreNumeric = null;
-        if (kind!=='ui') FrameAuthorData.reset();
         if (kind==='ui') {
           undoBusy = true;
           try {
@@ -57996,8 +58059,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           return true;
         }
         const next=metaRedo.at(-1);
-        if (next?.copy)
-          FrameAuthorData.preflightObjects(next.after, poseObjects());
+        const after = next?.after?.copyLinks ? copyTarget(next,false) : next?.after;
+        if (next?.copy) FrameAuthorData.preflightObjects(after, poseObjects());
+        FrameAuthorData.reset();
         const action = metaRedo.pop();
         if (!action) return false;
         if (!action.geometry) {
@@ -58005,7 +58069,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             const gpu = renderer, epoch = gpu.historyEpoch || 0;
             undoBusy = true;
             try {
-              await redoObjectCopy(action); } catch (error) {
+              await redoObjectCopy(action, after); } catch (error) {
               if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
                 metaRedo.push(action);
               else releaseMetadataAction(action);
@@ -64785,7 +64849,7 @@ state.pending = false; }
     }
     function prepareHistoryWrite(state,back,links,projection){
       if(state.selectionRecord)projection??=historyRows(nodes);
-      const groups=state.groupEdits&&frameProjectGroups(state.groupEdits,back,links,state.nodes,projection);
+      const groups=state.groupEdits&&frameProjectOwners(state.groupEdits,back,links,state.nodes,projection);
       let groupRows,placement;
       if(state.groupOnly){
         if(state.groupRows){

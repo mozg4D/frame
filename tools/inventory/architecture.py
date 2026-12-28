@@ -31,6 +31,7 @@ DECISIONS = {
     'portable Browser drop': 'browserDrop',
     'portable Browser copy placement': 'browserCopy',
     'portable duplicate branch plan': 'duplicateRows',
+    'portable owner lifetime': 'parentAssignment',
     'portable author root merge': 'authorMerge',
     'portable outgoing record traversal': 'authorClosure',
     'portable scoped author references': 'scopedRefs',
@@ -101,6 +102,8 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3av', 'native/src/scene/scene_history.cpp', 'link(guid).has_value() == restore', 'Desktop presence-only replay rule for non-group records'),
+    ('U3av', WEB, 'g.before = snapshotFrames();', 'Unconditional whole-scene gesture snapshot after Duplicate'),
     ('U3au', WEB, 'const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root()', 'Unconditional second root merge after geometry import'),
     ('U3au', WEB, 'a.authorData = FrameAuthorData.envelope(a.authorData)', 'Clone an admitted envelope again with every metadata read'),
     ('U3au', 'native/src/editor/author_contract.cpp', 'seenRet.insert(pos, rv)', 'Repeated insertion shifts during retired ID admission'),

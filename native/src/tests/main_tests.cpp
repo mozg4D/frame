@@ -24332,6 +24332,38 @@ static void testReplayAdmission(JobSystem& jobs) {
         CHECK(!doc.undo() && doc.transformRevision() == revision && doc.undoDepth() == 1,
               "Reject damaged affine without writing its valid parent");
     }
+    // A stale link on a copied non-group must stop the whole entry, even
+    // when the first projected removal was a valid descendant.
+    for (auto kind : {EntityKind::Target, EntityKind::Mesh, EntityKind::Camera}) {
+        SceneStore doc;
+        const auto parent = doc.createGroup(EntityId::invalid(), "Parent"), other = doc.createGroup(EntityId::invalid(), "Other");
+        EntityCreateDesc desc{};
+        desc.kind = kind;
+        desc.name = "Copy owner";
+        desc.parent = parent;
+        const auto source = doc.createEntity(desc);
+        doc.createGroup(source, "Child");
+        doc.clearHistory();
+        const auto copies = doc.duplicateEntities(std::array{source});
+        CHECK(copies.size() == 1, "Duplicate a non-group with a child");
+        if (copies.empty()) continue;
+        const auto owner = copies.front();
+        const auto guid = doc.guids()[doc.toDense(owner)];
+        CHECK(doc.reparentEntity(owner, other, true, false), "Displace a copied branch outside history");
+        const auto state = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.historyReplayRevision(),
+                doc.structureRevision(), doc.transformRevision(), doc.selectionRevision(), doc.selectedEntity(),
+                doc.guids(), doc.parentSlots(), doc.orderedSlots(), doc.localFrames(), doc.worldFrames()};
+        };
+        const auto before = state();
+        const bool refused = !doc.undo();
+        CHECK(refused && !doc.undo() && state() == before, "Refuse a stale copy without a partial deletion");
+        if (!refused) continue;
+        CHECK(doc.reparentEntity(owner, parent, true, false) && doc.undo() && !doc.findByGuid(guid).isValid(),
+              "Repair and replay the unchanged copy entry");
+        CHECK(doc.redo() && doc.parentOf(doc.findByGuid(guid)) == parent && doc.count() == 6,
+              "Redo reinstalls the copied parent and its child");
+    }
     // Deliberately change the group itself behind the journal. A child
     // reparent check alone cannot detect an occupied GUID or a different
     // live parent on the group about to disappear.

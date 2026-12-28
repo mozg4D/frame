@@ -739,6 +739,12 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'planRowCopy(g.clipboard?.objects || currentObjects,', 'FrameWasmCore.moveRows(objects,', 'ex.frame_wasm_duplicate_rows_v1('),
         'Resolve roots and descendants in place, reject cycles and issue parent-first installation indices while preserving source slots.',
         'U3', 'shared')
+    add('scene.duplicate', 'portable owner lifetime',
+        locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerLink(') +
+        locate(sources, 'scene/scene_history.cpp', 'lifetime(item.snap, !undo)', 'editor::writeOwnerLink(current') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_owner_links_v1(') +
+        locate(sources, WEB, 'function copyTarget(', 'frameProjectOwners({create: true,records,copies}', 'ex.frame_wasm_write_owner_links_v1('),
+        'Verify owner availability and parent links before replaying a copy. Ordinary browser Duplicate retains the inserted rows. Compound and placement snapshots remain host-owned.', 'U3', 'shared')
     add('scene.duplicate', 'host copy payload installation and history',
         locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
@@ -849,11 +855,11 @@ def public_rows(scan, sources, registry):
             'Create groups and Targets in the requested frame. Capture and restore group names, flags, local frames and pivots. Hosts retain tags, UI identity and resource leases.',
             'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
-        add(name, 'portable group lifetime', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupRow(') +
-            locate(sources, 'scene/scene_hierarchy.cpp', 'writeGroupRow(destination', 'writeGroupRow(live') +
-            locate(sources, 'scene/scene_history.cpp', 'editor::writeGroupRow(current') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_group_rows_v1(') +
-            locate(sources, WEB, 'function frameGroupJournal(', 'function frameProjectGroups(', 'state.groupEdits&&frameProjectGroups('),
+        add(name, 'portable owner lifetime', locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerLink(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'writeOwnerLink(destination', 'writeOwnerLink(live') +
+            locate(sources, 'scene/scene_history.cpp', 'editor::writeOwnerLink(current') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_owner_links_v1(') +
+            locate(sources, WEB, 'function frameGroupJournal(', 'function frameProjectOwners(', 'state.groupEdits&&frameProjectOwners('),
             'Resolve the lifetime of a group GUID and the expected parent before a forward edit or history transfer. Verify the group kind before removal.',
             'U2.2', 'shared')
         add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
