@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-Za4F1a/uAUS+74+LHq4v7y4KdRYFsnQcWiPdwXR+gDQ=">
-<meta name="frame-version" content="2026 28 dec 04:05">
+<meta name="frame-version" content="2026 28 dec 04:43">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -14318,7 +14318,7 @@ const FrameFields=(()=>{
      FrameAuthorData.error('Invalid native ' + field);
    return value;
  }
- const limits=Object.freeze({requests:128,fields:512,enum:128,string:16384,bytes:262144,values:8192});
+ const limits=Object.freeze({requests:128,fields:512,enum:128,string:16384});
  const own=(o,k)=>o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):undefined,data=(o,k)=>{const d=own(o,k);return d&&Object.hasOwn(d,'value')&&d.enumerable?d.value:undefined;};
  const scalar=v=>typeof v==='boolean'||typeof v==='number'&&Number.isFinite(v)||typeof v==='string'&&globalThis.frameWasm.validateFieldText(2,v);
  function context(){return {epoch:FrameAuthorData.epoch,observedFrame:timelineFrame};}
@@ -14341,10 +14341,7 @@ const FrameFields=(()=>{
    if (valid) seen?.add(text);
    return valid;
  }
- function descriptor(n,field,observation=context()){
-   return describe(n,field,observation);
- }
- function describe(n,field,observation,checked){
+ function descriptor(n,field,observation=context(),checked){
   if(Object.hasOwn(specs,field))return {...specs[field],value:n[field],epoch:observation.epoch,revision:FrameAuthorData.generation,availability:'available'};
   const unavailable={epoch:observation.epoch,observedFrame:observation.observedFrame,revision:null,availability:'unsupported-field',schemaAvailable:false};
   if(typeof field!=='string'||!field.startsWith('param:')||!checkedText(field,checked))return unavailable;
@@ -14412,10 +14409,17 @@ const FrameFields=(()=>{
    return bytes;
  }
  function bounded(value) {
-   let count = 0, bytes = 0;
+   let count = 0, bytes = 0, maxDepth = 0;
+   const check = () => {
+     const status = globalThis.frameWasm.fieldResponseStatus(bytes, count, maxDepth);
+     if (status) FrameAuthorData.error(status === 19 ? 'Field response exceeds byte budget' :
+       'Field response exceeds structural budget', 'LIMIT_EXCEEDED');
+   };
    const visit = (v, depth = 0) => {
-     if (++count > limits.values || depth > 64)
-       FrameAuthorData.error('Field response exceeds structural budget', 'LIMIT_EXCEEDED');
+     ++count;
+     if (depth > maxDepth) maxDepth = depth;
+     // Check long replies in chunks. Only counters cross the WASM boundary.
+     if ((count > 1 && (count & 1023) === 1) || depth > 4) check();
      if (v && typeof v === 'object') {
        bytes += 2;
        let n = 0;
@@ -14434,10 +14438,9 @@ const FrameFields=(()=>{
          }
        }
      } else bytes += typeof v === 'string' ? stringBytes(v) : String(v).length;
-     if (bytes > limits.bytes)
-       FrameAuthorData.error('Field response exceeds byte budget', 'LIMIT_EXCEEDED');
    };
    visit(value);
+   check();
    return value;
  }
  function read(owner, field, index = null, observation = context()) {
@@ -14479,7 +14482,7 @@ const FrameFields=(()=>{
        return {
          owner,
          field,
-         ...matches.length === 1 ? describe(matches[0], field, observation, checked) :
+         ...matches.length === 1 ? descriptor(matches[0], field, observation, checked) :
            {
            epoch: observation.epoch, observedFrame: observation.observedFrame,
            availability: matches.length ? 'ambiguous-owner' : 'missing-owner'
@@ -14515,7 +14518,7 @@ const FrameFields=(()=>{
      if (ownerOk && matches.length === 0) flags |= W_MISS;
      else if (ownerOk && matches.length > 1) flags |= W_AMB;
      if (ownerOk && fieldOk && matches.length === 1) {
-       const n = matches[0], state = describe(n, w.field, observation, checked);
+       const n = matches[0], state = descriptor(n, w.field, observation, checked);
        if (state.availability === 'unsupported-field') flags |= W_UNSUP;
        else {
          if (state.access === 'read-write') flags |= W_RW;
@@ -40597,6 +40600,11 @@ const FrameWasmCore=(()=>{
       if(typeof flags!=='number'||(flags>>>0)!==flags||typeof value!=='number'||
          typeof minimum!=='number'||typeof maximum!=='number')return 1;
       return ex.frame_wasm_field_validate_number_v1(flags,value,minimum,maximum)>>>0;
+    },
+    fieldResponseStatus(bytes,values,depth){
+      requireReady();
+      if((bytes>>>0)!==bytes||(values>>>0)!==values||(depth>>>0)!==depth)return 1;
+      return ex.frame_wasm_field_response_v1(bytes,values,depth);
     },
     preflightFieldWrites(rows){
       requireReady();stats.pureAnimOps++;

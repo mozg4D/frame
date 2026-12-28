@@ -174,6 +174,34 @@ test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget witho
   assert.deepEqual({encoded, serialized}, {encoded: 0, serialized: 0});
 });
 
+test('Field replies count containers and scalar values, including nested enum choices', async () => {
+  const owner = nodesFor(1)[0].nativeHash;
+  const choices = n => Array.from({length:n}, (_, i) => 'item ' + i);
+  const fields = {common:choices(110), tail:choices(10)};
+  const nodes = [{id:1,nativeHash:owner,type:'example',params:{common:'item 0',tail:'item 0'}}];
+  const {FrameFields: api} = authorRuntime({nodes, definitions:{example:['Example','',fields]}});
+  const reads = Array.from({length:64}, (_, i) => ({owner,field:i === 63 ? 'param:tail' : 'param:common'}));
+  const read = () => api.readBatch(reads);
+  const size = v => v && typeof v === 'object' ? 1 + Object.values(v).reduce((n,x) => n + size(x),0) : 1;
+  const gap = 8192 - size(read());
+  assert.ok(gap > 0 && gap + 10 < 128);
+  fields.tail = choices(gap + 10);
+  assert.equal(size(read()), 8192);
+  fields.tail.push('one extra choice');
+  assert.throws(read,{code:'LIMIT_EXCEEDED',message:'Field response exceeds structural budget'});
+  fields.tail.splice(-2);
+  assert.equal(size(read()), 8191);
+  const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
+  const {readFile} = await import('node:fs/promises');
+  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  for (const core of [frameWasm,loader]) {
+    for (const [bytes,values,depth,status] of [[262144,8192,64,0],[262145,8192,64,19],
+      [262144,8193,64,18],[262144,8192,65,18],[0xffffffff,1,0,19],[1,0xffffffff,0,18]])
+      assert.equal(core.fieldResponseStatus(bytes,values,depth),status);
+    for (const n of [-1,1.5,Infinity,NaN,2**32,'1']) assert.equal(core.fieldResponseStatus(n,1,0),1);
+  }
+});
+
 test('B2-15 inspection indexes only referenced live owners and retains ambiguity and order', () => {
   const nodes = nodesFor(1024);
   const id = 'f'.repeat(32), owner = nodes[0].nativeHash;

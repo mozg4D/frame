@@ -283,9 +283,44 @@ async function sampleCases(call) {
   return {id, file: (await call('scene.export', {format: 'hash', includeData: true})).base64};
 }
 
+async function responseBytes(call) {
+  await call('scene.new');
+  const head = (await call('scene.create',{type:'group',name:'Head'})).hash;
+  const tail = (await call('scene.create',{type:'group',name:'Tail'})).hash;
+  const reads = Array.from({length:128},(_,i)=>({owner:i===127?tail:head,field:'name'}));
+  const read = () => call('fields.readBatch',{reads});
+  const bytes = data => Buffer.byteLength(JSON.stringify(data));
+  const set = (a,b) => call('fields.write',{writes:[a,b]});
+  let {items} = await read();
+  const label = 'Δ📐"' + 'x'.repeat(1500);
+  await set(row(items[0],label),row(items.at(-1),'t'));
+  const sample = await read(), room = 262144 - 512 - bytes(sample);
+  assert.ok(room > 0);
+  const name = label + 'x'.repeat(Math.floor(room/127));
+  await set(row(sample.items[0],name),row(sample.items.at(-1),'t'));
+  const near = await read();
+  const end = 't' + 'x'.repeat(262144 - bytes(near));
+  await call('fields.write',{writes:[row(near.items.at(-1),end)]});
+  const limit = await read();
+  assert.equal(bytes(limit),262144);
+  assert.equal(limit.items[0].value,name);
+  await call('fields.write',{writes:[row(limit.items.at(-1),end+'x')]});
+  const status = () => call('edit.history',{action:'status'});
+  const before = await status();
+  await assert.rejects(read(),{code:'LIMIT_EXCEEDED',message:'Field response exceeds byte budget'});
+  const after = await status();
+  assert.deepEqual([after.undoDepth,after.redoDepth],[before.undoDepth,before.redoDepth]);
+  await call('edit.history',{action:'undo'});
+  assert.equal((await call('fields.read',{owner:tail,field:'name'})).value,end);
+  await call('edit.history',{action:'redo'});
+  assert.equal((await call('fields.read',{owner:tail,field:'name'})).value,end+'x');
+}
+
 export async function fieldsNumeric(web, native) {
   const hosts = [['Web', web], ['Native', native]];
   for (const [from, call] of hosts) {
+    await responseBytes(call);
+    console.log('PASS field response byte limit, refusal and replay',from);
     const {id, file} = await angleCases(call);
     assert.ok(file);
     for (const [to, open] of hosts) {

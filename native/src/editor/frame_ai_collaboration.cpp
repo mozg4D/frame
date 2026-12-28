@@ -974,12 +974,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         if (len > 0) out.append(buf, static_cast<size_t>(len));
         else out.push_back('0');
     };
-    auto serializeMiniJsonValue = [appendF64](const MiniJson& v, std::string& out) {
-        out.clear();
+    auto appendMiniJsonValue = [appendF64](const MiniJson& v, std::string& out) {
         if (v.kind == MiniJson::Kind::String) { author::appendJsonEscaped(out, v.sVal); return; }
-        if (v.kind == MiniJson::Kind::Bool) { out = v.bVal ? "true" : "false"; return; }
+        if (v.kind == MiniJson::Kind::Bool) { out += v.bVal ? "true" : "false"; return; }
         if (v.kind == MiniJson::Kind::Number) { appendF64(out, v.nVal); return; }
-        out = "null";
+        out += "null";
     };
 
     auto valueMatchesEnum = [](const MiniJson& v, const std::vector<std::string>& choices) -> bool {
@@ -990,38 +989,23 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return false;
     };
 
-    auto checkFieldResponseBudget = [](std::string_view jsonText) -> bool {
-        return jsonText.size() <= fields::kMaxResponseBytes;
+    auto finishFieldRead = [](std::string&& body, size_t values, size_t depth) -> CommandResult {
+        const auto status = fields::validateResponse(body.size(), values, depth);
+        if (status != fields::FieldStatus::Ok)
+            return {false, fields::statusErrorMessage(status), {}, fields::statusErrorCode(status)};
+        return {true, std::move(body)};
     };
 
     struct FieldObservation {
-        std::string ownerToken;
-        std::string field;
-        std::string valueJson;
-        std::string descriptorJson;
-        std::string availability;
-        std::string writeUnavailable;
-        bool        hasValue = false;
-        bool        isReadWrite = false;
-        bool        isMetadata = false;
-        MiniJson    rawValue{};
-        u64         revision = 0;
-        bool        hasRevision = false;
         fields::FieldClassification cls{};
+        std::string_view availability;
+        MiniJson rawValue{};
         std::vector<std::string> choices;
     };
-
-    auto buildFieldDescriptor = [&scene, state, fieldGeneration, isFieldAnimated, readTypedParamValue,
-                                 serializeMiniJsonValue, valueMatchesEnum, appendF64, appendU64](
-                                    const std::string& ownerTok,
-                                    EntityId eid,
-                                    std::string_view fieldId,
-                                    u64 curRev,
-                                    f64 observedFrame,
-                                    FieldObservation& out) {
-        out = FieldObservation{};
-        out.ownerToken = ownerTok;
-        out.field.assign(fieldId);
+    // Preflight and reference inspection only need the observed state.
+    auto observeField = [&scene, isFieldAnimated, readTypedParamValue, valueMatchesEnum](
+                            EntityId eid, std::string_view fieldId) {
+        FieldObservation out;
         const u32 sl = scene.toDense(eid);
         const Guid128 guid = scene.guids()[sl];
         const std::string typeName = canonicalObjectType(scene, eid);
@@ -1030,60 +1014,63 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                             isFieldAnimated(eid, guid, typeName, fieldId, fieldId.substr(6));
         const auto cls = fields::classifyField(typeName, fieldId, isIgnoredPlugin, isAnim, false);
         out.cls = cls;
+        if (!cls.supported || cls.isMetadata) {
+            out.availability = cls.supported ? "available" : "unsupported-field";
+            return out;
+        }
+        const auto& spec = *cls.spec;
+        std::string hwType;
+        const bool gotVal = readTypedParamValue(eid, typeName, spec, out.rawValue, hwType);
+        const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, out.choices);
+        const bool validType = hasChoices ? valueMatchesEnum(out.rawValue, out.choices) :
+                               (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == MiniJson::Kind::Bool :
+                                spec.kind == fields::ValueKind::Number  ? (out.rawValue.kind == MiniJson::Kind::Number && std::isfinite(out.rawValue.nVal)) :
+                                out.rawValue.kind == MiniJson::Kind::String);
+        out.availability = !gotVal ? "missing-value" : validType ? "available" : "invalid-value";
+        return out;
+    };
 
-        std::string& oss = out.descriptorJson;
-        oss.reserve(320u);
+    // Write directly into the final response. Count the descriptor and its emitted values.
+    auto appendFieldDescriptor = [&scene, state, appendMiniJsonValue, appendF64, appendU64](
+                                    std::string& oss, const FieldObservation& obs, const std::string& ownerTok,
+                                    EntityId eid, std::string_view fieldId, u64 curRev, f64 observedFrame) -> size_t {
+        const auto& cls = obs.cls;
         oss += "{\"owner\":";
         author::appendJsonEscaped(oss, ownerTok);
         oss += ",\"field\":";
         author::appendJsonEscaped(oss, fieldId);
         if (!cls.supported) {
-            out.availability = "unsupported-field";
             oss += ",\"epoch\":";
             author::appendJsonEscaped(oss, state->collabDocEpoch);
             oss += ",\"observedFrame\":";
             appendF64(oss, observedFrame);
             oss += ",\"revision\":null,\"availability\":\"unsupported-field\",\"schemaAvailable\":false}";
-            return;
+            return 1u + 7u;
         }
-
-        out.isMetadata = cls.isMetadata;
-        out.isReadWrite = cls.isReadWrite;
-        out.revision = curRev;
-        out.hasRevision = cls.isReadWrite;
-        if (!cls.unavailableReason.empty()) out.writeUnavailable.assign(cls.unavailableReason);
 
         if (cls.isMetadata) {
             const bool isName = (fieldId == "name");
-            out.availability = "available";
-            out.hasValue = true;
             if (isName) {
-                out.rawValue.kind = MiniJson::Kind::String;
-                out.rawValue.sVal = scene.names()[sl];
-                author::appendJsonEscaped(out.valueJson, out.rawValue.sVal);
                 oss += ",\"id\":\"name\",\"label\":\"Name\",\"type\":\"string\",\"unit\":null"
                        ",\"access\":\"read-write\",\"phase\":\"authoring\",\"maxLength\":4096";
             } else {
-                out.rawValue.kind = MiniJson::Kind::Bool;
-                out.rawValue.bVal = (scene.flags()[sl] & kEntityVisible) != 0u;
-                out.valueJson = out.rawValue.bVal ? "true" : "false";
                 oss += ",\"id\":\"visible\",\"label\":\"Visible\",\"type\":\"boolean\",\"unit\":null"
                        ",\"access\":\"read-write\",\"phase\":\"authoring\"";
             }
             oss += ",\"value\":";
-            oss += out.valueJson;
+            const auto sl = scene.toDense(eid);
+            if (isName) author::appendJsonEscaped(oss, scene.names()[sl]);
+            else oss += (scene.flags()[sl] & kEntityVisible) != 0u ? "true" : "false";
             oss += ",\"epoch\":";
             author::appendJsonEscaped(oss, state->collabDocEpoch);
             oss += ",\"revision\":";
             appendU64(oss, curRev);
             oss += ",\"availability\":\"available\"}";
-            return;
+            return 1u + 12u + isName;
         }
 
         const auto& spec = *cls.spec;
-        std::string hwType;
-        const bool gotVal = readTypedParamValue(eid, typeName, spec, out.rawValue, hwType);
-        const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, out.choices);
+        size_t values = 1u + 15u;
         const std::string_view jType = (spec.kind == fields::ValueKind::Boolean) ? "boolean" :
                                        (spec.kind == fields::ValueKind::Number)  ? "number" : "string";
         oss += ",\"id\":";
@@ -1093,11 +1080,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         oss += ",\"type\":\"";
         oss += jType;
         oss.push_back('"');
-        if (hasChoices) {
+        if (!obs.choices.empty()) {
+            values += 1u + obs.choices.size();
             oss += ",\"enum\":[";
-            for (size_t ci = 0u; ci < out.choices.size(); ++ci) {
+            for (size_t ci = 0u; ci < obs.choices.size(); ++ci) {
                 if (ci) oss.push_back(',');
-                author::appendJsonEscaped(oss, out.choices[ci]);
+                author::appendJsonEscaped(oss, obs.choices[ci]);
             }
             oss.push_back(']');
         }
@@ -1116,41 +1104,30 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         if (cls.isReadWrite) appendU64(oss, curRev);
         else oss += "null";
         oss += ",\"schemaAvailable\":true,\"runtimeLoaded\":true";
-        if ((spec.flags & fields::kFieldHasMin) != 0u) { oss += ",\"minimum\":"; appendF64(oss, spec.minVal); }
-        if ((spec.flags & fields::kFieldHasMax) != 0u) { oss += ",\"maximum\":"; appendF64(oss, spec.maxVal); }
-        if ((spec.flags & fields::kFieldIsInteger) != 0u) oss += ",\"integer\":true";
+        if ((spec.flags & fields::kFieldHasMin) != 0u) { ++values; oss += ",\"minimum\":"; appendF64(oss, spec.minVal); }
+        if ((spec.flags & fields::kFieldHasMax) != 0u) { ++values; oss += ",\"maximum\":"; appendF64(oss, spec.maxVal); }
+        if ((spec.flags & fields::kFieldIsInteger) != 0u) { ++values; oss += ",\"integer\":true"; }
         if (!cls.unavailableReason.empty()) {
+            ++values;
             oss += ",\"writeUnavailable\":";
             author::appendJsonEscaped(oss, cls.unavailableReason);
         }
 
-        if (!gotVal) {
-            out.availability = "missing-value";
-            oss += ",\"availability\":\"missing-value\"}";
-        } else {
-            const bool validType = hasChoices ? valueMatchesEnum(out.rawValue, out.choices) :
-                                   (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == MiniJson::Kind::Bool :
-                                    spec.kind == fields::ValueKind::Number  ? (out.rawValue.kind == MiniJson::Kind::Number && std::isfinite(out.rawValue.nVal)) :
-                                    out.rawValue.kind == MiniJson::Kind::String);
-            if (!validType) {
-                out.availability = "invalid-value";
-                oss += ",\"availability\":\"invalid-value\"}";
-            } else {
-                out.hasValue = true;
-                out.availability = "available";
-                serializeMiniJsonValue(out.rawValue, out.valueJson);
-                oss += ",\"value\":";
-                oss += out.valueJson;
-                oss += ",\"availability\":\"available\"}";
-            }
+        if (obs.availability == "available") {
+            ++values;
+            oss += ",\"value\":";
+            appendMiniJsonValue(obs.rawValue, oss);
         }
-        (void)fieldGeneration;
+        oss += ",\"availability\":\"";
+        oss += obs.availability;
+        oss += "\"}";
+        return values;
     };
 
     bus.registerCommand(
         {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
          {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget, appendU64](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, typedFieldRevision, finishFieldRead, appendU64](const CommandArgs& args) -> CommandResult {
             syncCollab();
             std::string out;
             if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
@@ -1171,14 +1148,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 out += "{\"owner\":";
                 author::appendJsonEscaped(out, *owner);
                 out += ",\"fields\":[";
-                size_t count = 0u;
-                FieldObservation obs{};
+                size_t count = 0u, values = 3u; // envelope, owner and fields array
                 auto appendField = [&](std::string_view fid) -> bool {
                     if (count >= fields::kMaxFieldsPerOwner) return false;
-                    buildFieldDescriptor(*owner, id, fid, curRev, obsFrame, obs);
+                    const auto obs = observeField(id, fid);
                     if (!obs.cls.supported) return true;
                     if (count > 0u) out.push_back(',');
-                    out += obs.descriptorJson;
+                    values += appendFieldDescriptor(out, obs, *owner, id, fid, curRev, obsFrame);
                     ++count;
                     return true;
                 };
@@ -1192,8 +1168,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     }
                 }
                 out += "]}";
-                if (!checkFieldResponseBudget(out)) return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
-                return {true, std::move(out)};
+                return finishFieldRead(std::move(out), values, 4u);
             } else {
                 Guid128 ownerGuid{};
                 if (const auto* id = CommandBus::getArg<EntityId>(args, "entity")) {
@@ -1224,7 +1199,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
          {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
           {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, typedFieldRevision, checkFieldResponseBudget, appendF64, appendU64](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, typedFieldRevision, finishFieldRead, appendF64, appendU64](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -1242,13 +1217,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 const u64 curRev = fieldGeneration();
                 const f64 obsFrame = scene.animation().timeline().currentFrame;
-                FieldObservation obs{};
-                buildFieldDescriptor(*owner, eid, *field, curRev, obsFrame, obs);
+                const auto obs = observeField(eid, *field);
                 if (!obs.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
-                if (!checkFieldResponseBudget(obs.descriptorJson)) {
-                    return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
-                }
-                return {true, std::move(obs.descriptorJson)};
+                std::string out;
+                out.reserve(320u);
+                const auto values = appendFieldDescriptor(out, obs, *owner, eid, *field, curRev, obsFrame);
+                return finishFieldRead(std::move(out), values, 2u);
             }
             const auto* nm = CommandBus::getArg<std::string>(args, "name");
             if (!nm) return {false, "Provide owner+field or name", {}, "INVALID_ARGUMENT"};
@@ -1279,7 +1253,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"fields.readBatch", "Read up to 128 ordered native fields in one synchronous epoch observation",
          {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
-        [&scene, state, syncCollab, parseMiniJson, fieldGeneration, buildFieldDescriptor, checkFieldResponseBudget, appendF64](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, parseMiniJson, fieldGeneration, observeField, appendFieldDescriptor, finishFieldRead, appendF64](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* readsStr = CommandBus::getArg<std::string>(args, "reads");
             if (!readsStr) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
@@ -1311,7 +1285,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             body += ",\"observedFrame\":";
             appendF64(body, obsFrame);
             body += ",\"items\":[";
-            FieldObservation obs{};
+            size_t values = 4u; // envelope, epoch, frame and items array
             for (size_t i = 0; i < arr.arr.size(); ++i) {
                 const std::string& ow = arr.arr[i].get("owner")->sVal;
                 const std::string& fl = arr.arr[i].get("field")->sVal;
@@ -1328,16 +1302,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     body += ",\"observedFrame\":";
                     appendF64(body, obsFrame);
                     body += ",\"availability\":\"missing-owner\"}";
+                    values += 6u;
                     continue;
                 }
-                buildFieldDescriptor(ow, eid, fl, curRev, obsFrame, obs);
-                body += obs.descriptorJson;
+                values += appendFieldDescriptor(body, observeField(eid, fl), ow, eid, fl, curRev, obsFrame);
             }
             body += "]}";
-            if (!checkFieldResponseBudget(body)) {
-                return {false, "Field response exceeds byte budget", {}, "LIMIT_EXCEEDED"};
-            }
-            return {true, std::move(body)};
+            return finishFieldRead(std::move(body), values, 4u);
         });
 
     bus.registerCommand(
@@ -1346,7 +1317,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
           {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
           {"expectedRevision", ArgType::Int, false}}},
-        [&scene, meshes, state, readDouble, syncCollab, parseMiniJson, buildFieldDescriptor, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, syncCollab, parseMiniJson, observeField, appendFieldDescriptor, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
             syncCollab();
             if (args.contains("writes")) {
                 const auto* writesStr = CommandBus::getArg<std::string>(args, "writes");
@@ -1392,7 +1363,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     const MiniJson* value;
                 };
                 const u64 curRev = fieldGeneration();
-                const f64 obsFrame = scene.animation().timeline().currentFrame;
                 std::vector<fields::FieldWriteCheckRow> checkRows;
                 checkRows.reserve(arr.arr.size());
                 std::vector<WriteRef> refs;
@@ -1460,15 +1430,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     }
                     if (ownerOk && fieldOk && eid.isValid() && scene.isAlive(eid)) {
                         refs.push_back({eid, ow, fl, vl});
-                        FieldObservation obs{};
-                        buildFieldDescriptor(ow->sVal, eid, fl->sVal, curRev, obsFrame, obs);
+                        const auto obs = observeField(eid, fl->sVal);
                         if (!obs.cls.supported) {
                             row.flags |= fields::kWriteFlagUnsupported;
                         } else {
                             if (obs.cls.isReadWrite) row.flags |= fields::kWriteFlagReadWrite;
-                            if (!obs.writeUnavailable.empty()) row.flags |= fields::kWriteFlagAnimated;
+                            if (!obs.cls.unavailableReason.empty()) row.flags |= fields::kWriteFlagAnimated;
                             if (ep->sVal == state->collabDocEpoch) row.flags |= fields::kWriteFlagEpochMatch;
-                            if (obs.hasRevision && static_cast<u64>(rv->nVal) == obs.revision) row.flags |= fields::kWriteFlagRevisionMatch;
+                            if (obs.cls.isReadWrite && static_cast<u64>(rv->nVal) == curRev) row.flags |= fields::kWriteFlagRevisionMatch;
                             if (obs.cls.isMetadata) {
                                 row.flags |= fields::kWriteFlagIsMetadata;
                                 if (fl->sVal == "name") {
@@ -1786,12 +1755,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::string out;
                 out.reserve(refs.size() * 256u + 16u);
                 out.push_back('[');
-                FieldObservation obs{};
                 for (size_t i = 0u; i < refs.size(); ++i) {
                     if (i > 0u) out.push_back(',');
                     const auto& ref = refs[i];
-                    buildFieldDescriptor(ref.owner->sVal, ref.eid, ref.field->sVal, postRev, postFrame, obs);
-                    out += obs.descriptorJson;
+                    appendFieldDescriptor(out, observeField(ref.eid, ref.field->sVal), ref.owner->sVal,
+                                          ref.eid, ref.field->sVal, postRev, postFrame);
                 }
                 out.push_back(']');
                 return {true, std::move(out)};
@@ -1950,7 +1918,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"authorData.inspect", "Inspect inert author records and typed reference availability",
          {{"owner", ArgType::String, true}}},
-        [&scene, state, syncCollab, fieldGeneration, buildFieldDescriptor, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, observeField, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
             EntityId eid{};
@@ -1959,8 +1927,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (auto chk = resolveAuthorOwnerStrict(ow, eid, guid, isScene); !chk.ok) return chk;
             CommandResult base = serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
-            const u64 curRev = fieldGeneration();
-            const f64 obsFrame = scene.animation().timeline().currentFrame;
             const AuthorEnvelope* env = scene.authorData().find(guid);
             const AuthorEnvelope* sceneEnv = isScene ? env : scene.authorData().find(Guid128{});
             std::string refsOut;
@@ -2000,9 +1966,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                     const AuthorEnvelope* oEnv = scene.authorData().find(*og);
                                     recPresent = (oEnv && oEnv->records.contains(rid->strVal));
                                 } else if (!missing && rk->strVal == "field" && rfl && rfl->kind == hash::FrameValue::Kind::String) {
-                                    FieldObservation fObs{};
-                                    buildFieldDescriptor(row->strVal, oe, rfl->strVal, curRev, obsFrame, fObs);
-                                    fieldAvail = fObs.availability;
+                                    fieldAvail = observeField(oe, rfl->strVal).availability;
                                 }
                                 status = author::classifyReferenceStatus(false, false, missing, false, rk->strVal, recPresent, fieldAvail);
                             }

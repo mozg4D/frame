@@ -384,6 +384,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_validate_number_v1(uint32_t flags, d
                                                        (flags & kFieldIsInteger) != 0, value));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_field_response_v1(uint32_t bytes, uint32_t values, uint32_t depth) {
+    return static_cast<uint32_t>(editor::fields::validateResponse(bytes, values, depth));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsPtr,
                                                                uint32_t count,
                                                                uint32_t* outFailedIndex) {

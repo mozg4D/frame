@@ -10,6 +10,7 @@ import {authorDictionaryInterchange} from './document-author-dictionary.mjs';
 import {authorExactEditInterchange} from './document-author-exact-edit.mjs';
 import {authorCapacityInterchange} from './document-author-capacity.mjs';
 import {authorBudgetInterchange} from './document-author-budget.mjs';
+import {authorReferenceInterchange} from './author-reference-pair.mjs';
 import {authorDuplicateRefusal,authorDuplicateRollback,authorLedgerInterchange,
   authorDuplicateGroups,authorFullHistoryRollback,authorBrowserCopy} from './document-author-ledger.mjs';
 
@@ -18,6 +19,7 @@ import {authorLinkedInterchange} from './document-linked-history.mjs';
 // Independently authored cases use the same throwing adapters and clean scenes.
 // A focused run can use --author-only --only=dictionary,stringOrder.
 const checks={
+  references:authorReferenceInterchange,
   values:authorValueInterchange,
   vectors:authorVectorInterchange,
   numbers:authorNumberTypes,

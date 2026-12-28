@@ -3720,6 +3720,11 @@ export async function loadFrameWasm(wasmSource) {
             return ex.frame_wasm_field_validate_number_v1(flags, value, minimum, maximum) >>> 0;
         },
 
+        fieldResponseStatus(bytes, values, depth) {
+            if ((bytes >>> 0) !== bytes || (values >>> 0) !== values || (depth >>> 0) !== depth) return 1;
+            return ex.frame_wasm_field_response_v1(bytes, values, depth);
+        },
+
         preflightFieldWrites(rows) {
             const n = Array.isArray(rows) ? rows.length : 0;
             if (!n || n > 128) return { status: 17, failedIndex: 0 };

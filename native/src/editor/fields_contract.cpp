@@ -540,6 +540,11 @@ FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& ou
     return FieldStatus::Ok;
 }
 
+FieldStatus validateResponse(size_t bytes, size_t values, size_t depth) {
+    if (values > kMaxResponseValues || depth > kMaxResponseDepth) return FieldStatus::ResponseStructure;
+    return bytes > kMaxResponseBytes ? FieldStatus::ResponseBytes : FieldStatus::Ok;
+}
+
 const char* statusErrorCode(FieldStatus status) {
     switch (status) {
     case FieldStatus::Ok:                 return nullptr;
@@ -551,6 +556,8 @@ const char* statusErrorCode(FieldStatus status) {
     case FieldStatus::ReadOnlyField:
     case FieldStatus::ReadOnlyAnimated:   return "UNSUPPORTED";
     case FieldStatus::ValueUnavailable:   return "NOT_READY";
+    case FieldStatus::ResponseStructure:
+    case FieldStatus::ResponseBytes:      return "LIMIT_EXCEEDED";
     default:                              return "INVALID_ARGUMENT";
     }
 }
@@ -575,6 +582,8 @@ const char* statusErrorMessage(FieldStatus status) {
     case FieldStatus::InvalidEnum:        return "Invalid parameter choice";
     case FieldStatus::InvalidParamString: return "Invalid parameter string";
     case FieldStatus::BatchLimitExceeded: return "Invalid field write batch";
+    case FieldStatus::ResponseStructure:  return "Field response exceeds structural budget";
+    case FieldStatus::ResponseBytes:      return "Field response exceeds byte budget";
     }
     return "Invalid field write item";
 }

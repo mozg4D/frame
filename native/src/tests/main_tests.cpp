@@ -24059,6 +24059,17 @@ static void testU3uSharedFieldsContract() {
     std::printf("[Test] U3u Shared FrameFields Contract & UTF-16 Boundaries ...\n");
     using namespace frame::editor::fields;
 
+    CHECK(validateResponse(262144, 8192, 64) == FieldStatus::Ok, "Inclusive field reply limits");
+    CHECK(validateResponse(262145, 8192, 64) == FieldStatus::ResponseBytes, "One extra encoded byte");
+    CHECK(validateResponse(262144, 8193, 64) == FieldStatus::ResponseStructure, "One extra nested value");
+    CHECK(validateResponse(262144, 8192, 65) == FieldStatus::ResponseStructure, "Excessive reply depth");
+    CHECK(validateResponse(std::numeric_limits<size_t>::max(), 1, 0) == FieldStatus::ResponseBytes &&
+          validateResponse(1, std::numeric_limits<size_t>::max(), 0) == FieldStatus::ResponseStructure,
+          "Full width counts are checked before narrowing");
+    CHECK(std::string_view(statusErrorCode(FieldStatus::ResponseStructure)) == "LIMIT_EXCEEDED" &&
+          std::string_view(statusErrorCode(FieldStatus::ResponseBytes)) == "LIMIT_EXCEEDED",
+          "Both field reply limits use the public error code");
+
     // G16-03. Exact 90 degrees has a zero dot product even at extreme aspect ratios.
     {
         const auto hinge = [](f64 angle, f32 length, f32 height) {
