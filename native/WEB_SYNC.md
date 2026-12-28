@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3as Document identity admission
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/fb361be22661d7d7949e774bcdee283a9d439cdf) · [Evidence](evidence/U3as.json) · Source `d5f8375e` · Version `2026 28 dec 11:45` · Core `323ac8d331aaba848e45542555a4a73e3743153c2de3a3169dbb1c2c6c78706d`
+
+Replacement, transfer and HASH import use the portable reservation ledger. Each change charges the difference between the prior and proposed ID counts for that owner. The browser keeps membership and publication local, sending up to 128 count pairs in 1,032 B of reusable WASM scratch. Both link maps confirm the same admission routine. The inventory has 47 shared decisions, 34 partial operations, 3 separate implementations and 7 host exceptions.
+
+Both hosts accepted 65,536 IDs and refused overflow without replacing the scene. The bridge checks include competing plans at 4,095 owners, cancellation and a stale document. Undo kept the copied ID reserved and the rejected repeat preserved Redo. Native authoring passed 442 assertions, browser data 882 checks and the matrix 232.
+
+In ABBA runs, median writes of 128 records took 30.76 → 31.06 ms on web and 3.43 → 3.35 ms on desktop. In the 65,535-ID fixture web Undo and Redo still took about 3.7 s each, desktop below 0.5 ms. Full scene snapshots and replay remain separate work. JS grew 1,163 B, WASM 1,015 B, EXE 1,214 B and standalone 948 B.
+
 ## U3ar Authored spline boundaries
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/d9d4be8ec96ea1d9ede1b65034a31c13a4668ea0) · [Evidence](evidence/U3ar.json) · Source `eacdc331` · Version `2026 28 dec 11:15` · Core `c184ff99a6d55c7a6aae9a1b19b72c59f347ddbb2b700026bbd382de1cb91aa0`
