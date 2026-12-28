@@ -2,6 +2,18 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ba Projected navigation hits
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/0483917539c936f2313ffe514f398d710156423f) · [Evidence](evidence/U3ba.json) · Source `878d0d8a` · Version `2026 28 dec 15:46` · Core `93cba82a8697d6ce7c9df54d38206e8dd015886d7618d52baf9646a345f15cbf`
+
+A curve 6 px from the cursor and 0.5 mm in front of a second curve lost in both editors. Desktop `view.pick` also took a rear triangle 101.58 mm from the intended hit. The two panes and the desktop command now use the same picker. C++ tests the projected aperture and compares camera depths. Web passes contiguous sample runs through existing WASM scratch. Host sampling, mesh readback and plugin delivery stay separate. Object clicks keep their 12 px radius. Navigation uses 8 px.
+
+The paired tests cover occlusion, visibility, Undo, Redo, HASH reopen and both directions of a sloped chord. Browser wheel input keeps the screen anchor. Desktop covers 10 km offsets and both sides of the orthographic target. Two U3az VM fixtures now follow the shared projection and document write boundaries.
+
+With 10,000 groups and 256 spans, median command round trips fell from 0.364 to 0.188 ms on desktop and from 4.00 to 3.76 ms on web. Empty 120 Hz wheel p95 stayed near 15.4 ms to submission. Surface p95 varied from 10.1 to 18.8 ms with median Chromium presentation feedback around 33 ms. Timed surface runs ended 0.00247 mm apart after different event coalescing. Identical initial and reset poses matched color and triangle IDs. No timer experiments shipped.
+
+Inventory covers 54 shared decisions, 35 partial routes, 2 separate implementations, 7 adapters and 149 removals. MSVC folded both new functions into their linked camera callers. Application JS grew by 229 bytes, WASM by 1,023, EXE by 1,218 and standalone HTML by 860. Physical input and DPR 2 remain open.
+
 ## U3az Animated hierarchy replay
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/17fadb0a55ed7e6f8d2ef43e9fdc9691ddf26d86) · [Evidence](evidence/U3az.json) · Source `a2f78da5` · Version `2026 28 dec 15:05` · Core `84973ce284041617ca0364132e76b1a48c079201fbbeaba7449e0ce3dc980301`

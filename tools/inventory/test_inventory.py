@@ -419,9 +419,17 @@ class InventoryTests(unittest.TestCase):
         for missing in abi:
             with self.assertRaises(ValueError):
                 require_zoom_links(pc, set(), objects, abi, list(abi), abi - {missing})
-        for missing in pc:
+        folded = {'frame::pickProjectedChord', 'frame::navigationWinner'}
+        linked = require_zoom_links(pc - folded, set(), objects, abi, list(abi), abi)
+        for key in ('navigationChord', 'navigationWinner'):
+            self.assertTrue(proof[key]['desktopStandalone'])
+            self.assertFalse(linked[key]['desktopStandalone'])
+        for missing in pc - folded:
             with self.assertRaises(ValueError):
                 require_zoom_links(pc - {missing}, set(), objects, abi, list(abi), abi)
+        for missing in objects:
+            with self.assertRaises(ValueError):
+                require_zoom_links(pc, set(), objects - {missing}, abi, list(abi), abi)
 
     def test_project_link_proof_requires_objects_symbol_and_wasm_export(self):
         pc = {'frame::editor::ai_detail::registerViewAndDiagnostics'}

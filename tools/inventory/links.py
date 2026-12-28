@@ -471,8 +471,10 @@ def require_zoom_links(pc, web, objects, functions, exports, refs):
     ]:
         impl, caller = 'frame::' + impl, 'frame::' + caller
         abi = 'frame_wasm_' + abi + '_v1'
-        # MSVC folds solveCursorZoom into its camera caller in the shipping profile.
-        required = {caller} if key == 'cursorZoom' else {impl, caller}
+        # Release MSVC folds the zoom, hit and priority functions into the
+        # linked camera consumers. Keep the standalone-symbol flags explicit.
+        folded = key in {'cursorZoom', 'navigationChord', 'navigationWinner'}
+        required = {caller} if folded else {impl, caller}
         if {'pure_math.cpp', 'viewport_camera.cpp'} - objects or required - pc or abi not in linked:
             raise ValueError('Missing linked viewport operation ' + key)
         result[key] = dict(implementation=impl, desktop=caller, wasmExport=abi,
