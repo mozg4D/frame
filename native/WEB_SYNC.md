@@ -2,6 +2,26 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3bf Public command validation and viewport probes
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/9f86bf3e996c5c8a20a14418dcabae9c4040a6d4) · [Evidence](evidence/U3bf.json) · Source `72b9418f` · Version `2026 28 dec 18:40` · Core `cf2febd803dc82f0977911101b840adc3c83ac3f369b8d3c6926cfe9ff3973ee`
+
+One static C++ catalogue owns names, IDs, rules, access and policy. Both hosts use the same validator before effects, including resolved batch arguments. The web sends only typed facts and bounded witnesses for large scalar arrays. The generated synchronous discovery projection and the desktop schema writer consume the same definitions. Keep four native extensions to listTools for old clients. The 153 public schemas match, with 141 ticketed commands and 12 coordination entries. Runtime failures still retain valid ordinary prefixes. Legacy dynamic arguments, nested native dispatch, response parsing and document effects remain open.
+
+An invalid axis, overflowing ID array, string material or nonnumeric vertex in a batch used to let EXE rename an object and discard Redo. Both hosts reject the batch without changing either branch. Check Redo and the original value. Against web U3be the final validator matched 3,140 acceptances and 13,631 errors. An intermediate build failed 72 decisions on arbitrary arrays and scalar bounds. The paired release also exercised held input, both offline Players, Atomic transfers and both graphics backends at DPR 1.
+
+| U3be index.html JSON calls | Count | Disposition |
+| --- | ---: | --- |
+| Dataset writes and selection rereads | 62 + 2 | Keep live records. One opt-in output via `frameDatasetDiagnostics` for DOM probes. frameAI remains available with probes off. |
+| WASM results | 6 | Replace Boolean, both OBJ readers, hardware, normal presets and field options with typed views. |
+| Signatures and comparison | 5 + 2 | Replace file and Player keys and mesh appearance comparisons at their owners. |
+| Size and error details | 2 + 2 | Count protocol bytes at the boundary and keep public message spelling. |
+| External formats | 12 | Player manifests, plugins, file host, glTF and Hub. |
+
+ABBA against U3be, RTX 2080 Ti. Orbit, wheel and flush submitted 46 geometry frames per run. JSON calls fell from 537/541 to 0/0 and observed data attribute writes from 996/1,004 to 2/2. Dense PWA CPU median stayed at 3.90 ms, GPU 4.08 to 4.07. Six follow-up allocation samples per build found 1.382 to 1.384 MB per actual submission under renderFrameNow. The first 32-frame probe included unrelated repaints in some runs. Startup medians were 1,967 to 1,954 ms PWA and 753 to 746 EXE. A thousand linked scene reads took 13.35 to 15.15 ms in-page and 15.76 to 15.15 over the desktop pipe. Last-owner reads among 10,000 groups still cost 97.65 ms in-page. Sampled private maxima were 1,325 to 1,284 MiB and 453 to 454 MiB.
+
+Bytes versus U3be, JS +1,381 including bridge +4,456, portable C++ +96,542, headers +8,282, desktop −11,072, WASM adapter +4,824. Static schema data accounts for most of the WASM growth of 35,948 bytes. EXE +87,068, standalone +19,234. Keep the C++ codec as the target owner for FrameValue. Synchronous popup and early loading consumers, typed vectors, numeric tags and JS callbacks require a direct adapter before retiring the web codec.
+
 ## U3be Scene history journal
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/f90305dce602ded4ed5faeb049457808e9e276e7) · [Evidence](evidence/U3be.json) · Source `1ea81032` · Version `2026 28 dec 18:00` · Core `e19a974b967c72e3e3e5b11f2c46927be7aa31648f048249e13a2a2ced22cefe`
