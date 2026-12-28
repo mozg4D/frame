@@ -267,6 +267,9 @@ public:
     void readCompletedReadbacks(u32 frameIdx);
     // The fence belongs to the command list that copied this frame slot.
     void notePickSubmission(u32 frameIdx, u64 fence);
+    // Optional CPU lookup for a settled main viewport in component mode.
+    void stageComponentPicks(ID3D12GraphicsCommandList7* cmd, const std::array<ViewportTargets*, 4>& panes);
+    bool componentPick(const ViewportTargets& targets, u32 pane, u32 x, u32 y, PickResultCpu& out) const;
     bool navigationPick(const SceneStore& scene, const ViewportCamera& camera,
                         u32 window, u32 pane, u32 width, u32 height, ShadingMode mode,
                         u32 x, u32 y, PickResultCpu& out) const;
@@ -426,6 +429,13 @@ private:
     gpu::GpuBuffer marqueeBitsBuf_;
     gpu::GpuBuffer marqueeOutBuf_;
     gpu::GpuBuffer marqueeReadbackBuf_;
+
+    struct ComponentPixels {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT ids{}, depth{};
+    };
+    std::array<ComponentPixels, 4> componentPixels_{};
+    gpu::GpuBuffer componentReadback_;
+    u64 componentFence_ = 0;
 
     struct NavigationView {
         u32 window, pane, width, height;

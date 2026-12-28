@@ -143,6 +143,7 @@ public:
 
     // Reconciles mouseInside against actual OS cursor/window-under-cursor so hover clears reliably on exit/occlusion
     void syncMouseHoverState();
+    bool takeRedrawRequest(bool& hover);
 
     // Screen-edge pointer lock for infinite held orbit/pan/zoom/scrub (Raw Input, zero synthetic cursor warps!)
     void updateEdgePointerLock(bool gestureHeld);
@@ -188,6 +189,9 @@ private:
     bool pendingResize_    = false;
     bool resizedThisFrame_ = false;
     bool closed_           = false;
+    bool redrawRequested_  = true;
+    bool hoverRequested_   = false;
+    bool wasMouseInside_   = false;
     bool pointerLocked_       = false;
     bool rawMouseReg_         = false;
     bool skipFirstRawWarp_    = false;

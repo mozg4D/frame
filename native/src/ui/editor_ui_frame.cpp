@@ -8607,7 +8607,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 hoverMenuLeaveStartSec_ = -1.0;
             } else {
                 if (hoverMenuLeaveStartSec_ < 0.0) hoverMenuLeaveStartSec_ = nowSec;
-                else if (nowSec - hoverMenuLeaveStartSec_ >= 0.180) closeContextMenu();
+                else if (nowSec >= hoverMenuLeaveStartSec_ + kHoverLeaveSec) closeContextMenu();
             }
         }
     }

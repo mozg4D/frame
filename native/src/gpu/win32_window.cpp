@@ -395,7 +395,22 @@ void Win32Window::syncMouseHoverState() {
     if (!inClient) {
         input_.mouseInside  = false;
         trackingMouseLeave_ = false;
+    } else if (input_.mouseInside && !trackingMouseLeave_) {
+        // Arm once after the queue drains, only on a desktop with a live OS
+        // cursor over this client. Otherwise TrackMouseEvent posts a spurious
+        // leave immediately, even for valid delivered mouse coordinates.
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
+        trackingMouseLeave_ = TrackMouseEvent(&tme) != FALSE;
     }
+}
+
+bool Win32Window::takeRedrawRequest(bool& hover) {
+    const bool redraw = redrawRequested_;
+    hover = hoverRequested_ || input_.mouseInside != wasMouseInside_;
+    wasMouseInside_ = input_.mouseInside;
+    hoverRequested_ = false;
+    redrawRequested_ = false;
+    return redraw;
 }
 
 void Win32Window::updateEdgePointerLock(bool gestureHeld) {
@@ -655,6 +670,15 @@ LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    // Sent messages can bypass PeekMessage. Latch them here, ignoring repeated
+    // WM_MOUSEMOVE at a stationary cursor and unrelated queue traffic.
+    if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
+        (msg > WM_MOUSEMOVE && msg <= WM_MOUSELAST) ||
+        msg == WM_DROPFILES || msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+        msg == WM_CAPTURECHANGED || msg == WM_PAINT || msg == WM_DISPLAYCHANGE ||
+        msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_SHOWWINDOW || msg == WM_CLOSE) {
+        redrawRequested_ = true;
+    }
     switch (msg) {
     case WM_CLOSE:
         closed_ = true;
@@ -694,6 +718,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_INPUT: {
         if (pointerLocked_) {
+            redrawRequested_ = true;
             UINT sz = 0;
             GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
             if (sz > 0 && sz <= 256) {
@@ -736,6 +761,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         const UINT32 pid = GET_POINTERID_WPARAM(wp);
         POINTER_INPUT_TYPE ptType = PT_POINTER;
         if (!GetPointerType(pid, &ptType) || ptType != PT_TOUCH) break;
+        redrawRequested_ = true;
 
         POINT scrPt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd_, &scrPt);
@@ -854,18 +880,16 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         const f32 nx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ny = static_cast<f32>(GET_Y_LPARAM(lp));
+        if (nx != input_.mouseX || ny != input_.mouseY) {
+            if (pointerLocked_ || input_.leftDown || input_.rightDown || input_.middleDown || input_.touchActive)
+                redrawRequested_ = true;
+            else
+                hoverRequested_ = true;
+        }
         const bool inClient = (nx >= 0.0f && ny >= 0.0f &&
                                nx < static_cast<f32>(width_) && ny < static_cast<f32>(height_));
         input_.mouseInside = inClient;
-        if (inClient && !trackingMouseLeave_) {
-            TRACKMOUSEEVENT tme{};
-            tme.cbSize    = sizeof(tme);
-            tme.dwFlags   = TME_LEAVE;
-            tme.hwndTrack = hwnd_;
-            if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
-        } else if (!inClient) {
-            trackingMouseLeave_ = false;
-        }
+        if (!inClient) trackingMouseLeave_ = false;
         if (!pointerLocked_) {
             input_.mouseDeltaX += (nx - input_.mouseX);
             input_.mouseDeltaY += (ny - input_.mouseY);

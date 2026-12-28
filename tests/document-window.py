@@ -27,7 +27,8 @@ def proto(module, name, restype, *args):
 
 class Startup(c.Structure):
     _fields_ = [('cb', w.DWORD), ('reserved', w.LPWSTR), ('desktop', w.LPWSTR), ('title', w.LPWSTR),
-              ('positionAndSize', w.DWORD * 6), ('flags', w.DWORD), ('show', w.WORD), ('reserved2', w.WORD), ('reserved3', c.c_void_p),
+              ('positionAndSize', w.DWORD * 6), ('fillAttribute', w.DWORD), ('flags', w.DWORD),
+              ('show', w.WORD), ('reserved2', w.WORD), ('reserved3', c.c_void_p),
               ('stdin', w.HANDLE), ('stdout', w.HANDLE), ('stderr', w.HANDLE)]
 
 class Process(c.Structure):
@@ -47,6 +48,8 @@ stop = proto(k, 'TerminateProcess', w.BOOL, w.HANDLE, w.UINT)
 find = proto(u, 'FindWindowW', w.HWND, w.LPCWSTR, w.LPCWSTR)
 owner = proto(u, 'GetWindowThreadProcessId', w.DWORD, w.HWND, c.POINTER(w.DWORD))
 client = proto(u, 'GetClientRect', w.BOOL, w.HWND, c.POINTER(w.RECT))
+visible = proto(u, 'IsWindowVisible', w.BOOL, w.HWND)
+iconic = proto(u, 'IsIconic', w.BOOL, w.HWND)
 dpi = proto(u, 'GetDpiForWindow', w.UINT, w.HWND)
 send = proto(u, 'SendMessageTimeoutW', c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, c.c_void_p)
 attach = proto(u, 'AttachThreadInput', w.BOOL, w.DWORD, w.DWORD, w.BOOL)
@@ -97,7 +100,18 @@ def key(vk, mod=0):
 # WM_MOUSEMOVE, WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP. Hold a drag
 # across the Hub write attempt and release only when the driver requests it.
 def act(what, *args):
-    if what in ('click', 'right', 'ctrl', 'shift'):
+    if what == 'move':
+        dispatch(0x200, 0, point(*args))
+    elif what == 'wheel':
+        dispatch(0x20a, (args[0] * 120 & 0xffff) << 16)
+    elif what == 'leave':
+        dispatch(0x2a3)
+    elif what == 'sweep':
+        x, y, a, b, steps = args
+        for i in range(1, steps + 1):
+            dispatch(0x200, 0, point(x + (a - x) * i // steps, y + (b - y) * i // steps))
+            time.sleep(.016)
+    elif what in ('click', 'right', 'ctrl', 'shift'):
         down, up, button = (0x204, 0x205, 2) if what == 'right' else (0x201, 0x202, 1)
         mod = 8 if what == 'ctrl' else 4 if what == 'shift' else 0
         pt = point(*args)
@@ -121,7 +135,7 @@ def act(what, *args):
         time.sleep(.16)
         key(27 if what == 'cancel-number' else 13)
     else:
-        shortcuts = {'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18),
+        shortcuts = {'editable': (ord('C'),), 'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18),
                      'collapse': (0x25,), 'expand': (0x27,)}
         key(*shortcuts[what])
     time.sleep(.14)
@@ -142,7 +156,8 @@ try:
     si.cb = c.sizeof(si)
     si.desktop = deskname
     si.flags = 1  # STARTF_USESHOWWINDOW
-    si.show = 0  # SW_HIDE
+    shown = '--shown' in sys.argv[2:]
+    si.show = 4 if shown else 0  # SW_SHOWNOACTIVATE on the private desktop, otherwise SW_HIDE
     check(create(str(exe), c.create_unicode_buffer(f'"{exe}"'), None, None, False,
                  subprocess.CREATE_NO_WINDOW, None, str(exe.parent), c.byref(si), c.byref(proc)))
     for _ in range(400):
@@ -156,13 +171,30 @@ try:
     tid = owner(hwnd, c.byref(pid))
     if pid.value != proc.pid:
         raise RuntimeError('Not the isolated process')
+    if shown:
+        for _ in range(200):
+            if visible(hwnd) and not iconic(hwnd):
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError('Expected a visible, non-minimized window on the private desktop')
     rect = w.RECT()
     check(client(hwnd, c.byref(rect)))
     if (rect.right, rect.bottom, dpi(hwnd)) != (1440, 860, 96):
         raise RuntimeError('Expected a 1440 x 860 client at 96 DPI')
     print(json.dumps(dict(pid=proc.pid, width=rect.right, height=rect.bottom, dpi=dpi(hwnd))), flush=True)
     for line in sys.stdin:
-        act(*json.loads(line))
+        event = json.loads(line)
+        if event[0] == 'detached':
+            main = hwnd
+            try:
+                hwnd = find('FrameNativeWindowClass', 'Perspective | Frame')
+                check(hwnd and hwnd != main and owner(hwnd, c.byref(pid)) == tid and pid.value == proc.pid)
+                act(*event[1:])
+            finally:
+                hwnd = main
+        else:
+            act(*event)
         print('true', flush=True)
 finally:
     if proc.process:

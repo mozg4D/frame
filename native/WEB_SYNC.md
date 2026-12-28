@@ -2,6 +2,26 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## 2026-12-28 · Windows pointer motion
+
+The desktop now separates passive mouse movement and window entry or exit from edits and captured gestures. The last clipped Yoga rectangles can reject ordinary movement over an empty viewport. For other hovers, the host compares the emitted UI and overlay quads with the last presentation of that window. Unchanged pixels need no DX12 submission. Changed highlights reuse the pane colors and skip scene evaluation, geometry rendering and path tracing. Menus, shader progress, notices and selection flashes also use this path. No shared core, browser or file format changes.
+
+The first wheel tick after passive motion can pick its own pixel from the settled scene. Component editing can read the last visible IDs and depth after the submission fence completes. One readback covers the main panes, with a 96 MiB limit and a single-pixel fallback. Ordinary object mode needs no such image. The NavigationHoverAndDeterminism suite compares cached samples against shader picks and checks invalidation.
+
+On an RTX 2080 Ti, the previous EXE (`0172bdb1`) used 58.28 ms of GPU engine time over 90 moves on the empty grid, 35.18 ms over the blank panel, and 98.39 ms crossing a cube. The same paths measured 0 ms after the change. `python tests/native-idle.py` also checks real highlight changes and restoration, movement within one control, quad view, component editing, selection, zoom and converged Render. The private desktop receives Win32 messages at DPR 1. Timings refer to the tested process and exclude screenshot readbacks.
+
+The hardware suite passed 60 assertions. In a single 90-frame moving Solid run with 500,000 objects, GPU time averaged 1.085 ms before and 0.858 ms after. CPU submission averaged 1.135 and 0.910 ms respectively.
+
+## 2026-12-28 · Windows editor idle GPU use
+
+The Win32 loop previously submitted and presented a full DX12 frame on every iteration with a non-minimized window. It now waits for messages between edits. The Hub and Scene Control wake the GUI thread when they queue work. Unchanged file polls and ordinary inspection calls do not submit frames. The editor finishes delayed picking, timed notices, playback and each visible pane's sample budget before sleeping. Benchmarks and explicit captures keep their frame counts. The shared core, PWA and file format are unchanged.
+
+Run `python tests/native-idle.py` after building the release Hub. The test opens a visible 1440 × 860 editor at DPR 1 on a private inactive desktop. After 18 seconds for shader warmup, it reads the process's cumulative Windows GPU Engine counters. A Browser click must change selection and produce GPU work. It also checks Hub inspection, playback, pause and Render. Input uses Win32 messages.
+
+The HASH writer closes and checks the output stream before recording the file size, timestamp and version. Previously a buffered 637-byte save registered a zero-byte baseline. The next poll reported a conflict and woke the viewport for a spurious external change. The test now checks both versions immediately after Save and measures idle time across three file polls.
+
+On an RTX 2080 Ti, five seconds idle on the previous release (`535bd278`) used 1,737.7 ms of 3D engine time with zero objects and 1,084.9 ms with one cube. Both intervals measured 0 ms after the fix. The 90-frame moving 500k Solid benchmark averaged 0.977 → 0.973 ms GPU and 1.030 → 1.033 ms CPU submission. These are single-run observations.
+
 ## U3bg Hardware selection and typed WASM outputs
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/535bd278453d040510905d8e306aa2290a1573af) · [Evidence](evidence/U3bg.json) · Source `d6718554` · Version `2026 28 dec 20:05` · Core `4adc60f478a54b1334574eae61bf731a5ff50538e65fd8bc2204d10289d4a29e`

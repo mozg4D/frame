@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
         std::atomic<bool>                  done{true};
         bool                               idleAllowed = false;
         bool                               stopFlag    = false;
-        f64                                doneAtSec   = -1.0;
+        f64                                hideProgressAt = -1.0;
 
         void start(std::vector<std::function<void()>> list) {
             tasks = std::move(list);
@@ -377,8 +377,8 @@ int main(int argc, char** argv) {
             const u32 pct  = std::min(100u, (comp * 100u) / tot);
             st.shaderPrecompilePct = pct;
             if (done.load(std::memory_order_acquire)) {
-                if (doneAtSec < 0.0) doneAtSec = nowSec;
-                st.shaderPrecompileActive = (nowSec - doneAtSec) < 0.65;
+                if (hideProgressAt < 0.0) hideProgressAt = nowSec + 0.65;
+                st.shaderPrecompileActive = nowSec < hideProgressAt;
             } else {
                 st.shaderPrecompileActive = running.load(std::memory_order_acquire) || (comp > 0u && idleAllowed);
             }
@@ -1350,6 +1350,9 @@ int main(int argc, char** argv) {
             }
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            // Both watchers need the final size and modification time. A buffered
+            // write otherwise looks like an external edit on the next idle poll.
+            out.close();
             if (!out.good()) { statusBanner = "Save failed: IO error"; return false; }
             currentFilePath = path;
             recordRootFileStamp(path);
@@ -4689,7 +4692,25 @@ int main(int argc, char** argv) {
             }
             return {true, "{\"url\":\"" + shareUrl + "\",\"length\":" + std::to_string(shareUrl.size()) + "}"};
         });
+    // Keep the last submitted UI for each swap chain. These fully initialized
+    // quads also describe custom controls, clipped text and viewport overlays.
+    struct WindowPaint {
+        bool hover = false;
+        bool present = false;
+        std::vector<ui::GpuUiQuad> last;
+
+        bool needsPaint(const ui::UiRenderer& ui, bool overlayOnly) {
+            const auto pass = std::span(ui.quads()).subspan(ui.passStart());
+            const bool same = pass.size() == last.size() &&
+                (pass.empty() || std::memcmp(last.data(), pass.data(), pass.size_bytes()) == 0);
+            if (!same) last.assign(pass.begin(), pass.end());
+            present = !overlayOnly || !same;
+            return present;
+        }
+    };
+    WindowPaint mainPaint;
     struct DetachedViewportWindow {
+        WindowPaint                       paint;
         u32                               windowId            = 0;
         std::unique_ptr<gpu::Win32Window> win;
         std::array<ViewportPane, 4>       panes;
@@ -5027,6 +5048,7 @@ int main(int argc, char** argv) {
         });
 
     struct DetachedToolWindow {
+        WindowPaint                        paint;
         ui::StandaloneToolKind             kind = ui::StandaloneToolKind::Doc;
         std::unique_ptr<gpu::Win32Window>  win;
         std::unique_ptr<ui::YogaUiContext> yoga;
@@ -6449,6 +6471,7 @@ int main(int argc, char** argv) {
     u64 lastMeshPaletteRev  = scene.meshPaletteRevision();
     u64 lastBoundsFlashSelRev = selectFirst ? 0ull : scene.selectionRevision();
     f64 boundsFlashStartSec = -1.0;
+    constexpr f64 kFlashDurSec = 0.35; // Match the browser's selection bounds fade.
     auto triggerBoundsFlash = [&]() {
         if (!benchmarkMode && editMode == mesh_edit::EditMode::Object && scene.selectedCount() > 0u) {
             boundsFlashStartSec = Clock::nowSeconds();
@@ -6458,7 +6481,6 @@ int main(int argc, char** argv) {
     };
     auto currentBoundsFlashAlpha = [&](f64 nowSec) -> u8 {
         if (boundsFlashStartSec < 0.0 || editMode != mesh_edit::EditMode::Object || scene.selectedCount() == 0u) return 0u;
-        constexpr f64 kFlashDurSec = 0.35; // Exact index.html .35s ease-out frame-bounds-flash
         const f64 t = (nowSec - boundsFlashStartSec) / kFlashDurSec;
         if (t < 0.0 || t >= 1.0) {
             boundsFlashStartSec = -1.0;
@@ -7246,6 +7268,22 @@ int main(int argc, char** argv) {
         mcpBridge.start(static_cast<std::uint64_t>(GetCurrentProcessId()), initName, initFile, GetForegroundWindow() == mainWin.hwnd());
     }
 
+    // Only rendered frames rotate the DX12 command, readback and profiler slots.
+    // A window message or a worker notification wakes the pump independently.
+    u32 pendingFrames = 0;
+    bool movedSinceRender = false;
+    bool tracing = false;
+    u64 lastSceneFence = 0;
+    f64 nextRedrawSec = 0.0;
+    f64 nextUiSec = std::numeric_limits<f64>::infinity();
+    constexpr f64 kFilePollSec = 1.5;
+    constexpr f64 kLodDelaySec = 0.25;
+    auto waitForWork = [&](f64 deadline) {
+        const f64 ms = std::ceil((deadline - Clock::nowSeconds()) * 1000.0);
+        const DWORD timeout = static_cast<DWORD>(std::clamp(ms, 1.0, kFilePollSec * 1000.0));
+        MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        lastTimeMs = 0.0; // Never advance newly started playback by the time spent asleep.
+    };
     while (mainWin.isOpen()) {
         std::optional<u64> splineStep;
         mainWin.input().beginFrame();
@@ -7256,8 +7294,9 @@ int main(int argc, char** argv) {
             if (tw.win) tw.win->input().beginFrame();
         }
 
-        if (!gpu::Win32Window::pumpMessages()) break;
+        if (!gpu::Win32Window::pumpMessages() || !mainWin.isOpen()) break;
 
+        bool redraw = false;
         mainWin.syncMouseHoverState();
         for (auto& dw : detachedWindows) {
             if (dw.win) dw.win->syncMouseHoverState();
@@ -7304,7 +7343,7 @@ int main(int argc, char** argv) {
                 }
 
                 const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
-                if (reqOp == "listTools") {
+                if (reqOp == "listTools" || (reqOp == "call" && editor::isReadOnlyToolName(reqTool))) {
                     outOk = true;
                     return resp;
                 }
@@ -7366,6 +7405,7 @@ int main(int argc, char** argv) {
                 dw.compositeTargets.destroy(dx12);
                 if (dw.win) dw.win->destroy();
                 detachedWindows.erase(detachedWindows.begin() + static_cast<ptrdiff_t>(wi));
+                redraw = true;
                 continue;
             }
             dw.win->handleResizeIfNeeded();
@@ -7385,6 +7425,7 @@ int main(int argc, char** argv) {
                 }
                 if (tw.win) tw.win->destroy();
                 detachedToolWindows.erase(detachedToolWindows.begin() + static_cast<ptrdiff_t>(ti));
+                redraw = true;
                 continue;
             }
             if (tw.kind == ui::StandaloneToolKind::Doc && tw.win->input().focusLost) {
@@ -7413,23 +7454,18 @@ int main(int argc, char** argv) {
         const bool mainMin = mainWin.isMinimized() || mainWin.width() == 0 || mainWin.height() == 0;
         if (mainMin && !anyDetachedVisible) {
             if (scene.animation().timeline().playing) scene.animation().stopPlayback();
-            Sleep(16);
+            waitForWork(Clock::nowSeconds() + kFilePollSec);
             continue;
         }
 
         uiState.osDpiScale = mainWin.dpiScale();
         uiState.effUiScale = mainWin.dpiScale() * userUiScale;
         scEffUiScale       = uiState.effUiScale;
-        if (!mainMin) updatePaneRects();
-
-        const f64 frameStartMs = Clock::nowMs();
-        streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
-        const f32 dtSec = static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1));
-        lastTimeMs = frameStartMs;
 
         if (sceneControlHost.isStarted()) {
             syncSceneControlViewportMetrics();
-            sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
+            redraw |= sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
+            redraw |= uiState.sceneControlWindowOpen != isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
         }
         syncSceneControlIfNeeded(false);
         notifySceneControlLifecycleEvents();
@@ -7445,7 +7481,113 @@ int main(int argc, char** argv) {
             marqueeDragging || splineDrawActive || motionKeyDragging ||
             scene.animation().timeline().playing;
         if (userInteracting) lastUserActivitySec = nowActivitySec;
-        shaderPrecompiler.setIdle(!userInteracting && (nowActivitySec - lastUserActivitySec) >= 0.6);
+        const f64 precompileAt = lastUserActivitySec + 0.6;
+        shaderPrecompiler.setIdle(!userInteracting && nowActivitySec >= precompileAt);
+        const bool wasCompiling = uiState.shaderPrecompileActive;
+        const u32 oldProgress = uiState.shaderPrecompilePct;
+        shaderPrecompiler.fillUiState(uiState, nowActivitySec);
+        const bool progressChanged = wasCompiling != uiState.shaderPrecompileActive ||
+            (wasCompiling && oldProgress != uiState.shaderPrecompilePct);
+
+        // The watcher runs on its own clock. Unchanged files cost no GPU work.
+        const f64 nowSecForPoll = Clock::nowSeconds();
+        if (!benchmarkMode && !exePlayerMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= kFilePollSec)) {
+            lastFilePollSec = nowSecForPoll;
+            if (rootFileWatchValid && !currentFilePath.empty() && !in.leftDown && !in.middleDown && !in.rightDown) {
+                std::error_code wec;
+                if (std::filesystem::exists(currentFilePath, wec)) {
+                    const auto wt = std::filesystem::last_write_time(currentFilePath, wec);
+                    const u64  sz = static_cast<u64>(std::filesystem::file_size(currentFilePath, wec));
+                    if (!wec && (wt != rootFileLastWrite || sz != rootFileLastSize)) {
+                        rootFileLastWrite     = wt;
+                        rootFileLastSize      = sz;
+                        rootFileExternalDirty = true;
+                        statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
+                        editorUi.showToast("File modified on disk");
+                        redraw = true;
+                    }
+                }
+            }
+            if (scene.hasActiveGenerators()) {
+                fileInstanceMgr.setRootScenePath(currentFilePath);
+                std::vector<u32> extChanged;
+                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
+                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
+                    while (assets.meshlets.size() < assets.canonical.size()) {
+                        const u32 idx = static_cast<u32>(assets.meshlets.size());
+                        assets.spheres.push_back(assets.canonical[idx].sphere);
+                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    }
+                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                    notifyFileInstanceUpdate(changedParts);
+                }
+            }
+        }
+
+        // Collect sent input after both the Win32 and Scene Control pumps.
+        redraw |= mainWin.takeRedrawRequest(mainPaint.hover);
+        bool childHover = false;
+        auto collectWindow = [&](auto& child) {
+            if (!child.win) return;
+            redraw |= child.win->takeRedrawRequest(child.paint.hover);
+            childHover |= child.paint.hover;
+        };
+        for (auto& dw : detachedWindows) collectWindow(dw);
+        for (auto& tw : detachedToolWindows) collectWindow(tw);
+        movedSinceRender |= mainPaint.hover || childHover;
+        // A stationary view no longer produces picks as the mouse crosses it.
+        // Resolve the first wheel anchor from its actual pixel. Busy streams
+        // continue to use the completed navigation slots without waiting.
+        auto wheelAfterHover = [&] {
+            return movedSinceRender && lastSceneFence && !scene.animation().timeline().playing &&
+                   dx12.directFence()->GetCompletedValue() >= lastSceneFence;
+        };
+
+        // Presses and edits can change state after UI layout. A free cursor never
+        // requests a scene frame or rotates the asynchronous pick ring.
+        if (redraw || gpuMeshesDirty || scene.animation().timeline().playing || nowActivitySec >= nextRedrawSec) {
+            pendingFrames = 2u;
+        }
+        const bool overlayOnly = !pendingFrames && !benchmarkMode && !isStandaloneShot;
+        const bool updateUi = progressChanged || nowActivitySec >= nextUiSec;
+        // All visible views must also clear the final bounds flash, including
+        // a window whose cursor has not moved since selection changed.
+        const bool updateBounds = boundsFlashStartSec >= 0.0 && nowActivitySec >= nextUiSec;
+        if (overlayOnly && !mainPaint.hover && !childHover && !updateUi) {
+            f64 wake = std::min(nextRedrawSec, nextUiSec);
+            if (!exePlayerMode) wake = std::min(wake, lastFilePollSec + kFilePollSec);
+            if (!userInteracting && !shaderPrecompiler.done.load(std::memory_order_acquire))
+                wake = std::min(wake, std::max(precompileAt, nowActivitySec + 0.05));
+            if (uiState.shaderPrecompileActive && shaderPrecompiler.hideProgressAt >= 0.0)
+                wake = std::min(wake, shaderPrecompiler.hideProgressAt);
+            waitForWork(wake);
+            continue;
+        }
+        if (pendingFrames) --pendingFrames;
+        if (!mainMin && !overlayOnly) updatePaneRects();
+        const bool pointerOnUi = overlayOnly && (editorUi.capturesMouse() ||
+            (in.mouseInside && yogaUi.blocksViewportAt(in.mouseX, in.mouseY)));
+        bool updateMain = !mainMin && (!overlayOnly || (!hideUi && (mainPaint.hover || updateUi)));
+        // The current Yoga layout is sufficient on bare viewport pixels. There
+        // is no object-hover pass in the desktop shaders. Selection handles,
+        // drawing tools and editing previews have their own hit tests below.
+        if (overlayOnly && updateMain && !updateUi && !pointerOnUi && !editorUi.wantsMouse(yogaUi) &&
+            editMode == mesh_edit::EditMode::Object && !scene.selectedCount() &&
+            !splineDrawActive && !splineLineCutActive && !meshLineCutActive &&
+            gizmo.hoveredPart() == editor::GizmoPart::None) {
+            updateMain = false;
+        }
+        if (overlayOnly && !updateMain && !childHover && !(updateBounds && !detachedWindows.empty())) {
+            if (updateUi) nextUiSec = editorUi.nextRedrawAfter(nowActivitySec);
+            continue;
+        }
+        const f64 frameStartMs = Clock::nowMs();
+        if (!overlayOnly) streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
+        const f32 dtSec = lastTimeMs > 0.0
+            ? static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1)) : 0.0f;
+        lastTimeMs = frameStartMs;
 
         // Focus-loss / capture-loss cleanup (Frame contract: immediately restore authored state & release lock!)
         if (in.focusLost) {
@@ -7524,7 +7666,18 @@ int main(int argc, char** argv) {
             editorUi.cancelActiveInteractions(scene, gizmo, assets.canonical, &compSel);
         }
 
-        if (!mainMin) {
+        if (updateMain) {
+        auto pickMainPixel = [&](f32 x, f32 y) {
+            render::PickResultCpu hit{};
+            const u32 id = paneIndexAt(x, y);
+            const auto& r = panes[id].rectPx;
+            if (x < r.x || y < r.y || x >= r.z || y >= r.w) return hit;
+            auto& target = !quadView && hideUi ? mainTargets : panes[id].targets;
+            const u32 px = static_cast<u32>(x - r.x), py = static_cast<u32>(y - r.y);
+            if (!renderer.componentPick(target, id, px, py, hit))
+                renderer.pickPixelSync(target, panes[id].cam, renderer.uploadedInstanceCount(), px, py, hit);
+            return hit;
+        };
         // Handle Drag-and-Drop files onto the Win32 window:
         // Route image files directly to map slots / Textures tab / Browser row / Viewport / Camera HDRI!
         if (!in.droppedFiles.empty() && !benchmarkMode && !exePlayerMode) {
@@ -7600,7 +7753,7 @@ int main(int argc, char** argv) {
                 if (!handled) {
                     const Vec4f vpR = editorUi.viewportRectPx(mainWin.width(), mainWin.height(), uiState.effUiScale, hideUi);
                     if (dropX >= vpR.x && dropX <= vpR.z && dropY >= vpR.y && dropY <= vpR.w) {
-                        const auto& pk = renderer.lastPick();
+                        const auto pk = pickMainPixel(dropX, dropY);
                         if (ext == ".hdr" && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
                             if (materials.loadEnvironmentImage(imgPath)) {
                                 if (const auto* cp = scene.cameraParams(activeCameraEntity)) {
@@ -7655,7 +7808,8 @@ int main(int argc, char** argv) {
         }
 
         // Update UI state snapshot
-        uiState.smoothedFps         = uiState.smoothedFps * 0.92f + (1.0f / std::max(dtSec, 1e-4f)) * 0.08f;
+        if (dtSec > 0.0f)
+            uiState.smoothedFps     = uiState.smoothedFps * 0.92f + (1.0f / dtSec) * 0.08f;
         uiState.osDpiScale          = mainWin.dpiScale();
         uiState.effUiScale          = mainWin.dpiScale() * userUiScale;
         uiState.hasDetached         = !detachedWindows.empty();
@@ -7718,7 +7872,6 @@ int main(int argc, char** argv) {
         uiState.ptStatus          = pathTracer.status();
         uiState.slCaps         = streamline.caps();
         uiState.statusText     = statusBanner;
-        shaderPrecompiler.fillUiState(uiState, Clock::nowSeconds());
         uiState.editMode       = editMode;
         uiState.quadView       = quadView;
         uiState.activePaneIdx  = activePaneIdx;
@@ -7729,6 +7882,9 @@ int main(int argc, char** argv) {
                                 : (editMode == mesh_edit::EditMode::Polygon) ? static_cast<u32>(compSel.faces.size())
                                 : 0u;
 
+        // Passive input resolves hover before emitting the overlays, so the
+        // first changed pixel is correct even when the cursor immediately stops.
+        auto emitMainUi = [&]() {
         // 2. Build 3D Scene Helpers, Spline/Component Overlays & 3D Gizmo for ALL visible panes (W3.6 + W3.7), then update Editor Yoga UI
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
         gizmo.setDisplayUnitScale(ui::displayUnitScale(editorUi.displayUnit()));
@@ -7980,9 +8136,10 @@ int main(int argc, char** argv) {
                 if (hlx >= 0.0f && hly >= 0.0f && hlx < static_cast<f32>(hW) && hly < static_cast<f32>(hH)) {
                     const ViewportCamera& hCam = panes[hPanePrev].cam;
                     const bool hOcc = isSurfaceSnapShadingMode(panes[hPanePrev].shadingMode);
-                    const auto& pkPrev = renderer.lastPick();
-                    const bool pkPaneOk = !renderer.lastPickHasMeta() || renderer.lastPickPaneTag() == hPanePrev;
-                    const bool pkHitOwner = (pkPrev.hitValid != 0u && pkPaneOk && pkPrev.entityRaw == compOwner.raw);
+                    const auto pkPrev = overlayOnly ? pickMainPixel(in.mouseX, in.mouseY) : renderer.lastPick();
+                    const bool pkHitOwner = pkPrev.hitValid && pkPrev.entityRaw == compOwner.raw &&
+                        (overlayOnly || (renderer.lastPickHasMeta() && renderer.lastPickPaneTag() == hPanePrev &&
+                         renderer.lastPickCursorX() == u32(hlx) && renderer.lastPickCursorY() == u32(hly)));
                     // Suppress preview if cursor is already within capture radius of an existing vertex (Ctrl+click toggles it!)
                     const MeshComponentHover existingV = pickMeshComponentScreen(
                         scene, assets, compOwner, compTopo, mesh_edit::EditMode::Vertex, hCam, hW, hH,
@@ -7994,7 +8151,7 @@ int main(int argc, char** argv) {
                         u32 cTri = kInvalidU32;
                         Vec3f lh{};
                         if (pkHitOwner) {
-                            const Vec3d pkCamPos = renderer.lastPickHasMeta() ? renderer.lastPickCamPosWorld() : hCam.positionWorld();
+                            const Vec3d pkCamPos = overlayOnly ? hCam.positionWorld() : renderer.lastPickCamPosWorld();
                             const Vec3d pwHit = pkCamPos + Vec3d{pkPrev.hitPosCamRel.x, pkPrev.hitPosCamRel.y, pkPrev.hitPosCamRel.z};
                             const Vec3d lhD = invMw.transformPoint(pwHit);
                             lh = {static_cast<f32>(lhD.x), static_cast<f32>(lhD.y), static_cast<f32>(lhD.z)};
@@ -8103,6 +8260,9 @@ int main(int argc, char** argv) {
                   &compSel,
                   &mainMultiPaneOverlays);
         mainWin.setCursor(editorUi.desiredCursor());
+        return hostEv;
+        };
+        const ui::EditorHostEvent hostEv = overlayOnly ? ui::EditorHostEvent::None : emitMainUi();
         if (editorUi.consumeTreeHeightPrefsDirty() || editorUi.consumeCurvesHeightPrefsDirty()) saveUiPrefs();
         if (editorUi.consumeBrowserClearedComponents()) {
             compSel.clear();
@@ -8356,7 +8516,7 @@ int main(int argc, char** argv) {
             attachQuadPatchTagWithUndo(scene.selectedEntity());
             break;
         case ui::EditorHostEvent::ApplyQuadPatchAtViewport: {
-            const auto& pk = renderer.lastPick();
+            const auto pk = pickMainPixel(in.mouseX, in.mouseY);
             if (pk.hitValid != 0u) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) attachQuadPatchTagWithUndo(hitId);
@@ -8373,7 +8533,7 @@ int main(int argc, char** argv) {
             }
             break;
         case ui::EditorHostEvent::AssignMaterialAtViewport: {
-            const auto& pk = renderer.lastPick();
+            const auto pk = pickMainPixel(in.mouseX, in.mouseY);
             if (pk.hitValid != 0u && !scene.materials().empty()) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
@@ -8391,7 +8551,7 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::AssignTextureAtViewport: {
-            const auto& pk = renderer.lastPick();
+            const auto pk = pickMainPixel(in.mouseX, in.mouseY);
             const u32 embAssetIdx = editorUi.pendingTextureAssetIdx();
             if (pk.hitValid != 0u && (embAssetIdx < scene.textureAssets().size() || !editorUi.pendingTexturePath().empty())) {
                 const EntityId hitId{pk.entityRaw};
@@ -8428,7 +8588,7 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::ApplyCurvatureAtViewport: {
-            const auto& pk = renderer.lastPick();
+            const auto pk = pickMainPixel(in.mouseX, in.mouseY);
             if (pk.hitValid != 0u) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) toggleCurvatureTagWithUndo(hitId, true);
@@ -9684,7 +9844,7 @@ int main(int argc, char** argv) {
 
         // 3. Viewport interaction (Quad-View aware, surface-anchored navigation, Component & Object Gizmo!)
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
-        const bool uiBlocksNow     = editorUi.wantsMouse(yogaUi);
+        const bool uiBlocksNow     = overlayOnly ? pointerOnUi : editorUi.wantsMouse(yogaUi);
         const bool vpGestureActive = mainViewportPressOwned || gizmo.isDragging() || marqueeDragging ||
                                      motionKeyDragging || splineDrawDraggingH || splineDirectDragActive;
         if (!uiBlocksNow && !benchmarkMode &&
@@ -10603,7 +10763,13 @@ int main(int argc, char** argv) {
                         render::PickResultCpu hPk{};
                         Vec3d hWorld{};
                         f32 hDepth = -1.0f;
-                        const bool hHasPick = resolvePanePick(hPane, hlx, hly, hpw, hph, false, hPk, hWorld, hDepth);
+                        if (overlayOnly) {
+                            if (hasCompTarget || (activeSplineId.isValid() && editMode == mesh_edit::EditMode::Polygon))
+                                hPk = pickMainPixel(in.mouseX, in.mouseY);
+                        } else {
+                            resolvePanePick(hPane, hlx, hly, hpw, hph, false, hPk, hWorld, hDepth);
+                        }
+                        const bool hHasPick = hPk.hitValid != 0;
                         if (activeSplineId.isValid()) {
                             if (editMode == mesh_edit::EditMode::Polygon) {
                                 const EntityId patchSurf = resolveSplinePatchSurfaceOwner(activeSplineId);
@@ -11218,7 +11384,7 @@ int main(int argc, char** argv) {
                     if (std::abs(in.wheelDelta) > 1e-4f && !uiBlocksNow &&
                         !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         bool wheelFromSurf = false;
-                        const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, wheelFromSurf);
+                        const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, wheelAfterHover(), wheelFromSurf);
                         activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
                         if (mainViewportPressOwned && in.leftDown && !activeCam.isOrtho()) {
                             mainOrbitAnchor  = activeCam.beginOrbitDrag(wheelAnchor, wheelFromSurf);
@@ -11836,12 +12002,23 @@ int main(int argc, char** argv) {
             }
             lookThroughNavActive = false;
         }
-        } // if (!mainMin)
+        if (overlayOnly) {
+            if (uiBlocksNow) {
+                gizmo.clearHover();
+                meshCompHover.clear();
+                splineCtrlHover.clear();
+            }
+            const auto menu = editorUi.menuOwner();
+            emitMainUi();
+            // File hover menus open/close after layout. Settle on CPU before presenting.
+            if (menu != editorUi.menuOwner()) emitMainUi();
+        }
+        } // if (updateMain)
 
         // Full independent editor interaction for every detached viewport OS window
         // (3D Gizmo, Helpers, Marquee, Click-Stack, Touch, Orbit/Pan/Right-Zoom, Shading 1..8, DXR!)
         for (auto& dw : detachedWindows) {
-            if (!dw.win || dw.win->isMinimized()) continue;
+            if (!dw.win || dw.win->isMinimized() || (overlayOnly && !dw.paint.hover && !updateBounds)) continue;
             const auto& din = dw.win->input();
             const u32 dwW = std::max(dw.win->width(), 1u);
             const u32 dwH = std::max(dw.win->height(), 1u);
@@ -12512,7 +12689,7 @@ int main(int argc, char** argv) {
                 }
                 if (std::abs(din.wheelDelta) > 1e-4f) {
                     bool wf = false;
-                    const Vec3d wa = resolveDetachedNavAnchor(false, wf);
+                    const Vec3d wa = resolveDetachedNavAnchor(wheelAfterHover(), wf);
                     dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, &wa, wf);
                     if (din.leftDown && !dCam.isOrtho()) {
                         dw.orbitAnchor  = dCam.beginOrbitDrag(wa, wf);
@@ -13040,41 +13217,24 @@ int main(int argc, char** argv) {
             mainWin.releasePointerLock();
         }
 
-        // 4. Advance Timeline playback, step XPBD Spline Physics, poll Root .hash & External File Instances (1500ms + focus gain!), evaluate dirty hierarchy, GPU SplinePatch & CAD generators!
-        const f64 nowSecForPoll = Clock::nowSeconds();
-        if (!benchmarkMode && !exePlayerMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= 1.5)) {
-            lastFilePollSec = nowSecForPoll;
-            if (rootFileWatchValid && !currentFilePath.empty() && !in.leftDown && !in.middleDown && !in.rightDown) {
-                std::error_code wec;
-                if (std::filesystem::exists(currentFilePath, wec)) {
-                    const auto wt = std::filesystem::last_write_time(currentFilePath, wec);
-                    const u64  sz = static_cast<u64>(std::filesystem::file_size(currentFilePath, wec));
-                    if (!wec && (wt != rootFileLastWrite || sz != rootFileLastSize)) {
-                        rootFileLastWrite     = wt;
-                        rootFileLastSize      = sz;
-                        rootFileExternalDirty = true;
-                        statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
-                        editorUi.showToast("File modified on disk");
-                    }
-                }
-            }
-            if (scene.hasActiveGenerators()) {
-                fileInstanceMgr.setRootScenePath(currentFilePath);
-                std::vector<u32> extChanged;
-                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    notifyFileInstanceUpdate(changedParts);
-                }
-            }
-        }
+        // Open a command list only for a scene update or an actual change in
+        // a window's draw list. Hover can reuse each pane's unmodified color.
+        const u32 frameIdx = static_cast<u32>(frameCounter % gpu::kFramesInFlight);
+        ID3D12GraphicsCommandList7* cmd = nullptr;
+        bool needsMoreSamples = false;
+        auto beginOverlay = [&] {
+            if (cmd) return;
+            streamline.beginFrame(static_cast<u32>(frameCounter), false);
+            cmd = dx12.beginFrameCommands(frameIdx);
+            streamline.markSimulationEnd();
+            streamline.markRenderSubmitStart();
+        };
+        const auto visible = [](const auto& w) {
+            return w.win && w.win->isOpen() && !w.win->isMinimized() && w.win->width() && w.win->height();
+        };
+
+        if (!overlayOnly) {
+        // 4. Advance playback, step XPBD Spline Physics and evaluate dirty generators.
         if (!benchmarkMode && scene.animation().timeline().playing) {
             scene.animation().advancePlayback(scene, static_cast<f64>(dtSec));
             if (scene.animation().lastAdvanceSteppedFrame() && scene.hasActivePhysics()) {
@@ -13145,7 +13305,7 @@ int main(int argc, char** argv) {
         const bool anyCamNavigating = mainCamNavigating || anyDetachedNavigating || lookThroughNavActive;
         const f64 nowNavCheckSec = Clock::nowSeconds();
         if (anyCamNavigating) lastViewportNavSec = nowNavCheckSec;
-        const bool navSettledForLod = !anyCamNavigating && (nowNavCheckSec - lastViewportNavSec) >= 0.25;
+        const bool navSettledForLod = !anyCamNavigating && nowNavCheckSec >= lastViewportNavSec + kLodDelaySec;
 
         const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
                                       ? activeCameraEntity
@@ -13462,23 +13622,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if ((hideUi || mainMin) && (!detachedWindows.empty() || !detachedToolWindows.empty())) {
-            uiRenderer.beginFrame(std::max(mainWin.width(), 1u), std::max(mainWin.height(), 1u), uiState.effUiScale);
-        }
-
-        const u32 frameIdx = static_cast<u32>(frameCounter % gpu::kFramesInFlight);
-        auto* cmd = dx12.beginFrameCommands(frameIdx);
+        cmd = dx12.beginFrameCommands(frameIdx);
         renderer.readCompletedReadbacks(frameIdx);
         splinePreview.draw(cmd, frameIdx, renderer, gpuSplineGen);
-
-        if (!mainMin && !benchmarkMode && !exePlayerMode) {
-            if (in.mouseInside && !editorUi.wantsMouse(yogaUi) && !mainViewportPressOwned && !gizmo.isDragging()) {
-                const auto& pk = renderer.lastPick();
-                scene.setHovered(pk.hitValid ? EntityId{pk.entityRaw} : EntityId::invalid());
-            } else {
-                scene.setHovered(EntityId::invalid());
-            }
-        }
 
         renderer.syncInstances(cmd, frameIdx, cpuInstances, fullUpload, dirtySlots, &materials);
         renderer.syncLights(cmd, frameIdx, gpuLights);
@@ -13532,6 +13678,7 @@ int main(int argc, char** argv) {
                 ptCfg.enableAtrous  = true;
                 ptCfg.envRevision   = materials.envRevision();
                 const bool produced = pathTracer.render(cmd, frameIdx, dstT, renderer, scene, rCam, ptCfg, ptViewportId);
+                needsMoreSamples |= produced && pathTracer.status().accumulatedSpp < ptCfg.maxAccumSamples;
                 if (!produced) {
                     const float clearBg[4] = {16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f, 1.0f};
                     cmd->ClearRenderTargetView(dx12.rtvHeap().cpu(dstT.colorTex.rtvIndex), clearBg, 0, nullptr);
@@ -13550,12 +13697,6 @@ int main(int argc, char** argv) {
         const u32   apRenderW    = static_cast<u32>(std::max(1.0f, apRectRender.z - apRectRender.x));
         const u32   apRenderH    = static_cast<u32>(std::max(1.0f, apRectRender.w - apRectRender.y));
         const bool  useDirectMainTarget = (!quadView && apRenderW == mainWin.width() && apRenderH == mainWin.height());
-
-        if (!useDirectMainTarget) {
-            // Clear mainTargets.colorTex to exact Frame HTML #101010 before compositing #vp panes + #panel + #frame-curves
-            const float clearBg[4] = {16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f, 1.0f};
-            cmd->ClearRenderTargetView(dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), clearBg, 0, nullptr);
-        }
 
         render::RenderViewportOptions vpOpts{};
         vpOpts.hideGrid           = false;
@@ -13588,14 +13729,6 @@ int main(int argc, char** argv) {
                                       !hideUi,
                                       0u);
 
-            if (!useDirectMainTarget) {
-                render::VisBufRenderer::copyColorRegion(
-                    cmd,
-                    mainTargets,
-                    static_cast<u32>(apRectRender.x),
-                    static_cast<u32>(apRectRender.y),
-                    dstTargets);
-            }
         } else {
             // 4-Pane Quad-View: render all 4 cameras (Persp/Top/Right/Front) with independent per-pane ShadingMode + DXR!
             vpOpts.transformCacheMode = render::TransformCacheMode::None;
@@ -13625,59 +13758,30 @@ int main(int argc, char** argv) {
                                           !hideUi,
                                           pi + 1u);
 
-                render::VisBufRenderer::copyColorRegion(
-                    cmd,
-                    mainTargets,
-                    static_cast<u32>(p.rectPx.x),
-                    static_cast<u32>(p.rectPx.y),
-                    p.targets);
             }
         }
 
-        // Composite 3D Gizmo + Component Overlay + Quad Dividers + Native Yoga/DirectWrite UI directly onto mainTargets.colorTex
-        if (!hideUi) {
-            uiRenderer.render(cmd, frameIdx, mainTargets.colorTex.resource.Get(),
-                              dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), false);
-        }
-        {
-            D3D12_TEXTURE_BARRIER preBlit[2]{
-                gpu::Dx12Context::makeTextureBarrier(
-                    mainTargets.colorTex.resource.Get(),
-                    D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
-                gpu::Dx12Context::makeTextureBarrier(
-                    mainWin.currentBackBuffer(),
-                    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
-                    D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST),
-            };
-            gpu::Dx12Context::emitBarriers(cmd, {}, preBlit);
-            cmd->CopyResource(mainWin.currentBackBuffer(), mainTargets.colorTex.resource.Get());
-            D3D12_TEXTURE_BARRIER postBlit[2]{
-                gpu::Dx12Context::makeTextureBarrier(
-                    mainTargets.colorTex.resource.Get(),
-                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-                gpu::Dx12Context::makeTextureBarrier(
-                    mainWin.currentBackBuffer(),
-                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE,
-                    D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS,
-                    D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_PRESENT),
-            };
-            gpu::Dx12Context::emitBarriers(cmd, {}, postBlit);
-        }
-        } // if (!mainMin)
+        } // main viewport
 
-        // Detached secondary OS viewports sharing the exact same DX12 device & command list
-        // (independent Single/Quad layout, independent per-pane ShadingMode, full DXR Path Tracer, 3D Gizmo, Helpers & Marquee!)
+        // Pixel IDs and depth only matter to editable components. Capture once
+        // at rest so their hover, including Patch cells, never needs a scene draw.
+        if (!pendingFrames && !needsMoreSamples && !anyCamNavigating && !userInteracting && !benchmarkMode) {
+            std::array<render::ViewportTargets*, 4> picks{};
+            const auto selected = scene.selectedEntity();
+            const bool usesSurfacePick = editMode != mesh_edit::EditMode::Object && scene.isAlive(selected) &&
+                (scene.kinds()[scene.toDense(selected)] == EntityKind::Mesh ||
+                 (editMode == mesh_edit::EditMode::Polygon && frameSplineOwner.isValid()));
+            if (!mainMin && !hideUi && activeInstanceCount && usesSurfacePick) {
+                for (u32 i = 0; i < panes.size(); ++i)
+                    if (quadView || i == activePaneIdx) picks[i] = &panes[i].targets;
+            }
+            renderer.stageComponentPicks(cmd, picks);
+        }
 
         for (auto& dw : detachedWindows) {
-            if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+            if (!visible(dw)) continue;
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
-            const f32 dUiScale = dw.win->dpiScale() * userUiScale;
             const auto& pointer = dw.win->input();
             auto drawPane = [&](u32 pi) {
                 const auto tile = ViewportTile::of(dwW, dwH, dw.quadView, pi);
@@ -13694,98 +13798,113 @@ int main(int argc, char** argv) {
                 renderPaneWithOptionalDxr(pane.targets, pane.cam, pane.shadingMode,
                                           resolvePaneUseDxr(pane.shadingMode, false), x, y, false, opts,
                                           true, 100u + dw.windowId * 4u + pi);
-                return tile;
             };
 
-            if (!dw.quadView) {
-                auto& dp = dw.panes[dw.activePaneIdx];
-                drawPane(dw.activePaneIdx);
-                // Composite 3D Gizmo, Scene Helpers, Splines & Marquee onto dp.targets.colorTex!
-                const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
-                uiRenderer.beginSubPass(dwW, dwH, dUiScale);
-                ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, fullR, false, dw.gizmoDrawList, dw.componentOverlay,
-                                                   dw.marqueeDragging, dw.marqueeRectPx, {}, dUiScale, &dw.boundsFlashOverlay, &dw.multiPaneOverlays);
-                uiRenderer.render(cmd, frameIdx, dp.targets.colorTex.resource.Get(),
-                                  dx12.rtvHeap().cpu(dp.targets.colorTex.rtvIndex), false);
-
-                D3D12_TEXTURE_BARRIER preB[2]{
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dp.targets.colorTex.resource.Get(),
-                        D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.win->currentBackBuffer(),
-                        D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
-                        D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST),
-                };
-                gpu::Dx12Context::emitBarriers(cmd, {}, preB);
-                cmd->CopyResource(dw.win->currentBackBuffer(), dp.targets.colorTex.resource.Get());
-                D3D12_TEXTURE_BARRIER postB[2]{
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dp.targets.colorTex.resource.Get(),
-                        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                        D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.win->currentBackBuffer(),
-                        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE,
-                        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS,
-                        D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_PRESENT),
-                };
-                gpu::Dx12Context::emitBarriers(cmd, {}, postB);
+            if (dw.quadView) {
+                for (u32 pi = 0; pi < 4; ++pi) drawPane(pi);
             } else {
+                drawPane(dw.activePaneIdx);
+            }
+        }
+        nextRedrawSec = !navSettledForLod && !anyCamNavigating && scene.hasCadGenerators()
+            ? lastViewportNavSec + kLodDelaySec : std::numeric_limits<f64>::infinity();
+        } // scene update
+
+        // Keep pane textures clean. The main composited texture also serves
+        // screenshots. Detached windows can draw their overlays on the swap chain.
+        auto blitWindow = [&](render::ViewportTargets& source, gpu::Win32Window& window, bool overlays) {
+            D3D12_TEXTURE_BARRIER preBlit[2]{
+                gpu::Dx12Context::makeTextureBarrier(
+                    source.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                gpu::Dx12Context::makeTextureBarrier(
+                    window.currentBackBuffer(),
+                    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, {}, preBlit);
+            cmd->CopyResource(window.currentBackBuffer(), source.colorTex.resource.Get());
+            D3D12_TEXTURE_BARRIER postBlit[2]{
+                gpu::Dx12Context::makeTextureBarrier(
+                    source.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                gpu::Dx12Context::makeTextureBarrier(
+                    window.currentBackBuffer(),
+                    D3D12_BARRIER_SYNC_COPY, overlays ? D3D12_BARRIER_SYNC_RENDER_TARGET : D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST, overlays ? D3D12_BARRIER_ACCESS_RENDER_TARGET : D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST, overlays ? D3D12_BARRIER_LAYOUT_RENDER_TARGET : D3D12_BARRIER_LAYOUT_PRESENT),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, {}, postBlit);
+            if (overlays) uiRenderer.render(cmd, frameIdx, window.currentBackBuffer(), window.currentRtv(), true);
+        };
+
+        mainPaint.present = false;
+        if (updateMain && (hideUi || mainPaint.needsPaint(uiRenderer, overlayOnly))) {
+            beginOverlay();
+            mainPaint.present = true;
+            const auto& ap = panes[activePaneIdx].rectPx;
+            const bool direct = !quadView && static_cast<u32>(ap.z - ap.x) == mainWin.width() &&
+                                static_cast<u32>(ap.w - ap.y) == mainWin.height();
+            if (!direct) {
+                const float bg[4] = {16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f, 1.0f};
+                cmd->ClearRenderTargetView(dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), bg, 0, nullptr);
                 for (u32 pi = 0; pi < 4; ++pi) {
-                    const auto tile = drawPane(pi);
+                    if (!quadView && pi != activePaneIdx) continue;
+                    auto& pane = panes[pi];
+                    render::VisBufRenderer::copyColorRegion(cmd, mainTargets, static_cast<u32>(pane.rectPx.x),
+                                                            static_cast<u32>(pane.rectPx.y), pane.targets);
+                }
+            }
+            if (!hideUi) uiRenderer.render(cmd, frameIdx, mainTargets.colorTex.resource.Get(),
+                                           dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), false);
+            blitWindow(mainTargets, mainWin, false);
+        }
+        if ((!updateMain || hideUi) && (!detachedWindows.empty() || !detachedToolWindows.empty()))
+            uiRenderer.beginFrame(std::max(mainWin.width(), 1u), std::max(mainWin.height(), 1u), uiState.effUiScale);
+
+        for (auto& dw : detachedWindows) {
+            dw.paint.present = false;
+            if (!visible(dw) || (overlayOnly && !dw.paint.hover && !updateBounds)) continue;
+            const u32 w = dw.win->width(), h = dw.win->height();
+            const f32 scale = dw.win->dpiScale() * userUiScale;
+            const Vec4f full{0.0f, 0.0f, static_cast<f32>(w), static_cast<f32>(h)};
+            const auto clip = ViewportTile::of(w, h, dw.quadView, dw.activePaneIdx).rect();
+            uiRenderer.beginSubPass(w, h, scale);
+            ui::EditorUi::emitViewportOverlays(uiRenderer, full, clip, dw.quadView, dw.gizmoDrawList, dw.componentOverlay,
+                dw.marqueeDragging, dw.marqueeRectPx, {}, scale, &dw.boundsFlashOverlay, &dw.multiPaneOverlays);
+            if (!dw.paint.needsPaint(uiRenderer, overlayOnly)) continue;
+            beginOverlay();
+            if (dw.quadView) {
+                for (u32 pi = 0; pi < 4; ++pi) {
+                    const auto tile = ViewportTile::of(w, h, true, pi);
                     render::VisBufRenderer::copyColorRegion(cmd, dw.compositeTargets, tile.x, tile.y, dw.panes[pi].targets);
                 }
-                const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
-                const Vec4f activeClip = ViewportTile::of(dwW, dwH, true, dw.activePaneIdx).rect();
-                uiRenderer.beginSubPass(dwW, dwH, dUiScale);
-                ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, activeClip, true, dw.gizmoDrawList, dw.componentOverlay,
-                                                   dw.marqueeDragging, dw.marqueeRectPx, {}, dUiScale, &dw.boundsFlashOverlay, &dw.multiPaneOverlays);
-                uiRenderer.render(cmd, frameIdx, dw.compositeTargets.colorTex.resource.Get(),
-                                  dx12.rtvHeap().cpu(dw.compositeTargets.colorTex.rtvIndex), false);
-
-                D3D12_TEXTURE_BARRIER preB[2]{
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.compositeTargets.colorTex.resource.Get(),
-                        D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.win->currentBackBuffer(),
-                        D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
-                        D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST),
-                };
-                gpu::Dx12Context::emitBarriers(cmd, {}, preB);
-                cmd->CopyResource(dw.win->currentBackBuffer(), dw.compositeTargets.colorTex.resource.Get());
-                D3D12_TEXTURE_BARRIER postB[2]{
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.compositeTargets.colorTex.resource.Get(),
-                        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                        D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-                    gpu::Dx12Context::makeTextureBarrier(
-                        dw.win->currentBackBuffer(),
-                        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE,
-                        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS,
-                        D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_PRESENT),
-                };
-                gpu::Dx12Context::emitBarriers(cmd, {}, postB);
             }
+            blitWindow(dw.quadView ? dw.compositeTargets : dw.panes[dw.activePaneIdx].targets, *dw.win, true);
         }
 
         // Detached OS Tool Windows (Doc, UV Editor, Scene Control, Help) rendered via shared UiRenderer sub-passes!
         // Defer host events until AFTER command submission & present so GPU buffer/mesh sync never runs mid-command-list!
         std::vector<ui::EditorHostEvent> pendingToolEvents;
         for (auto& tw : detachedToolWindows) {
-            if (!tw.win || !tw.win->isOpen() || tw.win->isMinimized() || tw.win->width() == 0 || tw.win->height() == 0) continue;
+            tw.paint.present = false;
+            if (!visible(tw) || (overlayOnly && !tw.paint.hover)) continue;
             const u32 twW = tw.win->width();
             const u32 twH = tw.win->height();
             const f32 twScale = tw.win->dpiScale() * userUiScale;
+            uiRenderer.beginSubPass(twW, twH, twScale);
+            const ui::EditorHostEvent twEv = editorUi.renderStandaloneToolWindow(
+                tw.kind, uiRenderer, *tw.yoga, tw.win->input(), twW, twH, twScale,
+                scene, cmdBus, materials, renderer.lastCullStats(), dx12.profiler(),
+                dx12.caps().adapterName, uiState, assets.canonical, &compSel);
+            tw.win->setCursor(editorUi.desiredStandaloneCursor());
+            if (!tw.paint.needsPaint(uiRenderer, overlayOnly)) continue;
+            beginOverlay();
             auto toRt = gpu::Dx12Context::makeTextureBarrier(
                 tw.win->currentBackBuffer(),
                 D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
@@ -13793,26 +13912,33 @@ int main(int argc, char** argv) {
                 D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
             gpu::Dx12Context::emitBarriers(cmd, {}, {&toRt, 1});
 
-            uiRenderer.beginSubPass(twW, twH, twScale);
-            const ui::EditorHostEvent twEv = editorUi.renderStandaloneToolWindow(
-                tw.kind, uiRenderer, *tw.yoga, tw.win->input(), twW, twH, twScale,
-                scene, cmdBus, materials, renderer.lastCullStats(), dx12.profiler(),
-                dx12.caps().adapterName, uiState, assets.canonical, &compSel);
-            tw.win->setCursor(editorUi.desiredStandaloneCursor());
             uiRenderer.render(cmd, frameIdx, tw.win->currentBackBuffer(), tw.win->currentRtv(), true);
             if (twEv != ui::EditorHostEvent::None) pendingToolEvents.push_back(twEv);
         }
 
-        renderer.notePickSubmission(frameIdx, dx12.submitFrameCommands(frameIdx));
+        nextUiSec = editorUi.nextRedrawAfter(nowActivitySec);
+        // The progress label and the selection flash are overlays. A repeated
+        // alpha value can skip submission without losing the next fade step.
+        if (tracing && !needsMoreSamples) nextUiSec = nowActivitySec;
+        tracing = needsMoreSamples;
+        if (boundsFlashStartSec >= 0.0 && nowActivitySec < boundsFlashStartSec + kFlashDurSec)
+            nextUiSec = std::min(nextUiSec, nowActivitySec + 1.0 / 60.0);
+        if (!cmd) continue;
+        const auto fence = dx12.submitFrameCommands(frameIdx);
+        if (!overlayOnly) {
+            renderer.notePickSubmission(frameIdx, fence);
+            lastSceneFence = fence;
+            movedSinceRender = false;
+        }
         streamline.markRenderSubmitEnd();
         streamline.markPresentStart();
-        if (!mainMin) mainWin.present(uiState.vsync);
+        if (mainPaint.present) mainWin.present(uiState.vsync);
         streamline.markPresentEnd();
         for (auto& dw : detachedWindows) {
-            if (dw.win && dw.win->isOpen() && !dw.win->isMinimized()) dw.win->present(false);
+            if (dw.paint.present) dw.win->present(false);
         }
         for (auto& tw : detachedToolWindows) {
-            if (tw.win && tw.win->isOpen() && !tw.win->isMinimized()) tw.win->present(false);
+            if (tw.paint.present) tw.win->present(false);
         }
 
         // Execute deferred detached tool window events safely outside the GPU command list!
@@ -13855,6 +13981,8 @@ int main(int argc, char** argv) {
             else if (twEv == ui::EditorHostEvent::Populate500k)           { populateStressScene(scene, assets, renderer, 500000, jobs); if (pathTracer.isSupported()) dxrBlasDirty = true; for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
         }
 
+        if (needsMoreSamples) pendingFrames = std::max(pendingFrames, 1u);
+
         const f64 cpuMs = Clock::nowMs() - frameStartMs;
         if (benchmarkMode && frameCounter >= 15) {
             benchGpuSum += dx12.profiler().totalGpuMs();
@@ -13882,7 +14010,7 @@ int main(int argc, char** argv) {
             const f64 avgGpu = benchSamples > 0 ? benchGpuSum / benchSamples : 0.0;
             const f64 avgCpu = benchSamples > 0 ? benchCpuSum / benchSamples : 0.0;
             std::printf("\n=== FRAME NATIVE DX12 BENCHMARK (%u OBJECTS / %u INSTANCES @ %ux%u) ===\n",
-                        scene.count(), activeInstanceCount, mainWin.width(), mainWin.height());
+                        scene.count(), static_cast<u32>(cpuInstances.size()), mainWin.width(), mainWin.height());
             std::printf("Adapter:         %s\n", dx12.caps().adapterName.c_str());
             std::printf("Avg GPU frame:   %.3f ms (%.1f GPU FPS)\n", avgGpu, avgGpu > 1e-3 ? 1000.0 / avgGpu : 0.0);
             std::printf("Avg CPU submit:  %.3f ms\n", avgCpu);
