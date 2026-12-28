@@ -5,6 +5,7 @@ import {execFileSync} from "node:child_process";
 import {randomBytes, createHash, webcrypto} from "node:crypto";
 import vm from "node:vm";
 import {H} from "./hash-codec-fixture.mjs";
+import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 import {extractFunction, extractBetween, extractStatement, findCode, hasCode} from "./source-extract.mjs";
 
 // --- html-player-package-cpu.mjs ---
@@ -476,7 +477,8 @@ const radiance=signature=>{
   const px=Uint8Array.of(128,64,32,129,32,64,128,130);
   const out=new Uint8Array(head.length+px.length);out.set(head);out.set(px,head.length);return out;
 };
-const decodeRGBE=vm.runInNewContext(decodeRGBESource+'\ndecodeRGBE',{Uint8Array,Float32Array,Math,String});
+const frameWasm=await loadActualBrowserFrameWasmCore();
+const decodeRGBE=vm.runInNewContext(decodeRGBESource+'\ndecodeRGBE',{frameWasm});
 
 for(const signature of ['#?RADIANCE','#?RGBE']){
  const image=decodeRGBE(radiance(signature));

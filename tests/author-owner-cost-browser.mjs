@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 import {isMainModule, runBrowserSuite} from './test-policy.mjs';
 
 // Make a fixed scene outside the measured editor. Loading one HASH avoids
 // benchmarking thousands of creation transactions before the first read.
-export async function ownerFixture(size, firstByte = false) {
-  // Compare the same monotone IDs with the counter at opposite wire ends.
+export async function ownerFixture(size, pattern = 'suffix') {
+  // Keep the same values and references across the three identifier layouts.
+  assert.ok(['suffix','prefix','mixed'].includes(pattern));
   const ids = Array.from({length: size}, (_, i) => {
     const hex = (i + 1).toString(16).padStart(32, '0');
-    return firstByte ? hex.match(/../g).reverse().join('') : hex;
+    if (pattern === 'mixed') return createHash('sha256').update(hex).digest('hex').slice(0,32);
+    return pattern === 'prefix' ? hex.match(/../g).reverse().join('') : hex;
   });
   const parts = [];
   async function add(id, type, value) {
@@ -99,7 +102,8 @@ if (isMainModule(import.meta.url)) {
     const host = await desktopHost(process.cwd());
     try {
       console.log(host.adapter, (await host.call('diagnostics.frame')).coreSourceId);
-      const setup = await ownerFixture(10000, process.argv.includes('--first-byte'));
+      const pattern = process.argv.includes('--mixed') ? 'mixed' : process.argv.includes('--first-byte') ? 'prefix' : 'suffix';
+      const setup = await ownerFixture(10000, pattern);
       for (const row of await measureOwners({...setup, samples:20, warmup:3},host.call))
         console.log(row.name, 'p50/p95/max ms including pipe', row.p50, row.p95, row.max);
     } finally { await host.close(); }

@@ -351,7 +351,67 @@ try{
   })();
 }
 
+// Verify the actual camera upload, including environment bytes in the offline package.
+export async function htmlPlayerHDRChecks(page) {
+  const dir = await mkdtemp(join(tmpdir(),'frame-player-hdr-'));
+  const capture = () => {
+    const write = GPUQueue.prototype.writeTexture;
+    window.hdrUploads = [];
+    GPUQueue.prototype.writeTexture = function(dst,data,...args) {
+      const result = write.call(this,dst,data,...args);
+      const t = dst.texture;
+      if (t.label === 'PT environment HDR' && t.width === 2 && t.height === 1)
+        hdrUploads.push(Array.from(new Uint16Array(data.buffer, data.byteOffset, 8)));
+      return result;
+    };
+  };
+  const check = async target => {
+    await target.waitForFunction(() => window.hdrUploads?.length > 0, null, {timeout:15000});
+    const result = await target.evaluate(async () => {
+      const device = frameEngine.renderer.device;
+      await device.queue.onSubmittedWorkDone();
+      return {pixels:hdrUploads.at(-1),fallback:device.adapterInfo.isFallbackAdapter,core:frameWasm.coreSourceId};
+    });
+    assert.equal(result.fallback,false);
+    assert.deepEqual(result.pixels,[0x3c00,0x3800,0x3400,0x3c00,0x3800,0x3c00,0x4000,0x3c00]);
+    return result;
+  };
+  const context = page.context();
+  let player;
+  try {
+    await page.evaluate(capture);
+    await page.evaluate(async () => {
+      await frameAI.call('scene.new');
+      const mesh = await frameAI.call('scene.create',{type:'cube'});
+      await frameAI.call('view.set',{index:0,single:true,focus:mesh.hash,shading:'solid'});
+      const camera = await frameAI.call('scene.create',{type:'render',params:{renderer:'Path tracer',realtime:'on',samples:1,environment:'off'}});
+      await frameAI.call('scene.select',{ids:[camera.hash]});
+    });
+    await page.locator('#tabAttributes').click();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'),
+      page.locator('[data-field="environment"][data-value="image"]').click({timeout:5000})]);
+    await chooser.setFiles({name:'two.hdr',mimeType:'image/vnd.radiance',buffer:Buffer.concat([
+      Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n'),Buffer.from([128,64,32,129,32,64,128,130])])});
+    const editor = await check(page);
+    const exported = await page.evaluate(() => frameAI.call('scene.export',{format:'html',includeData:true}));
+    const path = join(dir,'player.html');
+    await writeFile(path,Buffer.from(exported.base64,'base64'));
+    player = await context.newPage();
+    await player.addInitScript(capture);
+    await context.setOffline(true);
+    await player.goto(pathToFileURL(path).href);
+    const offline = await check(player);
+    assert.deepEqual(offline,editor);
+    return {pass:true,checks:[{name:'Camera HDR upload matches the offline Player',pass:true,...editor}]};
+  } finally {
+    await player?.close();
+    await context.setOffline(false);
+    await rm(dir,{recursive:true,force:true});
+  }
+}
+
 export const htmlPlayerBrowserStages = [
+  {id: "htmlPlayerHDR", run: htmlPlayerHDRChecks, isolated: true},
   {id: "htmlPlayerPackage", run: htmlPlayerPackageChecks, script: true, isolated: true},
   {id: "htmlPlayerDom", run: htmlPlayerDomChecks, script: true, isolated: true},
   {id: "htmlPlayerNavigation", run: htmlPlayerNavigationChecks, script: true, isolated: true},

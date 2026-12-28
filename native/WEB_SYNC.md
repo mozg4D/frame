@@ -2,6 +2,22 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3aj structured scene identifiers
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/0e294fac087ceba195169d63034c79ad1c6b38bb) · [Evidence](evidence/U3aj.json) · Source `15cdf96c` · Version `2026 28 dec 05:50` · Core `c1f6b589d7e5344ed75245129fdd077e21ee67fba7989242da2e53b0ad70988c`
+
+The C++ index now mixes both halves of a GUID before bucket selection. Previously all 10,000 padded hexadecimal IDs landed in one of 16,384 buckets. The longest chain in the same distribution probe is now five. Generated and stored IDs are unchanged. The browser uses JavaScript maps. The WASM binaries differed only in their 64 source ID bytes.
+
+| Counter layout | Previous EXE | Current EXE |
+| --- | ---: | ---: |
+| Last wire bytes | 2,344.77 ms | 40.22 ms |
+| First wire bytes | 35.15 ms | 38.31 ms |
+| Mixed identifiers | 43.47 ms | 43.87 ms |
+
+These are median `scene.open` times including the command pipe for eight warm opens of 10,000 synthetic owners per case. The first-byte regression is 3.16 ms. Two saves and a reopen preserved every ID in order and 128 Unicode names. With the counter last, inspecting 512 references fell from 28.72 to 7.08 ms. Process private memory sampled after opening ranged from 446.9–449.7 to 447.5–452.9 MiB. Dedicated GPU memory was 166.6 MiB on both builds.
+
+The previous CI failure came from an isolated HDR test without its WASM module. The corrected harness runs the shipped module. The editor and offline Player submitted identical half-float camera texels on an RTX 2080 Ti at DPR 1. Checks included 1,033 native assertions, 93 Player CPU checks, both paired editors and offline exports. The EXE grew by 20,475 bytes, standalone HTML shrank by eight. The inventory identifies a seventh independent implementation in the two Radiance decoders. No physical input, DPR 2 or full suite.
+
 ## U3ai mesh readback and camera geometry
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/bd5bfdd6b3c03683967531ed4fbdfcc79528bad5) · [Evidence](evidence/U3ai.json) · Source `e77cfc46` · Version `2026 28 dec 05:16` · Core `1d978a80fc961b00d161790dcb7de0b931cc4f220f50706c6d3ac944bf2c66b4`

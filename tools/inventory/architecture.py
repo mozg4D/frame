@@ -242,6 +242,9 @@ def architecture(rows, links, sources, index):
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
     separate = {
+        'Radiance RGBE decoder': locate(sources, WEB, 'globalThis.frameWasm.decodeRGBE(bytes)')
+            + locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_decode_rgbe(', 'Malformed RGBE RLE literal run')
+            + locate(sources, 'render/material_system.cpp', 'bool MaterialSystem::decodeRadianceHdrBytes(', 'auto rgbeToFloat ='),
         'Spline wire boundary checks': locate(sources, WEB, 'function frameCellLoops(', 'Invalid authored surface boundary')
             + locate(sources, 'geometry/spline_patch.cpp', 'bool validSplineBoundaries('),
         'Instance dependency check': locate(sources, WEB, 'function dependencyValid(')
