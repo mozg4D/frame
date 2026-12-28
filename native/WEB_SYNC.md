@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ar Authored spline boundaries
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/d9d4be8ec96ea1d9ede1b65034a31c13a4668ea0) · [Evidence](evidence/U3ar.json) · Source `eacdc331` · Version `2026 28 dec 11:15` · Core `c184ff99a6d55c7a6aae9a1b19b72c59f347ddbb2b700026bbd382de1cb91aa0`
+
+Both hosts lost authored rims from SPL1 v3. The PWA dropped both cells on an unedited save. EXE kept them until an inspect and replace cycle. The portable reader now turns vertex rims into oriented references at import. Numeric endpoint pairs preserve distinct names containing delimiters and retain the existing last-edge choice for parallel spans in v3. Existing v4 edge references remain explicit. Files already saved without rims need the original authored data.
+
+Native HASH, the browser codec and WASM topology packets share the reader. Typed replacements and exports use the same directed-path check. The browser stages endpoint indices and the cell section once per cage. Both release maps contain the reader. Four local checks were retired. The inventory has 46 shared decisions, 34 partially shared operations, 4 separate implementations and 7 host exceptions.
+
+The four host routes passed 392 checks each, including a rejected replacement between Undo and Redo. With the wire fixture the total was 1,622. The prior decoder confirmed both edited and untouched exports. On 16,384 cells, median vertex-list encoding fell from 123.28 to 65.13 ms with identical bytes and 16 MiB WASM capacity. On 2,304 cells the application open/export medians changed from 83.13/28.41 to 81.10/27.39 ms on web and 10.38/10.84 to 10.30/11.01 ms on desktop. Maximum export latency rose on both hosts. JS grew 1,231 B, WASM 2,400 B, EXE 2,180 B and standalone 2,490 B.
+
 ## U3aq Wheel depth across origin changes
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/2ae8f2c33ef7143ca2dbc6bcdbf3e6e25794410d) · [Evidence](evidence/U3aq.json) · Source `0fe7ae2a` · Version `2026 28 dec 10:51` · Core `62eb9ec001d17a4976b97bda8e7a92a59cb93474c37189e42164bef2c93ccf44`
