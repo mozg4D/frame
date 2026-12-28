@@ -1426,10 +1426,26 @@ function historyChecks() {
     const memory = take('async function archiveRedoRecord(', 'function restoreRecord(');
     assert.doesNotMatch(memory, /indexedDB|localStorage|showSaveFilePicker|FileSystem|writeFile/);
     assert.ok(memory.includes('undoReservedBytes'));
-    const copy = take('async function undoObjectCopy(', 'let capturingRedo=');
-    assert.equal((copy.match(/restoreFrames\s*\([^;]+,\s*true\s*,\s*true\s*\)/g) || []).length, 3);
-    assert.ok(hasCode(copy, 'restoreStructure(action.before.objects,action.before.selection,true)'));
-    assert.ok(hasCode(copy, 'restoreStructure(action.after.objects,action.after.selection,true)'));
+  });
+  check('Copy replay preserves live cameras, saved primary and poses for archived and held resources', async () => {
+    const state = id => ({objects: [{hash: id}], selection: ['other', id], primary: id, frames: {id}});
+    for (const held of [false, true]) {
+      const created = held ? [{hashId: 'after', vertexCount: 1, count: 3}] : [];
+      const action = {before: state('before'), after: state('after'), created, archive: held ? null : []};
+      const trace = [], e = load(take('async function undoObjectCopy(', 'let capturingRedo='), {
+        renderer: {}, scene: {meshes: [...created]}, poseObjects: () => [],
+        FrameAuthorData: {history: no, restoreObjects: no, restoreRoot: no, root: no},
+        reserveArchiveBytes: () => false, restoreStructure: (...args) => trace.push(args),
+        restoreFrames: (...args) => trace.push(args)
+      });
+      await e.undoObjectCopy(action);
+      assert.equal(e.scene.meshes.length, 0);
+      await e.redoObjectCopy(action);
+      assert.deepEqual(Array.from(e.scene.meshes), created);
+      assert.deepEqual(trace, [action.before, action.after].flatMap(s => [
+        [s.objects, s.selection, true, false, s.primary], [s.frames, true, true]
+      ]));
+    }
   });
   // END HISTORY CHECKS
 }

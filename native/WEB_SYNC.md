@@ -2,6 +2,16 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3au Author snapshot reuse
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/c4a834f8f3d99f47b0313818e621251f4f3a068b) · [Evidence](evidence/U3au.json) · Source `c1535c5d` · Version `2026 28 dec 12:36` · Core `01aded0013dd7e8e3243ed8e078f8d799b9dedd0690b4f7b3c40c67663ea176d`
+
+Both runtimes check retired identities through sorted string views. Web keeps a private weak set of validated, recursively frozen envelopes. Public reads return independent, editable copies. Merge reuses one portable root plan after checking the live document, root identity and inverse budget. The two hosts still store reservations and schedule replay separately.
+
+On a 65,535-ID document web median Open fell from 2,660 to 301 ms, Duplicate from 1,890 to 33 ms, Undo from 3,711 to 24 ms and Redo from 3,766 to 25 ms. Desktop Open was 81.7 → 74.1 ms and Undo 0.40 → 0.42 ms. Four command samples per build include transport. A separate browser trace found zero repeated envelope validations on Undo, down from 274 calls and 35.7 MB of input. Post-GC heap after Redo was 10.20 → 8.69 MB. For two 128-record roots, web Merge fell from 35.4 to 21.6 ms and desktop took 2.85 → 2.89 ms across eight runs.
+
+Passed 446 native assertions, 882 browser checks, 232 portable cases, both HASH ledger hosts and 195 author routes. U3at CI failed a static search for the old three-argument replay call. Its replacement executes both replay paths and verifies live camera preservation, primary selection and poses. All 34 focused history contracts passed. Inventory remains 48 shared, 35 partial, 2 separate and 7 host adapters, with 131 retired paths. JS grew by 1,571 B, WASM by 4,568 B, EXE by 5,146 B and standalone by 3,056 B.
+
 ## U3at Duplicate branch planning
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/a25727883ec0746edb23159a09b3fd5ea53751aa) · [Evidence](evidence/U3at.json) · Source `d303bbac` · Version `2026 28 dec 12:11` · Core `26e01571385c29063b0077ca4d6e0037796258d9698e699dc7d5c2f9ec50a804`
