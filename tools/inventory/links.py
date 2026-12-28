@@ -283,6 +283,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     linked = functions & set(exports) & refs
     operations = {
         'splineSplit': ('spline_authoring::splitSpan', 'spline_authoring::splitSegment', ['split']),
+        'splineCopy': ('spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies', ['copy_plan']),
         'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
@@ -365,16 +366,30 @@ def require_crease_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=impl in pc, wasmStandalone=impl in web)
 
 
+def require_curve_bounds_links(pc, web, objects, functions, exports, refs):
+    impl = 'frame::anim::extendAxisValueBounds'
+    consumer = 'frame::AnimationTrack::extendValueBounds'
+    abi = 'frame_wasm_curves_value_bounds'
+    if ({'animation.cpp', 'animation_eval.cpp'} - objects or {impl, consumer} - pc or
+            abi not in functions & set(exports) & refs):
+        raise ValueError('Missing curve bounds implementation or consumer')
+    return dict(implementation=impl, desktop=consumer, wasmExport=abi,
+                desktopStandalone=impl in pc, wasmStandalone=impl in web)
+
+
 def require_zoom_links(pc, web, objects, functions, exports, refs):
     linked = functions & set(exports) & refs
     result = {}
     for key, impl, caller, abi in [
-        ('cursorZoom', 'solveCursorZoom', 'zoomAtCursor', 'cursor_zoom'),
-        ('navigationPlane', 'navigationPlaneMm', 'resolveNavigationAnchor', 'navigation_plane'),
+        ('cursorZoom', 'solveCursorZoom', 'ViewportCamera::zoomAtCursor', 'cursor_zoom'),
+        ('navigationPlane', 'navigationPlaneMm', 'ViewportCamera::resolveNavigationAnchor', 'navigation_plane'),
+        ('chordParameter', 'projectedChordParameter', 'pickVisibleSplineWorldPoint', 'chord_parameter'),
     ]:
-        impl, caller = 'frame::' + impl, 'frame::ViewportCamera::' + caller
+        impl, caller = 'frame::' + impl, 'frame::' + caller
         abi = 'frame_wasm_' + abi + '_v1'
-        if {'pure_math.cpp', 'viewport_camera.cpp'} - objects or caller not in pc or abi not in linked:
+        # MSVC folds solveCursorZoom into its camera caller in the shipping profile.
+        required = {caller} if key == 'cursorZoom' else {impl, caller}
+        if {'pure_math.cpp', 'viewport_camera.cpp'} - objects or required - pc or abi not in linked:
             raise ValueError('Missing linked viewport operation ' + key)
         result[key] = dict(implementation=impl, desktop=caller, wasmExport=abi,
                            desktopStandalone=impl in pc, wasmStandalone=impl in web)
@@ -682,6 +697,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    cameraOrientation=orient_links,
                    pointProjection=project_links,
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
+                   curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
                    creaseCosine=require_crease_links(pc, web, objects, functions, exports, refs),
                    **require_zoom_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),

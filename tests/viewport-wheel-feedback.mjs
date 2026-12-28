@@ -13,7 +13,7 @@ const dir = option('dir'), scene = option('scene')||'assembly';
 const capture = !process.argv.includes('--no-capture');
 assert(dir && process.argv.includes('--headless') && ['dense','assembly','far'].includes(scene));
 const {launch,ready} = await import(pathToFileURL(resolve('tools/browser.mjs')));
-const session = await launch({headless:true});
+const session = await launch({headless:true,isolated:true,directory:resolve(option('root') || '.')});
 const {page,browser,url} = session;
 const errors = [];
 page.on('pageerror',e=>errors.push(e.message));
@@ -33,6 +33,7 @@ try {
   const focus = scene==='dense'?lod:root;
   const {camera} = await call('view.set',{single:true,index:0,shading:'solid-isoparms',focus});
   const {coreSourceId} = await call('diagnostics.frame',{frames:8});
+  if (option('core')) assert.equal(coreSourceId,option('core'));
   const box = await page.locator('#frame-engine-canvas').boundingBox();
   const x = Math.round(box.x+box.width*.559), y = Math.round(box.y+box.height*.455);
   await page.mouse.move(x,y);

@@ -399,6 +399,25 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 's.segments.splice(d + 1, 0, h)', 'cell.loops[i]=loop.flatMap(') +
         locate(sources, spline, 'ids.insert(reversed ? at : at + 1, fIdx)'),
         'A single span crosses WASM. Direct browser Split still edits JS sequences and boundaries.', 'U4')
+    add('Spline copy', 'portable spline copy plan',
+        locate(sources, spline, 'bool planSplineCopies(') +
+        locate(sources, edit, 'static u32 appendSplineCopies(', 'if (!planSplineCopies(plan))',
+               'return appendSplineCopies(cage, sel, nullptr)', 'if (!appendSplineCopies(cage, sel, &offsetLocal))') +
+        locate(sources, wire, 'frame_wasm_spline_copy_plan(', 'frame::spline_authoring::planSplineCopies(') +
+        locate(sources, WEB, 'function copySplineEdges(', 'globalThis.frameWasm.splineCopyPlan(rows)',
+               'ex.frame_wasm_spline_copy_plan('),
+        'Plan ordered copies and their orientation from selected endpoint pairs for Copy and Shift extrude.', 'U4', 'shared')
+    add('Spline copy', 'host spline identity allocation and history',
+        locate(sources, WEB, 'const {map, created, edgeCopies} = copySplineEdges(') +
+        locate(sources, edit, 'u32 duplicateSplineSelection(', 'std::vector<u32> extrudeSplineSegments('),
+        'Allocate vertex and edge identities, attach the plan to a cage and commit through the host journal.', 'U4')
+    add('curves.inspect', 'portable Curves value bounds',
+        locate(sources, 'scene/animation_eval.cpp', 'void extendAxisValueBounds(') +
+        locate(sources, 'scene/animation.cpp', 'void AnimationTrack::extendValueBounds(', 'anim::extendAxisValueBounds(pair, 2,') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'track.extendValueBounds(minV, maxV)') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_value_bounds(', 'frame::anim::extendAxisValueBounds(') +
+        locate(sources, WEB, 'function frameCurveValueBounds(', 'globalThis.frameWasm.curvesValueBounds(', 'ex.frame_wasm_curves_value_bounds('),
+        'Extend the visible value range using the same keys, interpolation and segment extrema.', 'U6', 'shared')
     add('curves.inspect', 'portable Curves dependency plot',
         locate(sources, WEB, 'globalThis.frameWasm.curvesDependency(', 'ex.frame_wasm_curves_dependency(') +
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_dependency(', 'curvesDependency(axes[0]') +
@@ -622,6 +641,15 @@ def public_rows(scan, sources, registry):
         locate(sources, adapter, 'frame_wasm_navigation_plane_v1(', 'frame::navigationPlaneMm(') +
         locate(sources, WEB, 'function navigationMiss(', 'FrameWasmCore.navigationPlane(', 'ex.frame_wasm_navigation_plane_v1('),
         'Resolve a miss against the remembered surface plane or a finite ground guide in mm.', 'U3', 'shared')
+    add('Cursor zoom', 'portable projected chord parameter',
+        locate(sources, math, 'f64 projectedChordParameter(') +
+        locate(sources, camera, 'bool pickVisibleSplineWorldPoint(', 'projectedChordParameter(u, prevD, curD)',
+               'Vec3d ViewportCamera::resolveSceneAnchor(') +
+        locate(sources, APP, 'cam.resolveSceneAnchor(', 'dCam.resolveSceneAnchor(') +
+        locate(sources, 'geometry/mesh_edit.cpp', 'projectedChordParameter(u, wa, wb)') +
+        locate(sources, adapter, 'frame_wasm_chord_parameter_v1(', 'frame::projectedChordParameter(') +
+        locate(sources, WEB, 'function splineNavigationPoint(', 'FrameWasmCore.chordParameter(', 'ex.frame_wasm_chord_parameter_v1('),
+        'Recover the local parameter of a projected chord after the host screens candidates.', 'U3', 'shared')
     add('Cursor zoom', 'host input, depth sampling and publication',
         locate(sources, APP, 'activeCam.zoomAtCursor(', 'dCam.zoomAtCursor(') +
         locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(', 'drawCameraMotion(frame)'),
@@ -692,7 +720,7 @@ def public_rows(scan, sources, registry):
             'Gate the active ticket and determine whether to continue, publish or roll back. Hosts still own the journals.',
             'U2.1', 'shared')
     add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', 'bool reversible(') +
-        locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'binding] : refs') +
+        locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'for (const auto& item : batch.refs)') +
         locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding&65535]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')

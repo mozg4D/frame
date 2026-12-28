@@ -8,7 +8,7 @@ import unittest
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
 from links import (author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_author_links, require_curve_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+                   require_author_links, require_curve_links, require_curve_bounds_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -29,13 +29,17 @@ class InventoryTests(unittest.TestCase):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::moveSplineHandle',
               'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
+              'spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies',
               'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence', 'split', 'line_cut')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'delete_elements', 'set_sequence', 'split', 'line_cut', 'copy_plan')}
         web = {'frame::spline_authoring::splitSpan'}
         rows = require_spline_links(pc, web, objects, abi, abi, abi)
-        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut'})
+        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut', 'splineCopy'})
+        for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_edit::appendSplineCopies']:
+            with self.assertRaisesRegex(ValueError, 'splineCopy'):
+                require_spline_links(pc - {symbol}, web, objects, abi, abi, abi)
         self.assertFalse(rows['splineSplit']['desktopStandalone'])
         self.assertTrue(rows['splineSplit']['wasmStandalone'])
         for symbol in ['frame::spline_authoring::splitSegment', 'frame::spline_edit::subdivideSegmentAt']:
@@ -318,12 +322,26 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check(*args[:i], required - {name}, *args[i+1:])
 
+    def test_curve_bounds_links(self):
+        consumer = 'frame::AnimationTrack::extendValueBounds'
+        pc = {consumer, 'frame::anim::extendAxisValueBounds'}
+        abi = {'frame_wasm_curves_value_bounds'}
+        args = [pc, set(), {'animation.cpp', 'animation_eval.cpp'}, abi, abi, abi]
+        self.assertEqual(require_curve_bounds_links(*args)['desktop'], consumer)
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_curve_bounds_links(pc - {missing}, *args[1:])
+        for i in (2, 3, 4, 5):
+            with self.assertRaises(ValueError):
+                require_curve_bounds_links(*args[:i], set(), *args[i+1:])
+
     def test_zoom_links(self):
-        pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor'}
-        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1'}
+        pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor',
+              'frame::pickVisibleSplineWorldPoint', 'frame::projectedChordParameter', 'frame::navigationPlaneMm'}
+        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1', 'frame_wasm_chord_parameter_v1'}
         objects = {'pure_math.cpp', 'viewport_camera.cpp'}
         proof = require_zoom_links(pc, set(), objects, abi, list(abi), abi)
-        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane'})
+        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane', 'chordParameter'})
         for missing in abi:
             with self.assertRaises(ValueError):
                 require_zoom_links(pc, set(), objects, abi, list(abi), abi - {missing})

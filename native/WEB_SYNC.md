@@ -2,6 +2,20 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3ag polygon identity and spline editing
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/adaed589edb94e670e5a5e0eda66ad08d8e9b644) · [Evidence](evidence/U3ag.json) · Source `de065d49` · Version `2026 28 dec 04:05` · Core `2f569a15428c677c10e4af957314a5e1f5f13326719c75d7701b01a290547c91`
+
+**Ownership.** Portable C++ computes the parameter on a perspective chord, the connectivity plan for spline copies and the extrema of Curves segments. Both editors use these decisions. The hosts still choose navigation candidates, assign spline IDs and publish edits. Navigation uses an 8 px hit radius. The desktop object picker keeps 12 scaled px. Native main and detached views share anchor selection. The detached wheel still needs an asynchronous mesh hit.
+
+**Document safety.** A coincident edge with different indices collapsed in the desktop importer and a narrow UV seam disappeared. The desktop mesh now keeps the original row prefix and only stores IDs for added shading rows. Edits, Morph, history and export use the same mapping. An 11-vertex fixture preserved all 12 corners, unused and coincident rows, UVs and tag identity in both transfer directions. Mixed Step keys survived re-edit, Undo, Redo and reopen. Two successive EXE writes still move a 9 mm position key to 9.000000000000002 and 9.000000000000004 mm. The regression records that drift explicitly.
+
+**Checks.** RTX 2080 Ti, WebGPU at DPR 1 and offscreen DX12. Both shipped editors exposed 153 tools. The pair passed 183 authoring routes, command checks and both offline exports. Focused tests covered 230 WASM checks, 7,226 native assertions including three reused suites, 36 spline deletion checks per host and 512 spline copy comparisons. The 64 disjoint edge case used one WASM call instead of 64. Median preparation fell from 44.79 to 1.05 ms against U3ad. This measures the copy adapter only.
+
+**Navigation.** On the 191-slot assembly all eight Wire gestures matched the U3af inputs and final eyes without changing authored revisions. At 60 Hz, both Solid + Isoparms runs accounted for 60 events. Median time from the handler to a submission with updated zoom was 4.7 and 18.9 ms. The second run spent 14 ms between observing the new anchor and observing a submission. In a separate 24-event run, changed pixels arrived in 43.4 ms median including PNG capture and CDP transport. Physical display latency, detached Windows gestures and live Hub routing remain open.
+
+**Scope and cost.** The review counts 37 shared decisions, 24 partial operations, six independent implementations and six adapters. Nine old paths were removed. The script bodies grew 5,114 bytes. Common and desktop C++ sources shrank 13,689 and 5,736 bytes. Headers and WASM glue grew 7,186 and 1,047 bytes. WASM, EXE and standalone HTML shrank 20,931, 24,997 and 6,027 bytes. Isolated folded-grid processing fell from 8.04 to 4.48 ms median and from 4,263,161 to 2,832,996 peak allocated bytes. With 1,000 chained reads EXE median increased from 19.26 to 19.52 ms and p95 fell from 23.47 to 21.86 ms. PWA median went from 181.41 to 177.55 ms. These samples do not establish a general speedup.
+
 ## U3af batch and geometry history
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/921eb785f8f81234745b90b8afab2274fa4b5a69) · [Evidence](evidence/U3af.json) · Source `c8380b2c` · Version `2026 28 dec 02:50` · Core `84796b525658f50a48db5408c4b86549814d177e3e96a4a2d9b38e785de13e07`

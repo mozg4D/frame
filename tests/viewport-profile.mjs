@@ -2,6 +2,8 @@
 // with --create once on the baseline, then omit --create. Other scenes are far, plate and heavy.
 // For dense, create the fixture on a checkout containing navigation-input-browser.mjs.
 // Use --counters separately for draw calls and mesh iterator starts. Use --burst for back-to-back wheel packets.
+// Optional --root=<release directory> --core=<expected source ID> --gestures=wheel --hz=60|120.
+// Wheel matches end at the first geometry submission after the next observed zoom update.
 // Each ms array is p50, p95, p99, max. No swap timing is inferred for an event missing Chrome feedback.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -11,7 +13,9 @@ import {pathToFileURL} from 'node:url';
 import {assembly, plate} from './viewport-assembly.mjs';
 
 const arg = key => process.argv.find(s => s.startsWith('--' + key + '='))?.slice(key.length + 3);
-const burst = process.argv.includes('--burst');
+const burst = process.argv.includes('--burst'), hz = Number(arg('hz') || 0);
+const gestures = arg('gestures') || 'all', directory = resolve(arg('root') || '.');
+assert(['all','wheel'].includes(gestures) && [0,60,120].includes(hz) && !(hz && burst));
 const scene = arg('scene') || 'assembly', mode = arg('mode') || 'solid-isoparms', dir = arg('dir');
 const counters = process.argv.includes('--counters'), create = process.argv.includes('--create');
 assert(dir && process.argv.includes('--headless') && ['assembly','far','plate','heavy','dense'].includes(scene));
@@ -22,7 +26,7 @@ const distribution = list => {
   const sorted = list.slice().sort((a,b) => a - b);
   return {n: list.length, ms: [.5,.95,.99,1].map(p => list.length ? +sorted[Math.ceil(p * list.length) - 1].toFixed(3) : null)};
 };
-const session = await launch({headless: true});
+const session = await launch({headless: true, isolated: true, directory});
 const {page, browser, url} = session;
 const call = (n,a = {}) => page.evaluate(([n,a]) => frameAI.call(n,a), [n,a]);
 const errors = [];
@@ -63,7 +67,7 @@ function watch({root, lod, counters}) {
   const fp = s.meshes.find(m => m.hashId === lod && !m.replicaMatrix)?.fastPatch;
   const authors = s.meshes.filter(m => !m.replicaMatrix);
   const memory = document.querySelector('#frame-engine-memory');
-  let frames, inputs, timings, count, transforms;
+  let frames, inputs, timings, count, transforms, anchors;
   const state = () => ({revision: s.topologyRevision, tier: fp?.activeLod,
     triangles: s.triangleCount, buffers: +memory.dataset.bufferBytes, targets: +memory.dataset.targetBytes,
     heap: performance.memory?.usedJSHeapSize, origin: [...s.center], geometry: r.geometryFrames,
@@ -78,19 +82,20 @@ function watch({root, lod, counters}) {
   }
   const start = () => {
     count = counters ? window.resetCounts() : {};
-    frames = []; inputs = []; timings = new Map(); transforms = 0;
+    frames = []; inputs = []; anchors = []; timings = new Map(); transforms = 0;
     return state();
   };
   const input = e => { if (e.isTrusted) inputs.push([performance.now(), e.type, e.clientX, e.clientY, e.deltaY || 0]); };
   for (const type of ['pointermove','wheel']) window.addEventListener(type, input, true);
   window.addEventListener('frame-engine-transform', () => transforms++);
   new MutationObserver(records => {
+    if (records.some(a => a.attributeName === 'data-zoom-screen')) anchors.push([performance.now(),inputs.length]);
     const raw = r.lastFrameRaw;
     if (raw && records.some(a => a.attributeName === 'data-frame-timing')) timings.set(raw.id, raw);
     if (records.some(a => a.attributeName === 'data-hover') && JSON.parse(el.dataset.gpuPasses).geometry)
-      frames.push([performance.now(), JSON.parse(el.dataset.hover).presentations, s.topologyRevision, fp?.activeLod]);
-  }).observe(el, {attributeFilter: ['data-hover','data-frame-timing']});
-  window.profile = {start, state, read: () => ({frames, inputs, timings: [...timings.values()], count,
+      frames.push([performance.now(), JSON.parse(el.dataset.hover).presentations, s.topologyRevision, fp?.activeLod, anchors.length]);
+  }).observe(el, {attributeFilter: ['data-hover','data-frame-timing','data-zoom-screen']});
+  window.profile = {start, state, read: () => ({frames, inputs, anchors, timings: [...timings.values()], count,
     sameList: frameEngine.scene === s && s.meshes === list, transforms, errors: [el.dataset.zoomError, el.dataset.frameTimingError].filter(Boolean)})};
   return {state: {...start(), versions: undefined}, owners: s.meshes.filter(m => !m.replicaMatrix).length, slots: s.meshes.length,
     selectedRoot: root, stamps: r.device.features.has('timestamp-query')};
@@ -238,16 +243,18 @@ try {
   };
   if (mode.startsWith('solid')) await checkpoint('before');
   const warm = await call('diagnostics.frame', {frames: 8});
+  if (arg('core')) assert.equal(warm.coreSourceId,arg('core'));
   const base = await page.evaluate(watch, {root, lod, counters});
-  console.log(JSON.stringify({scene,mode,digest,index:sha(await readFile('index.html')),adapter,browser:browser.version(),box,counters,burst,base,near,warm:warm.frames.length}));
+  console.log(JSON.stringify({scene,mode,digest,index:sha(await readFile(join(directory,'index.html'))),coreSourceId:warm.coreSourceId,adapter,browser:browser.version(),box,counters,burst,base,near,warm:warm.frames.length}));
   assert(base.state.triangles > 0);
   const move = async (dx,dy,steps) => mouse.move(x+dx,y+dy,{steps});
-  const wheel = burst ? await page.context().newCDPSession(page) : null;
+  const wheel = burst || hz ? await page.context().newCDPSession(page) : null;
   const runs = [];
   const stop = counters ? null : await trace();
   const mark = name => page.evaluate(key => performance.mark('f27-' + key).startTime, name);
   for (let pass = 0; pass < (counters ? 1 : 2); pass++) {
     for (const [name,button] of [['orbit','left'],['pan','middle'],['zoom','right'],['wheel',null]]) {
+      if (button && gestures === 'wheel') continue;
       await call('view.set', {index: 0, camera: near});
       await mouse.move(x,y);
       await settle();
@@ -257,10 +264,20 @@ try {
         await mouse.down({button});
         await page.waitForTimeout(80);
       }
-      const begin = await mark(tag);
+      const begin = await mark(tag), feed = [];
       if (button) {
         await move(96,40,16);
         await move(32,-24,12);
+      } else if (hz) {
+        const jobs = [], start = performance.now();
+        for (let i = 0; i < hz; i++) {
+          const delay = start + i * (1000/hz) - performance.now();
+          if (delay > 0) await new Promise(r => setTimeout(r,delay));
+          feed.push(performance.now() - start);
+          jobs.push(wheel.send('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,
+            deltaY:(i < hz/2 ? 1 : -1) * (hz === 60 ? 138 : 69)}));
+        }
+        await Promise.all(jobs);
       } else {
         for (const sign of [1,-1]) {
           if (wheel) await Promise.all(Array.from({length:16}, () => wheel.send('Input.dispatchMouseEvent',
@@ -275,7 +292,7 @@ try {
       const rest = await page.evaluate(() => profile.state());
       if (button) await mouse.up({button});
       await settle();
-      const {frames,inputs,timings,count,sameList,transforms,errors} = await page.evaluate(() => profile.read());
+      const {frames,inputs,anchors,timings,count,sameList,transforms,errors} = await page.evaluate(() => profile.read());
       assert(sameList && !transforms && !errors.length && inputs.length && frames.length);
       const camera = (await call('view.set',{index:0})).camera;
       const active = frames.filter(f => f[0] >= begin && f[0] <= end + 35);
@@ -291,7 +308,30 @@ try {
         eye: camera.slice(8,11), buffers: rest.buffers, heap: rest.heap, count: counters ? count : undefined,
         inputDigest: sha(JSON.stringify(inputs.map(i => i.slice(1))))};
       if (!button) {
-        result.deltas = inputs.filter(i => i[1] === 'wheel').map(i => i[4]);
+        const applied = [], anchored = [], waits = [], packets = [];
+        let j = 0, f = 0;
+        for (const [i,input] of inputs.entries()) {
+          if (input[1] !== 'wheel') continue;
+          packets.push(input);
+          while (j < anchors.length && anchors[j][1] <= i) j++;
+          if (j === anchors.length) continue;
+          while (f < frames.length && frames[f][4] <= j) f++;
+          if (f === frames.length) continue;
+          applied.push(frames[f][0] - input[0]);
+          anchored.push(anchors[j][0] - input[0]);
+          waits.push(frames[f][0] - anchors[j][0]);
+        }
+        const gaps = a => distribution(a.slice(1).map((v,i) => v-a[i]));
+        result.updates = anchors.length;
+        result.hz = hz;
+        result.delivery = gaps(packets.map(p => p[0]));
+        result.feed = gaps(feed);
+        result.changedFrameGap = gaps(frames.filter((r,i) => r[4] > (frames[i-1]?.[4] || 0)).map(f => f[0]));
+        result.matchedInputCount = applied.length;
+        result.toAnchor = distribution(anchored);
+        result.anchorToSubmit = distribution(waits);
+        result.applied = distribution(applied);
+        result.deltas = packets.map(i => i[4]);
         result.ratio = camera[2] / near[2];
       }
       runs.push(result);
