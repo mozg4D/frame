@@ -300,6 +300,7 @@ const {authoringStampFixture, authoringStampCPUChecks} = (() => {
   // Execute shipped authoring/transaction/tag/field/FIFO functions, not counter mocks.
 
 const A='a'.repeat(32);
+const plain = value => JSON.parse(JSON.stringify(value));
 function authoringStampFixture(){
  const c={crypto:webcrypto,console,performance,structuredClone,TextEncoder,TextDecoder,DOMException,frameWasm:globalThis.frameWasm,FrameWasmCore:globalThis.frameWasm,scene:{},nativeIOBusy:false,undoBusy:false,frameUITransaction:0,frameBatchDepth:0,numericSession:null,treeGesture:null,api:{transforming:false,ready:Promise.resolve()},heldPointers:new Set(),boxDrag:null,drag:null,editFinishing:false,
   nodes:[{id:'a',nativeHash:A,type:'cube',name:'Native',visible:true,enabled:true,parent:null,params:{'size x':100},tags:[]}],definitions:{cube:['Cube','cube',{'size x':100},{'size x':{unit:'mm',minimum:0,access:'read-write'}}]},timelineFrame:0,timelineTotal:120,
