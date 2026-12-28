@@ -52,7 +52,8 @@ const ownerSet = count => Array.from({length:count},(_,i)=>(i+1).toString(16).pa
 const oneRetired = {version:1,revision:1,records:[],retired:[retired]};
 async function ledgerFixture(extra) {
   // IDs are unique within an owner and intentionally reused between owners.
-  const full = {...oneRetired,retired:ownerSet(4096)};
+  // A descending wire order exercises the largest out-of-order admission.
+  const full = {...oneRetired,retired:ownerSet(4096).reverse()};
   return fixture(extra ? oneRetired : null,full,ownerSet(16));
 }
 async function* negativeCases() {
@@ -374,11 +375,17 @@ export async function checkLedger(api) {
   const exact = await ledgerFixture(false), over = await ledgerFixture(true), original = await fixture(root,local);
   await api.call('scene.new',{});
   await open(exact);
-  for (const owner of ownerSet(16)) assert.equal((await get(owner)).data.retired.length,4096);
+  const expected = ownerSet(4096);
+  for (const owner of ownerSet(16)) assert.deepEqual((await get(owner)).data.retired.sort(),expected);
   await open(original);
   const before = [await get('scene'),await get(object)];
-  await assert.rejects(open(over),/author|invalid|limit|hash/i);
-  assert.deepEqual([await get('scene'),await get(object)],before);
+  const repeated = expected.slice().reverse();
+  repeated[4095] = repeated[0];
+  const corrupt = await fixture(null,{...oneRetired,retired:repeated});
+  for (const rejected of [over,corrupt]) {
+    await assert.rejects(open(rejected),/author|invalid|limit|hash|retired/i);
+    assert.deepEqual([await get('scene'),await get(object)],before);
+  }
   await open(exact);
   assert.equal((await get(ownerSet(1)[0])).data.retired.length,4096);
 }

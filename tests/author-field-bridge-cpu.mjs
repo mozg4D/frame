@@ -308,3 +308,84 @@ test('B2-15 inspection indexes only referenced live owners and retains ambiguity
   root = {version: 1, revision: 1, records: [{...record, refs: [{}]}]};
   assert.throws(() => store.inspect(owner), {code: 'INVALID_ARGUMENT'});
 });
+
+test('Admitted author snapshots are reusable, input and command replies stay isolated', () => {
+  const {FrameAuthorData:F} = authorRuntime(), id = n => n.toString(16).padStart(32,'0');
+  const raw = {version:1, revision:1, records:[{id:id(1), name:'Note', kind:'source', revision:0,
+    refs:[], payload:{language:'text', text:'Before'}}],
+    retired:Array.from({length:4096},(_,i)=>id(4100-i))};
+  const source = Object.freeze(structuredClone(raw)), bridge=Object.create(frameWasm);
+  let calls=0;
+  Object.defineProperty(bridge,'authorValidate',{value(mode,bytes){
+    if(mode===3)calls++;
+    return frameWasm.authorValidate(mode,bytes);
+  }});
+  globalThis.frameWasm=bridge;
+  try {
+    let live;
+    F.attach(()=>live,v=>{live=v;});
+    const data=F.envelope(source);
+    assert.notEqual(data,source);
+    assert.equal(calls,1);
+    F.setRoot(data);
+    const objects=[{hash:id(2),authoring:{authorData:data}}];
+    F.reserveObjects(objects)();
+    for(let i=0;i<3;i++){
+      assert.equal(F.root(),data);
+      assert.equal(F.history(data,data),data);
+      assert.equal(F.restoreObjects(objects,objects)[0].authoring.authorData,data);
+      F.preflightObjects({objects,authorData:data},objects);
+      const answer=F.get('scene');
+      answer.data.records[0].payload.text='From reply';
+      answer.data.retired.reverse();
+      assert.deepEqual(F.inspect('scene').data,raw);
+    }
+    assert.equal(calls,1,'no validation bridge calls for retained snapshots');
+    assert.throws(()=>{data.records[0].payload.text='write';}, TypeError);
+    assert.throws(()=>data.retired.pop(), TypeError);
+    source.records[0].payload.text='Changed input';
+    source.retired[4095]=source.retired[0];
+    assert.throws(()=>F.envelope(source),/retired/i);
+    assert.deepEqual(F.get('scene').data,raw);
+    assert.throws(()=>F.envelope({...source,retired:[id(1)]}),/retired/i);
+    const clone=structuredClone(data);
+    assert.notEqual(F.envelope(clone),data);
+    assert.equal(calls,4,'re-read foreign, modified and cloned inputs');
+  } finally { globalThis.frameWasm=frameWasm; }
+});
+
+test('Merge reuses one portable proposal and rechecks a changed root or inverse budget', () => {
+  const {FrameAuthorData:F} = authorRuntime(), bridge=Object.create(frameWasm);
+  const note = n=>({id:String(n).padStart(32,'0'), name:'N'+n, kind:'source', revision:0, refs:[],
+    payload:{language:'text', text:'Merge '+n}});
+  const block=(n,revision=n)=>({version:1,revision,records:[note(n)]});
+  let calls=0, live;
+  F.attach(()=>live,v=>{live=v;});
+  Object.defineProperty(bridge,'authorTransform',{value(mode,bytes){
+    if(mode===1)calls++;
+    return frameWasm.authorTransform(mode,bytes);
+  }});
+  globalThis.frameWasm=bridge;
+  try {
+    const plan=n=>F.prepareMerge(F.envelope(block(n)),new Map(),new Map([[note(n).id,note(n+10).id]]));
+    const first=plan(1);
+    assert.equal(calls,1);
+    assert.equal(first.resolve(),first.value);
+    F.setRoot(first.value);
+    assert.equal(calls,1);
+    const pending=plan(2);
+    assert.equal(calls,2);
+    assert.equal(pending.resolve(),pending.value);
+    F.clearReplayLimits();
+    assert.deepEqual(pending.resolve(),pending.value);
+    assert.equal(calls,3,'an expired history entry changes the replay bound');
+    live=F.envelope(block(3,live.revision));
+    const refreshed=pending.resolve();
+    assert.equal(calls,4,'a different root can have the same revision');
+    assert.deepEqual(refreshed.records.map(r=>r.id),[note(3).id,note(12).id]);
+    const stale=plan(4);
+    F.invalidateDocument();
+    assert.throws(()=>stale.resolve(),{code:'CONFLICT'});
+    assert.equal(calls,5);
+  } finally { globalThis.frameWasm=frameWasm; }
+});

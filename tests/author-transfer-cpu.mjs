@@ -97,7 +97,7 @@ const host = {FrameAuthorData:data, FrameWasmCore:globalThis.frameWasm, FramePlu
 const paste = new Function(...Object.keys(host), fragment('function planRowCopy(',
   '    let nativeClipboard=')+';return duplicateGizmoObjects;')(...Object.values(host));
 const merge = new Function(...Object.keys(host), 'plan',
-  'const options={clipboard:true},newTracks=new Map();let specs,importedAuthorData,rootMapping,authorMapping;'+
+  'const options={clipboard:true},newTracks=new Map();let specs,preparedAuthor,importedAuthorData,rootMapping,authorMapping;'+
   fragment('const {K,T}=FrameHash,get=(h,f)=>plan.records','          for(let i=0;i<plan.objects.length;i++)')+
   ';return specs;').bind(null,...Object.values(host));
 for (const spare of [9,10]) {

@@ -356,7 +356,7 @@ def public_rows(scan, sources, registry):
             (locate(sources, 'scene/scene_store.cpp', 'author.prepare(scene,') +
              locate(sources, WEB, 'g.clipboard ? FrameAuthorData.merge(') if name == 'edit.paste' else
              locate(sources, 'io/hash_codec.cpp', 'author.prepare(scene,') +
-             locate(sources, WEB, 'const mergedAuthorData = FrameAuthorData.merge(') if name == 'scene.merge' else
+             locate(sources, WEB, 'FrameAuthorData.prepareMerge(', 'preparedAuthor.resolve()') if name == 'scene.merge' else
              locate(sources, 'scene/scene_hierarchy.cpp', 'author.prepare(*this, editor::author::authorEnvelopeValue(incoming), snaps)') +
              locate(sources, WEB, 'const g={space,clipboard:{objects:copied,roots,resources,records}}', 'await duplicateGizmoObjects(g);',
                     'g.clipboard ? FrameAuthorData.merge(')),

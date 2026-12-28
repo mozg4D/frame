@@ -289,13 +289,13 @@ bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash 
                 outError = "Invalid retired author IDs";
                 return false;
             }
-            const std::string_view rv = item.strVal;
-            const auto pos = std::lower_bound(seenRet.begin(), seenRet.end(), rv);
-            if (pos != seenRet.end() && *pos == rv) {
-                outError = "Invalid retired author IDs";
-                return false;
-            }
-            seenRet.insert(pos, rv);
+            seenRet.push_back(item.strVal);
+        }
+        // Keep wire order. Sort only the views when the IDs arrive unsorted.
+        if (!std::is_sorted(seenRet.begin(), seenRet.end())) std::sort(seenRet.begin(), seenRet.end());
+        if (std::adjacent_find(seenRet.begin(), seenRet.end()) != seenRet.end()) {
+            outError = "Invalid retired author IDs";
+            return false;
         }
     }
     return true;

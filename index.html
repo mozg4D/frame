@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-e7Eb+ohA/4GLWiEDshhXWx+ZDxBkSs7YNSDuTPjCCiU=">
-<meta name="frame-version" content="2026 28 dec 12:11">
+<meta name="frame-wasm" content="sha256-FEyJioTz9pwZfXY+bent/3543J1AhofNOaAcIJJkXuE=">
+<meta name="frame-version" content="2026 28 dec 12:36">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13111,7 +13111,8 @@ const FrameAuthorData=(()=>{
  const limits=Object.freeze({bytes:4194304,string:1048576,records:512,refs:256,depth:24,items:100000});
  const error=(message,code='INVALID_ARGUMENT')=>{throw Object.assign(Error(message),{code});};
  const id=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(1,v),owner=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(4,v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
- function copyJson(input, checkSize = false) {
+ const admitted = new WeakSet();
+ function copyJson(input, checkSize = false, immutable = false) {
    let items = 0, bytes = 0;
    const seen = new Set(), checked = new Set();
    function copy(v, depth) {
@@ -13165,7 +13166,7 @@ const FrameAuthorData=(()=>{
      if (array && (length > limits.items || names.length !== length + 1))
        error('Sparse or oversized author data array');
      seen.delete(v);
-     return out;
+     return immutable ? Object.freeze(out) : out;
    }
    const result = copy(input, 0);
    // Each value and its optional key use at most a tag and eight bytes each,
@@ -13190,11 +13191,15 @@ const FrameAuthorData=(()=>{
  }
  function envelope(input) {
    if (input === undefined || input === null) return null;
-   const value = copyJson(input);
+   // Trust only copies we validated and froze recursively. User-owned
+   // inputs, even frozen containers, still pass through the full reader.
+   if (admitted.has(input)) return input;
+   const value = copyJson(input, false, true);
    const enc = encodeChecked(value);
    if (enc.byteLength > limits.bytes) error('Author data exceeds encoded limit');
    const err = globalThis.frameWasm.authorValidate(3, enc);
    if (err) error(err);
+   admitted.add(value);
    return value;
  }
  function remap(input, mapping, rootMapping = null) {
@@ -13242,16 +13247,29 @@ const FrameAuthorData=(()=>{
  function merge(current, incoming, mapping, rootMapping) {
    const req = {
      replayLimit: replayLimit('scene', current?.revision || 0),
-     current: current === undefined || current === null ? null : json(current),
-     incoming: incoming === undefined || incoming === null ? null : json(incoming),
+     current: current == null ? null : admitted.has(current) ? current : json(current),
+     incoming: incoming == null ? null : admitted.has(incoming) ? incoming : json(incoming),
      ownerMap: mapping ? [...mapping.entries()] : [],
      rootMap: rootMapping ? [...rootMapping.entries()] : []
    };
    const res = decodeWasm(globalThis.frameWasm.authorTransform(1, FrameValue.encode(req)));
    if (!res.ok) error(res.error, res.code);
-   if (res.hasValue && res.value.revision !== current?.revision)
-     mergeLimits.set(res.value, res.replayLimit);
-   return res.hasValue ? res.value : null;
+   const next = res.hasValue ? envelope(res.value) : null;
+   if (next && next.revision !== current?.revision) mergeLimits.set(next, res.replayLimit);
+   return next;
+ }
+ // File import owns these maps until publication. Reuse the exact root
+ // checked before GPU work only while its inverse budget is unchanged.
+ function prepareMerge(incoming, mapping, rootMapping) {
+   const token = documentToken, base = root(), limit = replayLimit("scene", base?.revision || 0),
+     value = incoming ? merge(base, incoming, mapping, rootMapping) : base;
+   return { value, resolve() {
+     if (token !== documentToken) error("Document changed during Merge", "CONFLICT");
+     const live = root();
+     if (!incoming) return live;
+     return live === base && limit === replayLimit("scene", live?.revision || 0) ?
+       value : merge(live, incoming, mapping, rootMapping);
+   }};
  }
  // Keep resolved and unresolved mentions distinct for the C++ traversal.
  // The transient request needs at most two links per root identity.
@@ -13389,12 +13407,19 @@ const FrameAuthorData=(()=>{
      });
    } else rollbacks.push(discard);
  }
+ function includesReservations(data, ids) {
+   return !ids || !!data && ids.size === data.records.length + (data.retired?.length || 0) &&
+     data.records.every(r => ids.has(r.id)) && (!data.retired || data.retired.every(id => ids.has(id)));
+ }
  function history(value, current, namespace = 'scene') {
-   const target = envelope(value), previous = envelope(current),
-     live = new Set(target?.records.map(r => r.id) || []),
+   const target = envelope(value), previous = envelope(current), ids = allocations.get(namespace);
+   // Unchanged live owners and reinstated snapshots already contain every
+   // reservation unless later edits left a new inactive identity behind.
+   if ((!previous || target === previous) && includesReservations(target, ids)) return target;
+   const live = new Set(target?.records.map(r => r.id) || []),
      retired = [
      ...new Set([
-         ...allocations.get(namespace) || [],
+         ...ids || [],
          ...target?.retired || [],
          ...previous?.retired || [],
          ...previous?.records.map(r => r.id) || []
@@ -13427,7 +13452,8 @@ const FrameAuthorData=(()=>{
  function root(){return envelope(readRoot());}
  function setRoot(value) {
    const next = envelope(value), publish = reservationPlan([['scene', next]], allocations, true);
-   if (frameValueKey(next) !== frameValueKey(root())) writeRoot(next);
+   const current = root();
+   if (next !== current && frameValueKey(next) !== frameValueKey(current)) writeRoot(next);
    publish();
    let inverse;
    if (mergeLimits.has(value)) {
@@ -13465,7 +13491,11 @@ const FrameAuthorData=(()=>{
    if (!hit) error('Native owner is missing', 'NOT_FOUND');
    return hit;
  }
- function get(value){if(!owner(value))error('Invalid author owner');return {epoch,owner:value,data:(value==='scene'?root():envelope(resolveOwner(value).authorData))||empty(),runtime:'managed'};}
+ function get(value) {
+   if (!owner(value)) error('Invalid author owner');
+   const data = value === 'scene' ? root() : envelope(resolveOwner(value).authorData);
+   return {epoch, owner:value, data:data ? structuredClone(data) : empty(), runtime:'managed'};
+ }
  function replace(value, expected, records) {
    keys(expected, ['epoch', 'revision']);
    const state = expected.epoch === epoch && get(value);
@@ -13473,8 +13503,7 @@ const FrameAuthorData=(()=>{
      error('Author data changed; read current revision', 'CONFLICT');
    const previous = state.data, cleanRecords = json(records), ids = allocations.get(value);
    // The planner already has every ID in previous. Transmit a distinct ledger only when needed.
-   const extra = ids && (ids.size !== previous.records.length + (previous.retired?.length || 0) ||
-     previous.records.some(r => !ids.has(r.id)) || previous.retired?.some(id => !ids.has(id)));
+   const extra = !includesReservations(previous, ids);
    const req = {
      previous,
      allocated: extra ? [...ids] : [],
@@ -13487,7 +13516,7 @@ const FrameAuthorData=(()=>{
    const res = decodeWasm(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(req)));
    if (res.status !== 0) error(res.error, res.code || 'INVALID_ARGUMENT');
    if (!res.changed) return state;
-   const next = res.next, target = value === 'scene' ? null : resolveOwner(value),
+   const next = envelope(res.next), target = value === 'scene' ? null : resolveOwner(value),
      publish = reservationPlan([[value, next]], allocations, true);
    commit(() => {
        if (target) target.authorData = next;
@@ -13546,6 +13575,7 @@ const FrameAuthorData=(()=>{
      envelope,
      remap,
      merge,
+     prepareMerge,
      closure,
      closureQuery,
      reference,
@@ -20897,14 +20927,14 @@ function validateStockCar(library){
 }
 function frameValidateAuthoring(value) {
   if (value === undefined) return null;
-  const a = structuredClone(value);
-  if (!a || typeof a !== 'object' || Array.isArray(a))
+  if (!value || typeof value !== 'object' || Array.isArray(value))
     throw Error('Invalid authoring metadata');
+  const authorData = value.authorData;
+  const a = structuredClone(authorData === undefined ? value : {...value, authorData: undefined});
   if (Array.isArray(a.tags))
     a.tags = a.tags.filter(t => t?.kind !== 'background' && t?.kind !== 'curvature' &&
         t?.kind !== 'quad_patch');
-  if (a.authorData !== undefined)
-    a.authorData = FrameAuthorData.envelope(a.authorData);
+  if (authorData !== undefined) a.authorData = FrameAuthorData.envelope(authorData);
   for (const k of ['fileMount', 'fileSource'])
     if (a[k] !== undefined && (typeof a[k] !== 'string' || a[k].length > 128))
     throw Error('Invalid file source identity');
@@ -66602,7 +66632,7 @@ state.pending = false; }
           throw Error('Scene or GPU changed during Merge');
       };
       let before, rollbackAuthor, pendingCopy, specs = [], plan, catalog, data, preparedImages, published = false,
-        importedDocumentation = '', checkedText, preparedText, importedAuthorData = null,
+        importedDocumentation = '', checkedText, preparedText, preparedAuthor, importedAuthorData = null,
         rootMapping = new Map(), authorMapping = new Map(), authorPublished = false;
       try{
         before = {
@@ -66671,8 +66701,8 @@ state.pending = false; }
           if (fileRoot) authorMapping.set('scene', fileRoot);
           rootMapping = new Map((importedAuthorData?.records || []).map(r =>
             [r.id, fileRoot ? r.id : FrameHash.newId()]));
-          const proposedRoot = options.fileSource ? FrameAuthorData.root() :
-            FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData, authorMapping, rootMapping);
+          if (!options.fileSource)
+            preparedAuthor = FrameAuthorData.prepareMerge(importedAuthorData, authorMapping, rootMapping);
           if (!options.clipboard) {
             importedDocumentation = (plan.records.get(K.parameters)?.value || {}).documentation || '';
             checkedText = window.frameDocumentation.get().text;
@@ -66707,7 +66737,7 @@ state.pending = false; }
                 })
             )
           };
-          FrameAuthorData.reserveObjects(specs, proposedRoot);
+          FrameAuthorData.reserveObjects(specs, preparedAuthor ? preparedAuthor.value : FrameAuthorData.root());
           for (let i = 0; i < plan.objects.length; i++) {
             const o = plan.objects[i];
             if (o.p) {
@@ -66857,11 +66887,7 @@ state.pending = false; }
         g.copyBefore.authorData = before.authorData;
         if (currentDocumentation !== mergedDocumentation)
           g.copyBefore.documentation = { before: currentDocumentation, after: mergedDocumentation };
-        const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root(), importedAuthorData,
-          authorMapping,
-          rootMapping
-        );
-        g.authorInverse = FrameAuthorData.setRoot(mergedAuthorData);
+        g.authorInverse = FrameAuthorData.setRoot(preparedAuthor ? preparedAuthor.resolve() : FrameAuthorData.root());
         authorPublished = true;
         pendingCopy = g;
         commitObjectCopy(g);

@@ -101,6 +101,9 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3au', WEB, 'const mergedAuthorData = FrameAuthorData.merge(FrameAuthorData.root()', 'Unconditional second root merge after geometry import'),
+    ('U3au', WEB, 'a.authorData = FrameAuthorData.envelope(a.authorData)', 'Clone an admitted envelope again with every metadata read'),
+    ('U3au', 'native/src/editor/author_contract.cpp', 'seenRet.insert(pos, rv)', 'Repeated insertion shifts during retired ID admission'),
     ('U3at', WEB, 'ids = new Set(roots.flatMap(h => objectDescendants(h)))', 'Separate clipboard capture traversal'),
     ('U3at', WEB, 'frameSelectionRoots(g.copySources', 'Browser Duplicate root filtering'),
     ('U3at', WEB, 'ids = drop ? null : new Set(roots.flatMap', 'Rebuild copy coverage for each root'),
