@@ -157,10 +157,11 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
 }
 
 CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args, uint32_t batchTicket, Reply reply) {
-    const auto operation = operationFor(name);
-    const bool managed = operation && *operation != Operation::Batch;
+    const auto* spec = publicCommand(name);
+    const bool managed = spec && !spec->has(command::Coordination) && spec->operation != Operation::Batch;
     const bool direct = managed && !batchTicket;
-    const auto ticket = direct ? service.open(*operation, 1, false, false, busy()) : batchTicket;
+    const auto* action = managed && spec->has(command::CloseView) ? getArg<std::string>(args, "action") : nullptr;
+    const auto ticket = direct ? service.open(spec->operation, 1, false, false, busy(), action && *action == "close") : batchTicket;
     if (managed && (!service.owns(ticket) || (!direct && busy())))
         return {false, CommandService::busyMessage, {}, "BUSY"};
     struct Release {
@@ -196,21 +197,27 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
                 (*normalized)[p.name] = std::move(*value);
             }
         }
+        struct HandlerScope {
+            uint32_t& current;
+            uint32_t previous;
+            ~HandlerScope() { current = previous; }
+        } scope{handlerTicket_, handlerTicket_};
+        handlerTicket_ = ticket;
         res = it->second.handler(normalized ? *normalized : args);
     }
 
-    if (commandSpec(name) && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
+    if (spec && spec->result != ResultType::Handler && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
     // The log also sees commands inside a batch or attributed request. Keep
     // their status and owner without pinning successful API payloads.
-    const bool statusOnly = operation == Operation::Inspect || operation == Operation::History ||
+    const bool statusOnly = (spec && (spec->operation == Operation::Inspect || spec->operation == Operation::History)) ||
         name == "collab.run" || name == "collab.request" || name == "collab.events" ||
         (reply == Reply::Api && res.hasJsonPrefix());
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
         res.ok && statusOnly ? CommandResult{true, {}, res.affectedEntity, res.code, res.projection} : res});
-    if (reply == Reply::Api && res.ok && operation && projectReply) projectReply(*operation, res);
+    if (reply == Reply::Api && res.ok && managed && projectReply) projectReply(spec->operation, res);
     if (direct) service.step(ticket, res.ok);
     return res;
 }

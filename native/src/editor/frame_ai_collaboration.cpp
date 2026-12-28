@@ -282,7 +282,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     };
 
     bus.registerCommand(
-        {"collab.join", std::string(coordinationSpec("collab.join")->description),
+        {"collab.join", std::string(publicCommand("collab.join")->description),
          {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
         [&scene, state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -308,7 +308,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.update", std::string(coordinationSpec("collab.update")->description),
+        {"collab.update", std::string(publicCommand("collab.update")->description),
          {{"session", ArgType::String, true}, {"name", ArgType::String, false},
           {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
         [state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
@@ -340,7 +340,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.leave", std::string(coordinationSpec("collab.leave")->description),
+        {"collab.leave", std::string(publicCommand("collab.leave")->description),
          {{"session", ArgType::String, true}}},
         [state, syncCollab, dropCollabSession](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -351,7 +351,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.participants", std::string(coordinationSpec("collab.participants")->description),
+        {"collab.participants", std::string(publicCommand("collab.participants")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
         [state, readDouble, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -376,7 +376,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.claims", std::string(coordinationSpec("collab.claims")->description),
+        {"collab.claims", std::string(publicCommand("collab.claims")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
           {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
         [state, readDouble, syncCollab, collabStatePrefix, readRoots, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
@@ -413,7 +413,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.claim", std::string(coordinationSpec("collab.claim")->description),
+        {"collab.claim", std::string(publicCommand("collab.claim")->description),
          {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
           {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
         [&scene, state, nowMs, syncCollab, emitCollabEvent, readRoots, claimsIntersect, formatClaim, validText, claimHint](const CommandArgs& args) -> CommandResult {
@@ -459,7 +459,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.release", std::string(coordinationSpec("collab.release")->description),
+        {"collab.release", std::string(publicCommand("collab.release")->description),
          {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
         [state, nowMs, syncCollab, emitCollabEvent, claimHint](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -503,7 +503,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.message", std::string(coordinationSpec("collab.message")->description),
+        {"collab.message", std::string(publicCommand("collab.message")->description),
          {{"session", ArgType::String, true}, {"to", ArgType::String, false}, {"text", ArgType::String, true}}},
         [state, nowMs, syncCollab, emitCollabEvent, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -522,7 +522,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.events", std::string(coordinationSpec("collab.events")->description),
+        {"collab.events", std::string(publicCommand("collab.events")->description),
          {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
           {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
         [state, readDouble, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
@@ -576,7 +576,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.run", std::string(coordinationSpec("collab.run")->description),
+        {"collab.run", std::string(publicCommand("collab.run")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"name", ArgType::String, true},
           {"args", ArgType::Any, false}, {"document", ArgType::String, false}, {"expected", ArgType::Any, false}}},
         [&bus, &scene, state, nowMs, syncCollab, emitCollabEvent, formatReceipt, retainResult, validText](const CommandArgs& args) -> CommandResult {
@@ -687,7 +687,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(
-        {"collab.request", std::string(coordinationSpec("collab.request")->description),
+        {"collab.request", std::string(publicCommand("collab.request")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"includeResult", ArgType::Bool, false}}},
         [state, nowMs, syncCollab, formatReceipt](const CommandArgs& args) -> CommandResult {
             syncCollab();

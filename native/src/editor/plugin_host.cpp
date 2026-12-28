@@ -511,7 +511,7 @@ CommandResult PluginHost::invokeCommand(const std::string& pluginId,
     }
     if (!foundCmd) return {false, "Plugin '" + pluginId + "' does not declare command '" + cmdName + "'"};
     const std::string target = foundCmd->targetCommand.empty() ? pluginId + "." + cmdName : foundCmd->targetCommand;
-    if (bus.hasCommand(target)) return bus.dispatch(target, args);
+    if (bus.hasCommand(target)) return bus.forward(target, args);
     if (foundCmd->nativeHostDiagnostic) {
         if (!args.empty()) {
             const auto* nested = CommandBus::getArg<std::string>(args, "args");

@@ -26,3 +26,8 @@ export async function launch({headless=false,isolated=false,directory=root}={}){
   }catch(e){await browser?.close();await server.close();throw e;}
 }
 export async function ready(page){await page.waitForFunction(()=>window.frameAI&&['true','error'].includes(document.querySelector('#frame-engine-canvas')?.dataset.ready),{},{timeout:60000});const status=await page.locator('#frame-engine-canvas').getAttribute('data-ready');if(status!=='true')throw Error('Frame WebGPU startup failed: '+await page.locator('#frame-engine-canvas').getAttribute('data-operation-error'));}
+// Only suites that inspect or observe the legacy DOM reports need this mode.
+export async function readyWithDiagnostics(page){
+  await ready(page);
+  await page.evaluate(()=>{window.frameDatasetDiagnostics=true;});
+}

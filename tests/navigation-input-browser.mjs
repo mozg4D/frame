@@ -518,7 +518,63 @@ async function cornerAdjacency(page) {
   return {checks, timings};
 }
 
+// Exercise a default editor first. Legacy probes can be enabled without
+// changing the command results, drawing backend or selection semantics.
+async function viewportDiagnostics(page) {
+  const {checks, timings, check, call} = await navigationHost(page);
+  const initial = await page.evaluate(() => !window.frameDatasetDiagnostics);
+  check('No opt-in to DOM diagnostics on startup', initial);
+  await call('scene.new');
+  const {hash} = await call('mesh.create', {vertices: [-10,-10,0, 10,-10,0, 0,10,0], indices: [0,1,2]});
+  await call('view.set', {index: 2, single: true, focus: hash, mode:'object', shading:'solid-isoparms'});
+  const result = await page.evaluate(async () => {
+    const canvas = document.getElementById('frame-engine-canvas'), c = canvas.getBoundingClientRect();
+    const call = (name, args={}) => frameAI.call(name, args);
+    const rect = [c.left+2,c.top+2,c.right-2,c.bottom-2];
+    const attributes = ['camera','frame-count','grid','clip','zoom','hover','frame-timing','gpu-passes',
+      'surface-lines','floating-origin','box-selection','connected','transform-background'].map(s=>'data-'+s);
+    await call('diagnostics.frame', {frames: 2});
+    const writes = [], observer = new MutationObserver(records=>writes.push(...records.map(r=>r.attributeName)));
+    observer.observe(canvas, {attributeFilter: attributes});
+    const stringify=JSON.stringify, parse=JSON.parse;
+    let strings=0, parses=0;
+    JSON.stringify=function(...args){++strings;return stringify(...args);};
+    JSON.parse=function(...args){++parses;return parse(...args);};
+    let frames, rectangle, connected;
+    try {
+      ({frames}=await call('diagnostics.frame',{frames: 4}));
+      ({rectangle}=await call('selection.rectangle',{rect}));
+      await call('view.set',{mode:'vertex'});
+      ({connected}=await call('selection.pick',{x:c.left+c.width/2,y:c.top+c.height/2,connected:true}));
+    } finally {
+      observer.disconnect();
+      JSON.stringify=stringify;
+      JSON.parse=parse;
+    }
+    const present=attributes.filter(a=>canvas.hasAttribute(a));
+    window.frameDatasetDiagnostics=true;
+    try {
+      await call('diagnostics.frame',{frames:2});
+      const reports=['frameTiming','camera','gpuPasses','hover','clip','floatingOrigin'].map(k=>JSON.parse(canvas.dataset[k]));
+      return {strings,parses,writes,present,frames,rectangle,connected,reports};
+    } finally {window.frameDatasetDiagnostics=false;}
+  });
+  check('Default viewport emits no diagnostic attributes or JSON', result.strings===0 && result.parses===0 &&
+    !result.writes.length && !result.present.length, result);
+  check('Typed frame observations survive with DOM reports off', result.frames.length===4 &&
+    result.frames.every((f,i,a)=>Number.isFinite(f.gpuMs)&&Number.isFinite(f.cpuMs)&&(!i||f.id>a[i-1].id)), result.frames);
+  check('Typed marquee response', result.rectangle?.objects===1 && result.rectangle?.gpu, result.rectangle);
+  check('Typed connected response', result.connected?.hit && result.connected?.count===3, result.connected);
+  const [time,camera,passes,hover,clip,origin]=result.reports;
+  check('Opt-in diagnostic fields remain live', time.id>result.frames.at(-1).id && camera.view===2 &&
+    typeof passes.geometry==='boolean' && hover.presentations>=time.id && clip.length===2 &&
+    origin.radiusMm===128000,result.reports);
+  timings.push(...result.frames);
+  return {checks,timings};
+}
+
 export const navigationInputBrowserStages = [
+  {id: 'viewportDiagnostics', run: viewportDiagnostics, isolated: true, datasetDiagnostics: false},
   {id: 'cornerAdjacency', run: cornerAdjacency, isolated: true},
   {id: 'navigationInput', run: navigationInput, isolated: true},
   {id: 'nestedNavigation', run: nestedNavigation, isolated: true},

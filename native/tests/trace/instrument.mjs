@@ -22,7 +22,7 @@ instrument('core/pure_math.cpp', [
   ['    ProjectedPoint out{};', '    trace::gesture(62);'],
 ]);
 instrument('editor/command_service.cpp', [
-  ['    ReplayOrder entry{0, size, undo};', '    if (size) trace::onReplayOrder(undo);'],
+  ['ReplayOrder replayOrder(size_t size, bool undo, size_t recover) {', '    if (size) trace::onReplayOrder(undo);'],
   ['    return owner_ = serial_;', '    trace::operation = static_cast<unsigned>(op);', true],
   ['    if (success) ++completed_;', '    if (success) trace::onSuccess();', true],
   ['    owner_ = 0;', '    trace::operation = 0;']
@@ -71,16 +71,16 @@ if (project === 'FrameNative') {
     ['    const u32 written = editor::editHierarchy(op, rows, roots, writes);',
      '    const u32 written = trace::skipPlanner && rows.size() == 2 ? '+
      '(writes[0] = {0, noParent, 0}, writes[1] = {1, noParent, 0}, 2u) : editor::editHierarchy(op, rows, roots, writes);', 'replace'],
-    ['    if (!groups.empty()) destroyEntitiesBatch(groups);',
+    ['        destroyEntitiesBatch(groups);\n    }',
      '    if (op == HierarchyOp::Ungroup) trace::event(recordUndo && !hist.ops.empty() ? "apply" : "unowned", groups.size(), selected.size());']
   ]);
   instrument('scene/scene_history.cpp', [
     ['    setSelectionWithPrimary(restored, primary);', '    trace::onSelectionReplay(true);'],
     ['bool SceneStore::undo() {', '    trace::onHistory(false);'],
     ['bool SceneStore::redo() {', '    trace::onHistory(true);'],
-    ['    atomic_ = std::move(batch);', '    trace::begin();'],
-    ['        atomic_.entries.push_back(std::move(entry));', '        trace::event("stage");'],
-    ['    historyBytes_ += entry.approxBytes();\n    undoStack_.push_back(std::move(entry));', '    trace::event("commit");'],
+    ['    batchSelection_ = std::move(selection);', '    trace::begin();'],
+    ['        ++historyEvictionRevision_;\n    });\n    refreshHistoryTextureBytes();',
+     '    trace::event(history_.recording() ? "stage" : "commit");'],
     ['    refreshHistoryTextureBytes();\n    return restored;', '    trace::event("rollback");', true]
   ]);
 }

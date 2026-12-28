@@ -12,7 +12,7 @@ import {fileURLToPath} from "node:url";
 import {installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion} from "./file-io-browser.mjs";
 import {createServer} from "node:http";
 import {chromium} from "playwright";
-import {root, launch, ready} from "../tools/browser.mjs";
+import {root, launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {isOrthoWirePixel} from "./view-suite.js";
 
 // --- popup-packaging.mjs ---

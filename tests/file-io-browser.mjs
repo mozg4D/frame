@@ -5,7 +5,7 @@ import {fileURLToPath} from "node:url";
 import {H, codecSource} from "./hash-codec-fixture.mjs";
 import assert from "node:assert/strict";
 import {chromium} from "playwright";
-import {serve, launch, ready, root} from "../tools/browser.mjs";
+import {serve, launch, readyWithDiagnostics as ready, root} from "../tools/browser.mjs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {attachFileBridge} from "../tools/file-bridge.mjs";

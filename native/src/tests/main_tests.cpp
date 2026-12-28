@@ -24040,6 +24040,56 @@ static void testPortableUngroup(JobSystem& jobs) {
         .find("BUSY") != std::string::npos, "Reject batch during gesture");
     bus.gestureActive = {};
     auto& service = bus.service;
+    {
+        // Every built-in handler outside coordination runs under the same
+        // owner. A nested command may only enter as an explicit forward.
+        CommandService admission;
+        const auto all = publicCommands();
+        CHECK(all.size() == 153 && !publicCommand(Operation{0}) &&
+              !publicCommand(Operation{UINT32_MAX}) && !publicCommand("scene.typo"), "Complete command catalogue");
+        for (const auto& spec : all) {
+            CHECK(publicCommand(spec.operation) == &spec && publicCommand(spec.name) == &spec &&
+                  isReadOnlyToolName(spec.name) == spec.has(command::ReadOnly), "Resolve the public dispatch policy");
+            const auto id = admission.open(spec.operation, 1, false, false, false);
+            CHECK(bool(id) != spec.has(command::Coordination), "A coordinator never takes the editor ticket");
+            if (id) {
+                CHECK(!admission.open(Operation::DocsGet, 1, false, false, false) &&
+                      admission.step(id, true) == Decision::Return && admission.close(id), "All commands fence other owners");
+            }
+        }
+        CHECK(admission.blocked(Operation::SceneDelete, true) && admission.blocked(Operation::FieldsRead, true) &&
+              admission.blocked(Operation::SceneExport, true) && admission.blocked(Operation::ViewWindow, true) &&
+              !admission.blocked(Operation::ViewWindow, true, true) && !admission.blocked(Operation::DocsGet, true),
+              "Active input fences mutations, author reads and export but permits inspection and view rescue");
+        CommandBus shared;
+        shared.registerCommand({"scene.save", "Nested", {}}, [&](const CommandArgs&) {
+            return CommandResult{!shared.dispatch("material.create").ok, "Nested entry"};
+        });
+        shared.registerCommand({"scene.file.sync", "Outer", {}}, [&](const CommandArgs&) {
+            return shared.forward("scene.save", {});
+        });
+        shared.registerCommand({"material.create", "Independent", {}}, [](const CommandArgs&) {
+            return CommandResult{true, "Separate command"};
+        });
+        CHECK(shared.dispatch("scene.file.sync").ok && shared.dispatch("material.create").ok,
+              "Forwarding preserves its owner and releases it on return");
+    }
+    {
+        SceneStore doc;
+        CommandBus api;
+        registerCoreSceneCommands(api, doc);
+        for (const auto* invalid : {
+            R"({"name":"transform.set","args":{"channel":"position","axis":3,"value":4}})",
+            R"({"name":"material.create","args":{"params":"{}"}})",
+            R"({"name":"mesh.create","args":{"vertices":[0,1,"x"],"indices":[0,1,2]}})",
+            R"({"name":"view.project","args":{"point":[0,0]}})",
+            R"({"name":"programs.panel","args":{"width":"unknown"}})"}) {
+            const auto input = std::string(R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.create","args":{"type":"group"}},)") + invalid + "]}}";
+            const auto reply = executeFrameAiJson(input, api, doc);
+            CHECK(reply.find("INVALID_ARGUMENT") != std::string::npos && doc.count() == 0 && doc.undoDepth() == 0,
+                  "Reject a statically invalid suffix before any prefix is applied");
+        }
+    }
     const auto ticket = service.open(Operation::Batch, 2, true, false, false);
     CHECK(ticket && !run({group}) && !service.close(ticket+1), "Only active transaction may dispatch or close");
     CHECK(service.step(ticket, true) == Decision::Next && service.step(ticket, false) == Decision::Rollback &&

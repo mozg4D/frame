@@ -851,7 +851,7 @@ export async function navigationHits(host,call,page=null){
   await report('both curves over mesh',world(6,0),front);
   if(page){
     const canvas=page.locator('#frame-engine-canvas');
-    await canvas.evaluate(el=>{delete el.dataset.zoomAnchor;});
+    await canvas.evaluate(el=>{window.frameDatasetDiagnostics=true;delete el.dataset.zoomAnchor;});
     await page.mouse.move(x,y);
     await page.mouse.wheel(0,-120);
     await page.waitForFunction(()=>document.querySelector('#frame-engine-canvas').dataset.zoomAnchor);

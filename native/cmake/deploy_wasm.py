@@ -1,6 +1,7 @@
 """Publish the compiled core with the integrity value used by its web hosts."""
 import base64
 import json
+from command_catalog import read_catalog
 import hashlib
 from pathlib import Path
 import re
@@ -18,43 +19,103 @@ updated, count = re.subn(r'<meta name="frame-wasm" content="[^"]+">',
 if count != 1:
     raise SystemExit("Expected exactly one Frame WASM integrity value")
 
-# Keep listTools synchronous even before WebAssembly has finished loading.
-header = (root / "native/src/editor/command_service.hpp").read_text(encoding="utf-8")
-entries = re.findall(r'"([\w.]+)", "([^"]+)",\s*R"json\((.*?)\)json"', header)
-registry = {name: [help_text, json.loads(schema)] for name, help_text, schema in entries}
-op_enum = re.findall(r"\benum\s+class\s+Operation\s*:\s*uint32_t\s*\{([^{}]*)\}", header)
-if len(op_enum) != 1:
-    raise SystemExit("Expected one portable operation enum")
-numbers = {}
-for member in op_enum[0].rstrip().removesuffix(",").split(","):
-    pair = re.fullmatch(r"\s*(\w+)\s*=\s*(\d+)\s*", member)
-    if not pair or pair[1] in numbers:
-        raise SystemExit("Invalid portable operation number")
-    numbers[pair[1]] = int(pair[2])
-operations = {name: int(numbers[key]) for key, name in re.findall(r'\{Operation::(\w+), "([\w.]+)"\}', header)}
-if len(operations) != len(numbers) or len(set(operations.values())) != len(numbers):
-    raise SystemExit("Incomplete command entry points")
-updated, count = re.subn(r"const editorOperations=.*?; // generated", lambda _:
-    "const editorOperations=" + json.dumps(operations, separators=(",", ":")) + "; // generated", updated)
-if count != 1:
-    raise SystemExit("Expected one embedded command table")
-if set(registry) != {
-        "collab.join", "collab.update", "collab.leave", "collab.participants", "collab.claims", "collab.claim",
-        "collab.release", "collab.message", "collab.events", "collab.run", "collab.request",
-        "scene.ungroup", "scene.group", "scene.duplicate", "scene.select", "scene.inspect", "edit.history", "api.batch"}:
-    raise SystemExit("Incomplete portable command registry")
-updated, count = re.subn(r"const editorCommands=.*?; // generated", lambda _:
-    "const editorCommands=" + json.dumps(registry, separators=(",", ":")) + "; // generated", updated)
-if count != 1:
-    raise SystemExit("Expected one embedded editor registry")
+# Keep listTools synchronous during WASM startup. This projection contains
+# descriptions and schema data only. Admission runs in CommandService.
+editor = root / "native/src/editor"
+header = (editor / "command_service.hpp").read_text(encoding="utf-8")
+catalog = (editor / "command_catalog.cpp").read_text(encoding="utf-8")
+ops = re.search(r"enum class Operation : uint32_t \{([^{}]+)\}", header)[1]
+numbers = dict(re.findall(r"(\w+) = (\d+),", ops))
+rows = read_catalog(catalog)
+if len(numbers) != len(rows):
+    raise SystemExit("Operation count differs from the catalogue")
 
-inputs = re.findall(r'commandInputs = R"inputs\((.*?)\)inputs";', header, re.S)
-if len(inputs) != 1:
-    raise SystemExit("Expected one command input table")
-updated, count = re.subn(r"const commandInputs=.*?; // generated", lambda _:
-    "const commandInputs=" + json.dumps(json.loads(inputs[0]), separators=(",", ":")) + "; // generated", updated)
+
+def js(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("</", r"<\/")
+
+
+mask = re.search(r"enum class Admission : uint32_t \{([^{}]+)\}", header)[1]
+bits = {k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", mask)}
+updated, count = re.subn(r"const Admission=.*?; // generated", lambda _:
+    "const Admission=" + js(bits) + "; // generated", updated)
+if count != 1 or not bits:
+    raise SystemExit("Expected one command admission mask")
+
+# Share immutable subtrees across descriptors, including vector and panel
+# definitions. listTools returns a detached copy to each caller.
+shapes = {}
+
+
+def collect(node):
+    if isinstance(node, dict):
+        if "enum" in node and any(not isinstance(v, str) or not v.isascii() or len(v) > 64 for v in node["enum"]):
+            raise SystemExit("Command enum exceeds the compact discriminator format")
+        for value in node.values():
+            collect(value)
+        if "type" in node or "anyOf" in node or "enum" in node:
+            key = js(node)
+            shapes[key] = shapes.get(key, 0) + 1
+    elif isinstance(node, list):
+        for entry in node:
+            collect(entry)
+
+
+def emit(node):
+    if isinstance(node, dict):
+        if (key := js(node)) in shared:
+            return shared[key]
+        fields = set(node)
+        if (node.get("type") == "object" and node.get("additionalProperties") is False and
+                fields <= {"type", "properties", "additionalProperties", "required"}):
+            props = emit(node["properties"])
+            return "object(" + ",".join([props] + [js(k) for k in node.get("required", [])]) + ")"
+        if (node.get("type") == "array" and "items" in node and "maxItems" in node and
+                fields <= {"type", "items", "maxItems", "minItems"}):
+            args = [emit(node["items"]), js(node["maxItems"])]
+            if "minItems" in node:
+                args.append(js(node["minItems"]))
+            return "array(" + ",".join(args) + ")"
+        return "{" + ",".join(js(k) + ":" + emit(v) for k, v in node.items()) + "}"
+    if isinstance(node, list):
+        return "[" + ",".join(emit(v) for v in node) + "]"
+    return js(node)
+
+
+for _, _, _, _, schema in rows:
+    collect(schema)
+shared = {}
+lines = ["""const commandCatalog=(()=>{
+        const object=(properties,...required)=>({
+          type:'object',properties,additionalProperties:false,...required.length&&{required}
+        });
+        const array=(items,maxItems,minItems)=>({
+          type:'array',items,maxItems,...minItems!==undefined&&{minItems}
+        });"""]
+for key, uses in shapes.items():
+    if uses > 1 and len(key) * (uses - 1) > 32:
+        alias = "shape" + str(len(shared))
+        lines.append(f"        const {alias}={emit(json.loads(key))};")
+        shared[key] = alias
+lines.append("        return {")
+for i, (op, name, options, description, raw) in enumerate(rows, start=1):
+    if not name.isascii() or len(name) > 64 or int(numbers[op]) != i:
+        raise SystemExit(f"Unexpected operation ordinal for {name}")
+    flags = options.split(" | ")
+    details = {}
+    if "Authoring" in flags:
+        details["authoringData"] = True
+    if "DataOnly" in flags or "Authoring" in flags:
+        details["dataOnly"] = "DataOnly" in flags
+    if "Coordination" in flags:
+        details["coordination"] = True
+    suffix = "," + js(details) if details else ""
+    lines.append(f"          {js(name)}:[{i},{js(description)},{emit(raw)},"
+                 f"{js('ReadOnly' in flags)}{suffix}],")
+lines.extend(["        };", "      })(); // generated"])
+updated, count = re.subn(r"const commandCatalog=.*?; // generated", lambda _: "\n".join(lines), updated, flags=re.S)
 if count != 1:
-    raise SystemExit("Expected one embedded command input table")
+    raise SystemExit("Expected one embedded command catalogue")
 
 literal = re.findall(r"batchLiteralPath\[\]\s*=\s*\{([^{}]+)\};", header)
 if len(literal) != 1:

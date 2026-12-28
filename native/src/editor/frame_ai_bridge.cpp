@@ -3,6 +3,7 @@
 #include "core/job_system.hpp"
 #include "core/text_encoding.hpp"
 #include "editor/command_service.hpp"
+#include "editor/frame_ai_json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,31 +23,8 @@ namespace frame::editor {
 
 namespace {
 
-struct JsonVal;
-using JsonObj = std::vector<std::pair<std::string, JsonVal>>;
-using JsonArr = std::vector<JsonVal>;
-
-struct JsonVal {
-    enum class Kind : u8 { Null, Bool, Number, String, Array, Object };
-    Kind        kind   = Kind::Null;
-    bool        bVal   = false;
-    u32         isolated = 0;
-    f64         nVal   = 0.0;
-    std::string sVal;
-    JsonArr     aVal;
-    JsonObj     oVal;
-
-    JsonVal* find(std::string_view key) {
-        return const_cast<JsonVal*>(std::as_const(*this).find(key));
-    }
-    const JsonVal* find(std::string_view key) const {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& [k, v] : oVal) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
-};
+using namespace argument;
+using namespace ai_protocol;
 
 // Escape sequences can represent isolated UTF-16 units in Scene Doc text.
 // Count affected string leaves during parsing. Validate only those requests,
@@ -88,185 +66,78 @@ bool validDocumentUnits(const JsonVal& root) {
     return accepted == root.isolated;
 }
 
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view src) : src_(src) {}
+using ai_detail::jsonEscapeStr;
 
-    bool parse(JsonVal& out) {
-        skipWs();
-        if (!parseValue(out, 0)) return false;
-        skipWs();
-        return pos_ == src_.size();
+// Only protocol discovery needs a JSON Schema. Walk the immutable rules
+// directly into the client's output stream. Nothing is cached or re-parsed.
+std::ostream& operator<<(std::ostream& out, const Rule& rule) {
+    out << '{';
+    bool first = true;
+    const auto key = [&](std::string_view name) {
+        if (!first) out << ',';
+        first = false;
+        out << '"' << name << "\":";
+    };
+    if (rule.type != Type::Any) {
+        key("type");
+        if (rule.alternate == Type::Any) out << '"' << typeName(rule.type) << '"';
+        else out << "[\"" << typeName(rule.type) << "\",\"" << typeName(rule.alternate) << "\"]";
     }
-
-private:
-    std::string_view src_;
-    size_t           pos_ = 0;
-
-    void skipWs() {
-        // JSON admits exactly these four whitespace bytes, not locale-dependent C whitespace.
-        while (pos_ < src_.size() &&
-               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n')) ++pos_;
-    }
-
-    bool parseValue(JsonVal& out, int depth) {
-        if (depth > 32) return false;
-        skipWs();
-        if (pos_ >= src_.size()) return false;
-        const char c = src_[pos_];
-        if (c == '{') return parseObject(out, depth + 1);
-        if (c == '[') return parseArray(out, depth + 1);
-        if (c == '"') { out.kind = JsonVal::Kind::String; return parseString(out.sVal, &out.isolated); }
-        if (c == 't' && src_.substr(pos_, 4) == "true")  { pos_ += 4; out.kind = JsonVal::Kind::Bool; out.bVal = true;  return true; }
-        if (c == 'f' && src_.substr(pos_, 5) == "false") { pos_ += 5; out.kind = JsonVal::Kind::Bool; out.bVal = false; return true; }
-        if (c == 'n' && src_.substr(pos_, 4) == "null")  { pos_ += 4; out.kind = JsonVal::Kind::Null; return true; }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parseNumber(out);
-        return false;
-    }
-
-    bool parseString(std::string& out, u32* isolated = nullptr) {
-        if (pos_ >= src_.size() || src_[pos_] != '"') return false;
-        ++pos_;
-        out.clear();
-        while (pos_ < src_.size()) {
-            char c = src_[pos_++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos_ >= src_.size()) return false;
-                char e = src_[pos_++];
-                switch (e) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u':
-                    if (!unicode::readJsonUnit(src_, pos_, out, isolated)) return false;
-                    break;
-                default: return false;
-                }
-            } else {
-                const u8 lead = static_cast<u8>(c);
-                if (lead < 0x20u) return false;
-                if (lead < 0x80u) out.push_back(c);
-                else {
-                    // Reject malformed UTF-8 rather than admitting corrupt authoring strings.
-                    const size_t start = pos_ - 1;
-                    unsigned extra = 0;
-                    u32 cp = 0, minimum = 0;
-                    if (lead >= 0xc2u && lead <= 0xdfu) { extra = 1; cp = lead & 0x1fu; minimum = 0x80u; }
-                    else if (lead >= 0xe0u && lead <= 0xefu) { extra = 2; cp = lead & 0x0fu; minimum = 0x800u; }
-                    else if (lead >= 0xf0u && lead <= 0xf4u) { extra = 3; cp = lead & 0x07u; minimum = 0x10000u; }
-                    else return false;
-                    if (src_.size() - pos_ < extra) return false;
-                    for (unsigned i = 0; i < extra; ++i) {
-                        const u8 next = static_cast<u8>(src_[pos_++]);
-                        if ((next & 0xc0u) != 0x80u) return false;
-                        cp = (cp << 6) | (next & 0x3fu);
-                    }
-                    if (cp < minimum || cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
-                    out.append(src_.substr(start, extra + 1));
-                }
-            }
+    if (rule.type == Type::Object) {
+        key("properties");
+        out << '{';
+        bool comma = false;
+        for (const auto& field : rule.properties) {
+            if (comma) out << ',';
+            out << jsonEscapeStr(field.name) << ':' << *field.rule;
+            comma = true;
         }
-        return false;
-    }
-
-    bool parseNumber(JsonVal& out) {
-        const size_t start = pos_;
-        if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
-        auto digit = [](char c) { return c >= '0' && c <= '9'; };
-        if (pos_ >= src_.size()) return false;
-        if (src_[pos_] == '0') {
-            ++pos_;
-            if (pos_ < src_.size() && digit(src_[pos_])) return false;
-        } else {
-            if (src_[pos_] < '1' || src_[pos_] > '9') return false;
-            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
+        out << '}';
+        key("additionalProperties");
+        out << (rule.open ? "true" : "false");
+        bool required = false;
+        for (const auto& field : rule.properties) if (field.required) {
+            if (!required) { key("required"); out << '['; }
+            else out << ',';
+            out << jsonEscapeStr(field.name);
+            required = true;
         }
-        if (pos_ < src_.size() && src_[pos_] == '.') {
-            ++pos_;
-            if (pos_ >= src_.size() || !digit(src_[pos_])) return false;
-            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
-        }
-        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
-            ++pos_;
-            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
-            if (pos_ >= src_.size() || !digit(src_[pos_])) return false;
-            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
-        }
-        const std::string sub(src_.substr(start, pos_ - start));
-        char* endPtr = nullptr;
-        const f64 v = std::strtod(sub.c_str(), &endPtr);
-        if (!endPtr || endPtr != sub.c_str() + sub.size() || !std::isfinite(v)) return false;
-        out.kind = JsonVal::Kind::Number;
-        out.nVal = v;
-        return true;
+        if (required) out << ']';
     }
-
-    bool parseArray(JsonVal& out, int depth) {
-        ++pos_; // '['
-        out.kind = JsonVal::Kind::Array;
-        out.aVal.clear();
-        skipWs();
-        if (pos_ < src_.size() && src_[pos_] == ']') { ++pos_; return true; }
-        while (pos_ < src_.size()) {
-            JsonVal elem{};
-            if (!parseValue(elem, depth)) return false;
-            out.isolated += elem.isolated;
-            out.aVal.push_back(std::move(elem));
-            skipWs();
-            if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
-            if (pos_ < src_.size() && src_[pos_] == ']') { ++pos_; return true; }
-            return false;
+    if (rule.item) { key("items"); out << *rule.item; }
+    if (!rule.tokens.empty()) {
+        key("enum");
+        out << '[';
+        for (size_t i = 0; i < rule.tokens.size(); ++i) {
+            if (i) out << ',';
+            out << jsonEscapeStr(rule.tokens[i]);
         }
-        return false;
+        out << ']';
     }
-
-    bool parseObject(JsonVal& out, int depth) {
-        ++pos_; // '{'
-        out.kind = JsonVal::Kind::Object;
-        out.oVal.clear();
-        std::unordered_set<std::string> keys;
-        skipWs();
-        if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
-        while (pos_ < src_.size()) {
-            skipWs();
-            std::string key;
-            if (!parseString(key)) return false;
-            if (!keys.insert(key).second) return false;
-            skipWs();
-            if (pos_ >= src_.size() || src_[pos_] != ':') return false;
-            ++pos_;
-            JsonVal val{};
-            if (!parseValue(val, depth)) return false;
-            out.isolated += val.isolated;
-            out.oVal.emplace_back(std::move(key), std::move(val));
-            skipWs();
-            if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
-            if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
-            return false;
+    if (!rule.choices.empty()) {
+        key("anyOf");
+        out << '[';
+        for (size_t i = 0; i < rule.choices.size(); ++i) {
+            if (i) out << ',';
+            out << *rule.choices[i];
         }
-        return false;
+        out << ']';
     }
-};
-
-// Match browser schema lengths and target hint limits in UTF-16
-// code units, including supplementary characters.
-bool withinStringLimit(std::string_view text, size_t limit) {
-    if (text.size() <= limit) return true;
-    size_t units = 0;
-    for (unsigned char c : text) {
-        if ((c & 0xc0) != 0x80) units += c >= 0xf0 ? 2 : 1;
-        if (units > limit) return false;
-    }
-    return true;
+    const bool array = rule.type == Type::Array || rule.alternate == Type::Array;
+    const auto bound = [&](std::string_view name, double v) {
+        if (!std::isfinite(v)) return;
+        key(name);
+        char text[64];
+        const auto result = std::to_chars(text, text + sizeof(text), v);
+        out.write(text, result.ptr - text);
+    };
+    if (rule.maxCount != Rule::unbounded) bound(array ? "maxItems" : "maxLength", rule.maxCount);
+    if (rule.minCount != Rule::unbounded) bound(array ? "minItems" : "minLength", rule.minCount);
+    bound(rule.exclusiveHigh ? "exclusiveMaximum" : "maximum", rule.high);
+    bound(rule.exclusiveLow ? "exclusiveMinimum" : "minimum", rule.low);
+    return out << '}';
 }
 
-using ai_detail::jsonEscapeStr;
 
 std::string jsonSerialize(const JsonVal& v) {
     switch (v.kind) {
@@ -529,20 +400,6 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
     }
 }
 
-bool extractRefSpec(const JsonVal& v, std::string_view& outSpec, bool legacy) {
-    if (legacy && v.kind == JsonVal::Kind::String && v.sVal.starts_with("$ref:")) {
-        outSpec = std::string_view(v.sVal).substr(5);
-        return true;
-    }
-    if (v.kind == JsonVal::Kind::Object && v.oVal.size() == 1u &&
-        v.oVal[0].first == "$ref" && v.oVal[0].second.kind == JsonVal::Kind::String) {
-        outSpec = v.oVal[0].second.sVal;
-        if (legacy && outSpec.starts_with("$ref:")) outSpec.remove_prefix(5);
-        return true;
-    }
-    return false;
-}
-
 // The parsed request is private to this invocation. Record disjoint leaves
 // once, then bind just those leaves without copying whole argument trees.
 struct BatchLeaf { JsonVal* value; BatchBinding binding{}; BatchLeaf* next = nullptr; };
@@ -642,141 +499,68 @@ bool preflightArgumentShape(const JsonVal& value, ArgType type, const SceneStore
 
 // Interpret only the schema vocabulary used by the portable registry. The
 // browser consumes these same descriptors synchronously before FIFO admission.
-const JsonVal& inputSchema(Operation op) {
-    static const auto schemas = [] {
-        std::unordered_map<Operation, JsonVal> values;
-        for (const auto& spec : commandRegistry) {
-            if (!JsonParser(spec.schema).parse(values[spec.operation])) std::abort();
-        }
-        return values;
-    }();
-    return schemas.at(op);
-}
-
-bool validateInput(const JsonVal& schema, const JsonVal& value, std::string& error,
-                   bool placeholders = false, bool legacy = false, std::string path = "arguments") {
-    std::string_view ref;
-    if (placeholders && extractRefSpec(value, ref, legacy)) return true;
-    // An empty schema accepts every JSON value. The owner validates its
-    // contents (including record revisions) when this step actually runs.
-    if (schema.oVal.empty()) return true;
-    const auto& types = *schema.find("type");
-    const std::string& type = types.sVal;
-    using Kind = JsonVal::Kind;
-    if (const auto* choices = schema.find("enum")) {
-        std::string expected;
-        for (const auto& choice : choices->aVal) {
-            if (value.kind == Kind::String && value.sVal == choice.sVal) return true;
-            if (!expected.empty()) expected += ", ";
-            expected += choice.sVal;
-        }
-        error = path + " must be one of " + expected;
-        return false;
-    }
-    if (types.kind == Kind::Array) {
-        std::string expected;
-        for (const auto& option : types.aVal) {
-            if (option.sVal == "string" && value.kind == Kind::String) return true;
-            if (option.sVal == "integer" && value.kind == Kind::Number &&
-                std::abs(value.nVal) <= 9007199254740991. && std::trunc(value.nVal) == value.nVal) return true;
-            if (!expected.empty()) expected += '/';
-            expected += option.sVal;
-        }
-        error = path + " must be " + expected;
-        return false;
-    }
-    if (type == "object" && value.kind == Kind::Object) {
-        if (const auto* required = schema.find("required")) {
-            for (const auto& key : required->aVal) {
-                if (!value.find(key.sVal)) {
-                    error = path + "." + key.sVal + " is required";
-                    return false;
-                }
-            }
-        }
-        const auto* properties = schema.find("properties");
-        for (const auto& [key, field] : value.oVal) {
-            if (const auto* sub = properties->find(key)) {
-                if (!validateInput(*sub, field, error, placeholders, legacy, path + "." + key)) return false;
-            } else if (!schema.find("additionalProperties")->bVal) {
-                error = "Unknown " + path + "." + key;
-                return false;
-            }
-        }
-        return true;
-    }
-    if (type == "array" && value.kind == Kind::Array) {
-        const auto* min = schema.find("minItems");
-        const auto* max = schema.find("maxItems");
-        if ((min && value.aVal.size() < static_cast<size_t>(min->nVal)) ||
-            (max && value.aVal.size() > static_cast<size_t>(max->nVal))) {
-            error = path + " has invalid length";
-            return false;
-        }
-        const auto& item = *schema.find("items");
-        for (size_t i = 0; i < value.aVal.size(); ++i) {
-            if (!validateInput(item, value.aVal[i], error, placeholders, legacy,
-                               path + "[" + std::to_string(i) + "]")) return false;
-        }
-        return true;
-    }
-    if (type == "string" && value.kind == Kind::String) {
-        const auto max = static_cast<size_t>(schema.find("maxLength")->nVal);
-        if (!withinStringLimit(value.sVal, max)) {
-            error = path + " is too long";
-            return false;
-        }
-        return true;
-    }
-    if (type == "integer" && value.kind == Kind::Number &&
-        std::abs(value.nVal) <= 9007199254740991. && std::trunc(value.nVal) == value.nVal) {
-        const auto* lo = schema.find("minimum");
-        const auto* hi = schema.find("maximum");
-        if ((!lo || value.nVal >= lo->nVal) && (!hi || value.nVal <= hi->nVal)) return true;
-        error = path + " is out of range";
-        return false;
-    }
-    if (type == "boolean" && value.kind == Kind::Bool) return true;
-    error = path + " must be " + type;
-    return false;
-}
-
-bool validateArguments(const JsonVal& schema, const JsonVal* args, std::string& error,
+bool validateArguments(const Rule& schema, const JsonVal* args, std::string& error,
                        bool placeholders = false, bool legacy = false) {
-    if (args) return validateInput(schema, *args, error, placeholders, legacy);
-    JsonVal empty;
-    empty.kind = JsonVal::Kind::Object;
-    return validateInput(schema, empty, error);
+    static const JsonVal empty = [] { JsonVal v; v.kind = JsonVal::Kind::Object; return v; }();
+    return argument::validate(schema, JsonInput{args ? *args : empty, placeholders, legacy}, error);
 }
 
 bool acceptsHandleList(Operation op) {
     return op == Operation::Select || op == Operation::Duplicate;
 }
 
-const JsonVal* commandInputSchema(std::string_view name, bool legacy) {
-    if (const auto* spec = commandSpec(name))
-        return legacy && acceptsHandleList(spec->operation) ? nullptr : &inputSchema(spec->operation);
-    if (legacy) return nullptr;
-    static const auto schemas = [] {
-        JsonVal inputs;
-        if (!JsonParser(commandInputs).parse(inputs)) std::abort();
-        return inputs;
-    }();
-    return schemas.find(name);
-}
-
-// Expose scene descriptors without hiding native field/author extensions.
-const JsonVal* sceneInputSchema(std::string_view name) {
-    return name == "scene.create" || name == "scene.update" ? commandInputSchema(name, false) : nullptr;
+const Rule* commandInputSchema(std::string_view name, bool legacy) {
+    const auto* spec = publicCommand(name);
+    if (!spec) return nullptr;
+    // The internal batch protocol accepts native value types and handles.
+    if (legacy && (spec->result == ResultType::Handler || acceptsHandleList(spec->operation))) return nullptr;
+    return spec->input;
 }
 
 bool dataTool(std::string_view name) {
-    return name.starts_with("fields.") || name.starts_with("authorData.");
+    const auto* spec = publicCommand(name);
+    return spec && spec->has(command::Authoring);
+}
+
+// Some direct desktop clients still send native Morph action names and
+// JSON-encoded weights. Normalize that transport before the public contract.
+// CapturePose and DeletePose have distinct host effects and retain their
+// names. Public batches accept only canonical arguments.
+const Rule& nativeMorphInput() {
+    static const auto& shape = *publicCommand(Operation::MorphEdit)->input;
+    static const auto tokens = [] {
+        auto actions = shape.find("action")->tokens;
+        std::vector<std::string_view> result(actions.begin(), actions.end());
+        result.insert(result.end(), {"addtag", "newpose", "capturepose", "addpose", "setmode", "renamepose",
+            "rename", "deletepose", "delete", "setweight", "weights", "values", "setinterp", "interpolation"});
+        return result;
+    }();
+    static const Rule actions{.tokens = tokens};
+    static const auto fields = [] {
+        std::vector<Property> result(shape.properties.begin(), shape.properties.end());
+        for (auto& prop : result) if (prop.name == "action") prop.rule = &actions;
+        return result;
+    }();
+    static const Rule input{.type = Type::Object, .properties = fields};
+    return input;
+}
+
+bool decodeNativeMorph(JsonVal& request) {
+    auto* args = request.find("args");
+    if (!args) return true;
+    if (auto* action = args->find("action"))
+        for (auto& c : action->sVal) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    if (auto* values = args->find("values"); values && values->kind == JsonVal::Kind::String) {
+        JsonVal weights;
+        if (!JsonParser(values->sVal).parse(weights) || weights.kind != JsonVal::Kind::Object || weights.isolated) return false;
+        *values = std::move(weights);
+    }
+    return true;
 }
 
 // Direct native calls also expose named FrameFields and single-record writes.
 // Mixed inputs must not turn an invalid canonical write into a legacy edit.
-bool nativeDataForm(const CommandSchema& command, const JsonVal& schema, const JsonVal* args) {
+bool nativeDataForm(const CommandSchema& command, const Rule& schema, const JsonVal* args) {
     const auto& name = command.name;
     if (!args) return name == "fields.list";
     if (args->kind != JsonVal::Kind::Object) return false;
@@ -788,9 +572,8 @@ bool nativeDataForm(const CommandSchema& command, const JsonVal& schema, const J
     const bool single = name == "authorData.replace" && isString("id") && isString("payload");
     if (name != "fields.list" && !named && !single) return false;
     // Every member must be declared only by the native extension.
-    const auto* properties = schema.find("properties");
     for (const auto& [key, value] : args->oVal) {
-        if (properties->find(key) || std::none_of(command.params.begin(), command.params.end(),
+        if (schema.find(key) || std::none_of(command.params.begin(), command.params.end(),
                 [&](const auto& p) { return p.name == key; })) return false;
     }
     return true;
@@ -956,8 +739,7 @@ bool preflightBatchCall(JsonVal& callObj,
     if (argsV) {
         // The native batch accepts either form and its own reference syntax.
         // Distinguish the key sets before any prefix can run.
-        const auto* data = legacy && dataTool(toolName) ? commandInputSchema(toolName, false) : nullptr;
-        const auto* keys = data ? data->find("properties") : nullptr;
+        const auto* keys = legacy && dataTool(toolName) ? commandInputSchema(toolName, false) : nullptr;
         bool canonical = false, extension = false;
         for (auto& [k, v] : argsV->oVal) {
             const CommandParamSchema* param = nullptr;
@@ -1015,22 +797,8 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     }
 
     const auto* spec = commandSpec(toolName);
-    if (const auto* coordination = coordinationSpec(toolName)) {
-        // Validate before ArgType::Any can erase the distinction between a
-        // JSON array/object and a string containing serialized JSON.
-        static const auto schemas = [] {
-            std::array<JsonVal, std::size(coordinationRegistry)> inputs;
-            for (size_t i = 0; i < inputs.size(); ++i)
-                if (!JsonParser(coordinationRegistry[i].schema).parse(inputs[i])) std::abort();
-            return inputs;
-        }();
-        const auto* args = callObj.find("args");
-        const auto& schema = schemas[coordination - coordinationRegistry];
-        std::string error;
-        static const JsonVal empty = [] { JsonVal v; v.kind = JsonVal::Kind::Object; return v; }();
-        if (!validateInput(schema, args ? *args : empty, error)) return {false, error, {}, "INVALID_ARGUMENT"};
-    }
-    const bool observe = bus.observeApiCommand && !toolName.starts_with("collab.") && !isReadOnlyToolName(toolName);
+    const auto* entry = publicCommand(toolName);
+    const bool observe = bus.observeApiCommand && !(entry && entry->has(command::Coordination)) && !isReadOnlyToolName(toolName);
     std::vector<std::string> targets;
     const auto hint = [&](const JsonVal* value) {
         if (value && value->kind == JsonVal::Kind::String && targets.size() < 32u && withinStringLimit(value->sVal, 4096u) &&
@@ -1078,9 +846,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     const auto* argsV = callObj.find("args");
     // Unbound steps already passed the same schema during preflight.
     if (!ticket || !batch.refs.empty()) {
-        const auto* schema = commandInputSchema(toolName, legacy);
-        const bool data = !ticket && schema && dataTool(toolName);
-        if (schema && !(data && nativeDataForm(*foundSchema, *schema, argsV))) {
+        const auto* schema = !ticket && toolName == "morph.edit" ? &nativeMorphInput() : commandInputSchema(toolName, legacy);
+        const bool data = !ticket && schema && entry && entry->has(command::Authoring);
+        if (schema && !(data && entry->has(command::NativeFields) && nativeDataForm(*foundSchema, *schema, argsV))) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
         }
@@ -1091,9 +859,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj, const std::string& tool
     }
     // Public admission follows schema validation and precedes both owner
     // lookup and activity. The bus still owns the actual transaction ticket.
-    if (!ticket) {
-        const auto op = operationFor(toolName);
-        if (op && bus.service.blocked(*op, bus.busy()))
+    if (!ticket && entry && !entry->has(command::Coordination)) {
+        const auto* action = entry->has(command::CloseView) && argsV ? argsV->find("action") : nullptr;
+        if (bus.service.blocked(entry->operation, bus.busy(), action && action->sVal == "close"))
             return {false, CommandService::busyMessage, {}, "BUSY"};
     }
     CommandArgs cargs;
@@ -1201,27 +969,8 @@ std::string serializeResult(const CommandResult& r, const SceneStore& scene, std
 } // namespace
 
 bool isReadOnlyToolName(std::string_view name) {
-    if (name.starts_with("diagnostics.") || name.starts_with("measure.")) return true;
-    if (const auto* spec = commandSpec(name)) return spec->history == HistoryPolicy::ReadOnly;
-    return name == "app.describe" || name == "scene.catalogue" ||
-           name == "scene.file" || name == "scene.file.changes" || name == "scene.file.wait" ||
-           name == "scene.export" || name == "scene.export.read" || name == "scene.export.release" ||
-           name == "scene.share" || name == "mesh.inspect" ||
-           name == "spline.inspect" || name == "curves.inspect" || name == "material.list" || name == "material.inspect" ||
-           name == "tag.list" || name == "tag.read" ||
-           name == "uv.inspect" || name == "uv.renderTemplate" ||
-           name == "physics.inspect" ||
-           name == "animation.inspect" || name == "animation.sampleTransforms" || name == "animation.trajectory" ||
-           name == "view.pick" || name == "view.project" || name == "view.windows" ||
-           name == "render.inspect" || name == "render.pixels" || name == "docs.get" ||
-           name == "docs.inspect" || name == "docs.search" || name == "plugins.list" ||
-           name == "plugins.describe" || name == "authorData.list" || name == "authorData.get" ||
-           name == "authorData.inspect" || name == "programs.describe" || name == "programs.status" ||
-           name == "programs.job" || name == "fields.list" || name == "fields.read" || name == "fields.readBatch" ||
-           name == "instance.files" || name == "stock.audit" ||
-           name == "collab.describe" || name == "collab.events" ||
-           name == "collab.participants" || name == "collab.claims" || name == "collab.request" ||
-           name == "collab.session.inspect" || name == "collab.request.status" || name == "collab.claim.list";
+    const auto* spec = publicCommand(name);
+    return spec && spec->has(command::ReadOnly);
 }
 
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
@@ -1249,12 +998,11 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 << ",\"description\":" << jsonEscapeStr(s->description)
                 << ",\"annotations\":{\"readOnlyHint\":" << (isReadOnlyToolName(s->name) ? "true" : "false") << "}"
                 << ",\"inputSchema\":";
-            if (const auto* coordination = coordinationSpec(s->name)) {
-                oss << coordination->schema;
-            } else if (const auto* spec = commandSpec(s->name)) {
-                oss << spec->schema;
-            } else if (const auto* input = sceneInputSchema(s->name)) {
-                oss << jsonSerialize(*input);
+            // The four native fields extensions keep their wider input form.
+            // getSchema also reports the exact common contract alongside params.
+            const auto* entry = publicCommand(s->name);
+            if (entry && !entry->has(command::NativeFields)) {
+                oss << *entry->input;
             } else {
                 oss << "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{";
                 bool firstReq = true;
@@ -1299,8 +1047,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 std::ostringstream oss;
                 oss << "{\"ok\":true,\"name\":" << jsonEscapeStr(s->name)
                     << ",\"description\":" << jsonEscapeStr(s->description);
-                if (const auto* coordination = coordinationSpec(s->name)) oss << ",\"inputSchema\":" << coordination->schema;
-                else if (const auto* spec = commandSpec(s->name)) oss << ",\"inputSchema\":" << spec->schema;
+                if (const auto* entry = publicCommand(s->name)) oss << ",\"inputSchema\":" << *entry->input;
                 oss << ",\"params\":[";
                 for (size_t pi = 0; pi < s->params.size(); ++pi) {
                     if (pi > 0) oss << ",";
@@ -1309,8 +1056,6 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                         << ",\"required\":" << (s->params[pi].required ? "true" : "false") << "}";
                 }
                 oss << "]";
-                if (const auto* input = sceneInputSchema(s->name))
-                    oss << ",\"inputSchema\":" << jsonSerialize(*input);
                 oss << "}";
                 return oss.str();
             }
@@ -1491,7 +1236,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             JsonVal* aV = root.find("args");
             if (!aV) return reject("arguments.commands is required");
             std::string error;
-            if (!validateInput(inputSchema(Operation::Batch), *aV, error)) return reject(error);
+            if (!validateArguments(*publicCommand(Operation::Batch)->input, aV, error)) return reject(error);
             JsonVal* cmdsV = aV->find("commands");
             const JsonVal* contV = aV->find("continueOnError");
             const JsonVal* atomV = aV->find("atomic");
@@ -1499,6 +1244,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const bool atomic = (atomV && atomV->bVal);
             return dispatchBatch(*cmdsV, stopOnError, atomic);
         }
+        if (callTool->sVal == "morph.edit" && !decodeNativeMorph(root))
+            return reject("arguments.values must be object");
         auto result = invokeToolFromJson(root, callTool->sVal, bus, scene);
         if (local) local->completed = result.ok;
         if (result.projection || commandSpec(callTool->sVal)) {

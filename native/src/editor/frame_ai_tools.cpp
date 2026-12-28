@@ -3612,7 +3612,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (reqVer != state->fileMgr.rootDiskSignature()) {
                 return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
             }
-            return bus.dispatch("scene.open", {{"path", state->currentFilePath}});
+            return bus.forward("scene.open", {{"path", state->currentFilePath}});
         });
 
     bus.registerCommand(
@@ -3665,10 +3665,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (localDirtyBeforeSync) {
                     return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
                 }
-                return bus.dispatch("scene.open", {{"path", state->currentFilePath}});
+                return bus.forward("scene.open", {{"path", state->currentFilePath}});
             }
             if (localDirtyBeforeSync) {
-                return bus.dispatch("scene.save", {{"path", state->currentFilePath}});
+                return bus.forward("scene.save", {{"path", state->currentFilePath}});
             }
             return {true, "Synchronized " + state->currentFilePath};
         });

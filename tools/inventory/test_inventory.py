@@ -7,7 +7,7 @@ import unittest
 
 from architecture import architecture, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -25,6 +25,24 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_command_validation_requires_typed_rules_and_both_readers(self):
+        native = (' 0001:f ??$validate@UJsonInput@ai_protocol@editor@frame@@@argument@editor@frame@@'
+                  'YA_NAEBURule@012@... f i frame_editor:frame_ai_bridge.cpp.obj\n'
+                  ' 0001:b ?publicCommand@editor@frame@@YAPEBUCommandSpec@... f frame_scene:command_catalog.cpp.obj')
+        wasm = ('42:bool frame::editor::argument::validate<(anonymous namespace)::ArgumentView>'
+                '(frame::editor::argument::Rule const&, ...)\n')
+        abi = {'frame_wasm_command_validate_v1'}
+        args = [native, wasm, {'command_catalog.cpp'}, abi, abi, abi]
+        self.assertEqual(require_command_validation_links(*args)['wasm'], 'ArgumentView')
+        for i in range(len(args)):
+            with self.assertRaisesRegex(ValueError, 'typed command validation'):
+                require_command_validation_links(*args[:i], '' if i < 2 else set(), *args[i+1:])
+        for old in ['JsonInput', 'URule@', 'publicCommand', 'frame_ai_bridge.cpp', 'command_catalog.cpp']:
+            with self.assertRaisesRegex(ValueError, 'typed command validation'):
+                require_command_validation_links(native.replace(old, 'legacy'), *args[1:])
+        with self.assertRaisesRegex(ValueError, 'typed command validation'):
+            require_command_validation_links(native, wasm.replace('Rule const&', 'JsonVal const&'), *args[2:])
+
     def test_journal_requires_both_payload_instantiations_and_live_export(self):
         native = ' 0001:ac ?complete@?$HistoryJournal@UHistoryEntry@frame@@@editor@frame@@QEAAX f i frame_scene:scene_history.cpp.obj'
         wasm = '42:frame::editor::HistoryJournal<(anonymous namespace)::ResourceHistory>::close()'

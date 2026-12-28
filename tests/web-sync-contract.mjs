@@ -38,7 +38,8 @@ export async function webSyncContractChecks(options = {}) {
   await check('Modeling Viewport Floating Origin Sector rebases at 128m with sub-0.015mm precision at 10km', () => {
     assert.ok(hasCode(html, 'const FLOATING_ORIGIN_REBASE_RADIUS=128000;'));
     assert.ok(hasCode(html, 'fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f'));
-    assert.ok(hasCode(html, 'canvas.dataset.floatingOrigin=JSON.stringify('));
+    assert.ok(hasCode(html, "if (globalThis.frameDatasetDiagnostics) frameReportDataset(canvas, 'floatingOrigin',"));
+    assert.ok(hasCode(html, 'element.dataset[name]=JSON.stringify(value)'));
     assert.ok(hasCode(html, 'floatingOrigin:{origin:scene?.center'));
 
     // Build an isolated VM harness executing the actual index.html functions

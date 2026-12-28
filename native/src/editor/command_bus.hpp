@@ -99,6 +99,11 @@ public:
     enum class Reply { Status, Api };
     CommandResult dispatch(std::string_view name, const CommandArgs& args = {}, uint32_t batchTicket = 0,
                            Reply reply = Reply::Status);
+    // Only synchronous forwarding handlers may lend their current ticket.
+    // Ordinary dispatch (including reentrant UI) always requests admission.
+    CommandResult forward(std::string_view name, const CommandArgs& args) {
+        return dispatch(name, args, handlerTicket_);
+    }
     // API adapters may project committed objects while this ticket still owns
     // the scene. Menu commands and the log keep only the handler's status.
     std::function<void(Operation, CommandResult&)> projectReply;
@@ -147,6 +152,7 @@ private:
 
     std::unordered_map<std::string, Entry> registry_;
     std::vector<CommandLogEntry>           log_;
+    uint32_t                               handlerTicket_ = 0;
     u64                                    nextSeq_ = 1;
     static constexpr size_t                kMaxLogEntries = 256;
 };

@@ -357,6 +357,23 @@ def require_spline_links(pc, web, objects, functions, exports, refs):
     return result
 
 
+def require_command_validation_links(native, wasm, objects, functions, exports, refs):
+    abi = 'frame_wasm_command_validate_v1'
+    # The two readers borrow different representations of the same arguments.
+    # Verify both specializations and the real catalogue translation unit.
+    host = re.search(r'^\s*\S+\s+\?\?\$validate@UJsonInput@ai_protocol@editor@frame@@@argument@editor@frame@@'
+                     r'[^\n]*?URule@[^\n]*? f [^\n]*:frame_ai_bridge\.cpp\.obj\s*$', native, re.M)
+    catalog = re.search(r'^\s*\S+\s+\?publicCommand@editor@frame@@[^\n]*? f [^\n]*:command_catalog\.cpp\.obj\s*$',
+                        native, re.M)
+    web = re.search(r'^\d+:bool frame::editor::argument::validate<\(anonymous namespace\)::ArgumentView>'
+                    r'\(frame::editor::argument::Rule const&,', wasm, re.M)
+    if (not host or not web or not catalog or 'command_catalog.cpp' not in objects or
+            abi not in functions & set(exports) & refs):
+        raise ValueError('Missing typed command validation, catalogue or live ABI')
+    return dict(header='native/src/editor/command_validation.hpp', catalog='native/src/editor/command_catalog.cpp',
+                desktop='JsonInput', wasm='ArgumentView', wasmExport=abi)
+
+
 def require_command_links(pc, web, objects, functions, exports, refs, native):
     abi = ['frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
            'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1']
@@ -832,6 +849,7 @@ def link_report(registry, sources, desktop, wasm_dir):
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
+                   commandValidation=require_command_validation_links(native, wasm, objects, functions, exports, refs),
                    commands=require_command_links(pc, web, objects, functions, exports, refs, native),
                    parentAssignment=dict(desktop=parent, parentStandalone=parent in pc,
                                          parentHelper=parent_helper, publication=parent_symbols,

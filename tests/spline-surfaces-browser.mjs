@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {gunzipSync} from "node:zlib";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {resolve} from "node:path";
 import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";

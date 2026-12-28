@@ -1,7 +1,7 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {chromium} from "playwright";
-import {serve, ready, launch} from "../tools/browser.mjs";
+import {serve, readyWithDiagnostics as ready, launch} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";

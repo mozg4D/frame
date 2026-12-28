@@ -1,6 +1,11 @@
 """Connect live public operations to registration sites and non-API input routes."""
 from collections import Counter
+from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "native/cmake"))
+from command_catalog import read_catalog
 
 from sources import read
 
@@ -737,7 +742,7 @@ def public_rows(scan, sources, registry):
                       ('scene.ungroup', 'objects: inspectSceneObjects(out)')]:
         add(name, 'portable group reply', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
             locate(sources, BRIDGE, 'CommandBus::Reply::Api') +
-            locate(sources, 'editor/command_bus.cpp', 'projectReply(*operation, res)') +
+            locate(sources, 'editor/command_bus.cpp', 'projectReply(spec->operation, res)') +
             locate(sources, 'editor/frame_ai_tools.cpp', 'bus.projectReply =', 'inspection.read(scene, meshes, cam, vh, ids') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
             locate(sources, WEB, 'FrameWasmCore.inspectGroups(', web),
@@ -944,16 +949,45 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name in ('scene.ungroup', 'scene.group', 'scene.duplicate', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect', 'scene.convert', 'scene.connect'):
+    # Check source against the actual public projections on both hosts.
+    # Native-only fields extensions have a second, wider low-level form.
+    catalog_file = 'native/src/editor/command_catalog.cpp'
+    catalog = read_catalog(sources[catalog_file])
+    if {row[1] for row in catalog} != names:
+        problems.append('public command catalogue differs from live registrations')
+    validation = (locate(sources, 'editor/command_validation.hpp', 'bool validate(const Rule& rule,') +
+                  locate(sources, BRIDGE, 'argument::validate(schema, JsonInput', 'return spec->input;') +
+                  locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::argument::validate(*spec->input,') +
+                  locate(sources, WEB, 'ex.frame_wasm_command_validate_v1(', 'FrameWasmCore.commandAdmission('))
+    policy = (locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +
+              locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
+              locate(sources, WEB, 'FrameWasmCore.openCommand(', 'FrameWasmCore.commandStep('))
+    for operation, name, flags, description, schema in catalog:
+        flags = set(flags.split(' | '))
+        for host, by_name in live.items():
+            desc = by_name.get(name)
+            if not desc:
+                continue
+            if desc['annotations']['readOnlyHint'] != ('ReadOnly' in flags):
+                problems.append(f'{host} {name} read-only policy drift')
+            if host == 'web' and desc['description'] != description:
+                problems.append(f'{host} {name} description drift')
+            if host == 'native' and 'NativeFields' in flags:
+                continue
+            if desc['inputSchema'] != schema:
+                problems.append(f'{host} {name} argument rule drift')
+        definition = locate(sources, catalog_file, '{Operation::' + operation + ', "' + name + '",')
+        add(name, 'portable command input validation', definition + validation,
+            'Validate public shapes, required properties, ordinals, lengths, types and numeric bounds before effects.',
+            'U3', 'shared')
+        if 'Coordination' in flags:
+            continue
         add(name, 'portable admission and transaction policy',
-            locate(sources, 'editor/command_service.hpp', '"' + name + '"}') +
-            locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.openCommand(', 'FrameWasmCore.commandStep(') +
+            definition + policy +
             locate(sources, BRIDGE if name == 'api.batch' else 'editor/command_bus.cpp', 'service.open(', 'service.step('),
-            'Gate the active ticket and determine whether to continue, publish or roll back. Hosts still own the journals.',
-            'U2.1', 'shared')
-    add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', 'bool reversible(') +
+            'Gate the active ticket. Host handlers still own effects, payloads and parts of result publication.',
+            'U3', 'shared')
+    add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', '!spec->has(command::Atomic)') +
         locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'for (const auto& item : batch.refs)') +
         locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding&65535]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2(', 'symbols.validate(kind,'),

@@ -3,7 +3,7 @@ import {holdCameraReadback} from "./camera-lines-browser.mjs";
 import assert from "node:assert/strict";
 import {readFile, writeFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {fileURLToPath} from "node:url";
 
 // --- polygon-tool-gestures.mjs ---

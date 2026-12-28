@@ -9,6 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {extractStatement} from './source-extract.mjs';
 
 const root = new URL('../', import.meta.url);
 const bytesOf = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -560,6 +561,63 @@ export async function wasmContractMatrix() {
     assert.throws(()=>core.documentation(3,source,'',1048576));
     for (const args of [[4,0,0],[0,1,2],[2,8,1048577],[3,0xfffffff8,6]])
       assert.equal(api.exports.frame_wasm_doc_v1(...args,0,0,0,0),0);
+  });
+
+  await check('Portable admission covers each command and rejects malformed vector members without copying payloads', async () => {
+    const html = await readFile(new URL('index.html', root), 'utf8');
+    const tables = Function(extractStatement(html,'const Admission=') + extractStatement(html,'const commandCatalog=') +
+        ';return {catalog:commandCatalog,flags:Admission};')();
+    const {catalog,flags} = tables, core = await loadActualBrowserFrameWasmCore();
+    const plan = (name,input,refs=false) => {
+      const [op,,schema] = catalog[name];
+      return core.commandAdmission(op,schema,input,refs);
+    };
+    const invalid = (name,input) => assert.throws(()=>plan(name,input),{code:'INVALID_ARGUMENT'});
+    let queued = 0;
+    for (const [name,[op,,,,details]] of Object.entries(catalog)) {
+      invalid(name,{unknownField:true});
+      const ticket = core.openCommand(op,1,false,false,false);
+      if (details?.coordination) assert.equal(ticket,0,name);
+      else {
+        queued++;
+        assert.ok(ticket,name);
+        assert.equal(core.openCommand(catalog['docs.get'][0],1,false,false,false),0);
+        assert.equal(core.commandStep(ticket,true),2);
+        assert.deepEqual(core.closeCommand(ticket),{completed:1,failedIndex:-1});
+      }
+    }
+    assert.equal(queued,141);
+    assert(plan('api.batch',{commands:[{name:'scene.file.reload'}]}) & flags.Replace);
+    assert(plan('api.batch',{commands:[{name:'scene.inspect'}]}) & flags.Save);
+    assert(plan('view.window',{action:'close',index:1}) & flags.DuringGesture);
+    assert(!(plan('scene.export',{}) & flags.DuringGesture));
+    assert(plan('scene.open',{base64:'a'.repeat(4*1024*1024)}) & flags.Reset);
+    assert(plan('transform.set',{channel:'position',value:{$ref:'a.x'},axis:0},true));
+    invalid('transform.set',{channel:'position',value:{$ref:'a.x'},axis:0});
+    invalid('transform.set',{channel:'position',value:NaN,axis:0});
+    invalid('transform.set',{channel:'position',value:3,axis:3});
+    invalid('programs.panel',{width:'AUTO'});
+    assert(plan('programs.panel',{width:'auto',height:null}));
+    assert(plan('programs.invoke',{owner:'scene',id:'a'.repeat(32),method:'ping',args:[1,null,{id:'x'}]}));
+    assert(plan('authorData.replace',{owner:'scene',expected:{epoch:'a',revision:1},records:[{id:'x'}]}));
+    const key={id:'a',path:'tx',frame:0};
+    assert(plan('animation.key',{...key,value:42.25}));
+    assert(plan('animation.key',{...key,value:[42.25,0,0]}));
+    invalid('animation.key',{...key,value:[1,2,3,4]});
+    const vertices=Array(150000).fill(1),indices=Array(150000).fill(0);
+    const memory=api.memory.buffer.byteLength;
+    assert(plan('mesh.create',{vertices,indices}));
+    for(const value of [-1,0.5,2**53,NaN,Infinity,null,undefined,{},'0']){
+      indices[127]=value;
+      invalid('mesh.create',{vertices,indices});
+    }
+    const owners=Array(30000).fill('o');
+    assert(plan('scene.select',{ids:owners}));
+    owners[2048]='😀'.repeat(2049);
+    invalid('scene.select',{ids:owners});
+    const check=api.exports.frame_wasm_command_validate_v1;
+    for(const [id,offset,n,mode] of [[1,0,0,0],[0,0,3,0],[2,memory-4,3,0],[9,4,0xffffffff,0]])
+      assert.equal(check(id,offset,n,mode),0);
   });
 
   await check('Command admission, stale completions and journal acknowledgments', async () => {

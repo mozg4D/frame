@@ -1,6 +1,7 @@
 // G20-01 / WG20-01. Real FIFO, batch, authoring and WASM handlers. No GPU or UI.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
 import {batchData,batchReplacement,batchCancellation,conflictingInputs,invalidBatchInputs,invalidDirectInputs,make} from './batch-references.mjs';
 import {authorRuntime, frameWasm, html} from './scene-data-runtime.mjs';
 import {extractBetween, extractFunction, extractStatement} from './source-extract.mjs';
@@ -10,8 +11,24 @@ const ai = extractFunction(html, 'initializeFrameAI');
 const header=await readFile(new URL('../native/src/editor/command_service.hpp',import.meta.url),'utf8');
 const path=header.match(/batchLiteralPath\[\]\s*=\s*\{([^{}]+)\};/)[1];
 assert.deepEqual(JSON.parse(ai.match(/const batchLiteralPath=(.+?);/)[1]),JSON.parse('['+path+']'));
-const inputs=JSON.parse(header.match(/commandInputs = R"inputs\(([\s\S]+?)\)inputs";/)[1]);
-assert.deepEqual(JSON.parse(ai.match(/const commandInputs=(.+?);/)[1]),inputs);
+// Reuse the build-time reader. The shipping-pair test also compares this
+// projection with the native schema emitter compiled from the same rules.
+const python=process.env.FRAME_PYTHON || (process.platform==='win32'?'python':'python3');
+const catalogue=JSON.parse(execFileSync(python,['-c',
+  "import json, pathlib, command_catalog; print(json.dumps(command_catalog.read_catalog("+
+  "pathlib.Path('../src/editor/command_catalog.cpp').read_text(encoding='utf-8'))))"],
+  {cwd:new URL('../native/cmake/',import.meta.url),encoding:'utf8'}));
+const projection=Function(extractStatement(ai,'const commandCatalog=')+';return commandCatalog;')();
+let checked=0;
+for(const [,name,flags,description,schema] of catalogue){
+  const [op,help,input,readOnly]=projection[name];
+  assert.equal(op,++checked);
+  assert.equal(help,description);
+  assert.deepEqual(input,schema);
+  assert.equal(readOnly,flags.includes('ReadOnly'));
+}
+assert.equal(checked,153);
+assert.equal(Object.keys(projection).length,checked);
 const part = (a,b) => extractBetween(ai,a,b);
 const A = 'a'.repeat(32);
 const nodes = [{id:'a',nativeHash:A,type:'group',name:'Initial',visible:true,enabled:true,params:{},tags:[]}];
@@ -38,13 +55,11 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   let numericSession=null, treeGesture=null, boxDrag=null, drag=null;
   ${part('let documentationWindow=null;', 'async function settleDocument')}
   ${part('const fail=(code,message)=>', "register('tag.list'")}
-  ${part('const dataOwner=', 'const programTarget=')}
-  ${part("dataTool('authorData.get'", "register('app.describe'")}
+  ${part("register('authorData.get'", "register('app.describe'")}
   ${extractFunction(ai,'call')}
   ${extractStatement(ai,"register('scene.create'")}
   ${extractStatement(ai,"register('scene.update'")}
-  register('scene.new','fixture',obj({}),false,reset);
-  const anyParams=openObj;
+  register('scene.new',reset);
   ${extractFunction(html,'createFrameCollaboration')}
   ${part('const collaboration=createFrameCollaboration(', 'const listTools=')}
   return {call,preflightBatch};

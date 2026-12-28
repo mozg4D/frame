@@ -219,6 +219,7 @@ async function cameraAnimationNavigationChecks(html){
    rayPickMeshes:()=>[],cameraRay:()=>({origin:[0,0,3],direction:[0,0,-1],clip:[0,10]}),
    isSurfaceShading:()=>true,navigationSurfaces:new Map(),FramePlugins:{dispatch:()=>({depth:2})},
    splineNavigationPoint:()=>({depth:1,point:[1,1,2]})});
+  e.frameDatasetDiagnostics=true;
   vm.runInContext(fn(html,'createRayPick')+'\n'+take(html,'function navigationHit(point)','function fallbackZoomPoint('),e);
   assert.deepEqual(await e.pickWorldPoint(100,130),[1,1,2]);
   e.splineNavigationPoint=()=>({depth:3,point:[1,1,0]});
@@ -718,10 +719,10 @@ async function diagnosticPixelsContractChecks(html){
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const checks=[],timings=[];
  const check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
- const registration=extractStatement(html,"register('diagnostics.pixels'");
- const match=registration.match(/points\s*:\s*array\s*\(\s*\{\s*\.\.\.\s*array\s*\(\s*num\s*,\s*2\s*\)\s*,\s*minItems\s*:\s*2\s*\}\s*,\s*(\d+)\s*\)/);
- assert.ok(match,'diagnostics.pixels points limit missing');
- const apiLimit=Number(match[1]);
+ const catalogue=Function(extractStatement(html,'const commandCatalog=')+';return commandCatalog;')();
+ const points=catalogue['diagnostics.pixels'][2].properties.points;
+ assert.deepEqual(points.items,{type:'array',items:{type:'number'},maxItems:2,minItems:2});
+ const apiLimit=points.maxItems;
  const bind=limit=>assert.equal(limit,apiLimit,'Test helper must match the actual shipped diagnostics.pixels maximum');
  await check('Batch maximum is bound to unchanged native schema maximum 64',()=>{bind(DIAGNOSTIC_PIXEL_LIMIT);assert.equal(apiLimit,64);for(const limit of [65,128,153])assert.throws(()=>bind(limit));});
  const mock=(limit=apiLimit)=>{const calls=[];let active=0,peak=0;return {calls,peak:()=>peak,async call(name,args){assert.equal(name,'diagnostics.pixels');assert.ok(args.points.length<=limit,'Request exceeds actual native pixel schema');active++;peak=Math.max(peak,active);calls.push(args);await Promise.resolve();active--;return {colors:args.points.map(p=>[p[0],p[1],17,255])};}};};

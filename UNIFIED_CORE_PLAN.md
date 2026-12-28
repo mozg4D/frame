@@ -34,6 +34,12 @@ The Hub observation used an isolated WebSocket peer against the real browser han
 
 ## Architecture
 
+**Internal data contract.** Borrow typed objects, references, spans and buffers directly. Use typed batched JS/WASM calls, then the common binary FrameValue codec for dynamic data that needs encoding, then FrameHash for documents and binary snapshots. A new general serializer or a second copy of polygon data would violate this contract. Keep identifiers, array types, field order, missing versus empty fields, numeric bounds and full Float64 precision through cancellation and replay.
+
+Parse JSON once at external boundaries (MCP, Hub, JSON-RPC, glTF, public plugin and automation protocols). Keep typed results until the external response. Generate JSON Schema and help from the same operation definitions. Do not use JSON for command transport, intermediate documents, reply decoding, copying, comparisons, keys, history or size estimates. Preserve exact limits on JSON required by external protocols. Development configuration, tests and evidence can use JSON.
+
+Remove hot-path conversions first. Collect frame, GPU, camera, navigation, selection and edit diagnostics on demand or by explicit opt-in. Retain public observations without default diagnostic DOM traffic. For each remaining subsystem, remove internal JSON at its ownership transfer and compare end-to-end latency, allocation, conversions, startup and size against the prior pair. U3 owns typed admission, results and batch references. U7 supplies a common FrameValue reader and writer early. U4–U9 own specialized catalogues, parameters and format adapters.
+
 ```text
                   One C++23 source of editor behavior
           document · operations · history · evaluation · codecs

@@ -29,112 +29,203 @@ struct HistoryCut {
 HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo, size_t steps,
                       uint64_t bytes, uint64_t limit);
 
-// Numeric values are part of the versioned WASM ABI.
+// Published operation numbers are stable ABI values. The catalogue also
+// supplies the synchronous web projection emitted by deploy_wasm.py.
 enum class Operation : uint32_t {
-    Ungroup = 1, Batch = 2, Group = 3, Create = 4, Update = 5,
-    Select = 6, Transform = 7, History = 8, Inspect = 9, Connect = 10, Convert = 11, Duplicate = 12
+    Ungroup = 1,
+    Batch = 2,
+    Group = 3,
+    Create = 4,
+    Update = 5,
+    Select = 6,
+    Transform = 7,
+    History = 8,
+    Inspect = 9,
+    Connect = 10,
+    Convert = 11,
+    Duplicate = 12,
+    TagList = 13,
+    TagSet = 14,
+    TagRead = 15,
+    PluginsList = 16,
+    PluginsDescribe = 17,
+    PluginsCommand = 18,
+    PluginsCreate = 19,
+    CurvesInspect = 20,
+    CurvesView = 21,
+    SceneCatalogue = 22,
+    ProgramsDescribe = 23,
+    ProgramsStatus = 24,
+    ProgramsPanel = 25,
+    ProgramsSurfaces = 26,
+    ProgramsStart = 27,
+    ProgramsStop = 28,
+    ProgramsRestart = 29,
+    ProgramsInvoke = 30,
+    ProgramsJob = 31,
+    ProgramsTerminateContext = 32,
+    AuthorDataGet = 33,
+    AuthorDataInspect = 34,
+    AuthorDataReplace = 35,
+    FieldsList = 36,
+    FieldsRead = 37,
+    FieldsReadBatch = 38,
+    FieldsWrite = 39,
+    AppDescribe = 40,
+    ViewSolo = 41,
+    DiagnosticsImport = 42,
+    DiagnosticsSoftSelection = 43,
+    MorphEdit = 44,
+    MorphImportSkeleton = 45,
+    PhysicsInspect = 46,
+    PhysicsConfigure = 47,
+    PhysicsSetMasses = 48,
+    PhysicsStep = 49,
+    PhysicsReset = 50,
+    AnimationKey = 51,
+    AnimationSeek = 52,
+    AnimationTrajectory = 53,
+    AnimationTangent = 54,
+    AnimationCapture = 55,
+    AnimationLoop = 56,
+    AnimationPlay = 57,
+    AnimationPause = 58,
+    AnimationSampleTransforms = 59,
+    AnimationInspect = 60,
+    EditCopy = 61,
+    EditPaste = 62,
+    DocsGet = 63,
+    DocsCreate = 64,
+    DocsUpdate = 65,
+    DocsDelete = 66,
+    DocsReplace = 67,
+    DocsSearch = 68,
+    DocsInspect = 69,
+    InstanceFiles = 70,
+    SceneNew = 71,
+    SceneDelete = 72,
+    SelectionInvert = 73,
+    SelectionRectangle = 74,
+    SelectionPick = 75,
+    MaterialRename = 76,
+    MaterialCreate = 77,
+    MaterialTexture = 78,
+    MaterialAssign = 79,
+    MaterialSurfaces = 80,
+    DiagnosticsMaterials = 81,
+    MaterialRemove = 82,
+    UvInspect = 83,
+    UvSet = 84,
+    UvUnwrap = 85,
+    UvTransform = 86,
+    UvRenderTemplate = 87,
+    UvWindow = 88,
+    SplineOutline = 89,
+    SplineLineCut = 90,
+    MeshInspect = 91,
+    MeshReplace = 92,
+    MeshEdit = 93,
+    SelectionLoop = 94,
+    SelectionSoft = 95,
+    GeometryBevel = 96,
+    MeshToSplinePatch = 97,
+    RenderStart = 98,
+    RenderExport = 99,
+    RenderStop = 100,
+    RenderPixels = 101,
+    RenderInspect = 102,
+    SplineInspect = 103,
+    SplineReplace = 104,
+    SplineRebuild = 105,
+    SplineDelete = 106,
+    SplineBorder = 107,
+    SplineTangents = 108,
+    TransformApply = 109,
+    TransformSetLiveBatch = 110,
+    MeasureGap = 111,
+    BeltRoute = 112,
+    StockAudit = 113,
+    ViewWindows = 114,
+    ViewWindow = 115,
+    ViewSet = 116,
+    ViewProject = 117,
+    ViewPick = 118,
+    SceneMerge = 119,
+    SceneOpen = 120,
+    SceneShare = 121,
+    DiagnosticsPixels = 122,
+    SceneFile = 123,
+    SceneFileSync = 124,
+    SceneFileReload = 125,
+    SceneFileChanges = 126,
+    SceneFileRequest = 127,
+    SceneFileCancel = 128,
+    SceneHostConnect = 129,
+    SceneHostDisconnect = 130,
+    SceneSave = 131,
+    SceneSaveAs = 132,
+    SceneExport = 133,
+    SceneExportRead = 134,
+    SceneExportRelease = 135,
+    DiagnosticsReplicas = 136,
+    DiagnosticsAppearance = 137,
+    DiagnosticsMesh = 138,
+    DiagnosticsNormals = 139,
+    MeshCreate = 140,
+    DiagnosticsFrame = 141,
+    SceneFileWait = 142,
+    CollabJoin = 143,
+    CollabUpdate = 144,
+    CollabLeave = 145,
+    CollabParticipants = 146,
+    CollabClaims = 147,
+    CollabClaim = 148,
+    CollabRelease = 149,
+    CollabMessage = 150,
+    CollabEvents = 151,
+    CollabRun = 152,
+    CollabRequest = 153,
 };
-// Admission is shared even where a descriptor still covers other kinds of
-// objects, component edits or host-specific history queries.
-struct EntryPoint { Operation op; std::string_view name; };
-inline constexpr EntryPoint entryPoints[] = {
-    {Operation::Ungroup, "scene.ungroup"}, {Operation::Batch, "api.batch"},
-    {Operation::Group, "scene.group"}, {Operation::Create, "scene.create"},
-    {Operation::Update, "scene.update"}, {Operation::Select, "scene.select"},
-    {Operation::Transform, "transform.set"}, {Operation::History, "edit.history"},
-    {Operation::Inspect, "scene.inspect"}, {Operation::Connect, "scene.connect"},
-    {Operation::Convert, "scene.convert"}, {Operation::Duplicate, "scene.duplicate"}
+
+enum class ResultType { PromotedObjects, BranchObject, Selection, BatchReceipt, SceneDescription, History, Handler };
+namespace command {
+enum Flag : uint32_t {
+    Write = 0, ReadOnly = 1, Atomic = 2, Coordination = 4, DataOnly = 8, Authoring = 16,
+    IOStatus = 32, ReplaceDocument = 64, SaveDocument = 128, MergeDocument = 256,
+    CloseView = 512, DetachedReply = 1024, ResetDocument = 2048, NativeFields = 4096, CommitReceipt = 8192
 };
-constexpr std::optional<Operation> operationFor(std::string_view name) {
-    for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;
-    return {};
 }
-enum class HistoryPolicy { Reversible, Transient, Container, ReadOnly, Journal };
-enum class ResultType { PromotedObjects, BranchObject, Selection, BatchReceipt, SceneDescription, History };
+namespace argument { struct Rule; }
 struct CommandSpec {
     Operation operation;
-    HistoryPolicy history;
+    std::string_view name;
+    uint32_t flags;
     ResultType result;
-    std::string_view name, description, schema;
+    std::string_view description;
+    const argument::Rule* input;
+    constexpr bool has(command::Flag flag) const { return (flags & flag) != 0; }
+    constexpr bool canRunDuringGesture(bool closingView = false) const {
+        return (has(command::ReadOnly) && !has(command::SaveDocument) && !has(command::Authoring)) ||
+               (closingView && has(command::CloseView));
+    }
 };
-
-// Coordination bypasses the editor FIFO. Its public schema is shared
-// without allocating an operation number or opening a second ticket.
-struct CoordinationSpec { std::string_view name, description, schema; };
-inline constexpr CoordinationSpec coordinationRegistry[] = {
-    {"collab.join", "Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.",
-     R"json({"type":"object","properties":{"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["name"]})json"},
-    {"collab.update", "Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"name":{"type":"string","maxLength":256},"task":{"type":"string","maxLength":4096},"ttlSeconds":{"type":"integer","minimum":1,"maximum":86400}},"additionalProperties":false,"required":["session"]})json"},
-    {"collab.leave", "Leave and remove this participant's advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]})json"},
-    {"collab.participants", "List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.",
-     R"json({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false})json"},
-    {"collab.claims", "List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.",
-     R"json({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000},"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"descendants":{"type":"boolean"}},"additionalProperties":false})json"},
-    {"collab.claim", "Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000,"minItems":1},"task":{"type":"string","maxLength":4096},"descendants":{"type":"boolean"}},"additionalProperties":false,"required":["session","ids"]})json"},
-    {"collab.release", "Release one of your work notes, or all when claim is omitted. No scene/history changes.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"claim":{"type":"string","maxLength":64}},"additionalProperties":false,"required":["session"]})json"},
-    {"collab.message", "Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"to":{"type":"string","maxLength":64},"text":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["session","text"]})json"},
-    {"collab.events", "Poll bounded command/presence/message history using stream and after cursor. nextCursor advances over addressed messages too. truncated/reset requires a fresh participants/claims/scene read.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"stream":{"type":"string","maxLength":64},"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":false})json"},
-    {"collab.run", "Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"document":{"type":"string","maxLength":64},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0}},"additionalProperties":false,"required":["epoch","revision"]}},"additionalProperties":false,"required":["session","requestId","name"]})json"},
-    {"collab.request", "Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.",
-     R"json({"type":"object","properties":{"session":{"type":"string","maxLength":64},"requestId":{"type":"string","maxLength":128},"includeResult":{"type":"boolean"}},"additionalProperties":false,"required":["session","requestId"]})json"},
-};
-
-inline constexpr const CoordinationSpec* coordinationSpec(std::string_view name) {
-    if (name.starts_with("collab."))
-        for (const auto& spec : coordinationRegistry) if (spec.name == name) return &spec;
-    return nullptr;
+std::span<const CommandSpec> publicCommands();
+const CommandSpec* publicCommand(Operation operation);
+const CommandSpec* publicCommand(std::string_view name);
+// Commands with a typed result also use the canonical owner binding and
+// receipt protocol. Host-specific result writers are still being retired.
+inline const CommandSpec* commandSpec(std::string_view name) {
+    const auto* spec = publicCommand(name);
+    return spec && spec->result != ResultType::Handler ? spec : nullptr;
 }
 
-// The deploy step also emits these descriptors into the synchronous JS registry.
-inline constexpr CommandSpec commandRegistry[] = {
-    {Operation::Ungroup, HistoryPolicy::Reversible, ResultType::PromotedObjects,
-     "scene.ungroup", "Ungroup selected Group roots, preserving child world transforms in one Undo.",
-     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false})json"},
-    {Operation::Duplicate, HistoryPolicy::Reversible, ResultType::PromotedObjects,
-     "scene.duplicate", "Copy the requested branches in one Undo and return the copied roots in document order.",
-     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":10000,"minItems":1}},"additionalProperties":false,"required":["ids"]})json"},
-    {Operation::Group, HistoryPolicy::Reversible, ResultType::BranchObject,
-     "scene.group", "Group selected roots at the first Browser row, preserving hierarchy and world transforms.",
-     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false})json"},
-    {Operation::Select, HistoryPolicy::Transient, ResultType::Selection,
-     "scene.select", "Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",
-     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]})json"},
-    {Operation::Inspect, HistoryPolicy::ReadOnly, ResultType::SceneDescription,
-     "scene.inspect", "Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.",
-     R"json({"type":"object","properties":{},"additionalProperties":false})json"},
-    {Operation::History, HistoryPolicy::Journal, ResultType::History,
-     "edit.history", "Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",
-     R"json({"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]})json"},
-    {Operation::Batch, HistoryPolicy::Container, ResultType::BatchReceipt,
-     "api.batch", "Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",
-     R"json({"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]})json"}
+// The preflight result tells a host which fences to enter. I/O and popup
+// implementations supply the waits. Only the core chooses the applicable set.
+enum class Admission : uint32_t {
+    Accepted = 1, DuringGesture = 2, IoStatus = 4, Replace = 8, Save = 16,
+    Reset = 32, WaitDocument = 64, Detached = 128, Closing = 256, Batch = 512, ReportsCommit = 1024
 };
-constexpr const CommandSpec* commandSpec(std::string_view name) {
-    for (const auto& spec : commandRegistry) if (spec.name == name) return &spec;
-    return nullptr;
-}
-
-// Canonical command arguments. Public batches validate these before any
-// effect and again after binding. The native bus also has separate low-level
-// forms, so inclusion here does not change its history or reply policies.
-inline constexpr std::string_view commandInputs = R"inputs({
-  "authorData.get": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
-  "authorData.inspect": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
-  "authorData.replace": {"type":"object","properties":{"owner":{"type":"string","maxLength":32},"expected":{"type":"object","properties":{"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["epoch","revision"]},"records":{"type":"array","items":{},"maxItems":512}},"additionalProperties":false,"required":["owner","expected","records"]},
-  "fields.list": {"type":"object","properties":{"owner":{"type":"string","maxLength":32}},"additionalProperties":false,"required":["owner"]},
-  "fields.read": {"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},
-  "fields.readBatch": {"type":"object","properties":{"reads":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":128}},"additionalProperties":false,"required":["owner","field"]},"maxItems":128,"minItems":1},"epoch":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["reads"]},
-  "fields.write": {"type":"object","properties":{"writes":{"type":"array","items":{"type":"object","properties":{"owner":{"type":"string","maxLength":32},"field":{"type":"string","maxLength":4096},"value":{},"epoch":{"type":"string","maxLength":4096},"revision":{"type":"integer","minimum":0,"maximum":9007199254740990}},"additionalProperties":false,"required":["owner","field","value","epoch","revision"]},"maxItems":128,"minItems":1}},"additionalProperties":false,"required":["writes"]},
-  "scene.create": {"type":"object","properties":{"type":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"inputs":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":128},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["type"]},
-  "scene.update": {"type":"object","properties":{"id":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"parent":{"type":"string","maxLength":4096},"visible":{"type":"boolean"},"enabled":{"type":"boolean"},"params":{"type":"object","properties":{},"additionalProperties":true}},"additionalProperties":false,"required":["id"]}
-})inputs";
+uint32_t commandAdmission(const CommandSpec& entry, bool closingView, bool replacesInBatch);
 
 // JSON Schema owns every $ref inside its definition. This is the only
 // author record variant with a definition field (validRecordPayload).
@@ -162,10 +253,10 @@ struct Receipt {
 struct CommandService {
     static constexpr const char* busyMessage = "Finish the active editor gesture first";
     bool blocked(bool gesture) const { return owner_ || gesture; }
-    bool blocked(Operation op, bool gesture) const { return blocked(gesture && op != Operation::Inspect); }
+    bool blocked(Operation op, bool gesture, bool closingView = false) const;
     // Hosts wake FIFO waiters (the JS promise queue or the single desktop
     // event loop). Only the active ticket can advance or release a transaction.
-    uint32_t open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy);
+    uint32_t open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy, bool closingView = false);
     Decision step(uint32_t ticket, bool success);
     bool close(uint32_t ticket);
     bool owns(uint32_t ticket) const { return ticket && ticket == owner_; }

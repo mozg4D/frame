@@ -293,6 +293,56 @@ try {
     assert.deepEqual((await desktop.request({op:'getSchema',tool:name})).inputSchema,a.inputSchema);
   }
   console.log('PASS descriptors',adapter,dx12);
+  const nativeTools=new Map(desktop.listTools().map(t=>[t.name,t]));
+  const extensions=new Set(['authorData.replace','fields.list','fields.read','fields.write']);
+  assert.equal(tools.length,153);
+  assert.deepEqual([...nativeTools.keys()].sort(),tools.map(t=>t.name).sort());
+  for(const {name,inputSchema,annotations} of tools){
+    const desktopTool=nativeTools.get(name);
+    const schema=extensions.has(name)?(await desktop.request({op:'getSchema',tool:name})).inputSchema:desktopTool.inputSchema;
+    assert.deepEqual(schema,inputSchema,name+' public arguments');
+    assert.equal(desktopTool.annotations.readOnlyHint,annotations.readOnlyHint,name+' read only');
+    const invalid={unknownField:true};
+    const webError=await rawWeb(name,invalid),nativeError=await rawDesktop(name,invalid);
+    for(const err of [webError,nativeError]){
+      assert.equal(err.ok,false,name+' admitted an unknown argument');
+      assert.equal(err.code,'INVALID_ARGUMENT',name+' '+err.message);
+    }
+    assert.equal(nativeError.message,webError.message,name);
+  }
+  console.log('PASS portable public schemas, access policy and invalid calls',tools.length);
+  for(const [host,call,raw] of [['PWA',web,rawWeb],['EXE',desktop.call,rawDesktop]]){
+    await call('scene.new');
+    const {hash}=await call('scene.create',{type:'group',name:'Original'});
+    await call('edit.history',{action:'clear'});
+    await call('scene.update',{id:hash,name:'After'});
+    await call('edit.history',{action:'undo'});
+    const state=async()=>{
+      const {selection,objects}=await call('scene.inspect');
+      return {selection:selection.objects,names:objects.map(o=>o.name),history:await call('edit.history',{action:'status'})};
+    };
+    const start=await state();
+    assert.deepEqual(start.names,['Original']);
+    for(const [name,args,reason] of [
+      ['transform.set',{channel:'position',axis:3,value:4},'axis is out of range'],
+      ['scene.delete',{ids:Array(10001).fill(hash)},'ids has invalid length'],
+      ['material.create',{params:'{}'},'params must be object'],
+      ['mesh.create',{vertices:[1,'bad',2],indices:[0,1,2]},'vertices[1] must be number'],
+      ['scene.create',{type:0},'type must be string'],
+      ['scene.update',{name:'\u{1f680}'.repeat(2048)+'x',id:hash},'name is too long']
+    ]){
+      const error=await raw('api.batch',{commands:[
+        {name:'scene.update',args:{id:hash,name:'Prefix'}},{name,args}
+      ]});
+      assert.equal(error.ok,false,host+' '+name);
+      assert.equal(error.code,'INVALID_ARGUMENT',host+' '+name);
+      assert.equal(error.message,'arguments.'+reason,host+' '+name);
+      assert.deepEqual(await state(),start,host+' '+name+' changed the scene, selection or history');
+    }
+    assert.ok((await call('edit.history',{action:'redo'})).changed);
+    assert.deepEqual((await state()).names,['After']);
+    console.log('PASS',host,'malformed suffixes leave prefix unapplied and Redo intact');
+  }
   await web('scene.new');
   const parent=await web('scene.create',{type:'group',name:'Menu'});
   const child=await web('scene.create',{type:'group',name:'Child',parent:parent.hash});

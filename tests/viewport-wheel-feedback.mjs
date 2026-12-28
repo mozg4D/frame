@@ -24,6 +24,7 @@ const stats = a => {
 };
 try {
   await ready(page);
+  await page.evaluate(() => { window.frameDatasetDiagnostics = true; });
   const {root,lod,digest} = JSON.parse(await readFile(resolve(dir,scene+'.json'),'utf8'));
   const path = resolve(dir,scene+'.hash');
   assert.equal(createHash('sha256').update(await readFile(path)).digest('hex'),digest);

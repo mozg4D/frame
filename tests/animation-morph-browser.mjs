@@ -1,5 +1,5 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {fileURLToPath} from "node:url";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import assert from "node:assert/strict";

@@ -303,7 +303,7 @@ export async function runBrowserSuite(suiteName, stages, {
   const selected = only ? stages.filter(s => only.includes(s.id)) : stages;
   if (only && !selected.length) throw Error(`No stages in ${suiteName} matched --only=${only.join(',')}`);
 
-  const {launch, serve, ready, root} = await import('../tools/browser.mjs');
+  const {launch, serve, ready: readyDefault, readyWithDiagnostics: ready, root} = await import('../tools/browser.mjs');
   const {chromium} = await import('playwright');
   const dpr = Number(process.env.FRAME_DPR || 1);
   const report = {
@@ -386,7 +386,7 @@ export async function runBrowserSuite(suiteName, stages, {
     return sess;
   };
 
-  const runInIsolatedContext = async (stageName, fn, {nativeLock = false, delegateReload = false} = {}) => {
+  const runInIsolatedContext = async (stageName, fn, {nativeLock = false, delegateReload = false, datasetDiagnostics = true} = {}) => {
     const baseSession = await ensureSession();
     if (sharedPageReady) await baseSession.page.evaluate(() => window.frameAI?.call('render.stop')).catch(() => {});
     const lockSession = nativeLock && !headless ? await launch({headless: true}) : null;
@@ -395,6 +395,7 @@ export async function runBrowserSuite(suiteName, stages, {
     let fixture, origReload, armed = false, reloads = 0;
     const documents = [], fixtureConsole = [];
     try {
+      if (datasetDiagnostics) await context.addInitScript(() => { window.frameDatasetDiagnostics = true; });
       fixture = await context.newPage();
       fixture.on('pageerror', e => report.errors.push(`${stageName}: ${e.message}`));
       fixture.on('console', m => { if (m.type() === 'error') fixtureConsole.push({text: m.text(), url: m.location().url}); });
@@ -436,7 +437,7 @@ export async function runBrowserSuite(suiteName, stages, {
         return res;
       };
       await fixture.goto(activeSession.url + '/index.html');
-      await ready(fixture);
+      await (datasetDiagnostics ? ready : readyDefault)(fixture);
       await arm();
       const out = (await (delegateReload ? fn(fixture, {reloadPage: async () => { await fixture.reload(); return documents.at(-1); }, session: activeSession}) : fn(fixture, {session: activeSession}))) ?? {pass: true};
       await collect();
@@ -520,7 +521,7 @@ export async function runBrowserSuite(suiteName, stages, {
             if (snap) restoreListeners((existingSession || ownedSession).page, snap);
           }
         } else if (stage.isolated || stage.nativeLock || stage.delegateReload) {
-          out = await runInIsolatedContext(stage.id, stage.run, {nativeLock: stage.nativeLock, delegateReload: stage.delegateReload});
+          out = await runInIsolatedContext(stage.id, stage.run, {nativeLock: stage.nativeLock, delegateReload: stage.delegateReload, datasetDiagnostics: stage.datasetDiagnostics});
         } else {
           const s = await ensureSharedPage();
           const snap = snapshotListeners(s.page);

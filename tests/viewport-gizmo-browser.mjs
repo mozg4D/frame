@@ -1,5 +1,5 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled, testDprs} from "./test-policy.mjs";
-import {launch, ready, serve, root} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready, serve, root} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir, mkdtemp, rm} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath, pathToFileURL} from "node:url";

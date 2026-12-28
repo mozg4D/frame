@@ -46,6 +46,7 @@ DECISIONS = {
     'portable group hierarchy edits': 'ungroup',
     'portable parent assignment': 'parentAssignment',
     'portable replica dependencies': 'replicaLinks',
+    'portable command input validation': 'commandValidation',
     'portable admission and transaction policy': 'commands',
     'portable batch reference binding': 'commands',
     'portable polygon crease cosine': 'creaseCosine',
@@ -112,6 +113,21 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U3bf', WEB, 'const editorOperations=', 'Independent Web operation ID subset'),
+    ('U3bf', WEB, 'const commandInputs=', 'Second Web input registry'),
+    ('U3bf', WEB, 'const editorCommands=', 'Independent browser command metadata'),
+    ('U3bf', WEB, 'const dataTool=(name,description,schema,readOnly,run)', 'Parallel authoring-tool registration path'),
+    ('U3bf', WEB, "function validate(s,v,path='arguments',deferRefs=false)", 'JavaScript built-in argument validator'),
+    ('U3bf', WEB, 'JSON.parse(canvas.dataset.', 'Selection replies recovered from the diagnostic DOM'),
+    ('U3bf', WEB, 'canvas.dataset.camera=JSON.stringify(', 'Per-frame camera serialization'),
+    ('U3bf', WEB, 'canvas.dataset.gpuPasses = JSON.stringify(', 'Unconditional render pass reports'),
+    ('U3bf', 'native/src/editor/command_service.hpp', 'CoordinationSpec coordinationRegistry[]', 'Detached-command schema table'),
+    ('U3bf', 'native/src/editor/command_service.hpp', 'CommandSpec commandRegistry[]', 'Partial service registry and linear scan'),
+    ('U3bf', 'native/src/editor/command_service.cpp', 'constexpr std::string_view pending =', 'Atomic admission by searching command names'),
+    ('U3bf', 'native/src/editor/frame_ai_bridge.cpp', 'bool validateInput(const JsonVal& schema', 'Desktop JSON schema interpreter'),
+    ('U3bf', 'native/src/editor/frame_ai_bridge.cpp', 'const JsonVal& inputSchema(Operation op)', 'Lazy schema parsing and protocol DOM retention'),
+    ('U3bf', 'native/src/editor/command_validation.hpp', 'JsonParser', 'Runtime JSON catalogue decoding in validation'),
+    ('U3bf', 'native/src/editor/command_catalog.cpp', 'R"json(', 'Serialized schemas in the portable catalogue'),
     ('U3be', WEB, 'function historySchedule(back){', 'Browser arbitration over three independent payload stacks'),
     ('U3be', WEB, 'const frameAtomicGroups=new Map();', 'Web transaction membership map and periodic sweep'),
     ('U3be', WEB, 'let atomicGroupCounter = 0;', 'Browser batch identity allocator'),
@@ -405,7 +421,19 @@ def architecture(rows, links, sources, index):
     journal = shared['portable transaction journal']
     if set(journal['callers']) != {'api.batch', 'edit.history'}:
         raise ValueError('Both batch and history must use the document journal')
+    ingress = shared['portable command input validation']['callers']
+    ticketed = shared['portable admission and transaction policy']['callers']
+    if not set(ticketed) < set(ingress):
+        raise ValueError('Coordination must have validation without a transaction ticket')
     ownership = {
+        'Public command catalogue and argument validation': dict(
+            status='shared', owner=proof['commandValidation']['catalog'],
+            state='Immutable names, IDs, argument rules, permissions and admission flags',
+            decisions=['portable command input validation', 'portable admission and transaction policy'],
+            operations=len(ingress), ticketed=len(ticketed), coordination=sorted(set(ingress) - set(ticketed)),
+            publication='Host discovery projections. Validate before opening a ticket. Revalidate resolved arguments.',
+            results='Accepted policy or a field error before effects. Host extensions remain separate.',
+            invalidation='Rebuild the browser projection and both binaries when a rule changes.'),
         'Scene history chronology': dict(
             status='shared', owner=proof['transactionJournal']['header'],
             state='Transaction IDs, staged operations and both ordered branches',
@@ -420,7 +448,8 @@ def architecture(rows, links, sources, index):
                        'Result traversal and command errors']),
         'Document and command ownership': dict(
             status='partial', remaining=['Identity and row storage', 'Authoritative selection and mutation dispatch',
-                                         'Clipboard and merge payloads', 'Normalized input']),
+                                         'Clipboard and merge payloads', 'Normalized input',
+                                         'Host command effects, dynamic values and result references']),
         'FrameValue': dict(status='separate', remaining=['FrameValue wire codec']),
     }
     return dict(ownership=ownership, singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,

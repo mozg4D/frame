@@ -4,7 +4,7 @@ import {H} from "./hash-codec-fixture.mjs";
 import fs, {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import path from "node:path";
 
 // Cross a 4 MiB readback boundary with a partial last row. Keep the reference

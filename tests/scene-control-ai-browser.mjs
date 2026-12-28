@@ -2,7 +2,7 @@ import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProces
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {fileURLToPath} from "node:url";
 import {resolve} from "node:path";
 

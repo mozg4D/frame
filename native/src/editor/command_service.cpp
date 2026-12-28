@@ -25,38 +25,13 @@ ReplayOrder replayOrder(size_t size, bool undo, size_t recover) {
     return {undo ? size - recover : 0, recover, !undo};
 }
 
-namespace {
-
-// Pending migrations can only opt in if their effects are already journaled.
-// Moved commands derive eligibility exclusively from the typed registry.
-bool reversible(std::string_view name) {
-    if (const auto* spec = commandSpec(name))
-        return spec->history == HistoryPolicy::Reversible || spec->history == HistoryPolicy::ReadOnly;
-    constexpr std::string_view pending =
-        " app.describe scene.catalogue scene.create scene.update scene.delete "
-        "scene.connect scene.convert transform.set transform.apply "
-        "mesh.inspect mesh.create mesh.replace mesh.edit mesh.toSplinePatch geometry.bevel "
-        "spline.inspect spline.replace spline.rebuild spline.delete spline.border spline.tangents "
-        "spline.outline spline.lineCut material.create material.rename material.assign material.remove "
-        "material.surfaces uv.inspect uv.set uv.transform uv.unwrap "
-        "animation.inspect animation.key animation.tangent animation.sampleTransforms physics.inspect "
-        "curves.inspect docs.get docs.search docs.inspect view.project view.pick view.windows "
-        "measure.gap belt.route stock.audit render.inspect "
-        "diagnostics.frame diagnostics.appearance diagnostics.mesh diagnostics.materials "
-        "diagnostics.normals diagnostics.replicas diagnostics.softSelection ";
-    if (name.empty() || name.find(' ') != name.npos) return false;
-    for (auto p = pending.find(name); p != pending.npos; p = pending.find(name, p + 1))
-        if (p && pending[p - 1] == ' ' && p + name.size() < pending.size() && pending[p + name.size()] == ' ') return true;
-    return false;
-}
-} // namespace
-
 const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t index, bool atomic, BatchBinding* binding) {
     if (type == Token::Command) {
         if (text.empty()) return "Missing batch command name";
-        if (text == "api.batch" || text.starts_with("collab.") || text == "scene.file.wait")
+        const auto* spec = publicCommand(text);
+        if (spec && (spec->operation == Operation::Batch || spec->has(command::Coordination)))
             return "Nested or coordination command inside api.batch";
-        if (atomic && !reversible(text)) return "Command is not allowed inside an atomic batch";
+        if (atomic && (!spec || !spec->has(command::Atomic))) return "Command is not allowed inside an atomic batch";
         return nullptr;
     }
     if (type == Token::Alias) {
@@ -89,15 +64,34 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
     return nullptr;
 }
 
-uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy) {
-    // Reads may observe a live gesture, but cannot steal another command or batch ticket.
-    if (blocked(op, busy) || !count || count > 1000 || (atomic && keepGoing)) return 0;
-    if (op != Operation::Batch) {
-        if (count != 1 || atomic || keepGoing) return 0;
-        bool known = false;
-        for (const auto& entry : entryPoints) if (entry.op == op) known = true;
-        if (!known) return 0;
-    }
+uint32_t commandAdmission(const CommandSpec& entry, bool closingView, bool replacesInBatch) {
+    uint32_t flags = static_cast<uint32_t>(Admission::Accepted);
+    const auto add = [&](Admission flag) { flags |= static_cast<uint32_t>(flag); };
+    const bool closing = closingView && entry.has(command::CloseView);
+    const bool batch = entry.operation == Operation::Batch;
+    if (entry.canRunDuringGesture(closing)) add(Admission::DuringGesture);
+    if (entry.has(command::IOStatus)) add(Admission::IoStatus);
+    if (entry.has(command::ReplaceDocument) || (batch && replacesInBatch)) add(Admission::Replace);
+    else if (entry.has(command::SaveDocument) || batch) add(Admission::Save);
+    if (entry.has(command::ResetDocument)) add(Admission::Reset);
+    if (entry.has(command::ResetDocument) || entry.has(command::SaveDocument) || entry.has(command::MergeDocument))
+        add(Admission::WaitDocument);
+    if (entry.has(command::DetachedReply)) add(Admission::Detached);
+    if (closing) add(Admission::Closing);
+    if (batch) add(Admission::Batch);
+    if (entry.has(command::CommitReceipt)) add(Admission::ReportsCommit);
+    return flags;
+}
+
+bool CommandService::blocked(Operation op, bool gesture, bool closingView) const {
+    const auto* spec = publicCommand(op);
+    if (!spec || spec->has(command::Coordination) || (closingView && !spec->has(command::CloseView))) return true;
+    return blocked(gesture && !spec->canRunDuringGesture(closingView));
+}
+
+uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy, bool closingView) {
+    if (blocked(op, busy, closingView) || !count || count > 1000 || (atomic && keepGoing)) return 0;
+    if (op != Operation::Batch && (count != 1 || atomic || keepGoing)) return 0;
     atomic_ = atomic;
     keepGoing_ = keepGoing;
     count_ = count;

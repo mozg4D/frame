@@ -217,6 +217,7 @@ const settle = async () => {
 };
 try {
   await ready(page);
+  await page.evaluate(() => { window.frameDatasetDiagnostics = true; });
   const adapter = await page.evaluate(() => {
     const d = frameEngine.renderer.device, a = d.adapterInfo;
     d.pushErrorScope('validation');

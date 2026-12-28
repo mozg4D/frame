@@ -12,6 +12,7 @@
 #include "editor/fields_contract.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
+#include "editor/command_validation.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
@@ -51,11 +52,113 @@ bool validInputBytes(const void* p, size_t size) {
 using namespace frame;
 using namespace frame::wasm_abi;
 
+namespace {
+// Each observation starts with its word span, kind and UTF-16 length or
+// element count. Children are preceded by a UTF-8 key or an array ordinal.
+// Numeric vectors and owner lists supply extrema and type witnesses only.
+// No file, document text, mesh or arbitrary plugin payload is deserialized.
+struct ArgumentView {
+    using Kind = editor::argument::Kind;
+    std::span<const u32> words;
+    bool deferred;
+    Kind kind() const { return static_cast<Kind>(words[1]); }
+    size_t count() const { return words[2]; }
+    bool placeholder() const { return deferred && words[1] == 7; }
+    double number() const {
+        double value;
+        std::memcpy(&value, words.data() + 3, sizeof(value));
+        return value;
+    }
+    std::string_view text() const {
+        if (kind() != Kind::String || count() > words.size_bytes() - 12) return {};
+        return {reinterpret_cast<const char*>(words.data() + 3), count()};
+    }
+    bool atMost(size_t n) const { return count() <= n; }
+    static bool valid(std::span<const u32> input) {
+        return input.size() >= 3 && input[0] == input.size() && input[1] <= 7 &&
+               (input[1] != static_cast<u32>(Kind::Number) || input.size() == 5);
+    }
+    template<bool object, class F> bool each(F f) const {
+        auto tail = words.subspan(3);
+        size_t visited = 0;
+        while (!tail.empty()) {
+            const auto key = tail.front();
+            tail = tail.subspan(1);
+            std::string_view name;
+            if constexpr (object) {
+                if (key > tail.size_bytes()) return false;
+                name = {reinterpret_cast<const char*>(tail.data()), key};
+                tail = tail.subspan((size_t{key} + 3) / 4);
+            } else if (key >= count()) return false;
+            if (tail.empty() || tail.front() > tail.size()) return false;
+            const ArgumentView child{tail.first(tail.front()), deferred};
+            if (!valid(child.words)) return false;
+            if constexpr (object) {
+                if (!f(name, child)) return false;
+            } else if (!f(key, child)) return false;
+            tail = tail.subspan(child.words.size());
+            ++visited;
+        }
+        return object ? visited == count() : visited || !count();
+    }
+    template<class F> bool members(F f) const { return each<true>(f); }
+    template<class F> bool items(F f) const { return each<false>(f); }
+    bool has(std::string_view field) const {
+        bool found = false;
+        members([&](std::string_view name, ArgumentView) { return !(found = name == field); });
+        return found;
+    }
+    ArgumentView get(std::string_view field) const {
+        ArgumentView result{{}, false};
+        if (!words.empty() && kind() == Kind::Object) members([&](std::string_view name, ArgumentView value) {
+            if (name != field) return true;
+            result = value;
+            return false;
+        });
+        return result;
+    }
+    std::string_view stringField(std::string_view name) const {
+        const auto field = get(name);
+        return field.words.empty() ? std::string_view{} : field.text();
+    }
+};
+} // namespace
+
+// A successful call returns the host fences. Failures borrow an error until
+// the next validation. An invalid ABI span is never written through.
+FRAME_WASM_EXPORT u32 frame_wasm_command_validate_v1(u32 op, u32* data, u32 count, u32 deferred) {
+    if (!data || count < 3 || count > UINT32_MAX / sizeof(u32) ||
+        reinterpret_cast<uintptr_t>(data) % alignof(u32) || !validInputBytes(data, count * sizeof(u32))) return 0;
+    const ArgumentView root{{data, count}, deferred != 0};
+    const auto* spec = editor::publicCommand(static_cast<editor::Operation>(op));
+    static std::string error;
+    error.clear();
+    if (!spec || deferred > 1 || !ArgumentView::valid(root.words) || root.placeholder() ||
+        !editor::argument::validate(*spec->input, root, error)) {
+        data[0] = static_cast<u32>(reinterpret_cast<uintptr_t>(error.data()));
+        data[1] = static_cast<u32>(error.size());
+        return 0;
+    }
+    bool replace = false;
+    if (spec->operation == editor::Operation::Batch) {
+        const auto commands = root.get("commands");
+        if (!commands.words.empty() && commands.kind() == ArgumentView::Kind::Array) {
+            commands.items([&](size_t, ArgumentView item) {
+                const auto* step = editor::publicCommand(item.stringField("name"));
+                replace = step && step->has(editor::command::ReplaceDocument);
+                return !replace;
+            });
+        }
+    }
+    const bool closing = spec->has(editor::command::CloseView) && root.stringField("action") == "close";
+    return editor::commandAdmission(*spec, closing, replace);
+}
+
 // One editor per WASM instance. Workers never inherit a live ticket.
 static editor::CommandService commandService;
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t count, uint32_t flags) {
-    if (flags & ~7u) return 0;
-    return commandService.open(static_cast<editor::Operation>(op), count, flags & 1, flags & 2, flags & 4);
+    if (flags & ~15u) return 0;
+    return commandService.open(static_cast<editor::Operation>(op), count, flags & 1, flags & 2, flags & 4, flags & 8);
 }
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
     if (success > 1) return 0;
@@ -273,7 +376,7 @@ double historyPlan(bool back, size_t recover) {
 // The editor owns one WASM instance. A serial survives transfers and is never
 // reused after Clear or New. Negative results reject stale or malformed calls.
 FRAME_WASM_EXPORT double frame_wasm_journal_v1(u32 command, double value, u32 back) {
-    enum : u32 { Status = 0, Begin = 6, Commit, Pending, Cancel, Clear, Plan, Complete,
+    enum JournalAction : u32 { Status = 0, Begin = 6, Commit, Pending, Cancel, Clear, Plan, Complete,
                  Retire, JoinSnapshots, KeepRedo, DropRedo, Last };
     if (back > 1 || !(value >= 0 && value <= 9007199254740991. && value == std::trunc(value))) return -1;
     const auto id = static_cast<u64>(value);

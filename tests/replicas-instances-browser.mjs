@@ -6,7 +6,7 @@ import {join} from "node:path";
 import {startFileHost} from "../tools/file-host.mjs";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
-import {launch, ready} from "../tools/browser.mjs";
+import {launch, readyWithDiagnostics as ready} from "../tools/browser.mjs";
 
 // Exercise the actual Object drop target and two levels of GPU instances.
 export async function instanceBindingChecks(page){

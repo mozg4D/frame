@@ -511,6 +511,8 @@ function assertSnapshot(actual,expected,name,flashRoundoff=false){
 
 function makeFixture(source,{views=[0,1,2],active=1,kinds={},states={},pivotEditing=false,largeSegments=0,flash=false,rotateFeedback=false}={}){
   const stats={elements:0,queryCalls:0,segmentEnumerations:0,segmentKeys:0,queryEvents:[],overlays:0},configuration={frame:true,hidden:false,mode:'move',invisible:new Set(),detached:new Set(),invalidUnit:new Set(),states:{...states}},env={};
+  env.globalThis={frameDatasetDiagnostics:true};
+  env.frameReportDataset=compile(extractFunction(source,'frameReportDataset'),env);
   let cameraId=active;
   const selection=(id)=>configuration.states[id]||{kind:'plugin',single:false};
   const canvases=new Map(views.map(i=>[i,{fixtureName:'canvas-'+i,getClientRects:()=>configuration.detached.has(i)?[]:[{}],getBoundingClientRect:()=>({left:i*410+5,top:11,width:400,height:300,right:i*410+405,bottom:311})}]));

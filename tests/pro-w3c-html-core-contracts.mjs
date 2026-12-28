@@ -1328,7 +1328,7 @@ function historyChecks() {
       take('    let historySerial=', '    async function undoEdit(){') +
       'let tail=Promise.resolve();const documentationAdmissions=[];' +
       take('      function enqueueCommand(', '      async function settleDocument('), {
-      FrameWasmCore: frameWasm, editorOperations: {'edit.history': 8},
+      FrameWasmCore: frameWasm, commandCatalog: {'edit.history': [8]},
       api: {}, heldPointers: new Set(), boxDrag: null, drag: null, numericSession: null, treeGesture: null,
       scene: {}, objectActionQueue: Promise.resolve(), polygonClick: Promise.resolve(),
       selectionPending: Promise.resolve(), selectionQueue: Promise.resolve(), editSerial: Promise.resolve(),

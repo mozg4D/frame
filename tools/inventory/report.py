@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U3be'
+STAGE = 'U3bf'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -47,8 +47,6 @@ PRIMITIVES = {'document.createElement', 'document.createTextNode', 'document.cre
 # Keep a row for the complete expression even if the grammar recovered only a
 # subtree. New parser gaps must be reviewed before accepting a new baseline.
 RECOVERIES = {
-    ('native/wasm/wasm_core_io_api.cpp', 'enum : u32 { Status = 0, Begin = 6, Commit, Pending, Cancel, Clear, Plan, Complete,'):
-        ('U3', 'Decode the journal operation in frame_wasm_journal_v1'),
     ('native/src/io/web_io_xml.cpp', 'ry = rx, true'): ('U7', 'SVG circle radius assignment'),
     ('native/src/scene/animation.cpp', 'Params::*... members'): ('U6', 'Capture parameter member pack'),
     ('native/src/scene/animation.cpp', 'params->*members'): ('U6', 'Read authoring member values'),
