@@ -2,6 +2,38 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for ownership, open work and acceptance criteria. The [earlier sync log](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md) and [original receipts](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) preserve earlier builds, benchmark methods and investigations.
 
+## U4a Triangle reduction and DX12 meshlets
+
+[Paired delivery](https://github.com/mozg4D/frame/tree/39d60c1280ef88a827e57e770f75e5a97a24005c) · [Evidence](evidence/U4a.json) · Version `2026 29 dec 02:45` · Core `1371a6a9e35a6e44713b322e45cffb6e73014a9e1a82338b1b87bceb4a63b8b2`
+
+[Triangle reduction](src/geometry/retopology.cpp) reuses the editor's quadric error calculation. Both the small Solid silhouette and the initial Quad Patch surface retain original vertices during reduction. The patch solver then fits the cage against the full source BVH. Its cell count is a target. In a 64-cell Organic conversion the 32-segment cylinder produced 64 cells and the 128 × 24 torus knot produced 98. Collapses that would fold triangles or break connectivity can leave a denser cage. Regenerating a tag can change the fitted cage.
+
+[DX12 packing](src/geometry/canonical_mesh.cpp) and Unite share [triangle adjacency](src/geometry/triangle_rings.hpp). Each exact triangle carries its source ID, corner order, edge flags, curvature mask and material slot. Previously two faces with identical indices could resolve to the same ID. The desktop can append up to two meshlets for a small Solid proxy. WebGPU keeps indexed drawing and Fast Patch LOD. The browser has no mesh shader packing step or live Quad Patch tag solver. This change adds no browser API, polygon copy or document field.
+
+[The preceding build](https://github.com/mozg4D/frame/tree/3e91c591271a746a80dd19b78397029e345b12ec) required an external checkout for three CMake targets and the portable CI job. All three now build from Frame geometry sources. The final desktop map contains the reducer and packer. The WASM linker removes these unused entry points. Both runtimes use the shared adjacency in Unite.
+
+Five CPU suites passed 75,339 assertions. A separate check with random seed 7303 exercised 71,019 triangles in 300 meshes with coincident faces, split rows and degenerate triangles. With 64 requested cells and Organic subdivision 4, mean sampled distance from the torus knot to its fitted surface fell from 7.07% to 5.52% of the source bounding sphere diameter. The corresponding cylinder sample fell from 0.16% to 0.13%. These centroid samples do not bound the maximum surface error.
+
+The paired release tests passed on an RTX 2080 Ti at DPR 1, including hardware WebGPU and DX12, reciprocal HASH, Undo and Redo, Unite, command contracts, Atomic and standalone export. The DX12 in-place mesh and Unite tests passed 69 assertions. **Open DX12 issue.** In `Phase4WorklistPaging`, SolidIsoparms and SolidWire each differed from the single-page pass on 53 pixels with a maximum channel difference of 5 against a tolerance of 1. Both packers reproduced this with the same renderer. Removing the glass instances eliminated the pixel difference in both controls. Picking matched in every mode. Physical input and DPR 2 remain unverified.
+
+Both live registries still expose 153 commands with the four previously recorded argument differences. All 280 Frame exports remain. The verified EXE shrank by 50,230 bytes, WASM grew by 352 bytes and the standalone HTML grew by 12 bytes. No shell size change.
+
+| Local CPU measurement | Previous | U4a |
+| --- | ---: | ---: |
+| Build meshlets and silhouette, 256 × 256 plane | 179.41 ms | 97.20 ms |
+| Build meshlets and silhouette, 384 × 192 sphere | 275.45 ms | 151.14 ms |
+| Quad Patch topology, torus knot | 4.02 ms | 4.96 ms |
+| Peak process working set in the CPU comparison | 50.13 MiB | 39.02 MiB |
+
+MSVC release medians followed one warm-up and seven plane and sphere samples or 17 torus knot samples per build. The knot retained 40 base triangles and yielded 98 cells. The previous counts were 13 and 35. Its topology step took longer. Peak working set includes the comparison process and all fixtures.
+
+| DX12 Solid with LOD at 1440 × 860 | Previous CPU submit / GPU frame | U4a CPU submit / GPU frame |
+| --- | ---: | ---: |
+| 500,000 objects, 90 frames | 0.847 / 0.803 ms | 0.815 / 0.770 ms |
+| [Forest](../tests/scenes/forest-100m.hash), 60 static frames | 1.267 / 1.228 ms | 1.114 / 1.074 ms |
+
+These are the medians of three runs per binary with the order reversed for the middle pair. The forest loaded 60,026 instances. Distant foliage keeps entire disconnected pieces at the bounds and favors larger surface area per vertex for the rest. The oak used two groups and 92 triangles from 1,668. The previous proxy used three groups and 55 triangles. The scene went from 180,076 to 120,051 visible groups. These timings describe the two measured views.
+
 ## U3bh cleanup
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/9a49e448b9863ab160a0f92c26146f5744743aff) · [Evidence](evidence/U3bh-cleanup.json) · Version `2026 29 dec 01:23` · Core `67496b89e23fa24d9f1b508310c639395db0f21040c05d846a0cd83233483096`

@@ -43,12 +43,10 @@ remains a failure even when another report says PASS.
 
 ## Build the actual C++ core
 
-Requirements are CMake 3.28+, a C++23 compiler, threads, and meshoptimizer v1.3.
-CI pins meshoptimizer commit `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`.
+The portable core requires CMake 3.28+, Python 3, a C++23 compiler and threads.
 
 ```sh
 npm ci
-git clone --depth=1 --branch v1.3 https://github.com/zeux/meshoptimizer.git native/third_party/meshoptimizer
 python3 native/tests/build_cpu.py
 npm run test:native
 ```
@@ -58,7 +56,7 @@ the Python launcher. A multi-configuration generator may place executables in
 `native/build/cpu/Release`; set the executable and receipt paths accordingly.
 
 The wrapper clean-builds `frame_core_tests` and `frame_core_bridge`, checks source
-and dependency identities before and after the build, and writes
+identities before and after the build, and writes
 `native/build/cpu/build-receipt.json`. The comprehensive runner verifies executable
 hashes and current source hashes against the receipt. This establishes build
 provenance; it does not assert that tests passed.
@@ -173,9 +171,9 @@ For the live comparison, use hardware WebGPU at DPR 1 and desktop DX12.
 the U1.2 ungroup checks on both hosts in fresh documents. The same checks run
 in the release pair. The [U1.1 receipt](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence/U1.1.json) records the original desktop failure.
 
-Compare releases with `python tools/inventory/architecture.py U3w U3bh U3bh-cleanup`.
+Compare releases with `python tools/inventory/architecture.py U3w U3bh-cleanup U4a`.
 The checkout includes the first architecture review, the U3bg and U3bh
-controls, the cleanup receipt and the U2.2e performance control. Older receipts are read from
+controls, the U3bh cleanup and U4a receipts and the U2.2e performance control. Older receipts are read from
 [the archived tree](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) using local Git objects. In a shallow checkout,
 fetch the pinned commit before comparing archived stages. Live checks always
 require the current receipt in the working tree.
